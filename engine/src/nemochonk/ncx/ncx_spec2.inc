@@ -237,6 +237,12 @@ struct Spec2 {
     int last_mtp_len = 0;
     double mtp_rate_ratio = 1.0;  // EMA of (MTP cycle tokens per ms) / (plain tokens per ms)
     int since_mtp = 0;
+    // DFlash2 (src=3): per-depth survival EMAs (P[the first k drafts were all accepted]), the
+    // measured block-draft cost, and the probe cadences that keep the gate and the deep EMAs honest.
+    double df2_surv[16] = {};
+    double df2_draft_ms = 4.0;
+    int df2_gate_probe = 0;
+    int df2_deep_probe = 0;
     struct Stats {
         uint64_t cycles = 0, emitted = 0;
         uint64_t used[4] = {0, 0, 0, 0}, drafted[4] = {0, 0, 0, 0}, accepted[4] = {0, 0, 0, 0};
@@ -270,6 +276,8 @@ struct Spec2 {
         if (const char* v = std::getenv("NCX_SPEC_MTPMARGIN")) cfg.mtp_margin = std::atof(v);
         if (const char* v = std::getenv("NCX_SPEC_PROBE")) cfg.mtp_probe_every = std::max(1, std::atoi(v));
         if (const char* v = std::getenv("NCX_SPEC_MARGIN")) cfg.margin = std::atof(v);
+        double df2_prior = 0.6;  // prior per-depth acceptance, re-learned by the survival EMAs
+        for (int k = 1; k < 16; ++k) { df2_surv[k] = df2_prior; df2_prior *= 0.6; }
     }
 
     // Effective E9 wide-verify window cap for PRED/LOOK on this engine state (0-ULP bit-exact).
@@ -408,6 +416,19 @@ struct Spec2 {
             run *= q;
             E += run;
             const double r = E / (s.cost(k + 1) + extra_ms);
+            if (r > best) { best = r; k_out = k; }
+        }
+        return best;
+    }
+    // DFlash2 (src=3): the same rate search over the per-depth survival EMAs instead of a
+    // single-q geometric run (the mask-conditioned block depths decay faster than geometric).
+    double df2_best_k(int kmax, int budget, double extra_ms, int& k_out) const {
+        const int km = std::max(0, std::min(kmax, budget - 1));
+        double best = 0, E = 1.0;
+        k_out = 0;
+        for (int k = 1; k <= km && k < 16; ++k) {
+            E += df2_surv[k];
+            const double r = E / (cost(k + 1) + extra_ms);
             if (r > best) { best = r; k_out = k; }
         }
         return best;
@@ -612,13 +633,22 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
                                         || (c_look.match_len >= 8 && (int)c_look.toks.size() >= 4));
     if (df2_mode && can_draft) {
         const int max_k = std::min({e.df2->max_drafts(), budget - 1, S.cfg.max_t - 1});
-        int32_t drafts[15] = {};
-        float probs[15] = {};
-        std::string err;
-        if (max_k > 0 && !e.df2->draft_block_only(e.pos, y_cur, drafts, probs, err)) {
-            std::fprintf(stderr, "ncx df2: draft failed: %s\n", err.c_str());
-            std::exit(2);
-        } else if (max_k > 0) {
+        // The block draft is not free: gate it on the projected rate like MTP (a plain step is
+        // the alternative) and re-probe on the same cadence while the gate stays closed.
+        int proj_k = 0;
+        const double proj = max_k > 0 ? S.df2_best_k(max_k, budget, S.df2_draft_ms, proj_k) : 0.0;
+        if (max_k > 0 && (proj >= plain_rate || ++S.df2_gate_probe >= S.cfg.mtp_probe_every)) {
+            S.df2_gate_probe = 0;
+            int32_t drafts[15] = {};
+            float probs[15] = {};
+            std::string err;
+            const double td = now_s();
+            if (!e.df2->draft_block_only(e.pos, y_cur, drafts, probs, err)) {
+                std::fprintf(stderr, "ncx df2: draft failed: %s\n", err.c_str());
+                std::exit(2);
+            }
+            const double ddt = 1e3 * (now_s() - td);
+            if (ddt < 15.0) S.df2_draft_ms = 0.8 * S.df2_draft_ms + 0.2 * ddt;  // ignore one-time spikes, like mtp_draft_ms
             for (int i = 0; i < max_k; ++i) {
                 if (drafts[i] < 0 || drafts[i] >= VOCAB || !std::isfinite(probs[i]) || probs[i] <= 0) break;
                 chain.push_back(drafts[i]);
@@ -628,6 +658,21 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
                 std::fprintf(stderr, "ncx df2: draft produced no valid candidates\n");
                 std::exit(2);
             }
+            // The draft is spent: verify the window the measured survival EMAs justify instead
+            // of always paying for the full chain.  k = 0 (the anchor row alone) stands when
+            // even the first draft's survival cannot cover a two-row window.
+            int k_pick = 0;
+            double r_pick = 1.0 / S.cost(1);
+            int k_win = 0;
+            const double r_win = S.df2_best_k((int)chain.size(), budget, 0.0, k_win);
+            if (r_win > r_pick) { r_pick = r_win; k_pick = k_win; }
+            if (k_pick >= (int)chain.size()) {
+                S.df2_deep_probe = 0;  // the measured rate already picked the full chain
+            } else if (++S.df2_deep_probe >= 16) {
+                k_pick = (int)chain.size();  // periodic full-chain verify keeps the deep survival EMAs honest
+                S.df2_deep_probe = 0;
+            }
+            chain.resize((size_t)k_pick);
             src = 3;
         }
     } else if (c_pred.src >= 0) {
@@ -832,7 +877,10 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
             const double ratio = ((double)emitted.size() / cyc_ms) / plain_rate;
             S.mtp_rate_ratio = 0.9 * S.mtp_rate_ratio + 0.1 * ratio;
         } else if (src == 3) {
-            // DFlash2 uses the source counters above, not the MTP calibration bins.
+            // DFlash2 uses the source counters above, not the MTP calibration bins; the
+            // per-depth survival EMAs feed the window choice and the draft gate.
+            for (int k = 1; k <= K && k < 16; ++k)
+                S.df2_surv[k] = 0.97 * S.df2_surv[k] + (n_acc >= k ? 1.0 : 0.0);
         }
     }
     // the next position: history, cursors, SuffixDrafter + MTP dynamic context arena + catch-up
