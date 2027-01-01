@@ -673,40 +673,156 @@ def _escape_sentinels(text: str, sentinels: frozenset[str]) -> str:
     return text
 
 
-def _mark(text: str, tags: dict[str, str] = LITERAL_TAGS, sentinels: frozenset[str] | None = None) -> str:
+class _MarkPlan:
+    """Prefix-bucketed lookup plan for `tags` (O(1) skip when leading 1/2 chars are absent; exact order on hit)."""
+    __slots__ = ("tags", "length", "by_p1", "short_tags", "single_p1", "marks_disjoint", "own_plan")
+
+    def __init__(self, tags: dict[str, str]):
+        self.length, tags = len(tags), dict(tags)          # an empty tuple of tags (no controls) is valid
+        self.tags = tags
+        short_tags, by_p2, by_p1_map = [], {}, {}
+        for idx, (tag, mark) in enumerate(tags.items()):
+            (short_tags if len(tag) < 2 else by_p2.setdefault(tag[:2], [])).append((idx, tag, mark))
+        for p2, items in by_p2.items():
+            if len(items) > 4:
+                c3_map, exact = {}, []
+                for item in items:
+                    (exact if len(item[1]) == 2 else c3_map.setdefault(item[1][2], [])).append(item)
+                by_p1_map.setdefault(p2[0], []).append((p2, {c3: tuple(v) for c3, v in c3_map.items()}, tuple(exact)))
+            else:
+                by_p1_map.setdefault(p2[0], []).append((p2, None, tuple(items)))
+        self.by_p1 = tuple((p1, tuple(v)) for p1, v in by_p1_map.items())
+        self.short_tags = tuple(short_tags)
+        self.single_p1 = self.by_p1[0][0] if not self.short_tags and len(self.by_p1) == 1 else None
+        vals = tags.values()
+        joined = set("".join(tags)) if all(len(m) == 1 for m in vals) else "\x00".join(tags)
+        self.marks_disjoint = not any(m and m in joined for m in vals)
+        self.own_plan: _MarkPlan | None = None
+
+
+_PLAN_LOCK = threading.Lock()
+_MARK_PLAN_CACHE: dict[int, _MarkPlan] = {}
+_LITERAL_MARK_PLAN = _MarkPlan(LITERAL_TAGS)
+_TOOL_LITERAL_MARK_PLAN = _MarkPlan(TOOL_LITERAL_TAGS)
+
+
+def _cached(cache: dict, tags: dict[str, str], build):
+    key = id(tags)
+    entry = cache.get(key)
+    if entry is not None and entry[0] is tags and entry[1] == len(tags):
+        return entry[2]
+    val = build(tags)
+    with _PLAN_LOCK:
+        if len(cache) >= 64:
+            cache.clear()
+        cache[key] = (tags, len(tags), val)
+    return val
+
+
+def _mark_plan(tags: dict[str, str]) -> _MarkPlan:
+    return _LITERAL_MARK_PLAN if tags is LITERAL_TAGS else _cached(_MARK_PLAN_CACHE, tags, _MarkPlan)
+
+
+def _own_mark_plan(plan: _MarkPlan) -> _MarkPlan:
+    if plan.own_plan is None:
+        plan.own_plan = _MarkPlan({t: v for t, v in plan.tags.items() if t not in TOOL_LITERAL_TAGS})
+    return plan.own_plan
+
+
+def _find_hits(text: str, plan: _MarkPlan, first_only: bool = False):
+    sp1 = plan.single_p1
+    if not text or (sp1 is not None and sp1 not in text):
+        return False if first_only else None
+    hits, seen = [], None
+    for item in plan.short_tags:
+        if item[1] in text:
+            if first_only: return True
+            hits.append(item)
+    tlen = len(text)
+    for p1, p2_list in plan.by_p1:
+        if sp1 is not None or p1 in text:
+            for p2, by_c3, direct in p2_list:
+                pos = text.find(p2)
+                if pos < 0: continue
+                if by_c3 is None:
+                    for item in direct:
+                        if item[1] in text:
+                            if first_only: return True
+                            hits.append(item)
+                    continue
+                if direct:
+                    if first_only: return True
+                    hits.extend(direct)
+                while pos >= 0:
+                    if pos + 2 < tlen:
+                        for item in by_c3.get(text[pos + 2], ()):
+                            if text.startswith(item[1], pos):
+                                if first_only: return True
+                                if seen is None: seen = set()
+                                if item[0] not in seen:
+                                    seen.add(item[0]); hits.append(item)
+                    pos = text.find(p2, pos + 1)
+    return False if first_only else (hits or None)
+
+
+def _mark_str(text: str, plan: _MarkPlan, sentinels: frozenset[str] | None = None) -> str:
     if sentinels:
         text = _escape_sentinels(text, sentinels)
-    for tag, mark in tags.items():
+    sp1 = plan.single_p1
+    if not text or (sp1 is not None and sp1 not in text):
+        return text
+    if not plan.marks_disjoint:
+        for tag, mark in plan.tags.items():
+            text = text.replace(tag, mark)
+        return text
+    hits = _find_hits(text, plan)
+    if not hits:
+        return text
+    if len(hits) > 1:
+        hits.sort()
+    for _, tag, mark in hits:
         text = text.replace(tag, mark)
     return text
 
 
-def _mark_deep(v, tags: dict[str, str] = LITERAL_TAGS, sentinels: frozenset[str] | None = None):
+def _mark_deep_changed(v, plan: _MarkPlan, sentinels: frozenset[str] | None = None) -> tuple[object, bool]:
     if isinstance(v, str):
-        return _mark(v, tags, sentinels)
+        nv = _mark_str(v, plan, sentinels)
+        return nv, nv is not v
     if isinstance(v, dict):
-        return {k: _mark_deep(x, tags, sentinels) for k, x in v.items()}
+        out = None
+        for k, x in v.items():
+            nx, ch = _mark_deep_changed(x, plan, sentinels)
+            if ch and out is None: out = dict(v)
+            if out is not None: out[k] = nx
+        return (out, True) if out is not None else (v, False)
     if isinstance(v, list):
-        return [_mark_deep(x, tags, sentinels) for x in v]
-    return v
+        out = None
+        for i, x in enumerate(v):
+            nx, ch = _mark_deep_changed(x, plan, sentinels)
+            if ch and out is None: out = list(v)
+            if out is not None: out[i] = nx
+        return (out, True) if out is not None else (v, False)
+    return v, False
 
 
-_HAS_TAG_RE_CACHE: dict[tuple[str, ...], re.Pattern] = {}
+def _has_tag_plan(v, plan: _MarkPlan) -> bool:
+    if isinstance(v, str): return bool(_find_hits(v, plan, first_only=True))
+    if isinstance(v, dict): return any(_has_tag_plan(x, plan) for x in v.values())
+    if isinstance(v, list): return any(_has_tag_plan(x, plan) for x in v)
+    return False
+
+
+def _mark(text: str, tags: dict[str, str] = LITERAL_TAGS, sentinels: frozenset[str] | None = None) -> str:
+    return _mark_str(text, _mark_plan(tags), sentinels)
+
+
+def _mark_deep(v, tags: dict[str, str] = LITERAL_TAGS, sentinels: frozenset[str] | None = None):
+    return _mark_deep_changed(v, _mark_plan(tags), sentinels)[0]
 
 
 def _has_tag(v, tags: dict[str, str] = LITERAL_TAGS) -> bool:
-    if isinstance(v, str):
-        key = tuple(tags)
-        rx = _HAS_TAG_RE_CACHE.get(key)
-        if rx is None:
-            rx = re.compile("|".join(map(re.escape, key))) if key else re.compile(r"(?!)")
-            _HAS_TAG_RE_CACHE[key] = rx
-        return rx.search(v) is not None
-    if isinstance(v, dict):
-        return any(_has_tag(x, tags) for x in v.values())
-    if isinstance(v, list):
-        return any(_has_tag(x, tags) for x in v)
-    return False
+    return _has_tag_plan(v, _mark_plan(tags))
 
 
 _TOOL_RESULT_OPEN, _TOOL_RESULT_CLOSE = "<tool_response>", "</tool_response>"
@@ -750,11 +866,12 @@ def _keep_tool_result_wrap(content, tags: dict[str, str], sentinels: frozenset[s
 def mark_json_literals(value, tags: dict[str, str] = LITERAL_TAGS, *, force: bool = False):
     """(value, changed): a JSON structure (a tool list, a response schema) with every literal control tag marked in its string VALUES and in its dict KEYS.  mark_think_literals marks
     values only; a property named like a control token would still become the control token when the prompt is encoded with the literals parsed."""
+    plan = _mark_plan(tags)
     sentinels = frozenset(tags.values())
 
     def has(v):
         if isinstance(v, str):
-            return any(tag in v for tag in tags)
+            return bool(_find_hits(v, plan, first_only=True))
         if isinstance(v, dict):
             return any(has(k) or has(x) for k, x in v.items())
         if isinstance(v, list):
@@ -763,7 +880,7 @@ def mark_json_literals(value, tags: dict[str, str] = LITERAL_TAGS, *, force: boo
 
     def mark(v):
         if isinstance(v, str):
-            return _mark(v, tags, sentinels)
+            return _mark_str(v, plan, sentinels)
         if isinstance(v, dict):
             return {mark(k): mark(x) for k, x in v.items()}
         if isinstance(v, list):
@@ -780,62 +897,102 @@ def mark_think_literals(messages: list[dict], tools: list[dict] | None, tags: di
     An assistant message whose content opens with a whole <think>...</think> block (clients that send the reasoning
     inline) keeps that one block as the model's markers, as before. An assistant's thinking is a field a client reads
     back as text, so its tool tags are marked like any other role's."""
-    if not force and not _has_tag(messages, tags) and not _has_tag(tools, tags):
+    plan = _mark_plan(tags)
+    if not force and not _has_tag_plan(messages, plan) and not _has_tag_plan(tools, plan):
         return messages, tools, False
-    out = []
+    own_plan = _own_mark_plan(plan)
     sentinels = frozenset(tags.values())
-    own = {t: v for t, v in tags.items() if t not in TOOL_LITERAL_TAGS}     # what an assistant message keeps as written
-    for m in messages:
-        m = dict(m)
-        content = m.get("content")
-        assistant = m.get("role") == "assistant"
-        mine = own if assistant else tags
-        for k, v in m.items():
+    out = []
+    for orig_m in messages:
+        m = dict(orig_m)
+        content = orig_m.get("content")
+        assistant = orig_m.get("role") == "assistant"
+        mine_plan = own_plan if assistant else plan
+        for k, v in orig_m.items():
             if k == "role":
                 continue
             # (its thinking is private text: a tag in it is what the model wrote about, never markup)
-            m[k] = _mark_deep(v, tags if assistant and k == "reasoning_content" else mine, sentinels)
-        if m.get("role") == "user":
+            nv, _ = _mark_deep_changed(v, plan if assistant and k == "reasoning_content" else mine_plan, sentinels)
+            m[k] = nv
+        if orig_m.get("role") == "user":
             kept = _keep_tool_result_wrap(content, tags, sentinels)
             if kept is not None:
                 m["content"] = kept
-        if m.get("role") == "assistant" and isinstance(content, str) and content.lstrip().startswith("<think>") \
+        if assistant and isinstance(content, str) and content.lstrip().startswith("<think>") \
                 and "</think>" in content:
             i, j = content.index("<think>") + len("<think>"), content.index("</think>")
             # Inside inline <think>...</think> apply the full `tags` map (matching `reasoning_content`);
             # keep `own` after `</think>` so raw tool-call replay stays intact.
-            m["content"] = (_escape_sentinels(content[:i], sentinels) + _mark(content[i:j], tags, sentinels)
-                            + "</think>" + _mark(content[j + len("</think>"):], own, sentinels))
+            m["content"] = (_escape_sentinels(content[:i], sentinels) + _mark_str(content[i:j], plan, sentinels)
+                            + "</think>" + _mark_str(content[j + len("</think>"):], own_plan, sentinels))
         out.append(m)
-    return out, _mark_deep(tools, tags, sentinels), True
+    marked_tools, _ = _mark_deep_changed(tools, plan, sentinels)
+    return out, marked_tools, True
 
 
-_THINK_MARK_RE = re.compile("|".join(THINK_MARKS))
+try:
+    import regex as _UNMARK_RE_MOD
+except ImportError:
+    _UNMARK_RE_MOD = re
+
+_UNMARK_CACHE: dict[int, tuple] = {}
+
+
+def _compile_marks_re(marks: dict[str, str]):
+    if not marks:
+        return None
+    if all(len(m) == 1 for m in marks):
+        esc = lambda cp: ("\\" + chr(cp)) if chr(cp) in r"\-[]^" else chr(cp)
+        cps = sorted(ord(m) for m in marks)
+        if cps[0] >= 0xE000 and cps[-1] - cps[0] <= 8192:
+            # Single-range PUA class unlocks regex's GIL-releasing C scan; gaps are filtered via marks.get().
+            return _UNMARK_RE_MOD.compile(f"[{esc(cps[0])}-{esc(cps[-1])}]")
+        parts, start, prev = [], cps[0], cps[0]
+        for cp in (*cps[1:], -1):
+            if cp == prev + 1: prev = cp
+            else:
+                parts.append(esc(start) if prev == start else (esc(start) + esc(prev) if prev == start + 1 else f"{esc(start)}-{esc(prev)}"))
+                start = prev = cp
+        return _UNMARK_RE_MOD.compile("[" + "".join(parts) + "]")
+    return re.compile("|".join(map(re.escape, marks)))
+
+
+_THINK_MARK_RE = _compile_marks_re(THINK_MARKS)
+
+
+def _unmark_plan(tags: dict[str, str]):
+    if tags is LITERAL_TAGS:
+        return THINK_MARKS, _THINK_MARK_RE
+    return _cached(_UNMARK_CACHE, tags, lambda t: (m := {v: k for k, v in t.items()}, _compile_marks_re(m)))
 
 
 def unmark_think_literals(prompt: str, tags: dict[str, str] = LITERAL_TAGS) -> tuple[str, list[tuple[int, int]]]:
     """The rendered prompt with THINK_TAGS' marks turned back into the tags' text, and the (start, end) spans of those
     tags in it: the server encodes them as ordinary text (the tokenizer's encode_plain_spans)."""
-    marks = THINK_MARKS if tags is LITERAL_TAGS else {v: k for k, v in tags.items()}
-    if _LITERAL_ESC in prompt:
-        mark_pat = re.escape(_LITERAL_ESC) + "(.)|" + "|".join(map(re.escape, marks))
-        mark_re = re.compile(mark_pat, re.S)
-    else:
-        mark_re = _THINK_MARK_RE if tags is LITERAL_TAGS else re.compile("|".join(map(re.escape, marks)))
+    marks, mark_re = _unmark_plan(tags)
+    if mark_re is None:
+        return prompt, []
     out, spans, pos, n = [], [], 0, 0
-    for m in mark_re.finditer(prompt):
-        out.append(prompt[pos:m.start()])
-        n += m.start() - pos
-        esc = m.group(1) if m.lastindex else None
-        if esc is not None:
-            out.append(esc)
-            n += len(esc)
-        else:
-            tag = marks[m.group(0)]
-            out.append(tag)
-            spans.append((n, n + len(tag)))
-            n += len(tag)
-        pos = m.end()
+    if _LITERAL_ESC in prompt:
+        mark_re = re.compile(re.escape(_LITERAL_ESC) + "(.)|" + mark_re.pattern, re.S)
+        for m in mark_re.finditer(prompt):
+            esc = m.group(1)
+            if esc is not None:
+                out.append(prompt[pos:m.start()]); n += m.start() - pos
+                out.append(esc); n += len(esc); pos = m.end()
+                continue
+            tag = marks.get(m.group(0))
+            if tag is None: continue
+            out.append(prompt[pos:m.start()]); n += m.start() - pos
+            out.append(tag); spans.append((n, n + len(tag))); n += len(tag); pos = m.end()
+    else:
+        for m in mark_re.finditer(prompt):
+            tag = marks.get(m.group(0))
+            if tag is None: continue
+            out.append(prompt[pos:m.start()]); n += m.start() - pos
+            out.append(tag); spans.append((n, n + len(tag))); n += len(tag); pos = m.end()
+    if pos == 0:
+        return prompt, spans
     out.append(prompt[pos:])
     return "".join(out), spans
 

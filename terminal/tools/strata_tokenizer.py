@@ -20,6 +20,7 @@ if sys.platform == "win32":
     # account (0x80041003) and the caller has already gone (DIAG-WINHOST-0216). Without _wmi, platform uses the registry and the environment.
     sys.modules["_wmi"] = None
 
+import array
 import bisect
 import json
 import pathlib
@@ -622,31 +623,55 @@ class PromptEncoder:
     """
 
     def __init__(self, tok, keep: int = 4):
-        self.tok, self.keep = tok, keep
-        # (text, plain spans, ids, mark ends, mark counts)
-        self.entries: list[tuple[str, tuple, list[int], list[int], list[int]]] = []
-        self.lock = threading.Lock()
+        self.tok = tok
+        self.keep = max(int(keep), 1)
+        # Copy-on-write list of (text, plain spans, array('i') ids, mark ends, mark counts); replaced, never mutated in place
+        self.entries: list[tuple[str, tuple, array.array, list[int], list[int]]] = []
+        self.lock = threading.Lock()                    # serializes writers only; read path is lock-free
         self._cold_lock = threading.Lock()
         self.last_reused = 0                            # characters taken from an earlier prompt (for tests)
 
     def _find_best(self, entries, text: str, plain: tuple, margin: int):
-        src, cut_k = None, -1
+        src, cut_k, best_c = None, -1, -1
         n_text = len(text)
         # Early-exit on large prompts once a kept entry leaves <= 2048 chars to encode.
         good_enough = n_text - 2048 if n_text > 8192 else n_text
         for e in entries:
-            same = plain_agree_until(e[1], plain, common_prefix_len(e[0], text))
-            k = bisect.bisect_right(e[3], same - margin) - 1   # the last boundary c with c <= same - margin
-            if k >= 0 and (src is None or e[3][k] > src[3][cut_k]):
-                src, cut_k = e, k
-                if e[3][k] >= good_enough:
+            e_ends = e[3]
+            if not e_ends or e_ends[-1] <= best_c:
+                continue
+            e_text = e[0]
+            if text.startswith(e_text):
+                same = len(e_text)
+            elif text[:64] != e_text[:64]:
+                same = common_prefix_len(e_text[:64], text[:64])
+            else:
+                same = common_prefix_len(e_text, text)
+            if same - margin <= best_c or same - margin < e_ends[0]:
+                continue
+            same = plain_agree_until(e[1], plain, same)
+            k = bisect.bisect_right(e_ends, same - margin) - 1   # the last boundary c with c <= same - margin
+            if k >= 0 and e_ends[k] > best_c:
+                src, cut_k, best_c = e, k, e_ends[k]
+                if e_ends[k] >= good_enough:
                     break
         return src, cut_k
 
+    def _enc(self, s: str, pl):
+        if hasattr(self.tok, "encode_marked_array"):
+            return self.tok.encode_marked_array(s, parse_special=True, plain=pl)
+        ids_list, marks = self.tok.encode_marked(s, parse_special=True, plain=pl)
+        return array.array("i", ids_list), marks
+
     def encode(self, text: str, plain=(), store: bool = True) -> list[int]:
+        return self._encode_core(text, plain=plain, store=store, as_array=False)
+
+    def encode_array(self, text: str, plain=(), store: bool = True) -> array.array:
+        return self._encode_core(text, plain=plain, store=store, as_array=True)
+
+    def _encode_core(self, text: str, plain=(), store: bool = True, as_array: bool = False):
         plain = tuple(sorted(plain))
-        with self.lock:
-            entries = self.entries                      # replaced, never changed in place
+        entries = self.entries                          # lock-free atomic snapshot read (COW list)
         margin = max(1, self.tok.max_special_len - 1)
         src, cut_k = self._find_best(entries, text, plain, margin)
         # If a large prompt misses (or leaves a large uncached suffix), serialize the cold prefix encode so
@@ -654,39 +679,53 @@ class PromptEncoder:
         need_cold = len(text) > 8192 and (src is None or (len(text) - src[3][cut_k]) > 8192)
         if need_cold and store:
             with self._cold_lock:
-                with self.lock:
-                    entries = self.entries
+                entries = self.entries
                 src, cut_k = self._find_best(entries, text, plain, margin)
                 if src is None or (len(text) - src[3][cut_k]) > 8192:
-                    return self._encode_with(text, plain, store, src, cut_k)
-        return self._encode_with(text, plain, store, src, cut_k)
+                    return self._encode_with(text, plain, store, src, cut_k, as_array)
+        return self._encode_with(text, plain, store, src, cut_k, as_array)
 
-    def _encode_with(self, text: str, plain: tuple, store: bool, src, cut_k: int) -> list[int]:
+    def _encode_with(self, text: str, plain: tuple, store: bool, src, cut_k: int,
+                     as_array: bool = False):
         if src is None:
-            ids, marks = self.tok.encode_marked(text, parse_special=True, plain=plain)
+            ids_arr, marks = self._enc(text, plain)
             ends, counts = [m[0] for m in marks], [m[1] for m in marks]
             self.last_reused = 0
         else:
             c, n = src[3][cut_k], src[4][cut_k]
             rest = tuple((max(x - c, 0), y - c) for x, y in plain if y > c)
-            tail, marks = self.tok.encode_marked(text[c:], parse_special=True, plain=rest)
-            ids = src[2][:n] + tail
+            tail_arr, marks = self._enc(text[c:], rest)
+            ids_arr = src[2][:n]
+            ids_arr.extend(tail_arr)
             ends = src[3][:cut_k + 1] + [c + m[0] for m in marks]
             counts = src[4][:cut_k + 1] + [n + m[1] for m in marks]
             self.last_reused = c
-        if not store:
-            return ids
-        # every rendered prompt starts with the template's header, so sharing a special boundary does not make two
-        # prompts one conversation: only the entry whose text is mostly reused is replaced
-        old = src if src is not None and 2 * src[3][cut_k] > len(src[0]) else None
-        with self.lock:
-            self.entries = [(text, plain, ids, ends, counts)] + [e for e in self.entries if e is not old][:self.keep - 1]
-        return list(ids)
+        if store:
+            # every rendered prompt starts with the template's header, so sharing a special boundary does not make two
+            # prompts one conversation: only the entry whose text is mostly reused is replaced
+            old = src if src is not None and 2 * src[3][cut_k] > len(src[0]) else None
+            text_len = len(text)
+            new_entry = (text, plain, ids_arr, ends, counts)
+            with self.lock:
+                self.entries = [new_entry] + [
+                    e for e in self.entries
+                    if e is not old and not (len(e[0]) == text_len and e[1] == plain and e[0] == text)
+                ][:self.keep - 1]
+        if as_array:
+            return array.array("i", ids_arr) if store else ids_arr
+        return ids_arr.tolist()
 
-    def forget(self, ids: list[int]) -> None:
+    def forget(self, ids) -> None:
         """The prompt with these ids was refused: it is not kept."""
+        if isinstance(ids, array.array) and ids.typecode == "i":
+            arr = ids
+        else:
+            try:
+                arr = array.array("i", ids)
+            except (TypeError, OverflowError):
+                return
         with self.lock:
-            self.entries = [e for e in self.entries if e[2] != ids]
+            self.entries = [e for e in self.entries if e[2] != arr]
 
 
 # ------------------------------------------------------------------ the pack's tokenizer/ directory

@@ -391,17 +391,45 @@ def experts_loading_words(args: list, size: str) -> str:
     return f"loading the experts into RAM ({size}) and locking part of them for the GPU."
 
 
+def _pos_int(val) -> int:
+    if isinstance(val, bool) or val is None:
+        return 0
+    try:
+        n = int(val)
+    except (TypeError, ValueError):
+        return 0
+    return n if n > 0 else 0
+
+
+def _parallel_arg(args) -> int:
+    parallel = 0
+    for i, a in enumerate(args):
+        if a == "--parallel" and i + 1 < len(args):
+            parallel = _pos_int(args[i + 1]) or parallel
+        elif isinstance(a, str) and a.startswith("--parallel="):
+            parallel = _pos_int(a.split("=", 1)[1]) or parallel
+    return parallel
+
+
 def conversation_slots(engine) -> int | None:
-    """How many conversations the engine's cache holds: its --conversation-cache-slots argument, which is known
-    before the engine has started (a lazy start has reported no INFO line yet), else the INFO line it reported."""
-    args = engine.spawn[1] if hasattr(engine, "spawn") else []
+    """How many conversations the engine's cache holds: its --conversation-cache-slots argument (known before start),
+    else the INFO line it reported, else for engines configured via --parallel / multi=N / STRATA_DS4_SLOT_CAP
+    (such as strata-dsv41), max(--parallel, engine.dsv41_multi, STRATA_DS4_SLOT_CAP, STRATA_PROMPT_CACHE_KEEP)."""
+    spawn = getattr(engine, "spawn", None)
+    args = spawn[1] if isinstance(spawn, (tuple, list)) and len(spawn) > 1 else []
     if "--conversation-cache-slots" in args[:-1]:
         try:
             return int(args[args.index("--conversation-cache-slots") + 1])
         except ValueError:
             pass
     slots = (getattr(engine, "info", None) or {}).get("conversation_cache_slots")
-    return slots if isinstance(slots, int) else None
+    if isinstance(slots, int) and not isinstance(slots, bool):
+        return slots
+    engine_env = spawn[4] if isinstance(spawn, (tuple, list)) and len(spawn) > 4 and isinstance(spawn[4], dict) else None
+    env = lambda k: engine_env[k] if engine_env is not None and k in engine_env else os.environ.get(k)
+    ds4_cap = 0 if str(env("STRATA_DS4_SLOT_KEEP") or "").strip() == "0" else _pos_int(env("STRATA_DS4_SLOT_CAP"))
+    best = max(_parallel_arg(args), _pos_int(getattr(engine, "dsv41_multi", 0)), ds4_cap, _pos_int(env("STRATA_PROMPT_CACHE_KEEP")))
+    return best if best > 0 else None
 
 
 def conversation_cache_view(info: dict, hist: list, totals: dict, parked: dict) -> dict:
