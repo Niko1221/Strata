@@ -111414,6 +111414,76 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_SYCL_QWEN4_HC_Q4K",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/core/verify.cpp",
+     "line": 1295,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL.md:506"
+   ],
+   "first_commit": "cb01a89d9b",
+   "first_date": "2026-12-31",
+   "since": null,
+   "last_commit": "cb01a89d9b",
+   "last_date": "2026-12-31",
+   "status": "rollback",
+   "owner": "sycl",
+   "note": "On by default: Q4_K hyper-connection up matrices are read in their original 4 bits where the 6-bit packing does not fit them; =0 expands them (engine/sycl/src/core/verify.cpp, #12923).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SYCL_QWEN4_HC_Q4K_TILE",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/kernels/cuda/fused_gr.dp.cpp",
+     "line": 6097,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL.md:507"
+   ],
+   "first_commit": "cb01a89d9b",
+   "first_date": "2026-12-31",
+   "since": null,
+   "last_commit": "cb01a89d9b",
+   "last_date": "2026-12-31",
+   "status": "rollback",
+   "owner": "sycl",
+   "note": "On by default: tiled down read of the 4-bit hyper-connection matrices; =0 keeps those matrices without it (engine/sycl/src/kernels/cuda/fused_gr.dp.cpp, #12923).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_SYCL_QWEN4_IQ4",
    "backends": [
     "sycl"
