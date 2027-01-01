@@ -4444,8 +4444,14 @@ struct Model::Impl {
             (void) cublasSgemm(c.blas, CUBLAS_OP_T, CUBLAS_OP_N, n_mix, T, hcd, &one, c.h, hcd, c.h, hcd, &zero, c.mix, 32);
             const int ns[2] = {256, 32};
             std::string dummy;
-            for (int n : ns)
-                (void) gemm_f16_ex(c, n, T, D, one, c.w16, D, c.x16, D, zero, c.y, n, dummy);
+            // On a device with Chunk::borrow set, startup lays out part 1 only: w16 is assigned but x16 and y stay null
+            // until the room is borrowed. gemm_f16_ex on Pascal (sm_61) takes the f16_to_f32 branch, whose kernel has no
+            // null guard and faults on the null pointer (Xid 31 / illegal access at load, #12154); sm_70+ reaches
+            // cublasGemmEx, which rejects a null operand with an error this warm-up discards. The warm-up is an
+            // optimisation and its result is ignored: skip it when the scratch is not laid out yet.
+            if (c.w16 != nullptr && c.x16 != nullptr)
+                for (int n : ns)
+                    (void) gemm_f16_ex(c, n, T, D, one, c.w16, D, c.x16, D, zero, c.y, n, dummy);
             (void) cudaStreamSynchronize(devs[di].st);
             (void) cudaGetLastError();
         }
@@ -4821,10 +4827,6 @@ struct Model::Impl {
     bool gemm_f16_ex(Chunk& c, int n, int rows, int k, float alpha, const uint16_t* w16, int ldw,
                      const uint16_t* x16, int ldx, float beta, float* y, int ldy, std::string& err) {
         if (n <= 0 || rows <= 0 || k <= 0) return true;
-        // The warm-up (warm_flow) runs this before every chunk's FP16 scratch (w16/x16) is laid out. sm_70+ reaches
-        // cublasGemmEx below, which rejects a null operand with an error; Pascal takes the f16_to_f32 branch, whose kernel
-        // has no null guard and faults on the null pointer (Xid 31 / illegal access at load). Nothing to convert: skip.
-        if (x16 == nullptr || w16 == nullptr) return true;
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
         if (gg::iq::use_fp32_dense_gemm()) {
             cudaStream_t st = nullptr;
