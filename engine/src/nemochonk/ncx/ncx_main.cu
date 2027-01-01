@@ -1306,6 +1306,7 @@ struct Engine {
     std::vector<cudaEvent_t> ev_promo;
     std::vector<char> promo_pending;
     std::vector<uint64_t> slot_promo_gen;
+    std::vector<uint32_t> exp_bytes;  // pack.experts[g].bytes packed: the victim scans read it for every hot slot (the Expert records miss the cache)
     uint64_t promo_gen = 1;
     bool pool_fuse = std::getenv("NCX_POOL_FUSE") == nullptr || std::atoi(std::getenv("NCX_POOL_FUSE")) != 0;
     cudaStream_t stc = nullptr;
@@ -5045,7 +5046,10 @@ void Engine::setup_experts() {
         }
 #endif
         // Ampere class: when the pool already holds a large share of the experts the PCIe copy path is faster than computing the misses on the CPU (3090: 90.7 vs 83.7-85.5 tok/s)
-        if (!cpu_explicit && acfg.cpu_off_pool_frac > 0 && (double)tier.nslots >= acfg.cpu_off_pool_frac * (double)total_experts) thr = 0;
+        const bool pool_off = !cpu_explicit && acfg.cpu_off_pool_frac > 0 && (double)tier.nslots >= acfg.cpu_off_pool_frac * (double)total_experts;
+        // Volta behind a PCIe x8 link (~6 GB/s): computing the misses on the CPU beats copying them (V100 32 GB, Ultra, 16 AVX2 threads: 65.9 -> 78.0 tok/s sampled decode)
+        const double pool_off_min_link = arch.cls == ncx::ArchClass::VOLTA ? 9.0 : 0.0;
+        if (pool_off && pool_off_min_link <= 0.0) thr = 0;
         if (probe_thr > 0 && link_gbs <= 0.0) {
             // Probe pinned H2D bandwidth with ASPM / Gen1 idle wake-up retry (PR #10436) using a light 32 MiB buffer so 8 GB cards never OOM during probe.
             void* hp = nullptr;
@@ -5065,6 +5069,7 @@ void Engine::setup_experts() {
                 }
                 link_gbs = best_gbs;
                 if (!cpu_explicit) {
+                    if (pool_off && link_gbs >= pool_off_min_link) thr = 0;
                     const bool fast_link = link_gbs >= acfg.cpu_off_link_gbs;
                     // sp-itl: a fast link times CPU experts against copies, unless the arch explicitly disables CPU experts on fast links (RDNA4: +22-26% plain decode & bit-exact parity).
                     if (fast_link && (acfg.cpu_off_on_fast_link || (std::getenv("NCX_CPU_CALIB") && std::atoi(std::getenv("NCX_CPU_CALIB")) == 0))) {
@@ -5085,6 +5090,7 @@ void Engine::setup_experts() {
             if (hp) cudaFreeHost(hp);
             (void)cudaGetLastError();
         }
+        if (pool_off && link_gbs <= 0.0) thr = 0;
         if (cpu_env) thr = std::atoi(cpu_env);
         if (const char* v = std::getenv("NCX_CPU_ADMIT")) cpu_admit = std::max(1, std::atoi(v));
         if (thr > 0) {
@@ -5852,6 +5858,8 @@ void Engine::setup_experts() {
     promo_pending.assign(n_moe_layers, 0);
     for (size_t sl = 0; sl < n_moe_layers; ++sl) CK(cudaEventCreateWithFlags(&ev_promo[sl], cudaEventDisableTiming));
     slot_promo_gen.assign((size_t)tier.nslots, 0);
+    exp_bytes.resize(pack.experts.size());
+    for (size_t i = 0; i < pack.experts.size(); ++i) exp_bytes[i] = pack.experts[i].bytes;
 #if !defined(STRATA_USE_HIP)
     static const int peer_early_env = std::getenv("NCX_PEER_EARLY") ? std::atoi(std::getenv("NCX_PEER_EARLY")) : -1;
     const bool peer_early_alloc = (peer_early_env >= 0) ? (peer_early_env != 0) : (arch.sm == 75);
@@ -8102,7 +8110,7 @@ int Engine::pick_victim_heat(const std::vector<char>& protect, uint32_t need) {
             if (cap < need) continue;
             const int gv = tier.slot_g[(size_t)s];
             if (skip_homeless && gv >= 0 && source_home(gv) == HOME_PACK) continue;
-            const double sc = gv < 0 ? -1.0 : (double)tier.heat[(size_t)gv] / (double)std::max<uint32_t>(1u, pack.experts[(size_t)gv].bytes);
+            const double sc = gv < 0 ? -1.0 : (double)tier.heat[(size_t)gv] / (double)std::max<uint32_t>(1u, exp_bytes[(size_t)gv]);
             const uint64_t lu = tier.last[(size_t)s];
             if (cap == need) {
                 if (sc < bs || (sc == bs && lu < bl)) { bs = sc; bl = lu; best = s; }

@@ -113,9 +113,14 @@ void rows_dot_scalar(const Tables& T, int code, const uint8_t* base, int rows, i
     for (int i = 0; i < nrows; ++i) {
         const int r = r0 + i;
         float acc = 0.f;
-        if (code == DC_MX) {
+        if (code == DC_MX || cpu_sq(code)) {
             const uint8_t* w = base + (size_t)r * (size_t)(K >> 1);
             const uint8_t* s = base + (size_t)rows * (size_t)(K >> 1) + (size_t)r * (size_t)(K >> 5);
+            uint8_t sx[256];
+            if (cpu_sq(code)) {
+                sq_expand(code, base + (size_t)rows * (size_t)(K >> 1), rows, K, r, 1, sx);
+                s = sx;
+            }
             for (int b = 0; b < (K >> 5); ++b) {
                 float blk = 0.f;
                 for (int j = 0; j < 16; ++j) {
@@ -250,6 +255,12 @@ struct NcxCpuExpertPool::Impl {
     const char* isa_name = "scalar";
     int nthreads = 1;
     int spin_us = 200;
+    int spin_max_us = 3000;
+    // the workers' spin window before they sleep: twice the recent gap between batches, within [spin_us, spin_max_us], so they stay awake
+    // through a decode step (a CPU batch every few hundred us) and sleep between requests (a futex wake-up costs a 1-job batch ~75 us)
+    std::atomic<int> spin_live_us{200};
+    std::chrono::steady_clock::time_point last_submit{};
+    double gap_avg_us = 0;
     int items_per_thread = 4;  // row-split layout: target items per thread per phase (env NCX_CPU_ITEMS)
     std::vector<std::thread> workers;
 
@@ -369,6 +380,21 @@ struct NcxCpuExpertPool::Impl {
                 } else {
                     iq_qdot(j0.c1, j0.slab, W1_COLS / 256, bb * P1_BLK, P1_BLK, q1p, M, outs);
                 }
+            } else if (j0.c1 == DC_MXD || j0.c1 == DC_MXD3) {
+                const int ic = j0.c1 == DC_MXD3 ? DC_MXS3 : DC_MXS;
+                const MxdView v = mxd_view(j0.slab);
+                const int r0 = bb * P1_BLK, s0 = mxd_rank(v, r0);
+                int n = 0;
+                for (int i = 0; i < P1_BLK; ++i) n += mxd_live(v, r0 + i);
+                alignas(64) float t[UMAX][P1_BLK];
+                if (n > 0) {
+                    float* o[UMAX];
+                    for (int m = 0; m < M; ++m) o[m] = t[m];
+                    if (M == 1) dot(T, ic, v.m, v.nl, W1_COLS, s0, n, xs[0], t[0]);
+                    else dotm(T, ic, v.m, v.nl, W1_COLS, s0, n, xs, M, o);
+                }
+                for (int m = 0; m < M; ++m)
+                    for (int i = 0, k = 0; i < P1_BLK; ++i) h[m][i] = mxd_live(v, r0 + i) ? t[m][k++] : 0.f;
             } else if (M == 1) {
                 const int j = mj[0];
                 if (iq_dot && j0.c1 >= DC_IQ1_S && j0.c1 <= DC_Q8_0) iq_dot(j0.c1, j0.slab, W1_COLS, bb * P1_BLK, P1_BLK, xs[0], h[0]);
@@ -484,7 +510,7 @@ struct NcxCpuExpertPool::Impl {
                 g = wake_gen.load(std::memory_order_acquire);
                 if (g != seen) break;
                 if ((it & 63) == 63 &&
-                    std::chrono::steady_clock::now() - t0 > std::chrono::microseconds(spin_us)) {
+                    std::chrono::steady_clock::now() - t0 > std::chrono::microseconds(spin_live_us.load(std::memory_order_relaxed))) {
                     sleepers.fetch_add(1, std::memory_order_seq_cst);
                     if (wake_gen.load(std::memory_order_seq_cst) == seen && !stop.load(std::memory_order_seq_cst))
                         wake_gen.wait(seen, std::memory_order_seq_cst);
@@ -512,7 +538,8 @@ NcxCpuExpertPool::NcxCpuExpertPool(int threads, const uint8_t* e8p) : p_(new Imp
     Impl& I = *p_;
     I.T.build(e8p);
     I.nthreads = std::max(1, threads);
-    if (const char* s = std::getenv("NCX_CPU_SPIN_US")) I.spin_us = std::max(0, std::atoi(s));
+    if (const char* s = std::getenv("NCX_CPU_SPIN_US")) I.spin_us = I.spin_max_us = std::max(0, std::atoi(s));
+    I.spin_live_us.store(I.spin_us, std::memory_order_relaxed);
     if (const char* s = std::getenv("NCX_CPU_ITEMS")) I.items_per_thread = std::max(1, std::atoi(s));
     const char* force = std::getenv("NCX_CPU_ISA");
     if (!(force && force_isa(force))) {
@@ -636,6 +663,15 @@ void NcxCpuExpertPool::submit(const NcxCpuExpertJob* jobs, int n) {
     Impl& I = *p_;
     if (I.pending) I.finish();
     if (n <= 0) return;
+    {
+        const auto now = std::chrono::steady_clock::now();
+        if (I.last_submit.time_since_epoch().count() != 0) {
+            const double gap = std::chrono::duration<double, std::micro>(now - I.last_submit).count();
+            I.gap_avg_us = I.gap_avg_us > 0 ? 0.75 * I.gap_avg_us + 0.25 * gap : gap;
+            I.spin_live_us.store((int)std::clamp(2.0 * I.gap_avg_us, (double)I.spin_us, (double)std::max(I.spin_us, I.spin_max_us)), std::memory_order_relaxed);
+        }
+        I.last_submit = now;
+    }
     if (n > (1 << 20)) {  // keep item indices small; run the head synchronously
         run(jobs, 1 << 20);
         submit(jobs + (1 << 20), n - (1 << 20));
