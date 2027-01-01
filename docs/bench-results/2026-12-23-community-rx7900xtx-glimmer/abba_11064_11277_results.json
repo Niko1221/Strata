@@ -1,0 +1,79 @@
+﻿{
+    "generated_at":  "2026-12-24T20:59:34.4140547+03:00",
+    "config":  "C:\\Users\\askerbi07\\AppData\\Local\\Strata\\install\\strata-glimmer-ud-q4_k_xl.json",
+    "port":  8080,
+    "order":  "ACCA",
+    "runs_per_case_per_session":  3,
+    "sessions":  [
+                     {
+                         "name":  "A1",
+                         "variant":  "A",
+                         "picked":  "0.1.93-windows-x86_64-hip-local",
+                         "chunk":  512,
+                         "file":  "D:\\MyWorkspace\\.ai\\work\\abba_11277_runs\\session_A1.json"
+                     },
+                     {
+                         "name":  "C1",
+                         "variant":  "C",
+                         "picked":  "0.1.93-windows-x86_64-hip-local-11277",
+                         "chunk":  512,
+                         "file":  "D:\\MyWorkspace\\.ai\\work\\abba_11277_runs\\session_C1.json"
+                     },
+                     {
+                         "name":  "C2",
+                         "variant":  "C",
+                         "picked":  "0.1.93-windows-x86_64-hip-local-11277",
+                         "chunk":  512,
+                         "file":  "D:\\MyWorkspace\\.ai\\work\\abba_11277_runs\\session_C2.json"
+                     },
+                     {
+                         "name":  "A2",
+                         "variant":  "A",
+                         "picked":  "0.1.93-windows-x86_64-hip-local",
+                         "chunk":  512,
+                         "file":  "D:\\MyWorkspace\\.ai\\work\\abba_11277_runs\\session_A2.json"
+                     }
+                 ],
+    "comparison":  {
+                       "decode_64":  {
+                                         "metric":  "predicted_per_second",
+                                         "a_runs":  6,
+                                         "c_runs":  6,
+                                         "a_median":  115.15,
+                                         "c_median":  121.9,
+                                         "c_vs_a_pct":  5.86
+                                     },
+                       "decode_256":  {
+                                          "metric":  "predicted_per_second",
+                                          "a_runs":  6,
+                                          "c_runs":  6,
+                                          "a_median":  80.699999999999989,
+                                          "c_median":  79.15,
+                                          "c_vs_a_pct":  -1.92
+                                      },
+                       "decode_512":  {
+                                          "metric":  "predicted_per_second",
+                                          "a_runs":  6,
+                                          "c_runs":  6,
+                                          "a_median":  69.75,
+                                          "c_median":  72.15,
+                                          "c_vs_a_pct":  3.44
+                                      },
+                       "decode_1024":  {
+                                           "metric":  "predicted_per_second",
+                                           "a_runs":  6,
+                                           "c_runs":  6,
+                                           "a_median":  76.800000000000011,
+                                           "c_median":  79.65,
+                                           "c_vs_a_pct":  3.71
+                                       },
+                       "prefill_3k":  {
+                                          "metric":  "prompt_per_second",
+                                          "a_runs":  6,
+                                          "c_runs":  6,
+                                          "a_median":  920.15,
+                                          "c_median":  930.75,
+                                          "c_vs_a_pct":  1.15
+                                      }
+                   }
+}
