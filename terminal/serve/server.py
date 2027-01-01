@@ -13405,6 +13405,8 @@ def make_handler(svc: Service):
                               or req.get("reasoning_budget_tokens") is not None)
             req = svc.with_shared(req, "anthropic")
             messages, tools, kw = anthropic_to_messages(req, svc.anthropic_think_unasked)
+            if tool_choice_of(req.get("tool_choice"))[0] == "none":   # match /v1/messages
+                tools = None
             stop_strings(req)                                 # the same 400 as the request itself would get
             check_request_sampling(req)                       # ... likewise a sampling field of the wrong type
             ids = svc.encode_prompt(messages, tools, kw, store=False)

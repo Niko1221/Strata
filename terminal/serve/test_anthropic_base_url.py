@@ -85,6 +85,22 @@ class AnthropicBase(unittest.TestCase):
         self.assertEqual((code, code2), (200, 200))
         self.assertEqual(real, aliased)
 
+    def test_count_tokens_matches_messages_for_disabled_and_available_tools(self):
+        body = {"model": "strata", "messages": [{"role": "user", "content": "hi"}],
+                "tools": [{"name": "lookup", "description": "Look up a record.",
+                           "input_schema": {"type": "object", "properties": {}}}]}
+
+        def count(choice):
+            req = {**body, "tool_choice": {"type": choice}}
+            code, result = self.raw("/v1/messages/count_tokens", req)
+            self.assertEqual(code, 200, result)
+            code, message = self.raw("/v1/messages", {**req, "max_tokens": 32})
+            self.assertEqual(code, 200, message)
+            self.assertEqual(result["input_tokens"], len(self.engine.last_prompt), choice)
+            return result["input_tokens"]
+
+        self.assertLess(count("none"), count("auto"))
+
     def test_only_the_two_messages_paths_are_aliased(self):
         body = {"model": "strata", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 8}
         for path in ("/v1/v1/chat/completions", "/v1/v1/responses", "/v1/v1/v1/messages", "/v1/v2/messages"):
