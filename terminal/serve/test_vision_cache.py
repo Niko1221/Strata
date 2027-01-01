@@ -120,6 +120,55 @@ class VisionCacheLifetime(unittest.TestCase):
         self.assertTrue(free.wait(2), "FIFO/vision lock leaked")
         thread.join(2)
 
+    def test_repeat_conversion_uses_only_a_live_embedding(self):
+        with self.service() as (_, v, pipe):
+            raw, canonical = b"rotated", picture(10)
+            with mock.patch.object(v, "normalize", return_value=canonical) as convert:
+                path, count = v.encode(raw)
+                self.assertEqual(path.stem, hashlib.sha256(canonical).hexdigest()[:32])
+                self.assertTrue(v.all_cached([raw], strict=True))
+                self.assertEqual(v.encode(raw), (path, count))
+                convert.assert_called_once_with(raw)
+                self.assertEqual(pipe.calls, 1)
+                path.unlink()
+                self.assertFalse(v.all_cached([raw]))
+                self.assertEqual(v.encode(raw), (path, count))
+                self.assertEqual(path.read_bytes(), record(canonical))
+                self.assertEqual(pipe.calls, 2)
+
+    def test_hint_tracks_bytes_and_keeps_strict_validation_and_lru(self):
+        with self.service() as (_, v, pipe):
+            def normalize(data):
+                if data == b"bad":
+                    raise ValueError("bad picture")
+                return picture(7) if data == b"turned" else data
+
+            v.cache_limit = 2
+            with mock.patch.object(v, "normalize", side_effect=normalize):
+                first = v.encode(picture(7))
+                self.assertEqual(v.encode(b"turned"), first)
+                second = v.encode(picture(8))
+                self.assertEqual(v.encode(b"turned"), first)
+                v.encode(picture(9))
+                self.assertFalse(second[0].exists())
+                self.assertTrue(first[0].is_file())
+                self.assertFalse(v.all_cached([b"turned!"]))
+                self.assertFalse(v.all_cached([b"bad"]))
+                with self.assertRaisesRegex(ValueError, "bad picture"):
+                    v.all_cached([b"turned", b"bad"], strict=True)
+                self.assertEqual(pipe.calls, 3)
+
+    def test_evicted_conversion_is_normalized_again(self):
+        with self.service() as (_, v, pipe):
+            v.cache_limit = 1
+            with mock.patch.object(v, "normalize", side_effect=lambda b: picture(1) if b == b"a" else b):
+                first = v.encode(b"a")
+                v.encode(picture(2))
+                self.assertFalse(v.all_cached([b"a"]))
+                self.assertEqual(v.encode(b"a"), first)
+                self.assertEqual(first[0].read_bytes(), record(picture(1)))
+                self.assertEqual(pipe.calls, 3)
+
     def test_request_larger_than_cache_keeps_all_records_in_order(self):
         for size in (64, 65, 70, 130):
             with self.subTest(size=size), self.service() as (svc, v, pipe):
