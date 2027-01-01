@@ -131,8 +131,15 @@ def _error(message: str, code: int, machine: bool) -> int:
 
 def _local_command(a: argparse.Namespace, machine: bool) -> int:
     if a.command == "config":
-        resolved = connections.resolve(url=a.url, connection=a.connection,
+        found = running_launch() if not (a.url or a.connection) else None
+        resolved = connections.resolve(url=found["url"] if found else a.url, connection=a.connection,
                                        credential_env=a.credential_env, timeout=a.timeout)
+        if found:
+            src = "app" if str(found.get("profile") or "").startswith("app-") else "launch"
+            resolved["origins"]["url"] = src
+            if found.get("key") and not resolved["credential_present"]:
+                resolved["credential_present"] = True
+                resolved["origins"]["credential_env"] = src
         payload = {"schema_version": 1, "ok": True, "effective": resolved}
         print(json.dumps(payload if machine else resolved, indent=None if machine else 2,
                          ensure_ascii=False))
