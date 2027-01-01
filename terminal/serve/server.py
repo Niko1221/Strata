@@ -422,7 +422,9 @@ from serve import owner_guard  # noqa: E402
 from serve import launch_identity  # noqa: E402
 from serve import logit_bias as bias_api  # noqa: E402
 from serve import lifeline  # noqa: E402
-from serve.structured import StructuredOutputError, prepare_format, format_schema, validated_json, extract_json  # noqa: E402
+from serve.structured import (  # noqa: E402
+    StructuredOutputError, prepare_format, format_schema, validated_json, extract_json, retry_messages,
+)
 from serve import constrain  # noqa: E402   (constrained decoding: token masks, optional llguidance)
 from serve import responses as responses_api  # noqa: E402
 from serve.responses import ResponsesError, error_body as responses_error_body  # noqa: E402
@@ -6861,6 +6863,7 @@ class Service:
         # (a): a reply to a request with tools that ends in tool-call markup that is no call is written again once (default
         # on; STRATA_TOOL_MARKUP_RETRY=0 is the way back to sending it as text)
         self.tool_markup_retry = os.environ.get("STRATA_TOOL_MARKUP_RETRY", "1").strip().lower() not in ("0", "off", "false", "no")
+        self.structured_retry = os.environ.get("STRATA_STRUCTURED_RETRY", "0").strip().lower() in ("1", "on", "true", "yes")
         self.images = None                                # serve/images.py's ImageGen when the config has "images"
         self.restore_after_load = None                    # a session file an image job saved before it unloaded
         self.stop_ids = end_token_ids(tokenizer)
@@ -11024,6 +11027,21 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
         raise lost
 
 
+def retry_structured_chunks(first, make_second, cancel):
+    """Retry a validation failure before structured_chunks publishes the answer."""
+    try:
+        yield from first
+        return
+    except StructuredOutputError as original:
+        if not original.retryable or cancel.is_set():
+            raise
+        try:
+            second = make_second()
+        except ValueError:  # The extra format reminder may not fit the remaining context.
+            raise original from None
+    yield from second
+
+
 def structured_chunks(chunks, validator):
     """Buffer structured streams so a client never receives unvalidated content.  A turn that calls a tool is not the
     final answer: from its first call on, what was held goes out as it is and the rest streams unchecked, as
@@ -12769,6 +12787,17 @@ def make_handler(svc: Service):
                                    force=force, parse_tools=not no_tools)
             if validator is not None:
                 chunks = structured_chunks(chunks, validator)
+                if svc.structured_retry and not (tools or use_mcp or force or req.get("strata_mcp")
+                                                 or req.get("tools") or req.get("functions")):
+                    def make_second():
+                        updated = retry_messages(messages)
+                        ids2, thinking2, budget2 = svc.prepare(updated, prompt_tools, kw, max_req, force=force,
+                                                               req=req, cancel=cancel)
+                        regenerated = openai_chunks(svc, req, ids2, thinking2, None, budget2, cancel,
+                                                    force=force, parse_tools=not no_tools)
+                        return structured_chunks(regenerated, validator)
+
+                    chunks = retry_structured_chunks(chunks, make_second, cancel)
             chunks = self._capture(chunks, "openai")
             if not req.get("stream"):
                 return self._json(200, openai_collect(chunks))

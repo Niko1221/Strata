@@ -79,6 +79,36 @@ class Structured(unittest.TestCase):
                "response_format": FORMAT, "reasoning_effort": "none", **kwargs}
         return self.request("/v1/chat/completions", req)
 
+    def test_structured_retry_is_opt_in(self):
+        self.assertFalse(self.svc.structured_retry)
+        code, _ = self.chat(["first answer is not JSON", json.dumps(STORY)])
+        self.assertEqual(code, 502)
+        self.assertEqual(self.engine.turns, 1)
+        self.svc.structured_retry = True
+        code, reply = self.chat(["first answer is not JSON", json.dumps(STORY)])
+        self.assertEqual(code, 200, reply)
+        self.assertEqual(json.loads(reply["choices"][0]["message"]["content"]), STORY)
+        self.assertEqual(self.engine.turns, 2)
+
+    def test_structured_retry_is_buffered_and_bounded(self):
+        self.svc.structured_retry = True
+        code, stream = self.chat(["discard this text", json.dumps(STORY)], stream=True)
+        self.assertEqual(code, 200)
+        self.assertNotIn("discard this text", stream)
+        self.assertIn("Photobooth", stream)
+        self.assertEqual(self.engine.turns, 2)
+        code, reply = self.chat(["first invalid answer", "second invalid answer", json.dumps(STORY)])
+        self.assertEqual(code, 502, reply)
+        self.assertEqual(reply["error"]["code"], "structured_output_failed")
+        self.assertEqual(self.engine.turns, 2)
+
+    def test_structured_retry_skips_incomplete_answers_and_tools(self):
+        self.svc.structured_retry = True
+        for request in ({"max_tokens": 1}, {"tools": TOOLS, "tool_choice": "none"}):
+            code, reply = self.chat(["not JSON", json.dumps(STORY)], **request)
+            self.assertEqual(code, 502, reply)
+            self.assertEqual(self.engine.turns, 1)
+
     def messages(self, script=None, **kwargs):
         """POST /v1/messages with the Anthropic native carrier output_config.format (what tool-eval-bench --format
         anthropic sends), the same schema as `chat`; `kwargs` adds or replaces request fields."""
