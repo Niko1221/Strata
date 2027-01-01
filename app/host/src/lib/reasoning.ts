@@ -126,21 +126,32 @@ export function extractReasoningSteps(text: string | undefined, maxSteps = 12): 
   const liveSteps: string[] = [];
   let inFence = false;
 
+  // The normalized key of every item, in list order, and how often each key is in the list. Without them each new
+  // line normalizes the whole list again, and a long agent turn (20,000 lines) blocks the page for a minute.
+  const keys = new Map<string[], { order: string[]; count: Map<string, number> }>([
+    [majorSteps, { order: [], count: new Map() }],
+    [liveSteps, { order: [], count: new Map() }],
+  ]);
   const pushUnique = (list: string[], value: string) => {
     const norm = normalizeStepKey(value);
     if (!norm || norm.length < 4) return;
-    const prev = list.at(-1);
-    if (prev) {
-      const prevNorm = normalizeStepKey(prev);
+    const { order, count } = keys.get(list)!;
+    const prevNorm = order.at(-1);
+    if (prevNorm) {
       if (prevNorm === norm) return;
       // If the newer line extends the previous partial line in-place, replace rather than duplicate.
       if (norm.startsWith(prevNorm) || prevNorm.startsWith(norm)) {
         list[list.length - 1] = value;
+        order[order.length - 1] = norm;
+        count.set(prevNorm, count.get(prevNorm)! - 1);
+        count.set(norm, (count.get(norm) ?? 0) + 1);
         return;
       }
     }
-    if (!list.some(item => normalizeStepKey(item) === norm)) {
+    if (!count.get(norm)) {
       list.push(value);
+      order.push(norm);
+      count.set(norm, 1);
     }
   };
 

@@ -35,7 +35,8 @@ export function ReasoningBlock({
   useEffect(() => { if (open && stick && body.current) body.current.scrollTop = body.current.scrollHeight; }, [text, open, stick]);
   useEffect(() => { if (open) { setStick(true); requestAnimationFrame(() => { if (body.current) body.current.scrollTop = body.current.scrollHeight; }); } }, [open]);
 
-  const progress = useMemo(() => extractReasoningSteps(text), [text]);
+  // Only a reply that is still being written shows its steps.
+  const progress = useMemo(() => extractReasoningSteps(streaming ? text : ''), [streaming, text]);
   const liveTook = thinking && Number.isFinite(startMs) ? thoughtDuration((message.reasoningMs ?? 0) + Math.max(0, now - startMs)) : null;
   const took = thoughtDuration(message.reasoningMs);
   const label = thinking
