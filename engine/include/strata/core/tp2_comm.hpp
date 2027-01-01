@@ -34,9 +34,15 @@ inline ModelGeometry make_tp2_geometry(const ModelGeometry& full) noexcept {
     return g;
 }
 
-/// Check whether two visible CUDA devices qualify for automatic TP=2 (matched SM architecture,
+/// Check whether two visible CUDA devices qualify for TP=2 (matched SM architecture,
 /// VRAM ratio >= 0.85, neither integrated). Returns false + human-readable reason on mismatch.
 bool tp2_gpus_matched(int dev0, int dev1, std::string& reason);
+
+/// Check whether two visible CUDA devices qualify for AUTOMATIC `--tp auto` activation:
+/// requires matched sm_70+ GPUs (excludes Pascal sm_6x) AND verified high-bandwidth direct P2P
+/// with native atomics (NVLink/NVSwitch) so auto-TP2 never regresses decode/prefill on PCIe or
+/// host-bridged pairs (#12807, #12824). Explicit `--tp 2` still overrides on any 2 CUDA GPUs.
+bool tp2_auto_eligible(int dev0, int dev1, std::string& reason);
 
 /// Cleanroom 2-GPU AllReduce communicator for TP=2 (CUDA):
 /// - kPeer: direct peer-VRAM receiver mailbox + local-VRAM flag spin (Linux NVLink / PCIe P2P),
@@ -162,11 +168,14 @@ void tp2_moe_combine_hits_only(const float* hits, const int32_t* dst, const int3
 
 /// Cleanroom EP-2 MoE combine for Rank 0 when experts spill beyond combined VRAM:
 /// owned VRAM hits come from `hits` (indexed by `dst[0..*count]`), non-hit entries come from `cpu_parts`
-/// (where GPU 1's owned experts are 0.0f and true global misses hold CPU-computed rows).
+/// ONLY when `combined_res[id] < 0` (true global CPU miss; GPU-1 owned experts always contribute 0.0f
+/// on Rank 0 even under zero-copy combine or stale `m_ymiss_` slots, fixing #12845).
 /// When `sh_g != nullptr`, multiplies `shared` by `sigmoid(sh_g[t])` before adding.
 void tp2_moe_combine_rank0_partial(const float* cpu_parts, const float* hits, const int32_t* dst,
                                    const int32_t* count, const float* weights, const float* shared,
                                    const float* sh_g, float* output, int64_t n_embd, int64_t k,
-                                   int n_tok, void* stream);
+                                   int n_tok, void* stream,
+                                   const int32_t* ids = nullptr, const int32_t* combined_res = nullptr,
+                                   int64_t n_expert = 0);
 
 }  // namespace strata::kernels

@@ -8,6 +8,7 @@
 import { existsSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
+import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { projectResults, storedPreview } from './strata-results.mjs';
 import { taskContinuity } from '../task-continuity.mjs';
@@ -20,6 +21,7 @@ import { guardGoals, refuseUnknownTools } from '../goal-guards.mjs';
 import { askForNews, countTokens, densityOf, estimateMessage, estimateTools, isContextOverflow, keptThinking, MAX_DENSITY, pressureNow, promptTokensOf, shortenThinking, splitMessages, summaryBudget, usageOfEvent, WINDOW_SLACK, withSummaryLanguage } from '../context-budget.mjs';
 import { HELPER_WORDS } from '../preset.mjs';
 import { manyServerTools, openedTools, SMALL_WINDOW, toolList } from '../small-window.mjs';
+import { extractMcpServerTools, filterToolsForSession, readDisabledServersForSession, writeMcpToolsCache } from '../mcp-chat-toggles.mjs';
 import { olderHalf, PICTURE_LEFT_OUT } from '../../chat-images.mjs';
 import { callName, reasonOf, wholeSigns } from './strata-stream-repair.mjs';
 
@@ -158,6 +160,53 @@ export function apply(ctx, config = {}) {
   const continuity = taskContinuity(skillText);
   ctx.on?.('agent/pre-step', continuity.preStep);
   const sentTools = new Map();   // session -> the tool list of its last chat request
+  const mcpToolsCacheFile = config.chatMcpTogglesFile ? join(dirname(config.chatMcpTogglesFile), 'mcp-tools-cache.json') : null;
+  let lastMcpToolsSig = '';
+  const publishMcpTools = (list, replace = false) => {
+    if (!mcpToolsCacheFile || !Array.isArray(list)) return;
+    try {
+      const grouped = extractMcpServerTools(list);
+      if (!replace && !Object.keys(grouped).length) return;
+      const sig = JSON.stringify(grouped);
+      if (sig === lastMcpToolsSig) return;
+      lastMcpToolsSig = sig;
+      writeMcpToolsCache(mcpToolsCacheFile, grouped, { replace });
+    } catch { /* best-effort telemetry cache */ }
+  };
+  if (mcpToolsCacheFile) {
+    try {
+      ctx.inject?.(['tools'], toolCtx => {
+        const syncRegistered = () => {
+          const collected = [];
+          try {
+            const globalList = toolCtx.tools?.list?.() ?? [];
+            for (const item of globalList) {
+              if (typeof item === 'string') {
+                const def = toolCtx.tools?.get?.(item);
+                collected.push(def ?? { name: item });
+              } else if (item) collected.push(item);
+            }
+          } catch { /* tools.list() may require an agent in some Harness versions */ }
+          let agents = [];
+          try { agents = ctx.get?.('agents')?.list?.() ?? []; } catch { agents = []; }
+          for (const agent of agents) {
+            try {
+              const schemas = toolCtx.tools?.schemas?.(agent);
+              if (Array.isArray(schemas) && schemas.length) { collected.push(...schemas); continue; }
+              const list = toolCtx.tools?.list?.(agent) ?? [];
+              for (const item of list) {
+                if (typeof item === 'string') collected.push(toolCtx.tools?.get?.(item, agent) ?? { name: item });
+                else if (item) collected.push(item);
+              }
+            } catch { /* next tools/change will sync */ }
+          }
+          if (collected.length) publishMcpTools(collected, false);
+        };
+        ctx.on?.('tools/change', syncRegistered);
+        syncRegistered();
+      });
+    } catch { /* optional tools service */ }
+  }
   const withHelpers = new Set();   // sessions that have helpers: a summary request comes with the short list only
   const heldBack = new Map(), viewKey = Symbol.for('strata.requestView');
   const idOf = options => String(options.sessionId ?? '');
@@ -405,7 +454,13 @@ export function apply(ctx, config = {}) {
       let model;
       try { model = this.modelOf(snapshot, options.provider, options.model); } catch { /* the adapter itself says what is wrong */ }
       const all = next;
+      if (all.tools?.length) publishMcpTools(all.tools, false);
       next = viewOf(all, model?.contextWindow);
+      // G-19 (#7935, #8924, #11206): opt-in per-chat MCP server filtering (OFF by default; 0 prompt drift when OFF or empty).
+      if (config.chatMcpTogglesFile && next.tools?.length && options.sessionId) {
+        const disabled = readDisabledServersForSession(config.chatMcpTogglesFile, idOf(options));
+        if (disabled?.size) next = { ...next, tools: filterToolsForSession(next.tools, disabled) };
+      }
       // The tools stand before the messages: a summary with another list makes a local engine read the whole prompt again, and once more after it.
       if (summary && all.tools?.length) next = { ...next, tools: sentTools.get(idOf(options)) ?? next.tools };
       if (options.purpose === undefined && options.sessionId) {

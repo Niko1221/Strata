@@ -229,6 +229,48 @@ class RedactionTests(unittest.TestCase):
         self.assertEqual(B.detect_quant(v), "IQ3_XXS")
         self.assertNotIn("hunter2", json.dumps(v))
 
+    def test_config_view_scrubs_nested_mcp_servers_and_multi_key_redaction_all03(self):
+        cfg = {
+            "exe": "/opt/strata/strata",
+            "api_key": ["sk-first-secret-alpha", "sk-second-secret-beta"],
+            "api_keys": {"sk-third-secret-gamma": {"max_concurrent": 2}},
+            "mcp_servers": {
+                "github": {
+                    "command": "/home/alice/bin/mcp-github",
+                    "args": ["--config", "/home/alice/.secret/cfg.json"],
+                    "headers": {"Authorization": "Bearer ghp_nested_secret_9999"},
+                    "env": {
+                        "GITHUB_PAT": "ghp_env_secret_8888",
+                        "OPENAI_API_KEY": "sk-nested-openai-7777",
+                        "STRATA_LOG_LEVEL": "info",
+                        "STRATA_AUTH_TOKEN": "tok-must-drop",
+                    },
+                    "auth_token": "tok-direct-drop",
+                },
+            },
+        }
+        v = B.config_view(cfg)
+        dumped = json.dumps(v)
+        for leaked in (
+            "sk-first-secret-alpha", "sk-second-secret-beta", "sk-third-secret-gamma",
+            "ghp_nested_secret_9999", "ghp_env_secret_8888", "sk-nested-openai-7777",
+            "tok-must-drop", "tok-direct-drop", "/home/alice",
+        ):
+            self.assertNotIn(leaked, dumped, leaked)
+        self.assertEqual(v["mcp_servers"]["github"]["command"], "mcp-github")
+        self.assertEqual(v["mcp_servers"]["github"]["args"], ["--config", "cfg.json"])
+        self.assertEqual(v["mcp_servers"]["github"]["env"], {"STRATA_LOG_LEVEL": "info"})
+
+        # Multi-key list, comma-separated string, and api_keys dict are ALL redacted (not just index 0)
+        red = B.redactor(key=B.all_usable_keys(cfg["api_key"]) + B.all_usable_keys(cfg["api_keys"]))
+        sample = "k1=sk-first-secret-alpha k2=sk-second-secret-beta k3=sk-third-secret-gamma"
+        scrubbed = red(sample)
+        for k in ("sk-first-secret-alpha", "sk-second-secret-beta", "sk-third-secret-gamma"):
+            self.assertNotIn(k, scrubbed)
+        self.assertEqual(scrubbed.count("<key>"), 3)
+        red_csv = B.redactor(key="sk-csv-one, sk-csv-two")
+        self.assertEqual(red_csv("a sk-csv-one b sk-csv-two"), "a <key> b <key>")
+
 
 class ReportTests(unittest.TestCase):
     def setUp(self):

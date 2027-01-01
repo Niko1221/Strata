@@ -2439,8 +2439,20 @@ constexpr int KREG_SG = 16;
 inline bool kreg_env() {   // latched before graph capture
     static const bool v = [] {
         const char* e = std::getenv("STRATA_MMVQ_KREG");
+#ifdef STRATA_Q4_LITE
+        bool on = e && e[0] == '1';
+        if (e == nullptr || e[0] == '\0') {   // unset: on for the Xe2 GPU built into Lunar Lake (Arc 140V: 7% less decode time)
+            try {
+                const sycl::device d = dpct::get_in_order_queue().get_device();
+                on = d.has(sycl::aspect::ext_oneapi_is_integrated_gpu) && intel_gpu_gen(d) == IntelGpuGen::Battlemage && !intel_gpu_xe3(d);
+            } catch (...) {
+            }
+        }
+        if (on) std::fprintf(stderr, "strata q4-dispatch: sycl_mmvq_kreg=1 (Q4_K/Q5_K/Q6_K/IQ4_XS mmvq at 1-8 columns; STRATA_MMVQ_KREG=0 turns off)\n");
+#else
         const bool on = e && e[0] == '1';
         if (on) std::fprintf(stderr, "strata: STRATA_MMVQ_KREG=1: Q4_K/Q5_K/Q6_K/IQ4_XS mmvq at 1-8 columns runs the KREG kernels\n");
+#endif
         return on;
     }();
     return v;

@@ -1,7 +1,7 @@
 #pragma once
 // engine/src/glimmer/glimmer_tiled_sm86.cuh
 // Clean-room MIT Lossless In-Place 16-Row MMA-Tiled Q4_K (144 B/256) & Q6_K (210 B/256)
-// Direct-__ldg Tensor Core & DP4A Kernels for NVIDIA Ampere (sm_86).
+// Direct-__ldg Tensor Core & DP4A Kernels for NVIDIA Turing (sm_75) and Ampere+ (sm_80+).
 //
 // MIT License
 // Copyright (c) 2026 Niko1221 and the Strata contributors
@@ -323,7 +323,7 @@ __device__ __forceinline__ void q4k_tiled_chunk_mma(
     const float  (&sxs)[8][NTILES * 8],
     float (&acc)[NTILES][4],
     int lane, int g, int tig) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
     const uint4 m0v = __ldg(&wc.meta[g]);
     const uint4 m1v = __ldg(&wc.meta[g + 8]);
     const half2 dm0 = *reinterpret_cast<const half2*>(&m0v.x);
@@ -397,7 +397,7 @@ template <int NWARPS, int NTILES, bool SPLIT_K>
 __global__ void __launch_bounds__(NWARPS * 32) k_q4k_tiled_tc(
     const Q4KTiledChunk* __restrict__ weights, const Q81Block* __restrict__ xq, float* __restrict__ y,
     int n_in, int n_out, int T, int num_splits) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
     constexpr int BN = NTILES * 8;
     constexpr int NTHREADS = NWARPS * 32;
     const int t_base = static_cast<int>(SPLIT_K ? blockIdx.z : blockIdx.y) * BN;
@@ -485,7 +485,7 @@ __global__ void __launch_bounds__(NTILE_M * NW_K * 32) k_q4k_tiled_multi_intra_s
     const Q4KTiledChunk* __restrict__ w2, float* __restrict__ y2, int n2,
     const Q4KTiledChunk* __restrict__ w3, float* __restrict__ y3, int n3,
     const Q81Block* __restrict__ xq, int n_in, int T) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
     constexpr int BN = NTILES * 8;
     constexpr int NTHREADS = NTILE_M * NW_K * 32;
     const int t_base = static_cast<int>(blockIdx.y) * BN;
@@ -600,7 +600,7 @@ __global__ void __launch_bounds__(128) k_q4k_tiled_ffn_gu_q8_1(
     const Q4KTiledChunk* __restrict__ wg, const Q4KTiledChunk* __restrict__ wu,
     const Q81Block* __restrict__ xq, Q81Block* __restrict__ y_q8,
     int n_in, int n_out, int T) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
     constexpr int BN = NTILES * 8;
     const int t_base = static_cast<int>(blockIdx.y) * BN;
     const int t_rem = T - t_base;
@@ -665,7 +665,7 @@ template <int NWARPS, int NTILES, bool SPLIT_K>
 __global__ void __launch_bounds__(NWARPS * 32) k_q6k_tiled_tc(
     const Q6KTiledChunk* __restrict__ weights, const Q81Block* __restrict__ xq, float* __restrict__ y,
     int n_in, int n_out, int T, int num_splits) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
     constexpr int BN = NTILES * 8;
     constexpr int NTHREADS = NWARPS * 32;
     const int t_base = static_cast<int>(SPLIT_K ? blockIdx.z : blockIdx.y) * BN;
@@ -1157,6 +1157,114 @@ __global__ void __launch_bounds__(128) k_dequant_q4k_tiled(
     }
 }
 
+// Q6_K tile (16 rows, all columns) -> INT8 with one scale per row, same rounding as BF16 + k_bf16_to_i8_rowscale but without
+// the BF16 panel between.  One block of 8 warps per tile: first the largest weight of each row, then the rounded weights.
+__global__ void __launch_bounds__(256) k_dequant_q6k_tiled_i8_rowscale(
+    const Q6KTiledChunk* __restrict__ src, int8_t* __restrict__ dst_i8,
+    float* __restrict__ w_scale, int row0, int tile_n, int K) {
+    const int t_rel = static_cast<int>(blockIdx.x);
+    const int chunks = K >> 8;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5, lane = tid & 31, g = lane >> 2, tig = lane & 3;
+    const Q6KTiledChunk* w_tile = src + static_cast<size_t>((row0 >> 4) + t_rel) * chunks;
+
+    auto u6x4 = [](uint32_t ql, uint32_t qh, int hi, uint32_t sh) -> uint32_t {
+        return (hi ? ((ql >> 4) & 0x0F0F0F0Fu) : (ql & 0x0F0F0F0Fu)) | (((qh >> sh) & 0x03030303u) << 4);
+    };
+    auto top = [](uint32_t u) -> float {   // largest |weight| of four, before the scale
+        const int a = abs(static_cast<int>(u & 0x3Fu) - 32), b = abs(static_cast<int>((u >> 8) & 0x3Fu) - 32);
+        const int c = abs(static_cast<int>((u >> 16) & 0x3Fu) - 32), d = abs(static_cast<int>((u >> 24) & 0x3Fu) - 32);
+        return static_cast<float>(max(max(a, b), max(c, d)));
+    };
+    auto pack = [](uint32_t u, float s) -> uint32_t {
+        auto one = [s](uint32_t v) -> uint32_t {
+            const int q = __float2int_rn(s * static_cast<float>(static_cast<int>(v & 0x3Fu) - 32));
+            return static_cast<uint32_t>(max(-127, min(127, q))) & 0xFFu;
+        };
+        return one(u) | (one(u >> 8) << 8) | (one(u >> 16) << 16) | (one(u >> 24) << 24);
+    };
+
+    float amax0 = 0.0f, amax1 = 0.0f;
+    for (int chunk = warp; chunk < chunks; chunk += 8) {
+        const Q6KTiledChunk& wc = w_tile[chunk];
+        const float d0 = fabsf(__half2float(__ushort_as_half(__ldg(&wc.d_f16[g]))));
+        const float d1 = fabsf(__half2float(__ushort_as_half(__ldg(&wc.d_f16[g + 8]))));
+#pragma unroll
+        for (int n = 0; n < 2; ++n) {
+            const uint4 qh = __ldg(&wc.qh[n][lane]);
+#pragma unroll
+            for (int p = 0; p < 2; ++p) {
+                const uint4 ql = __ldg(&wc.ql[2 * n + p][lane]);
+#pragma unroll
+                for (int hi = 0; hi < 2; ++hi) {
+                    const int b = 4 * n + p + 2 * hi;
+                    const uint32_t sh = static_cast<uint32_t>(2 * (p + 2 * hi));
+                    amax0 = fmaxf(amax0, d0 * abs(static_cast<int>(__ldg(&wc.sc[2 * b][g]))) * top(u6x4(ql.x, qh.x, hi, sh)));
+                    amax0 = fmaxf(amax0, d0 * abs(static_cast<int>(__ldg(&wc.sc[2 * b + 1][g]))) * top(u6x4(ql.y, qh.y, hi, sh)));
+                    amax1 = fmaxf(amax1, d1 * abs(static_cast<int>(__ldg(&wc.sc[2 * b][g + 8]))) * top(u6x4(ql.z, qh.z, hi, sh)));
+                    amax1 = fmaxf(amax1, d1 * abs(static_cast<int>(__ldg(&wc.sc[2 * b + 1][g + 8]))) * top(u6x4(ql.w, qh.w, hi, sh)));
+                }
+            }
+        }
+    }
+    amax0 = fmaxf(amax0, __shfl_xor_sync(0xffffffffu, amax0, 2));
+    amax0 = fmaxf(amax0, __shfl_xor_sync(0xffffffffu, amax0, 1));
+    amax1 = fmaxf(amax1, __shfl_xor_sync(0xffffffffu, amax1, 2));
+    amax1 = fmaxf(amax1, __shfl_xor_sync(0xffffffffu, amax1, 1));
+    __shared__ float sm[8][16];
+    __shared__ float s_inv[16];
+    __shared__ alignas(16) uint32_t s_i8[8][16][16];
+    if (tig == 0) { sm[warp][g] = amax0; sm[warp][g + 8] = amax1; }
+    __syncthreads();
+    if (tid < 16) {
+        float m = 0.0f;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) m = fmaxf(m, sm[w][tid]);
+        const int r = t_rel * 16 + tid;
+        if (r < tile_n) w_scale[r] = (m > 1e-12f) ? (m * (1.0f / 127.0f)) : 1.0f;
+        s_inv[tid] = (m > 1e-12f) ? (127.0f / m) : 0.0f;
+    }
+    __syncthreads();
+    const float inv0 = s_inv[g], inv1 = s_inv[g + 8];
+    const int u4_col = lane & 3, r_lane = lane >> 2;
+
+    for (int chunk = warp; chunk < chunks; chunk += 8) {
+        const Q6KTiledChunk& wc = w_tile[chunk];
+        const float d0 = __half2float(__ushort_as_half(__ldg(&wc.d_f16[g]))) * inv0;
+        const float d1 = __half2float(__ushort_as_half(__ldg(&wc.d_f16[g + 8]))) * inv1;
+#pragma unroll
+        for (int n = 0; n < 2; ++n) {
+            const uint4 qh = __ldg(&wc.qh[n][lane]);
+            const uint4 ql0 = __ldg(&wc.ql[2 * n][lane]);
+            const uint4 ql1 = __ldg(&wc.ql[2 * n + 1][lane]);
+#pragma unroll
+            for (int hi = 0; hi < 2; ++hi) {
+#pragma unroll
+                for (int p = 0; p < 2; ++p) {
+                    const uint4 ql = p ? ql1 : ql0;
+                    const int b = 4 * n + p + 2 * hi;
+                    const uint32_t sh = static_cast<uint32_t>(2 * (p + 2 * hi));
+                    s_i8[warp][g][p * 8 + tig]         = pack(u6x4(ql.x, qh.x, hi, sh), d0 * static_cast<float>(__ldg(&wc.sc[2 * b][g])));
+                    s_i8[warp][g][p * 8 + tig + 4]     = pack(u6x4(ql.y, qh.y, hi, sh), d0 * static_cast<float>(__ldg(&wc.sc[2 * b + 1][g])));
+                    s_i8[warp][g + 8][p * 8 + tig]     = pack(u6x4(ql.z, qh.z, hi, sh), d1 * static_cast<float>(__ldg(&wc.sc[2 * b][g + 8])));
+                    s_i8[warp][g + 8][p * 8 + tig + 4] = pack(u6x4(ql.w, qh.w, hi, sh), d1 * static_cast<float>(__ldg(&wc.sc[2 * b + 1][g + 8])));
+                }
+                __syncwarp();
+                const size_t col_off = static_cast<size_t>(chunk) * 256u + static_cast<size_t>(n * 128 + hi * 64);
+#pragma unroll
+                for (int rr = 0; rr < 16; rr += 8) {
+                    const int gr = t_rel * 16 + rr + r_lane;
+                    if (gr < tile_n) {
+                        reinterpret_cast<uint4*>(dst_i8 + static_cast<size_t>(gr) * K + col_off)[u4_col] =
+                            reinterpret_cast<const uint4*>(s_i8[warp][rr + r_lane])[u4_col];
+                    }
+                }
+                __syncwarp();
+            }
+        }
+    }
+}
+
 // Direct INT8 row-scale dequantizer for opt-in GLIMMER_SM86_INT8_PREFILL=1 on Q4KTiledChunk!
 // 1 CTA (256 threads = 8 warps) processes 16 rows (1 tile) across all K chunks,
 // flushing 16 x 64 int8 via 1 KiB/warp SMEM staging -> 100% coalesced STG.E.128 (64B full double-sector writes)!
@@ -1575,7 +1683,7 @@ __device__ __forceinline__ void r4_tiled_chunk_mma(
     const int8_t (&sxq)[NTILES * 8][272],
     const __half (&sdx)[8][NTILES * 8],
     float (&acc)[NTILES][4], int lane, int g, int tig) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
     const float d0 = __ldg(&wc.d_super[g]);
     const float d1 = __ldg(&wc.d_super[g + 8]);
     const uint32_t sc0_0 = __ldg(&wc.sc0[g]),     sc0_1 = __ldg(&wc.sc1[g]);
@@ -1661,7 +1769,7 @@ __device__ __forceinline__ void iq4xs_tiled_chunk_mma(
     const int8_t (&sxq)[NTILES * 8][272],
     const __half (&sdx)[8][NTILES * 8],
     float (&acc)[NTILES][4], int lane, int g, int tig) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
     const uint2 m0 = __ldg(&wc.meta[g]), m1 = __ldg(&wc.meta[g + 8]);
     const float d0 = __half2float(__ushort_as_half(static_cast<uint16_t>(m0.x & 0xFFFFu)));
     const float d1 = __half2float(__ushort_as_half(static_cast<uint16_t>(m1.x & 0xFFFFu)));
@@ -1711,7 +1819,7 @@ __device__ __forceinline__ void q3k_tiled_chunk_mma(
     const int8_t (&sxq)[NTILES * 8][272],
     const __half (&sdx)[8][NTILES * 8],
     float (&acc)[NTILES][4], int lane, int g, int tig) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
     const float d0 = __half2float(__ushort_as_half(__ldg(&wc.d_f16[g])));
     const float d1 = __half2float(__ushort_as_half(__ldg(&wc.d_f16[g + 8])));
     const uint32_t s0_0 = __ldg(&wc.sc0[g]),     s0_1 = __ldg(&wc.sc1[g]),     s0_2 = __ldg(&wc.sc2[g]);
@@ -1794,7 +1902,7 @@ __device__ __forceinline__ void q2k_tiled_chunk_mma(
     const __half (&sdx)[8][NTILES * 8],
     const int16_t (&sxs16)[16][NTILES * 8],
     float (&acc)[NTILES][4], int lane, int g, int tig) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
     const uint32_t dm0_u = __ldg(&wc.dm[g]), dm1_u = __ldg(&wc.dm[g + 8]);
     const half2 dm0 = *reinterpret_cast<const half2*>(&dm0_u);
     const half2 dm1 = *reinterpret_cast<const half2*>(&dm1_u);
@@ -1852,7 +1960,7 @@ template <int KIND, int MODE, typename ChunkT, int NWARPS, int NTILES, bool SPLI
 __global__ void __launch_bounds__(NWARPS * 32) k_gen_tiled_tc(
     const ChunkT* __restrict__ weights, const Q81Block* __restrict__ xq, float* __restrict__ y,
     int n_in, int n_out, int T, int num_splits) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
     constexpr int BN = NTILES * 8;
     constexpr int NTHREADS = NWARPS * 32;
     const int t_base = static_cast<int>(SPLIT_K ? blockIdx.z : blockIdx.y) * BN;
@@ -1946,7 +2054,7 @@ __global__ void __launch_bounds__(NTILE_M * NW_K * 32) k_gen_tiled_intra_sk(
     const ChunkT* __restrict__ w0, float* __restrict__ y0, int n0,
     const ChunkT* __restrict__ w1, float* __restrict__ y1, int n1,
     const Q81Block* __restrict__ xq, int n_in, int T) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
     constexpr int BN = NTILES * 8;
     constexpr int NTHREADS = NTILE_M * NW_K * 32;
     const int t_base = static_cast<int>(blockIdx.y) * BN;
@@ -2049,7 +2157,7 @@ __global__ void __launch_bounds__(128) k_gen_tiled_ffn_gu_q8_1(
     const ChunkT* __restrict__ wg, const ChunkT* __restrict__ wu,
     const Q81Block* __restrict__ xq, Q81Block* __restrict__ y_q8,
     int n_in, int n_out, int T) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
     constexpr int BN = NTILES * 8;
     const int t_base = static_cast<int>(blockIdx.y) * BN;
     const int t_rem = T - t_base;
@@ -2476,7 +2584,7 @@ __global__ void __launch_bounds__(NTILE_M * NW_K * 32) k_r4_tiled_hetero_pair_in
     int mode0, const R4TiledChunk* __restrict__ w0, float* __restrict__ y0, int n0,
     int mode1, const R4TiledChunk* __restrict__ w1, float* __restrict__ y1, int n1,
     const Q81Block* __restrict__ xq, int n_in, int T) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
     constexpr int BN = NTILES * 8;
     constexpr int NTHREADS = NTILE_M * NW_K * 32;
     const int t_base = static_cast<int>(blockIdx.y) * BN;
@@ -2566,7 +2674,7 @@ __global__ void __launch_bounds__(128) k_r4_tiled_ffn_gu_hetero_q8_1(
     int mode_u, const R4TiledChunk* __restrict__ wu,
     const Q81Block* __restrict__ xq,
     Q81Block* __restrict__ yq, int n_in, int n_out, int T) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
     constexpr int BN = NTILES * 8;
     const int t_base = static_cast<int>(blockIdx.y) * BN;
     const int t_rem = T - t_base;
@@ -3216,6 +3324,15 @@ inline bool launch_dequant_r4_tiled_fp16(
 inline bool launch_dequant_r4_tiled_bf16(
     int mode, const void* W, __nv_bfloat16* dst, int row0, int tile_n, int K, cudaStream_t s) {
     return launch_dequant_r4_tiled_any<__nv_bfloat16>(mode, W, dst, row0, tile_n, K, s);
+}
+
+inline bool launch_dequant_q6k_tiled_i8_rowscale(
+    const void* W, int8_t* dst_i8, float* w_scale, int row0, int tile_n, int K, cudaStream_t s) {
+    if (!W || !dst_i8 || !w_scale || tile_n <= 0 || K <= 0 || (K & 255) != 0 || (row0 & 15) != 0) return false;
+    const unsigned n_tiles = static_cast<unsigned>((tile_n + 15) >> 4);
+    detail::k_dequant_q6k_tiled_i8_rowscale<<<n_tiles, 256, 0, s>>>(
+        static_cast<const Q6KTiledChunk*>(W), dst_i8, w_scale, row0, tile_n, K);
+    return cudaGetLastError() == cudaSuccess;
 }
 
 inline bool launch_dequant_q4k_tiled_i8_rowscale(

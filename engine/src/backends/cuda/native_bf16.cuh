@@ -10,6 +10,10 @@ __device__ __forceinline__ uint16_t write_bf16(float x) {
 #if defined(__HIPCC__)
     const uint32_t u=__float_as_uint(x);
     return uint16_t((u+0x7fffu+((u>>16)&1u))>>16);
+#elif defined(STRATA_Q4_LITE) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && __CUDACC_VER_MAJOR__ == 12 && __CUDACC_VER_MINOR__ < 2
+    // CUDA 12.0 and 12.1 declare __bfloat16_as_ushort only for sm_80 and up
+    const __nv_bfloat16 v=__float2bfloat16_rn(x);
+    return *reinterpret_cast<const uint16_t*>(&v);
 #else
     return __bfloat16_as_ushort(__float2bfloat16_rn(x));
 #endif
