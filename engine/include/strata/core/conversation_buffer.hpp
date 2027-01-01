@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <initializer_list>
 #include <memory>
@@ -13,20 +14,58 @@
 #include <utility>
 #include <vector>
 
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
+
 namespace strata::core {
 
 namespace conversation_buffer_detail {
+inline constexpr size_t kHugePageBytes = size_t(2) << 20;
+
+// True on Linux when the kernel grants transparent huge pages on MADV_HUGEPAGE (enabled mode "always" or "madvise").
+// Cached once per process so segment_alloc and segment_free always agree on alignment.
+inline bool hugepages_on_request() noexcept {
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+    static const bool ok = [] {
+        FILE* f = std::fopen("/sys/kernel/mm/transparent_hugepage/enabled", "r");
+        if (!f) return false;
+        char buf[128] = {};
+        const size_t n = std::fread(buf, 1, sizeof(buf) - 1, f);
+        std::fclose(f);
+        buf[n] = '\0';
+        return std::strstr(buf, "[always]") != nullptr || std::strstr(buf, "[madvise]") != nullptr;
+    }();
+    return ok;
+#else
+    return false;
+#endif
+}
+
 // Where a segment's bytes come from: the process-wide segment pool (STRATA_PARK_SEGPOOL_MIB, conversation_segment_pool.hpp)
-// when one is installed and has a free run for it, else ::operator new as always.  The pool decides by pointer on the way
-// back, so allocate and deallocate always agree.
+// when one is installed and has a free run for it, else 2 MiB-aligned huge-page-advised storage for >= 2 MiB segments on
+// Linux (so fresh park copies fault 2 MiB at a time instead of 4 KiB), else ::operator new as always.
 inline void* segment_alloc(size_t bytes) {
     if (SegmentPool* pool = segment_pool())
         if (void* p = pool->allocate(bytes)) return p;
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+    if (bytes >= kHugePageBytes && hugepages_on_request()) {
+        void* p = ::operator new(bytes, std::align_val_t{kHugePageBytes});
+        (void) ::madvise(p, bytes, MADV_HUGEPAGE);
+        return p;
+    }
+#endif
     return ::operator new(bytes);
 }
 inline void segment_free(void* p, size_t bytes) noexcept {
     if (SegmentPool* pool = segment_pool())
         if (pool->deallocate(p, bytes)) return;
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+    if (bytes >= kHugePageBytes && hugepages_on_request()) {
+        ::operator delete(p, std::align_val_t{kHugePageBytes});
+        return;
+    }
+#endif
     ::operator delete(p);
 }
 }   // namespace conversation_buffer_detail

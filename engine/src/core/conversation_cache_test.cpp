@@ -2008,6 +2008,29 @@ int main() {
         check(!saved_conversation_is_finite(bad_ckpt), "spill integrity: -Inf in checkpoint tails rejected");
     }
 #endif
+    {
+        // Large parked conversation segments (>= 2 MiB) align to 2 MiB when THP is available, while smaller/non-multiple
+        // sizes allocate, copy, move, and free cleanly.
+        constexpr size_t kHuge = conversation_buffer_detail::kHugePageBytes;
+        for (size_t sz : {size_t(4096), kHuge - 1, kHuge, kHuge + 17, size_t(4) << 20}) {
+            ConversationBuffer buf;
+            buf.resize(sz, uint8_t(0x5A));
+            check(buf.size() == sz, "hugepage segment: size matches");
+            bool aligned_ok = true;
+            bool data_ok = true;
+            buf.visit(0, sz, [&](const uint8_t* p, size_t n, size_t at) {
+                if (at == 0 && sz >= kHuge && conversation_buffer_detail::hugepages_on_request()) {
+                    aligned_ok = (reinterpret_cast<uintptr_t>(p) % kHuge) == 0;
+                }
+                if (n > 0 && (p[0] != 0x5A || p[n - 1] != 0x5A)) data_ok = false;
+                return true;
+            });
+            check(aligned_ok, "hugepage segment: >=2 MiB starts on 2 MiB boundary when THP on request");
+            check(data_ok, "hugepage segment: payload intact");
+            ConversationBuffer moved = std::move(buf);
+            check(moved.size() == sz && buf.empty(), "hugepage segment: move preserves size");
+        }
+    }
     gdsf_eviction_policy();
     std::printf("conversation_cache_test: %d checks passed\n", checks);
 }
