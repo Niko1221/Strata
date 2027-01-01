@@ -20,7 +20,8 @@ namespace strata::prefill::i8 {
 
 constexpr int kMaxGroup = 16;
 
-/// Experimental IQ2_XXS gate/up coverage. Unset/0 keeps the previous format set.
+/// Experimental low-bit IQ coverage: IQ2_XXS / IQ2_XS gate/up and, on the Qwen4 shape, IQ2_XXS / IQ2_XS / IQ2_S / IQ3_XXS down.
+/// Unset/0 keeps the previous format set.
 /// Quantized activations change rounding; this is not an FP16-exact path.
 inline bool iq2_xxs_enabled() {
     static const bool enabled = [] {
@@ -29,6 +30,9 @@ inline bool iq2_xxs_enabled() {
     }();
     return enabled;
 }
+
+/// The down formats the switch above adds (ggml types).
+constexpr bool iq_low_down(int type) { return type == 16 || type == 17 || type == 18 || type == 22; }
 
 /// Q2_K, Q3_K, and Q2_0 gate/up INT8 DPAS decoders (U2). Default ON on Battlemage;
 /// STRATA_SYCL_KQ_I8=0 disables them for A/B comparison against the grouped FP16 path.

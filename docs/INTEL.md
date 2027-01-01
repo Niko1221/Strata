@@ -710,7 +710,7 @@ Every optimization switch below is **off by default** so existing single-card an
 | `STRATA_SYCL_TLA_ATTN=1` | off | Battlemage FP32 TLA sparse prompt attention for INT8 KV (`cap=2051`) when built with `third_party/sycl-tla` |
 | `STRATA_SELECT_XMX=1` | off | XMX `joint_matrix` QSA block-score GEMM in prompt sparse selection |
 | `STRATA_PROMPT_ATTN_UNION=1` | off | 8-query selection-union XMX prompt attention on Battlemage |
-| `STRATA_SYCL_IQ2_XXS_I8=1` | off | Experimental fused ESIMD INT8 DPAS prompt expert gate/up path for `IQ2_XXS` |
+| `STRATA_SYCL_IQ2_XXS_I8=1` | off | Experimental fused ESIMD INT8 DPAS prompt expert path for `IQ2_XXS` / `IQ2_XS` gate/up and, on Qwen4, `IQ2_XXS` / `IQ2_XS` / `IQ2_S` / `IQ3_XXS` down |
 | `STRATA_MMVQ_KREG=1` | off | Register-cached activation tiles in dense `native_mmvq` projections |
 | `STRATA_IQ_DECODE_FAST=1` | off | Bitwise-equal packed lookup/sign IQ table decode in grouped expert decode (`STRATA_IQ_DECODE_FAST_FMTS` filters GGUF types) |
 | `STRATA_BATCH_QSA_ATTN=1` | off | Batched multi-query QSA decode attention across verify-window rows |
