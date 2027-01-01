@@ -162,10 +162,12 @@ void Engine::setup_experts_peer() {
                 plan_pool_prefer_experts(cap[1]) &&
                 peer->load_peer_only(pack, pp, err)) {
                 peer_pool = true;
+#if !defined(STRATA_USE_HIP)
                 // #12860: pool mode is only known here (after the main() default ran with
-                // peer_pool false), so apply the same prefill-chunk default now, keeping an
-                // explicit NCX_PP_CHUNK.
+                // peer_pool false), so apply the same CUDA prefill-chunk default now, keeping
+                // an explicit NCX_PP_CHUNK. HIP keeps its own pp_max = 4096 policy (load()).
                 if (!std::getenv("NCX_PP_CHUNK")) pp_max = 0;
+#endif
                 peer_own1.swap(pp.owner);
                 peer_expert_count = (int)std::count(peer_own1.begin(), peer_own1.end(), 1);
                 std::fprintf(stderr, "[ncx] peer: full EP-2 did not fit; auto-switched to PEER-POOL (GPU%d holds %d experts, %.2f GiB; GPU0 builds pool+RAM)\n",
