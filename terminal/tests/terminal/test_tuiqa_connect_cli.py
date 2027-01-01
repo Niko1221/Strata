@@ -14,7 +14,7 @@ from tests.terminal.launch_support import Home, run_cli
 
 
 class Handler(BaseHTTPRequestHandler):
-    mode = "good"                                           # good | no-text | no-tool
+    mode = "good"
 
     def log_message(self, *a) -> None:
         pass
@@ -29,8 +29,15 @@ class Handler(BaseHTTPRequestHandler):
             message = ({"role": "assistant", "content": "I cannot."} if Handler.mode == "no-tool" else
                        {"role": "assistant", "content": None, "tool_calls": [
                            {"id": "1", "type": "function", "function": {"name": "get_weather", "arguments": json.dumps({"city": "Paris"})}}]})
-        data = json.dumps({"choices": [{"message": message}]}).encode()
-        self.send_response(200)
+        status = 200
+        if Handler.mode == "loading":
+            status = 503
+            data = json.dumps({"error": {"message": "Loading model", "type": "unavailable_error", "code": 503}}).encode()
+        elif Handler.mode == "malformed":
+            data = b"not JSON"
+        else:
+            data = json.dumps({"choices": [{"message": message}]}).encode()
+        self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
@@ -88,6 +95,30 @@ class ConnectCheckJson(unittest.TestCase):
         self.assertIs(data["ok"], False)
         self.assertEqual([c["ok"] for c in data["checks"]], [False, False])
         self.assertIn("could not be reached", data["error"]["message"])
+
+    def test_loading_response_is_reachable_but_not_ready(self):
+        Handler.mode = "loading"
+        code, data, _ = self.run_json(self.port, "--write", "--yes")
+        self.assertEqual(code, 1)
+        self.assertIs(data["ok"], False)
+        self.assertEqual([c["ok"] for c in data["checks"]], [False, False])
+        self.assertTrue(data["error"]["message"].startswith("The server answered"))
+        self.assertEqual(data["write"]["written"], [])
+        for check in data["checks"]:
+            self.assertIn("HTTP 503", check["detail"])
+            self.assertIn("try again", check["detail"])
+        code, out, _ = self.run_human(self.port)
+        self.assertEqual(code, 1)
+        self.assertIn("HTTP 503", out)
+        self.assertIn("try again", out)
+
+    def test_a_malformed_response_is_not_reported_as_a_connection_failure(self):
+        Handler.mode = "malformed"
+        code, data, _ = self.run_json(self.port)
+        self.assertEqual(code, 1)
+        self.assertEqual([c["ok"] for c in data["checks"]], [False, False])
+        self.assertTrue(data["error"]["message"].startswith("The server answered"))
+        self.assertTrue(all("valid JSON" in c["detail"] for c in data["checks"]))
 
     def test_json_and_human_agree_on_the_exit_code(self):
         port = self.free_port()

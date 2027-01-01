@@ -31,6 +31,7 @@ class Check:
     ok: bool
     detail: str          # plain words
     seconds: float = 0.0
+    answered: bool = True
 
 
 def _post(url: str, key: str, body: dict, headers: dict | None = None, timeout: float = 240.0) -> dict:
@@ -115,20 +116,25 @@ def run_checks(harness_id: str, url: str, key: str, model: str, *, timeout: floa
     wire = wire_for(harness_id)
     checks: list[Check] = []
     t0 = time.monotonic()
+    answered = False
     try:
         u, body = _prompt_request(wire, base, model)
         data = poster(u, key, body, None, timeout)
+        answered = True
         text = answer_text(wire, data).strip()
         ok = "pong" in text.lower()
         checks.append(Check("prompt", ok, f"It answered: {text[:60]!r}." if ok else
                             (f"It answered {text[:60]!r}, not the word asked for." if text else "The server replied but with no text."),
                             time.monotonic() - t0))
     except Exception as e:                                   # noqa: BLE001
-        checks.append(Check("prompt", False, _why(e), time.monotonic() - t0))
+        checks.append(Check("prompt", False, _why(e), time.monotonic() - t0,
+                            answered=answered or isinstance(e, (urllib.error.HTTPError, json.JSONDecodeError))))
     t1 = time.monotonic()
+    answered = False
     try:
         u, body = _tool_request(wire, base, model)
         data = poster(u, key, body, None, timeout)
+        answered = True
         calls = tool_calls(wire, data)
         hit = next(((n, a) for n, a in calls if n == "get_weather" and "paris" in json.dumps(a).lower()), None)
         if hit:
@@ -139,7 +145,8 @@ def run_checks(harness_id: str, url: str, key: str, model: str, *, timeout: floa
         else:
             checks.append(Check("tool call", False, "The model answered in words and did not call the tool.", time.monotonic() - t1))
     except Exception as e:                                   # noqa: BLE001
-        checks.append(Check("tool call", False, _why(e), time.monotonic() - t1))
+        checks.append(Check("tool call", False, _why(e), time.monotonic() - t1,
+                            answered=answered or isinstance(e, (urllib.error.HTTPError, json.JSONDecodeError))))
     return checks
 
 
@@ -149,7 +156,11 @@ def _why(e: Exception) -> str:
             return "The server refused the key. Check the API key in the config."
         if e.code == 404:
             return "The server does not have that address. Check the server address and the app's endpoint type."
+        if e.code == 503:
+            return "The server is unavailable (HTTP 503). If the model is still loading, try again when it is ready."
         return f"The server answered with an error (HTTP {e.code})."
     if isinstance(e, urllib.error.URLError):
         return "The server could not be reached. Is it running (strata launch --status)?"
+    if isinstance(e, json.JSONDecodeError):
+        return "The server did not return valid JSON. Check the server address and the app's endpoint type."
     return f"The check could not finish: {type(e).__name__}."

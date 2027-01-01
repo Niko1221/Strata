@@ -8,13 +8,13 @@ import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
-from types import SimpleNamespace
 from unittest import mock
 
 from strata_cli.cli import main
+from strata_cli.launch.check import Check
 
-FAILED_CHECK = [SimpleNamespace(name="prompt", ok=True, detail="ok", seconds=0.1),
-                SimpleNamespace(name="tool call", ok=False, detail="no tool call came back", seconds=0.2)]
+FAILED_CHECK = [Check("prompt", True, "ok", 0.1),
+                Check("tool call", False, "no tool call came back", 0.2)]
 
 
 class ConnectWriteContract(unittest.TestCase):
@@ -56,7 +56,7 @@ class ConnectWriteContract(unittest.TestCase):
         self.assertFalse(self.first.exists())
 
     def test_json_a_passed_check_then_writes(self):
-        passed = [SimpleNamespace(name="prompt", ok=True, detail="ok", seconds=0.1)]
+        passed = [Check("prompt", True, "ok", 0.1)]
         code, payload, _ = self.cli(self.rendered(self.first), "--check", "--write", "--yes", checks=passed)
         self.assertEqual((code, payload["ok"]), (0, True))
         self.assertEqual([r["action"] for r in payload["write"]["written"]], ["created"])
