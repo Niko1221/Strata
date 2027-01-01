@@ -6865,6 +6865,16 @@ int main(int argc, char** argv) {
 #endif
         o.lookup_max_t = strata::core::default_lookup_max_t(ld);
     }
+#ifdef STRATA_Q4_TP2
+    {
+        const int capped = strata::core::tp2_lookup_cap(tp2_active, o.lookup_max_t, (int) strata::kernels::kVerifyMaxT);
+        if (capped != o.lookup_max_t) {
+            std::fprintf(stderr, "strata generate: TP2 uses one verify group, clamping --lookup-max-t %d to %d\n",
+                         o.lookup_max_t, capped);
+            o.lookup_max_t = capped;
+        }
+    }
+#endif
     // #6747: STRATA_GDN_SPLIT=1 (the sm_70 table's) holds kVerifyMaxT rows and has no batched commit, so it cannot run a lookup window past
     // kVerifyMaxT: the 12-token default of the 8-row build ended the engine on the first request.  Drop the table's switch, or (a user's own
     // STRATA_GDN_SPLIT=1) clamp the lookup window; never exit.
@@ -8584,6 +8594,16 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: control vector: %s\n", ce.c_str());
             return 2;
         }
+#ifdef STRATA_Q4_TP2
+        // Both ranks apply the vector during graph capture and replay.
+        if (tp2_active) {
+            const strata::core::OnDevice on1(tp2_dev1);
+            if (!strata::kernels::cvec_replicate(ce)) {
+                std::fprintf(stderr, "strata generate: [strata-tp2] CUDA%d control vector: %s\n", tp2_dev1, ce.c_str());
+                return 1;
+            }
+        }
+#endif
     }
     if (o.max_context < (int64_t) o.tokens.size() + o.max_new) {
         std::fprintf(stderr, "strata generate: --max-context %lld cannot hold %zu prompt + %lld new tokens\n",

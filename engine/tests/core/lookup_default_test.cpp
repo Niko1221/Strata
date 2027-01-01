@@ -41,6 +41,16 @@ int main() {
         x.*m = false;
         assert(default_lookup_max_t(x) == 0);
     }
+    // TP2 is active even when the layer split is empty. Both the default and
+    // an explicit wide lookup must fit in the one group recorded by TP2.
+    using strata::core::tp2_lookup_cap;
+    assert(tp2_lookup_cap(true, default_lookup_max_t(cuda), 8) == 8);
+    assert(tp2_lookup_cap(true, 9, 8) == 8);
+    assert(tp2_lookup_cap(true, 8, 8) == 8);
+    assert(tp2_lookup_cap(true, 0, 8) == 0);
+    assert(tp2_lookup_cap(true, 12, 16) == 12);
+    assert(tp2_lookup_cap(false, 12, 8) == 12);
+
     // DFlash2's rows bound a given --lookup-max-t; every other drafter keeps what was asked for
     assert(strata::core::dflash2_lookup_cap(true, 12, 8) == 8);
     assert(strata::core::dflash2_lookup_cap(true, 16, 8) == 8);

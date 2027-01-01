@@ -39,6 +39,12 @@ inline int default_lookup_max_t(const LookupDefaultIn& in) {
     return 12;
 }
 
+// TP2 records one verify group. Unlike single-GPU lookup, it cannot
+// split a longer window into two groups of at most verify_rows each.
+inline int tp2_lookup_cap(bool tp2_active, int lookup_max_t, int verify_rows) {
+    return tp2_active && lookup_max_t > verify_rows ? verify_rows : lookup_max_t;
+}
+
 /// --draft dflash2 with a given --lookup-max-t: DFlash2's block, and the buffer its taps land in, hold `drafter_rows` rows, and a
 /// round hands it every row its window accepted.  A window past that ended the request with "dflash2: draft rows out of range"
 /// (HTTP 400, ..), so the lookup window stops at the drafter's rows.

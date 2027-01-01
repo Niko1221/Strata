@@ -18,6 +18,7 @@
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/kv_stream.hpp"
 #include "strata/kernels/native_qsa_indexer.hpp"
+#include "strata/kernels/cvec.hpp"
 #include "strata/kernels/ngram.hpp"
 #include "strata/kernels/ple.hpp"
 #include "strata/kernels/qsa.hpp"
@@ -1353,6 +1354,9 @@ bool Tp2PrefillQ4::run_chunk_rank(const int64_t* tokens, int64_t c0, int64_t T, 
         // AllReduce FFN output across the 2 TP ranks -> identical bo -> identical R update!
         m.comm->allreduce_f32_bulk(m.rank, m.bo, (int) T, (int) N, m.cs);
         gr_write(m.R, m.bo, m.inj, HC, T, m.cs);
+        // Match ordinary prefill after the FFN residual update on both ranks.
+        if (strata::kernels::cvec().covers(l))
+            strata::kernels::cvec_apply(m.R, l, T, D, nullptr, 0, nullptr, 0, false, m.cs);
 
         if (m.rank == 0 && !tap_block_ && tap_rows > 0 && tap_slot[(size_t) l] >= 0) {
             strata::kernels::df2_tap_rows(m.R + tap_t0 * D,
