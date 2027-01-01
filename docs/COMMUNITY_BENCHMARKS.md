@@ -20,6 +20,11 @@ and their limits. Report what you actually measured and label estimates separate
 
 ## Community reports
 
+- [2027-01-01: AMD Radeon RX 6900 XT 16 GB (gfx1030) in a Windows 11 Hyper-V VM with GPU-P, Ryzen 9 5950X (8 vCPU), 80 GB RAM](bench-results/2027-01-01-community-rx-6900-xt-gpu-p-qwen4-35b-a3b-ud-q4-k-xl/README.md):
+  self-built gfx1030 HIP distribution (engine `0.1.99`), `Qwen4-35B-A3B` `UD-Q4_K_XL`, the server's own settings (KV int8, DFlash2 `spec 8`, 44.5% of the experts in VRAM);
+  `tools/strata_bench.py` suite 1 run twice about 20 minutes apart, agreeing within ~2.5%: chat decode 98.2 / 97.1 tok/s,
+  4K / 16K prefill 1,577 / 1,572 and 1,619 / 1,613 tok/s, agent decode 110.6 / 113.2 tok/s, 69.5% conversation-cache hit.
+  First report from a GPU-P guest; speed only, not the standard protocol.
 - [2026-12-30: AMD Radeon RX 9070 XT 16 GB (gfx1201), Windows 11, Ryzen 7 9800X3D, 32 GB DDR5-6000](bench-results/2026-12-30-community-rx-9070-xt-win-qwen4-35b-a3b-ud-iq4-xs/README.md):
   Terminal `0.2.46` (engine `0.1.98`), `Qwen4-35B-A3B` `UD-IQ4_XS` at 131,072-token context, `--kv int8`;
   `tools/strata_bench.py --long`: chat decode 104.9 tok/s, 4K / 16K / 32K prefill 2,651.9 / 2,974.9 / 2,961.7 tok/s
