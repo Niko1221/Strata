@@ -34,6 +34,15 @@ class FeedMemoryTest(unittest.TestCase):
     def test_an_https_mirror_is_kept(self):
         self.assertEqual(self.source("https://mirror.example.com/strata-feed.json"), "https://mirror.example.com/strata-feed.json")
 
+    def test_a_remembered_tagged_release_feed_falls_back_to_latest(self):
+        # #12388: a remembered version-pinned official release URL must not override the latest feed in automatic mode.
+        pinned = "https://github.com/Niko1221/Strata/releases/download/v0.2.41/strata-feed.json"
+        self.assertEqual(self.source(pinned), update_cmd.default_feed())
+        pinned_arm = "https://github.com/Niko1221/Strata/releases/download/v0.2.41/strata-feed-linux-aarch64.json"
+        self.assertEqual(self.source(pinned_arm), update_cmd.default_feed())
+        # An explicit --feed still honors a pinned release URL when asked.
+        self.assertEqual(self.source(None, feed=pinned), pinned)
+
     def test_nothing_remembered_is_the_project_feed(self):
         self.assertEqual(self.source(None), update_cmd.default_feed())
 

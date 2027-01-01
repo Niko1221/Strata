@@ -406,7 +406,7 @@ Object.assign(cases, {
     assert.ok(long.content.length < H.FINISH_CHARS + 400, "and no more than FINISH_CHARS of it");
     const app = require("node:fs").readFileSync(path.join(__dirname, "web", "app.js"), "utf8");
     assert.match(app, /\$\("stop-btn"\)\.onclick = \(\) => \{ if \(busy\) \{ busy\.cut = busy\.cutAfterTool = false; busy\.controller\.abort\(\); \} \};/, "Stop only aborts: no request of its own");
-    assert.match(app, /reasoning_effort: finishing \? "none" : settings\.thinking/, "the finishing request has thinking off");
+    assert.match(app, /reasoning_effort: finishing \? "none" : effortForFamily\(settings\)/, "the finishing request has thinking off");
   },
   the_composer_attaches_and_builds_bounded_preview() {
     // a checkout with CRLF line ends (Git for Windows' default, GitHub's Windows runner) must read the same as one with LF
@@ -415,6 +415,64 @@ Object.assign(cases, {
     assert.ok(reader.length > 0, "the picture reader");
     assert.ok(reader.includes("StrataHistory.makeThumb(data"), "builds a bounded thumbnail via makeThumb");
     assert.match(app, /const shownSrc = im\.url \|\| \(StrataHistory\.validThumb\(im\.thumb\) \? im\.thumb : ""\);/);
+  },
+});
+
+// The page's own generateReply() and saveChat(), cut out of app.js and chats-ui.js, with a stream the test feeds by hand (#11229).
+function reloadPage(messages) {
+  const cut = (name, from, to) => {
+    const src = require("node:fs").readFileSync(path.join(__dirname, "web", name), "utf8");
+    return src.slice(src.indexOf(from), src.indexOf(to, src.indexOf(from)));
+  };
+  const listeners = {}, chunks = [], nothing = () => {};
+  const events = {addEventListener: (k, f) => { listeners[k] = f; }, removeEventListener: (k) => { delete listeners[k]; }};
+  let feed = null;
+  const ctx = {crypto: require("node:crypto").webcrypto, messages, busy: null, submitting: null, chatsLoading: false, listOn: false, disk: [],
+    H, window: events, document: events, store: {get: () => ({})},
+    health: {family: "qwen4", model: "m"}, settings: {temperature: 0, thinking: "high", mcp: false, chatList: false}, mcpInfo: {tools: 0},
+    effortForFamily: () => "high", draftOwner: () => "one", warnStorage: nothing, storageWarning: nothing,
+    StrataDrafts: {holdTurn: async () => nothing, singleTurn: (fn) => fn()},
+    saveSingle(clean) { ctx.disk = JSON.parse(JSON.stringify(clean)); return true; }, StrataHistory: H, AbortController, TextDecoder, performance, setTimeout, clearTimeout,
+    appendReply: () => ({}), updateAssistant: nothing, refreshAfterReply: nothing, setBusy: nothing, paintLive: nothing, scrollDown: nothing,
+    settlePending: nothing, toast: nothing, projectionLoaded: () => false, headers: () => ({}), requestAnimationFrame: () => 1,
+    cancelAnimationFrame: nothing, fmt: String, tr: (_k, s) => s, userText: (m) => m.text,
+    fetch: async () => ({ok: true, body: {getReader: () => ({cancel: async () => {},
+      read: () => new Promise((r) => { chunks.length ? r(chunks.shift()) : (feed = r); })})}})};
+  require("node:vm").createContext(ctx);
+  require("node:vm").runInContext(
+    cut("chats-ui.js", "function saveChat(", "function stillWriting()") +
+    cut("app.js", "const qwen4CacheReplies =", "function busyHint()") +
+    cut("app.js", "const finishMessages =", "function finishFromThinking(") +
+    cut("app.js", "const reasoningScopes =", '$("composer").onsubmit'),
+    ctx);
+  return {ctx, listeners, push(...evts) {
+    const chunk = {value: new TextEncoder().encode(evts.map((e) => `data: ${typeof e === "string" ? e : JSON.stringify(e)}\n`).join("")), done: false};
+    if (feed) { const f = feed; feed = null; f(chunk); } else chunks.push(chunk);
+    return wait();
+  }};
+}
+const sseDelta = (content, finish_reason) => ({choices: [{delta: {content}, ...(finish_reason ? {finish_reason} : {})}]});
+Object.assign(cases, {
+  async leaving_during_an_answer_saves_it_before_the_page_goes() {
+    const p = reloadPage([{role: "user", text: "q"}]), done = p.ctx.generateReply();
+    await wait();
+    await p.push(sseDelta("half an"));
+    p.listeners.beforeunload();
+    assert.deepEqual(p.ctx.disk.map((m) => [m.text, !!m.stopped]), [["q", false], ["half an", true]]);
+    assert.ok(!p.ctx.messages[1].stopped, "a page that stays after all goes on unmarked");
+    await p.push(sseDelta(" answer", "stop"), "[DONE]"); await done;
+    assert.deepEqual([p.ctx.disk[1].text, !!p.ctx.disk[1].stopped], ["half an answer", false]);
+    assert.deepEqual(Object.keys(p.listeners), [], "nothing listens after the answer");
+  },
+  async leaving_before_a_finished_thinking_is_answered_still_offers_to_finish() {
+    const m = {role: "assistant", text: "", reasoning: "worked out", stopped: true};
+    const p = reloadPage([{role: "user", text: "q"}, m]), done = p.ctx.generateReply({into: m});
+    await wait();
+    await p.push(sseDelta(""));                                             // the server's first chunk: a role, no text yet
+    p.listeners.pagehide();                                                 // a closed tab
+    assert.ok(H.canFinishFromThinking(p.ctx.disk, p.ctx.disk[1]));
+    await p.push({error: {message: "network error"}}); await done;          // a reload breaks the stream first
+    assert.ok(H.canFinishFromThinking(p.ctx.disk, p.ctx.disk[1]));
   },
 });
 

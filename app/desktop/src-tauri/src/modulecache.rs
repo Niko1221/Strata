@@ -28,23 +28,34 @@ pub const CACHES: &[Cache] = &[
 /// `STRATA_MODULE_CACHES=off` leaves both variables as the AppImage set them.
 const OFF: &str = "off";
 
-/// A line that is exactly one quoted bare file name (`"im-wayland.so"`): the name, else None. Module description lines have more than one quoted
-/// word and mime types have a slash, so neither matches.
-fn bare_name(line: &str) -> Option<&str> {
+/// A line that is exactly one quoted module path (`"im-wayland.so"` or a build-host absolute path like
+/// `"/usr/lib/x86_64-linux-gnu/gtk-3.0/3.0.0/immodules/im-fcitx5.so"`): returns the file basename when it names
+/// a `.so` module, else None. Description lines have multiple quoted words and mime types do not end with `.so`.
+fn module_filename(line: &str) -> Option<&str> {
     let t = line.trim();
     let inner = t.strip_prefix('"')?.strip_suffix('"')?;
-    (!inner.is_empty() && !inner.contains(['"', '/', '\\', ' '])).then_some(inner)
+    if inner.is_empty() || inner.contains(['"', '\\', ' ']) {
+        return None;
+    }
+    if !inner.contains('/') {
+        return Some(inner);
+    }
+    let base = inner.rsplit('/').next()?;
+    (!base.is_empty() && base.ends_with(".so")).then_some(base)
 }
 
-/// The cache text with every bare module name that exists in `modules_dir` written as its absolute path. The count is how many lines changed.
+/// The cache text with every module line whose basename exists in `modules_dir` written as its absolute path inside
+/// `modules_dir`. Already-matching paths are not counted as changes. The count is how many lines changed.
 pub fn rewrite(text: &str, modules_dir: &Path, exists: &dyn Fn(&Path) -> bool) -> (String, usize) {
     let mut changed = 0;
     let mut out: Vec<String> = Vec::new();
     for line in text.lines() {
-        if let Some(name) = bare_name(line) {
+        if let Some(name) = module_filename(line) {
             let full = modules_dir.join(name);
-            if exists(&full) {
-                out.push(format!("\"{}\"", full.to_string_lossy()));
+            let want = format!("\"{}\"", full.to_string_lossy());
+            let same = line.trim() == want || line.trim().replace('\\', "/") == want.replace('\\', "/");
+            if !same && exists(&full) {
+                out.push(want);
                 changed += 1;
                 continue;
             }
@@ -131,11 +142,18 @@ mod tests {
     }
 
     #[test]
-    fn an_absolute_cache_is_not_counted_as_a_change() {
-        let abs = "\"/usr/lib/gdk-pixbuf-2.0/2.10.0/loaders/libpixbufloader-svg.so\"\n\"svg\" 6 \"x\" \"y\" \"z\"\n";
+    fn an_absolute_cache_pointing_to_the_same_dir_is_not_changed_while_build_host_paths_are_rewritten() {
+        let abs = "\"/mnt/libpixbufloader-svg.so\"\n\"svg\" 6 \"x\" \"y\" \"z\"\n";
         let (text, changed) = rewrite(abs, Path::new("/mnt"), &|_| true);
         assert_eq!(changed, 0);
         assert_eq!(text, abs);
+
+        // #12787: a regenerated immodules.cache carrying build-host absolute paths rewrites im-fcitx5.so into $APPDIR.
+        let host_abs = "\"/usr/lib/x86_64-linux-gnu/gtk-3.0/3.0.0/immodules/im-fcitx5.so\"\n\"fcitx5\" \"Fcitx5\" \"fcitx5\" \"/usr/share/locale\" \"ja:ko:zh:*\"\n";
+        let app_dir = Path::new("/tmp/.mount_Strata/usr/lib/gtk-3.0/3.0.0/immodules");
+        let (fixed, count) = rewrite(host_abs, app_dir, &|p| p.ends_with("im-fcitx5.so"));
+        assert_eq!(count, 1);
+        assert!(fixed.contains(&format!("\"{}\"\n", app_dir.join("im-fcitx5.so").to_string_lossy())));
     }
 
     fn appimage(name: &str) -> (PathBuf, PathBuf, PathBuf) {

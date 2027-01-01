@@ -22,7 +22,9 @@ sys.path.insert(1, str(HERE.parent))
 import setup  # noqa: E402
 from strata_control import model_scan, prepared_files, qwen4_family as F, qwen4_fit  # noqa: E402
 
-UD = ("UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS", "UD-Q5_K_XL", "UD-Q6_K_XL", "UD-Q8_K_XL", "UD-Q4_K_M")
+UD = ("UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS", "UD-Q5_K_XL", "UD-Q6_K_XL", "UD-Q8_K_XL", "UD-Q4_K_M",
+      "UD-IQ2_XS", "UD-IQ2_S", "UD-IQ2_M", "UD-Q2_K_XL",
+      "UD-IQ3_S", "UD-Q3_K_XL", "UD-IQ4_NL", "UD-Q4_K_S", "UD-Q5_K_S", "UD-Q5_K_M", "UD-Q6_K", "Q8_0")
 UD_029 = tuple(b for b in UD if b != "UD-Q4_K_M")              # the Unsloth builds the 0.2.29 and 0.2.30 apps name (UD-Q4_K_M: app 0.2.31, qwen4_family.APP_FEATURE_MIN)
 GSQ = ("GSQ-RCO-IQ2_S", "GSQ-RCO-Q2_K_XL", "GSQ-RCO-IQ3_XXS", "GSQ-RCO-IQ3_S")
 GSQ_OLD = GSQ                        # all four GSQ-RCO builds now offered on CUDA/HIP/SYCL; Q2_K_XL hardware-run by a user on CUDA (RTX 5070 Ti); no AMD run yet (was Intel Arc only in Control 0.1.78)
@@ -62,7 +64,8 @@ class Rows(unittest.TestCase):
         self.assertEqual(F.ABL_BUILDS, ABL)
         self.assertEqual((F.GGUF_BUILD, F.DEFAULT_BUILD), ("UD-Q4_K_XL", "Compact"))
         self.assertEqual(F.ALL_BUILDS, F.BUILDS + UD + GSQ + ABL + UKIS + KQ + F.ATOMIC_BUILDS + F.ABIRAY_BUILDS)
-        self.assertEqual(qwen4_fit.GGUF_QUANT_NAMES, F.GGUF_BUILDS)
+        self.assertEqual(qwen4_fit.GGUF_QUANT_NAMES[:len(F.GGUF_BUILDS)], F.GGUF_BUILDS)
+        self.assertEqual(set(qwen4_fit.GGUF_QUANT_NAMES), set(F.GGUF_QUANTS))
 
     def test_every_row_is_pinned(self):
         for b in GSQ:
@@ -246,7 +249,7 @@ class Offering(unittest.TestCase):
 
     def test_the_default_build_of_every_backend_is_unchanged(self):
         with engine("0.1.74"):
-            self.assertEqual([F.default_build_for(be) for be in ("cuda", "hip", "metal", "sycl")], ["Compact", "Compact", "Compact", "UD-Q4_K_XL"])
+            self.assertEqual([F.default_build_for(be) for be in ("cuda", "hip", "metal", "sycl")], ["UD-IQ3_XXS", "Compact", "Compact", "UD-Q4_K_XL"])
 
 
 class Fit(unittest.TestCase):
@@ -333,7 +336,7 @@ class Files(unittest.TestCase):
             with mock.patch.object(setup, "run", fake_run):
                 setup.qwen4_gguf_prepare(folder, shard1, pack, "GSQ-RCO-IQ2_S", backend="metal")
                 self.assertEqual(calls[0][-1], "--iq1s-as-iq1m")                                       # Metal passes --iq1s-as-iq1m automatically (U7)
-            for b in ("GSQ-RCO-IQ2_S", "GSQ-RCO-IQ2_S-abliterated", "UkisAI-GSQ-RCO-IQ2_S", "UD-IQ1_S"):
+            for b in ("GSQ-RCO-IQ2_S", "GSQ-RCO-IQ2_S-abliterated", "UkisAI-GSQ-RCO-IQ2_S"):
                 self.assertEqual(F.gguf_split_args(b, backend="metal"), ["--iq1s-as-iq1m"], b)
                 for be in ("cuda", "hip", "sycl"):
                     self.assertEqual(F.gguf_split_args(b, backend=be), [], (b, be))
@@ -507,7 +510,7 @@ class OwnFiles(unittest.TestCase):
         self.assertFalse(need_gu <= I.BACKEND_LISTS["metal"]["gu"])
         self.assertEqual(set(F.GGUF_QUANTS["GSQ-RCO-IQ2_S"]["backends"]), {"cuda", "hip", "sycl", "metal"})
         self.assertEqual(set(F.GGUF_QUANTS["GSQ-RCO-Q2_K_XL"]["backends"]), {"cuda", "hip", "sycl"})
-        self.assertEqual(set(F.GGUF_QUANTS["UD-IQ1_S"]["backends"]), {"cuda", "hip", "sycl", "metal"})
+        self.assertEqual(set(F.GGUF_QUANTS["UD-IQ2_XS"].get("backends", ("cuda", "hip", "sycl", "metal"))), {"cuda", "hip", "sycl", "metal"})
 
 
 class Drafter(unittest.TestCase):

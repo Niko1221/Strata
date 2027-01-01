@@ -16,6 +16,8 @@ export interface SoftwareUpdate {
   details?: string;
   /** Windows desktop update path / custom-launcher profile warning surfaced before updating (#6573). */
   installPathWarning?: string;
+  /** True only when the signed feed explicitly confirmed all installed engines are current (not skipped or missing) (#12695). */
+  confirmedCurrent?: boolean;
 }
 export interface UpdateCheckResult { checkedAt: string; strata: SoftwareUpdate; engine: SoftwareUpdate }
 
@@ -197,12 +199,47 @@ export interface RuntimeModels {
   memory:{ramGb:number;budgetGb:number;reserveGb:number;totalGb:number;fits:boolean;devices:{id:string;name:string;usedGb:number;budgetGb:number}[]};
 }
 
+export interface CallerInfo {
+  label: string;
+  kind?: string;
+  transport?: string;
+}
+
+export interface QueueEntry {
+  id: string;
+  client: string;
+  model?: string;
+  endpoint?: string;
+  waitMs?: number | null;
+  state: 'queued' | 'generating';
+  threadId?: string | null;
+}
+
+export interface ApiKeyEntry {
+  name: string;
+  active: number;
+  limit?: number | null;
+  reserved?: number | null;
+  requests?: number | null;
+  tokensIn?: number | null;
+  tokensOut?: number | null;
+  lastUsedAt?: string | null;
+}
+
+export interface ApiKeyMetrics {
+  slots?: number | null;
+  reservedTotal?: number | null;
+  entries: ApiKeyEntry[];
+  unlisted?: { active: number; limit?: number | null } | null;
+}
+
 export interface ServeRequest {
   instanceId?:string;
   gpuIds?:string[];
   id: string;
   at: string;
   client: string;
+  caller?: CallerInfo | null;
   endpoint: string;
   state: 'generating' | 'queued' | 'done' | 'error';
   tokensIn: number | null;
@@ -236,7 +273,12 @@ export interface ServingState {
   access: { otherDevices: boolean; apiKeySet: boolean; apiKeyHint: string | null; allowOrigin: string };
   stats: { running: number; waiting: number; completed: number; failed: number; tokensOut: number };
   requests: ServeRequest[];
+  /** Per-API-key usage summary (#7067 / V-10), keyed strictly by masked display labels. */
+  apiKeyUsage?: { name: string; requests: number; active: number; tokensIn: number; tokensOut: number; lastUsedAt: string | null }[];
   pauseServing: boolean;
+  /** G-37 (#6332, #6931, #7078): opt-in automatic model switching on API requests (OFF by default). */
+  hotSwitchModels?: boolean;
+  hotSwitchTimeoutMs?: number;
   /** #5661: models whose MCP tools an API client of this computer may use (opt-in, default none). */
   mcpTools?: string[];
   /** Origins of pages that may use /v1 without an API key besides the app's own (no UI; PATCH /api/serving). */
@@ -275,6 +317,14 @@ export interface MonitorState {
   outputTps: number;
   promptTps: number;
   queue: { running: number; waiting: number };
+  /** Active calling client label from request headers (never OS process inspection by default; #10258 / #11627). */
+  activeCaller?: CallerInfo | null;
+  /** Ordered active/waiting requests from engine live.queue + host gateway (#10258 / #11634). */
+  queueEntries?: QueueEntry[];
+  /** Number of additional waiting requests omitted beyond the queue display cap. */
+  queueOmitted?: number;
+  /** Per-API-key usage & slot-limit telemetry (#7067 / V-10); display names/masked hints only. */
+  apiKeys?: ApiKeyMetrics | null;
   context: {
     requestId?: string;
     sessionId?: string;
@@ -487,6 +537,10 @@ export interface ToolCall {
   superseded?: boolean;
   /** The background job this call started and that still runs: the call is done, its command is not. */
   background?: string | null;
+  /** G-39 (#12470): Live MCP 2.0 progress telemetry (`notifications/progress` / `notifications/message`). */
+  progress?: { current?: number | null; total?: number | null; pct?: number | null; message?: string | null; lines?: string[] } | null;
+  /** G-39 (#12470): Active or completed MCP 2.0 Task extension state (`io.modelcontextprotocol/tasks`). */
+  mcpTask?: { taskId: string; status: 'working' | 'input_required' | 'completed' | 'failed' | 'cancelled'; statusMessage?: string | null; cancellable?: boolean } | null;
   /** Nobody knows how the command ended (it was cut off, or the assistant was closed). */
   unsure?: boolean;
   /** The exit code of a command that has ended. */

@@ -412,7 +412,7 @@ class Install(unittest.TestCase):
         paths = F.metal_paths(folder, "Compact")
         self.assertEqual(sorted(fetched), sorted([F.build_file("Compact"), F.ple_file("Q4"), F.MTP_FILE, F.VISION_FILE]))        # the tier, the PLE table (Q4: it is read from the disk), the drafter's and the picture reader's files
         self.assertEqual(cfg["exe"], F.exe_reference("Compact", "metal"))                                         # the component's own program `strata`
-        self.assertEqual((cfg["arch"], cfg["model_name"], cfg["backend"], cfg["drafting"]), (F.ARCH, "qwen4-35b-a3b-compact", "metal", "off"))
+        self.assertEqual((cfg["arch"], cfg["model_name"], cfg["backend"], cfg["drafting"]), (F.ARCH, "qwen4-35b-a3b-compact", "metal", "auto"))
         self.assertEqual(cfg["args"], F.metal_engine_args(paths, folder / F.ple_file("Q4"), 65536, True))
         self.assertEqual(cfg["env"], {"STRATA_METAL_STREAM": "0", "STRATA_HC_Q8": "0", "STRATA_PREFILL_CPU_SHARE": "0"})
         self.assertEqual(cfg["tokenizer"], str(paths["pack"] / "tokenizer"))
@@ -540,8 +540,9 @@ class Fit(unittest.TestCase):
         self.assertEqual(qwen4_fit.advise(None, 64, unified=True, build="Compact", backend="metal")["ram_need_gib"], round(qwen4_fit.metal_pool_gib("Compact", None, True) + qwen4_fit.UMA_RESERVE_GIB, 2))
 
     def test_the_other_backends_are_not_touched(self):
-        self.assertEqual(qwen4_fit.rows(24.0, 64), qwen4_fit.rows(24.0, 64, backend="cuda"))
-        self.assertEqual(qwen4_fit.recommend(None, 64, unified=True), qwen4_fit.recommend(None, 64, unified=True, backend="cuda"))
+        self.assertEqual(qwen4_fit.rows(24.0, 64), qwen4_fit.rows(24.0, 64, backend="hip"))
+        self.assertEqual(qwen4_fit.recommend(None, 64, unified=True), qwen4_fit.recommend(None, 64, unified=True, backend="hip"))
+        self.assertEqual(qwen4_fit.recommend(None, 64, unified=True, backend="cuda")["build"], "UD-Q5_K_XL")
 
     def test_the_draft_depth_is_two_on_a_mac_tier_and_three_elsewhere(self):
         self.assertEqual(qwen4_fit.mtp_spec_k("Apple M5 Max", "Compact", "metal"), 2)

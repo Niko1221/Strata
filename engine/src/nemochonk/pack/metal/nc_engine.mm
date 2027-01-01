@@ -32,8 +32,10 @@
 #include <fstream>
 #include <functional>
 #include <iostream>
+#include <mach/mach.h>
 #include <mach-o/dyld.h>
 #include <map>
+#include <pthread.h>
 #include <mutex>
 #include <random>
 #include <sstream>
@@ -47,6 +49,7 @@
 #include "ncx_pack.hpp"
 #include "ncx_vision.hpp"
 #include "ncx_vision_cpu.hpp"
+#include "nc_vision_metal.inc"
 
 namespace iqtab {
 #define GGML_COMMON_IMPL_CPP
@@ -80,6 +83,7 @@ enum : uint32_t {
     MC_RP_Q4_3S   = 44,
     MC_RP_Q4_3XXS = 45,
     MC_RP_Q8_0    = 46,
+    MC_MXFP4      = 47,
     MC_BF16       = 100,
     MC_F32        = 101,
 };
@@ -112,6 +116,7 @@ static uint32_t gguf_type_to_metal_code(uint32_t gt) {
         case 23: return MC_IQ4_XS;
         case 29: return MC_IQ1_M;
         case 30: return MC_BF16;
+        case 39: return MC_MXFP4;
         default: return 0;
     }
 }
@@ -133,6 +138,7 @@ static uint32_t metal_code_sbb(uint32_t c) {
         case MC_RP_Q4_3S:   return 136;
         case MC_RP_Q4_3XXS: return 136;
         case MC_RP_Q8_0:    return 272;
+        case MC_MXFP4:      return 136;
         default:            return 0;
     }
 }
@@ -221,6 +227,156 @@ static uint32_t kernel_code(uint8_t id) {
     }
 }
 
+struct ExpertArena {
+    struct Src { int fd; uint64_t off; uint64_t len; };
+    struct Cut { uint64_t seq; uint32_t moe, tokens; };
+    static constexpr double kHalfLifeTokens = 512.0;
+    static constexpr int kReadThreads = 16;
+    static constexpr double kSpinSeconds = 0.004;
+    bool on = false;
+    uint32_t nslots = 0;
+    uint64_t w1_bytes = 0, w2_bytes = 0, w2_off = 0, slot_bytes = 0, chunk_slots = 0;
+    std::vector<id<MTLBuffer>> chunks;
+    std::vector<Src> src;
+    std::vector<int32_t> slot_of, owner;
+    std::vector<double> heat;
+    std::vector<uint32_t> stamp;
+    uint32_t cur_stamp = 0;
+    double gain = 1.0;
+    ExpertGpuDesc* dir = nullptr;
+    const int32_t* picks = nullptr;
+    id<MTLSharedEvent> ev = nil;
+    uint64_t seq = 0;
+    std::deque<Cut> cuts;
+    std::mutex m;
+    std::condition_variable cv;
+    dispatch_queue_t io = nil;
+    uint64_t hits = 0, lookups = 0, reads = 0;
+    double read_s = 0.0;
+
+    void start(id<MTLDevice> dev) {
+        ev = [dev newSharedEvent];
+        io = dispatch_queue_create("strata.experts", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_CONCURRENT, QOS_CLASS_USER_INITIATED, 0));
+        std::thread([this]() { serve(); }).detach();
+    }
+    void push(uint32_t moe, uint32_t tokens) {
+        std::lock_guard<std::mutex> g(m);
+        cuts.push_back({seq - 1, moe, tokens});
+        cv.notify_one();
+    }
+    void serve() {
+        pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+        for (;;) {
+            Cut c;
+            {
+                std::unique_lock<std::mutex> g(m);
+                cv.wait(g, [&] { return !cuts.empty(); });
+                c = cuts.front();
+                cuts.pop_front();
+            }
+            const double t0 = now_s();
+            while (ev.signaledValue < c.seq) {
+                if (now_s() - t0 > kSpinSeconds) { while (![ev waitUntilSignaledValue:c.seq timeoutMS:1000]) {} break; }
+            }
+            fill(c.moe, c.tokens);
+            ev.signaledValue = c.seq + 1;
+        }
+    }
+    void drop_chunk() {
+        if (chunks.empty()) return;
+        const uint32_t keep = uint32_t((chunks.size() - 1) * chunk_slots);
+        for (uint32_t s = keep; s < nslots; ++s)
+            if (owner[s] >= 0) slot_of[size_t(owner[s])] = -1;
+        owner.resize(keep);
+        nslots = keep;
+        chunks.pop_back();
+    }
+    void add_chunk(id<MTLBuffer> b, uint32_t added_slots) {
+        if (!b || added_slots == 0u) return;
+        chunks.push_back(b);
+        owner.resize(size_t(nslots) + size_t(added_slots), -1);
+        nslots += added_slots;
+    }
+    void fill(uint32_t moe, uint32_t tokens) {
+        ++cur_stamp;
+        if (moe == 0) {
+            gain *= std::exp2(double(tokens) / kHalfLifeTokens);
+            if (gain > 1e100) { for (double& h : heat) h /= gain; gain = 1.0; }
+        }
+        std::vector<uint32_t> miss;
+        const uint32_t n = tokens * 10u;
+        for (uint32_t i = 0; i < n; ++i) {
+            const int32_t pk = picks[i];
+            if (pk < 0 || pk >= 512) {
+                fprintf(stderr, "invalid expert pick %d at moe %u (tokens %u)\n", pk, moe, tokens);
+                exit(5);
+            }
+            const uint32_t e = moe * 512u + uint32_t(pk);
+            heat[e] += gain;
+            if (stamp[e] == cur_stamp) continue;
+            stamp[e] = cur_stamp;
+            ++lookups;
+            if (slot_of[e] >= 0) ++hits;
+            else miss.push_back(e);
+        }
+        if (miss.empty()) return;
+        const double t0 = now_s();
+        std::vector<uint32_t> victims;
+        victims.reserve(nslots);
+        for (uint32_t s = 0; s < nslots; ++s)
+            if (owner[s] < 0 || stamp[size_t(owner[s])] != cur_stamp) victims.push_back(s);
+        if (victims.size() < miss.size()) {
+            fprintf(stderr, "expert arena too small: %zu misses vs %zu victims (nslots=%u)\n", miss.size(), victims.size(), nslots);
+            exit(5);
+        }
+        auto cold = [&](uint32_t a, uint32_t b) {
+            const double ha = owner[a] < 0 ? -1.0 : heat[size_t(owner[a])], hb = owner[b] < 0 ? -1.0 : heat[size_t(owner[b])];
+            return ha < hb;
+        };
+        if (victims.size() > miss.size()) std::nth_element(victims.begin(), victims.begin() + long(miss.size()), victims.end(), cold);
+        for (size_t i = 0; i < miss.size(); ++i) {
+            const uint32_t s = victims[i];
+            if (owner[s] >= 0) slot_of[size_t(owner[s])] = -1;
+            owner[s] = int32_t(miss[i]);
+            slot_of[miss[i]] = int32_t(s);
+        }
+        std::atomic<bool> ok{true};
+        std::atomic<size_t> next{0};
+        const size_t jobs = miss.size() * 2;
+        const uint32_t* ms = miss.data();
+        std::atomic<bool>* okp = &ok;
+        std::atomic<size_t>* nextp = &next;
+        dispatch_apply(std::min<size_t>(jobs, kReadThreads), io, ^(size_t) {
+            for (size_t j; (j = nextp->fetch_add(1)) < jobs;) {
+                const uint32_t e = ms[j / 2];
+                const uint32_t s = uint32_t(slot_of[e]);
+                uint8_t* dst = (uint8_t*)[chunks[s / chunk_slots] contents] + (s % chunk_slots) * slot_bytes + ((j & 1) ? w2_off : 0ull);
+                const Src& r = src[size_t(e) * 2 + (j & 1)];
+                uint64_t left = r.len, at = r.off;
+                while (left > 0) {
+                    const ssize_t got = pread(r.fd, dst, size_t(left), off_t(at));
+                    if (got <= 0) {
+                        if (got < 0 && errno == EINTR) continue;
+                        fprintf(stderr, "pread failed: e=%u s=%u at=%llu left=%llu errno=%d (%s)\n", e, s, (unsigned long long)at, (unsigned long long)left, errno, strerror(errno));
+                        okp->store(false);
+                        return;
+                    }
+                    dst += got; at += uint64_t(got); left -= uint64_t(got);
+                }
+            }
+        });
+        if (!ok) { fprintf(stderr, "reading an expert from the model file failed\n"); exit(5); }
+        for (uint32_t e : miss) {
+            const uint32_t s = uint32_t(slot_of[e]);
+            const uint64_t a = [chunks[s / chunk_slots] gpuAddress] + (s % chunk_slots) * slot_bytes;
+            dir[e].w1_addr = a;
+            dir[e].w2_addr = a + w2_off;
+        }
+        reads += miss.size();
+        read_s += now_s() - t0;
+    }
+};
+
 struct Engine {
     id<MTLDevice> dev = nil;
     id<MTLCommandQueue> q = nil;
@@ -231,6 +387,15 @@ struct Engine {
     NemoChonkPackReader reader;
     uint8_t* map = nullptr;
     size_t map_len = 0;
+    struct Shard { uint64_t base, len; int fd; };
+    std::vector<Shard> shards;
+    const Shard& shard_of(uint64_t off) const {
+        size_t i = shards.size() - 1;
+        while (i > 0 && off < shards[i].base) --i;
+        return shards[i];
+    }
+    ExpertArena xa;
+    uint32_t arena_mib = 0;
     id<MTLBuffer> sec1 = nil, sec3 = nil;
     std::vector<id<MTLBuffer>> sec4_chunks;
     uint64_t sec1_off = 0;
@@ -246,6 +411,7 @@ struct Engine {
             case MC_IQ3_XXS: return "nc_moe_fused_iq3xxs";
             case MC_IQ3_S: return "nc_moe_fused_iq3s";
             case MC_IQ4_XS: return "nc_moe_fused_iq4xs";
+            case MC_MXFP4: return "nc_moe_fused_mxfp4";
             default: return nullptr;
         }
     }
@@ -259,6 +425,7 @@ struct Engine {
             case MC_IQ3_XXS: return "nc_moe_fused_dedup_iq3xxs";
             case MC_IQ3_S: return "nc_moe_fused_dedup_iq3s";
             case MC_IQ4_XS: return "nc_moe_fused_dedup_iq4xs";
+            case MC_MXFP4: return "nc_moe_fused_dedup_mxfp4";
             default: return nullptr;
         }
     }
@@ -274,6 +441,7 @@ struct Engine {
                 case MC_IQ3_XXS: return t64 ? "nc_expert_gemm_mpp_iq3xxs_64_acth" : "nc_expert_gemm_mpp_iq3xxs_32_acth";
                 case MC_IQ3_S:   return t64 ? "nc_expert_gemm_mpp_iq3s_64_acth"   : "nc_expert_gemm_mpp_iq3s_32_acth";
                 case MC_IQ4_XS:  return t64 ? "nc_expert_gemm_mpp_iq4xs_64_acth"  : "nc_expert_gemm_mpp_iq4xs_32_acth";
+                case MC_MXFP4:   return t64 ? "nc_expert_gemm_mpp_mxfp4_64_acth"  : "nc_expert_gemm_mpp_mxfp4_32_acth";
                 default: return nullptr;
             }
         }
@@ -287,6 +455,7 @@ struct Engine {
                 case MC_IQ3_XXS: return t64 ? "nc_expert_gemm_mpp_iq3xxs_64h" : "nc_expert_gemm_mpp_iq3xxs_32h";
                 case MC_IQ3_S:   return t64 ? "nc_expert_gemm_mpp_iq3s_64h"   : "nc_expert_gemm_mpp_iq3s_32h";
                 case MC_IQ4_XS:  return t64 ? "nc_expert_gemm_mpp_iq4xs_64h"  : "nc_expert_gemm_mpp_iq4xs_32h";
+                case MC_MXFP4:   return t64 ? "nc_expert_gemm_mpp_mxfp4_64h"  : "nc_expert_gemm_mpp_mxfp4_32h";
                 default: return nullptr;
             }
         }
@@ -336,6 +505,30 @@ struct Engine {
         if (!b) return;
         std::lock_guard<std::mutex> lk(ka_buf_mu);
         ka_bufs.push_back(b);
+    }
+    void untrack_buf(id<MTLBuffer> b) {
+        if (!b) return;
+        std::lock_guard<std::mutex> lk(ka_buf_mu);
+        ka_bufs.erase(std::remove(ka_bufs.begin(), ka_bufs.end(), b), ka_bufs.end());
+    }
+    static uint64_t available_bytes() {
+        vm_statistics64_data_t v {};
+        mach_msg_type_number_t n = HOST_VM_INFO64_COUNT;
+        if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t)&v, &n) != KERN_SUCCESS) return 0;
+        // #10944: HOST_VM_INFO64 counts speculative file pages in free_count; count them once.
+        const uint64_t ext = uint64_t(v.external_page_count);
+        const uint64_t spec = uint64_t(v.speculative_count);
+        const uint64_t other_file = ext - std::min(ext, spec);
+        return (uint64_t(v.free_count) + uint64_t(v.purgeable_count) + std::min<uint64_t>(uint64_t(v.inactive_count), other_file)) * uint64_t(getpagesize());
+    }
+    void stream_cut(uint32_t moe, uint32_t T) {
+        if (!xa.on) return;
+        [E endEncoding];
+        xa.seq += 2;
+        [cur_cb encodeSignalEvent:xa.ev value:xa.seq - 1];
+        [cur_cb encodeWaitForEvent:xa.ev value:xa.seq];
+        E = new_encoder();
+        xa.push(moe, T);
     }
     static bool under_pressure() {
         int lvl = 0;
@@ -433,9 +626,11 @@ struct Engine {
     uint64_t kv_total_alloc_bytes() const {
         return kv_cache_alloc_bytes() + scores_alloc_bytes();
     }
+    bool kv_q8 = false;
+    uint64_t kv_row_bytes(uint32_t n) const { return kv_q8 ? uint64_t(n + n / 16u) : uint64_t(n) * 2ull; }
     uint64_t est_kv_plus_scores_bytes(uint32_t cap) const {
         const uint64_t n_dsa = dsa_lids.empty() ? 8ull : uint64_t(dsa_lids.size());
-        const uint64_t kv_b = uint64_t(cap) * n_dsa * (256ull * 2ull + 256ull * 2ull + 128ull * 2ull);
+        const uint64_t kv_b = uint64_t(cap) * n_dsa * (2ull * kv_row_bytes(256) + kv_row_bytes(128));
         const uint64_t sc_b = uint64_t(compute_scores_bq(TMAX, cap)) * uint64_t(cap) * 4ull;
         return kv_b + sc_b;
     }
@@ -446,9 +641,9 @@ struct Engine {
         const uint64_t full_tot = est_kv_plus_scores_bytes(maxctx);
         const uint64_t saved = (full_tot > cur_tot) ? (full_tot - cur_tot) : 0ull;
         fprintf(stderr,
-                "[nc-metal] kv-resident=%u (%s, maxctx=%u, kv_cap=%u, kv_alloc=%.1f MiB [kv=%.1f + scores=%.1f], "
+                "[nc-metal] kv-resident=%u (%s, kv=%s, maxctx=%u, kv_cap=%u, kv_alloc=%.1f MiB [kv=%.1f + scores=%.1f], "
                 "full=%.1f MiB, saved=%.1f MiB, metal_alloc=%.1f MiB, footprint=%.1f MiB, rss=%.1f MiB)\n",
-                kv_lazy ? kv_resident_cells : 0u, kv_plan_reason, maxctx, kv_cap,
+                kv_lazy ? kv_resident_cells : 0u, kv_plan_reason, kv_q8 ? "q8_0" : "fp16", maxctx, kv_cap,
                 double(cur_tot) / 1048576.0, double(cur_kv) / 1048576.0, double(cur_sc) / 1048576.0,
                 double(full_tot) / 1048576.0, double(saved) / 1048576.0,
                 double([dev currentAllocatedSize]) / 1048576.0,
@@ -588,8 +783,8 @@ struct Engine {
         const uint64_t bq = std::max<uint64_t>(1ull, std::min<uint64_t>({t, 256ull, max_q}));
         return t * per_tok + bq * uint64_t(ctx) * 4ull + (96ull << 20);
     }
-    static uint64_t est_kv_bytes(uint32_t ctx) {
-        return uint64_t(ctx) * 8ull * (256ull * 2ull + 256ull * 2ull + 128ull * 2ull);  // 8 DSA layers * 1280 B/tok
+    uint64_t est_kv_bytes(uint32_t ctx) const {
+        return uint64_t(ctx) * 8ull * (2ull * kv_row_bytes(256) + kv_row_bytes(128));  // 8 DSA layers
     }
     id<MTLBuffer> Sa, Sb, X, XH, XS, PROJ, CO, QN, KN, BETA, DECAY, OG, U, UH, UPD;
     id<MTLBuffer> QB, KB, VB, IKR, QIN, QI, WI, SEL, SCORES, ATT, ATTH;
@@ -617,24 +812,260 @@ struct Engine {
     std::map<int, id<MTLBuffer>> kc, vc, ikc;
     std::map<int, int> gdp_idx;
     id<MTLBuffer> CONVALL = nil, RECALL = nil, CHIST = nil, RHIST = nil;
-    // #11505: macOS Metal Pixtral Vision encoder (portable CPU path -> shared Metal embedding patch buffer)
+    // #11505 / #12663: macOS Metal Pixtral Vision encoder (Universal ALL-GPU Dynamic Elastic Metal Vision + 70%-capped CPU fallback)
+    std::string vis_path;
+    std::string vis_mode = "auto";
+    bool vis_use_gpu = false;
+    bool vis_ondemand = false;
+    bool vis_warm_keep = false;
+    size_t vis_est_weight_bytes = 0;
     std::unique_ptr<ncx::Pack> vis_pack;
     std::unique_ptr<ncxv::CpuVision> vis_cpu;
+    std::unique_ptr<MetalVision> vis_mtl;
     bool vis_ok = false;
     id<MTLBuffer> IMG_EMB = nil, IMG_ROWS = nil;
     uint32_t img_patch_cap = 0, img_patch_n = 0;
 
-    bool load_vision(const std::string& path, std::string& err) {
-        vis_ok = false;
-        vis_pack.reset(new ncx::Pack());
-        if (!vis_pack->open(path, err)) { vis_pack.reset(); return false; }
-        vis_cpu.reset(new ncxv::CpuVision());
-        vis_cpu->round_bf16 = false;  // match ncx default fp32_activations=true precision
-        if (!vis_cpu->load(*vis_pack, err)) { vis_cpu.reset(); vis_pack.reset(); return false; }
-        vis_ok = true;
-        fprintf(stderr, "[metal] vision loaded: %s (CPU %.1f MiB, %d threads)\n",
-                path.c_str(), double(vis_cpu->ram_bytes()) / 1048576.0, vis_cpu->pool ? vis_cpu->pool->size() : 1);
+    const char* vision_label() const {
+        if (!vis_ok) return "off";
+        if (!vis_use_gpu) return "cpu";
+        return vis_ondemand ? "gpu-ondemand" : "gpu";
+    }
+
+    bool init_metal_only(const std::string& metallib, std::string& err) {
+        dev = MTLCreateSystemDefaultDevice();
+        if (!dev) { err = "no Metal device"; return false; }
+        q = [dev newCommandQueue];
+        NSError* ne = nil;
+        NSURL* u = [NSURL fileURLWithPath:[NSString stringWithUTF8String:metallib.c_str()]];
+        lib = [dev newLibraryWithURL:u error:&ne];
+        if (!lib) { err = std::string("metallib load failed: ") + (ne ? [[ne localizedDescription] UTF8String] : ""); return false; }
         return true;
+    }
+
+    std::unique_ptr<MetalVision> make_metal_vision() {
+        auto mv = std::make_unique<MetalVision>();
+        mv->dev = dev;
+        mv->q = q;
+        mv->get_pso = [this](const char* nm) -> id<MTLComputePipelineState> { return this->try_pso(nm); };
+        mv->alloc_buf = [this](size_t bytes) -> id<MTLBuffer> { return this->new_shared_buffer(bytes); };
+        return mv;
+    }
+
+    bool load_cpu_vision_from_pack(const ncx::Pack& pk, std::string& err) {
+        auto cpu = std::make_unique<ncxv::CpuVision>();
+        cpu->cap_70_default = true;
+        cpu->round_bf16 = false;  // match ncx default fp32_activations=true precision
+        if (!cpu->load(pk, err)) return false;
+        vis_cpu = std::move(cpu);
+        return true;
+    }
+
+    bool load_vision(const std::string& path, const std::string& mode_in, std::string& err) {
+        vis_ok = false;
+        vis_use_gpu = false;
+        vis_ondemand = false;
+        vis_warm_keep = false;
+        vis_est_weight_bytes = 0;
+        vis_mtl.reset();
+        vis_cpu.reset();
+        vis_pack.reset();
+        vis_path = path;
+
+        std::string mode = mode_in;
+        for (char& ch : mode) ch = char(std::tolower((unsigned char)ch));
+        if (mode.empty()) mode = "auto";
+        if (mode != "auto" && mode != "gpu" && mode != "cpu") {
+            fprintf(stderr, "[metal] WARNING: unknown --vision-mode '%s'; defaulting to auto (Metal GPU)\n", mode_in.c_str());
+            mode = "auto";
+        }
+        vis_mode = mode;
+
+        ncx::Pack pk;
+        if (!pk.open(path, err)) return false;
+        if (!MetalVision::inspect_pack(pk, vis_est_weight_bytes, err)) return false;
+
+        if (mode == "cpu") {
+            if (!load_cpu_vision_from_pack(pk, err)) return false;
+            vis_use_gpu = false;
+            vis_ok = true;
+            fprintf(stderr, "[metal] vision loaded: %s (CPU %.1f MiB, %d threads, mode=cpu)\n",
+                    path.c_str(), double(vis_cpu->ram_bytes()) / 1048576.0, vis_cpu->pool ? vis_cpu->pool->size() : 1);
+            return true;
+        }
+
+        // Universal ALL-GPU Dynamic Elastic Vision (#12663): default to Metal GPU for both auto and gpu.
+        // Warm-keep weights on GPU only when ample working-set headroom exists (>= ViT + 1 GiB free and not streaming);
+        // otherwise run Dynamic Elastic On-Demand (0.0 MiB idle, load/encode/unload per image turn).
+        const bool force_ondemand = getenv("STRATA_VISION_ONDEMAND") && atoi(getenv("STRATA_VISION_ONDEMAND")) != 0;
+        const uint64_t ws = effective_ws_bytes();
+        const uint64_t cur_alloc = uint64_t([dev currentAllocatedSize]);
+        const uint64_t avail_ws = (ws > cur_alloc) ? (ws - cur_alloc) : 0ull;
+        const bool can_warm_keep = !force_ondemand && !xa.on && !tight_ws && (ws > 0) &&
+                                   (avail_ws >= uint64_t(vis_est_weight_bytes) + (1ull << 30));
+
+        if (can_warm_keep) {
+            auto mv = make_metal_vision();
+            std::string merr;
+            if (mv->load(pk, merr)) {
+                vis_mtl = std::move(mv);
+                vis_use_gpu = true;
+                vis_warm_keep = true;
+                vis_ondemand = false;
+                vis_ok = true;
+                fprintf(stderr, "[metal] vision loaded: %s (Metal GPU %.1f MiB, warm-keep, mode=%s)\n",
+                        path.c_str(), double(vis_mtl->resident_bytes()) / 1048576.0, mode.c_str());
+                return true;
+            }
+            fprintf(stderr, "[metal] GPU vision warm-keep unavailable (%s); using on-demand dynamic elastic Metal GPU\n", merr.c_str());
+        }
+
+        // Verify all required Metal 3.2 vision PSOs exist before committing to GPU on-demand; fall back to CPU only if metallib lacks them.
+        static const char* kVisPsos[11] = {
+            "ncv_im2col", "ncv_rmsnorm", "ncv_rope2d", "ncv_softmax", "ncv_add",
+            "ncv_swiglu", "ncv_gelu", "ncv_unfold", "ncv_bf16_to_f32", "ncv_f32_to_bf16",
+            "ncv_decode_s8k_f32"
+        };
+        bool psos_ok = true;
+        for (const char* kn : kVisPsos) { if (!try_pso(kn)) { psos_ok = false; break; } }
+        if (!psos_ok) {
+            fprintf(stderr, "[metal] WARNING: Metal vision kernels missing from metallib; falling back to CPU vision (70%% cap)\n");
+            if (!load_cpu_vision_from_pack(pk, err)) return false;
+            vis_use_gpu = false;
+            vis_ok = true;
+            fprintf(stderr, "[metal] vision loaded: %s (CPU fallback %.1f MiB, %d threads)\n",
+                    path.c_str(), double(vis_cpu->ram_bytes()) / 1048576.0, vis_cpu->pool ? vis_cpu->pool->size() : 1);
+            return true;
+        }
+
+        vis_use_gpu = true;
+        vis_ondemand = true;
+        vis_warm_keep = false;
+        vis_ok = true;
+        fprintf(stderr, "[metal] vision ready: %s (Metal GPU dynamic elastic on-demand, 0.0 MiB idle, est %.1f MiB on turn, mode=%s)\n",
+                path.c_str(), double(vis_est_weight_bytes) / 1048576.0, mode.c_str());
+        return true;
+    }
+
+    bool encode_vision_image(const float* chw, int h, int w, std::vector<uint16_t>& out, double ms[4], std::string& err,
+                             const std::function<bool()>& cancel_fn = {}) {
+        err.clear();
+        if (!vis_ok) { err = "vision encoder not loaded"; return false; }
+        if (!vis_use_gpu) {
+            if (!vis_cpu) {
+                ncx::Pack pk;
+                if (!pk.open(vis_path, err)) return false;
+                if (!load_cpu_vision_from_pack(pk, err)) return false;
+            }
+            if (!vis_cpu->encode(chw, h, w, out, ms, err, cancel_fn)) return false;
+            fprintf(stderr, "[metal] vision encode (CPU): %dx%d -> %zu tokens in %.1f ms (pre=%.1f vit=%.1f proj=%.1f)\n",
+                    w, h, out.size() / 3072u, ms[3], ms[0], ms[1], ms[2]);
+            return true;
+        }
+
+        // On-demand elastic shedding of streamed expert arena chunks (if active and tight) before GPU vision encode.
+        std::vector<uint32_t> shed_slots;
+        uint64_t shed_bytes = 0;
+        const bool is_m1 = [dev supportsFamily:MTLGPUFamilyApple7] && ![dev supportsFamily:MTLGPUFamilyApple8];
+        if (vis_ondemand && xa.on) {
+            @autoreleasepool {
+                id<MTLCommandBuffer> drain = [q commandBuffer];
+                [drain commit];
+                [drain waitUntilCompleted];
+            }
+            const uint64_t ws = effective_ws_bytes();
+            const uint64_t cur_alloc = uint64_t([dev currentAllocatedSize]);
+            const uint64_t avail_ws = (ws > cur_alloc) ? (ws - cur_alloc) : 0ull;
+            const uint64_t need_vis = uint64_t(vis_est_weight_bytes) + uint64_t(MetalVision::estimate_act_bytes(h, w, is_m1)) + (256ull << 20);
+            const uint64_t want_more = (need_vis > avail_ws) ? (need_vis - avail_ws) : 0ull;
+            while (shed_bytes < want_more && xa.chunks.size() > 1 &&
+                   uint64_t(xa.chunks.size() - 1) * xa.chunk_slots >= 512ull) {
+                id<MTLBuffer> b = xa.chunks.back();
+                const uint64_t bsz = uint64_t([b length]);
+                const uint32_t keep = uint32_t((xa.chunks.size() - 1) * xa.chunk_slots);
+                const uint32_t dropped = (xa.nslots > keep) ? (xa.nslots - keep) : 0u;
+                xa.drop_chunk();
+                if (!sec4_chunks.empty() && sec4_chunks.back() == b) sec4_chunks.pop_back();
+                untrack_buf(b);
+                if (@available(macOS 15.0, *)) { if (resset) [resset removeAllocation:b]; }
+                shed_slots.push_back(dropped);
+                shed_bytes += bsz;
+            }
+            if (shed_bytes > 0) {
+                if (@available(macOS 15.0, *)) { if (resset && resset_committed) [resset commit]; }
+                fprintf(stderr, "[metal] elastic vision: shed %.1f MiB streamed expert arena for %dx%d GPU encode (%u experts stay)\n",
+                        double(shed_bytes) / 1048576.0, w, h, xa.nslots);
+            }
+        }
+
+        auto restore_shed_chunks = [&]() {
+            if (shed_slots.empty()) return;
+            uint64_t restored = 0;
+            for (auto it = shed_slots.rbegin(); it != shed_slots.rend(); ++it) {
+                const uint32_t sc = *it;
+                id<MTLBuffer> b = nb(size_t(sc) * xa.slot_bytes);
+                if (!b) break;
+                xa.add_chunk(b, sc);
+                sec4_chunks.push_back(b);
+                restored += uint64_t([b length]);
+            }
+            if (restored > 0) {
+                if (@available(macOS 15.0, *)) { if (resset && resset_committed) [resset commit]; }
+                fprintf(stderr, "[metal] elastic vision: restored %.1f MiB streamed expert arena (%u experts resident)\n",
+                        double(restored) / 1048576.0, xa.nslots);
+            }
+            shed_slots.clear();
+        };
+
+        bool ok = false;
+        std::string gerr;
+        @autoreleasepool {
+            if (!vis_mtl) {
+                ncx::Pack pk;
+                if (pk.open(vis_path, gerr)) {
+                    auto mv = make_metal_vision();
+                    if (mv->load(pk, gerr)) vis_mtl = std::move(mv);
+                }
+            }
+            if (vis_mtl) {
+                ok = vis_mtl->encode(chw, h, w, out, ms, gerr, cancel_fn);
+                vis_mtl->release_act();  // always 0.0 MiB activation scratch held at idle
+            }
+            if (vis_ondemand) {
+                vis_mtl.reset();  // 0.0 MiB GPU vision weights held at idle
+            }
+        }
+        restore_shed_chunks();
+        touch_commit();
+
+        if (ok) {
+            fprintf(stderr, "[metal] vision encode (Metal GPU%s): %dx%d -> %zu tokens in %.1f ms (pre=%.1f vit=%.1f proj=%.1f)\n",
+                    vis_ondemand ? " on-demand" : "", w, h, out.size() / 3072u, ms[3], ms[0], ms[1], ms[2]);
+            return true;
+        }
+        if (gerr == "cancelled") { err = gerr; return false; }
+
+        // Automatic 70%-capped CPU fallback on GPU OOM/runtime error (disable via NCX_VISION_NO_CPU_FALLBACK=1)
+        const bool no_cpu_fb = getenv("NCX_VISION_NO_CPU_FALLBACK") && atoi(getenv("NCX_VISION_NO_CPU_FALLBACK")) != 0;
+        if (!no_cpu_fb && !vis_path.empty()) {
+            fprintf(stderr, "[metal] GPU vision failed (%s); falling back to CPU vision (70%% cap) for %dx%d\n", gerr.c_str(), w, h);
+            std::string cerr;
+            ncx::Pack pk;
+            if (pk.open(vis_path, cerr)) {
+                ncxv::CpuVision tmp_cpu;
+                tmp_cpu.cap_70_default = true;
+                tmp_cpu.round_bf16 = false;
+                if (tmp_cpu.load(pk, cerr) && tmp_cpu.encode(chw, h, w, out, ms, cerr, cancel_fn)) {
+                    fprintf(stderr, "[metal] vision encode (CPU fallback): %dx%d -> %zu tokens in %.1f ms\n",
+                            w, h, out.size() / 3072u, ms[3]);
+                    return true;
+                }
+            }
+            err = cerr.empty() ? gerr : cerr;
+            return false;
+        }
+        err = gerr;
+        return false;
     }
 
     void set_img_patches(const std::vector<float>& embs, const std::vector<uint32_t>& rows) {
@@ -649,8 +1080,9 @@ struct Engine {
         memcpy([IMG_ROWS contents], rows.data(), size_t(img_patch_n) * sizeof(uint32_t));
     }
 
-    void init_e8f_and_iq_tables(const uint8_t* e8p_src_2048) {
+    bool init_e8f_and_iq_tables(const uint8_t* e8p_src_2048) {
         if (!E8F) E8F = nb(2048u + sizeof(HostDeviceIqTables));
+        if (!E8F) return false;
         uint8_t* base = (uint8_t*)[E8F contents];
         if (e8p_src_2048) memcpy(base, e8p_src_2048, 2048);
         else memset(base, 0, 2048);
@@ -665,22 +1097,58 @@ struct Engine {
         memcpy(htab.kvalues_iq4nl, iqtab::kvalues_iq4nl, sizeof(htab.kvalues_iq4nl));
         memcpy(htab.kmask_iq2xs,   iqtab::kmask_iq2xs,   sizeof(htab.kmask_iq2xs));
         memcpy(base + 2048u, &htab, sizeof(htab));
+        return true;
     }
 
-    void init_ones768() {
+    bool init_ones768() {
         if (!ONES768) {
             ONES768 = nb(768u * 4u);
+            if (!ONES768) return false;
             float* p = (float*)[ONES768 contents];
             for (int i = 0; i < 768; ++i) p[i] = 1.0f;
         }
+        return true;
+    }
+
+    bool map_gguf_shards(const std::string& path, std::string& err) {
+        shards.clear();
+        std::vector<std::string> files{path};
+        const size_t of = path.rfind("-of-");
+        if (of != std::string::npos && of >= 6 && path.size() == of + 14 && path[of - 6] == '-') {
+            const int n = atoi(path.substr(of + 4, 5).c_str());
+            if (n >= 1 && n <= 99999) {
+                files.clear();
+                for (int i = 1; i <= n; ++i) {
+                    char num[8];
+                    snprintf(num, sizeof(num), "%05d", i);
+                    files.push_back(path.substr(0, of - 5) + num + path.substr(of));
+                }
+            }
+        }
+        const uint64_t page = uint64_t(getpagesize());
+        map_len = 0;
+        for (const auto& f : files) {
+            const int fd = ::open(f.c_str(), O_RDONLY);
+            struct stat st {};
+            if (fd < 0 || fstat(fd, &st) != 0) { err = "cannot open model part " + f; return false; }
+            shards.push_back({uint64_t(map_len), uint64_t(st.st_size), fd});
+            map_len += size_t((uint64_t(st.st_size) + page - 1) / page * page);
+        }
+        if (shards.empty()) { err = "no model parts"; return false; }
+        void* p = mmap(nullptr, map_len, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (p == MAP_FAILED) { err = "mmap failed"; return false; }
+        map = (uint8_t*)p;
+        for (const Shard& sh : shards)
+            if (mmap(map + sh.base, sh.len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, sh.fd, 0) == MAP_FAILED) { err = "mmap failed"; return false; }
+        return true;
     }
 
     bool load_gguf(std::string& err) {
         is_gguf = true;
         const double t0 = now_s();
-        uint64_t pos = 0;
+        uint64_t pos = 0, pos_end = 0;
         auto need = [&](uint64_t n) -> bool {
-            if (pos + n > map_len) { err = "gguf truncated"; return false; }
+            if (n > pos_end - pos) { err = "gguf truncated"; return false; }
             return true;
         };
         auto r32 = [&](uint32_t& out) -> bool { if (!need(4)) return false; out = rd32_le(map + pos); pos += 4; return true; };
@@ -713,65 +1181,92 @@ struct Engine {
             }
         };
 
-        pos = 4;  // past "GGUF"
-        uint32_t ver = 0;
-        uint64_t ntens = 0, nkv = 0;
-        if (!r32(ver) || !r64(ntens) || !r64(nkv)) return false;
-        if (ver != 2 && ver != 3) { err = "unsupported gguf version " + std::to_string(ver); return false; }
-
-        uint64_t alignment = 32;
         int n_blocks = 40, n_experts = 512;
-        std::string arch;
-        for (uint64_t i = 0; i < nkv; ++i) {
-            std::string k; uint32_t vt = 0;
-            if (!rstr(k) || !r32(vt)) return false;
-            if (k == "general.architecture" && vt == 8) { if (!rstr(arch)) return false; continue; }
-            if (k == "general.alignment" && (vt == 4 || vt == 5)) { uint32_t v = 0; if (!r32(v)) return false; if (v) alignment = v; continue; }
-            if (k == "nemochonk.block_count" && (vt == 4 || vt == 5)) { uint32_t v = 0; if (!r32(v)) return false; n_blocks = int(v); continue; }
-            if (k == "nemochonk.expert_count" && (vt == 4 || vt == 5)) { uint32_t v = 0; if (!r32(v)) return false; n_experts = int(v); continue; }
-            if (!skip_val(vt)) return false;
-        }
-        if (arch != "nemochonk") { err = "gguf general.architecture is not nemochonk (got '" + arch + "')"; return false; }
-
         struct RawT {
             std::string name;
             std::vector<uint64_t> dims;
             uint32_t gtype = 0, code = 0;
             uint64_t rel_off = 0, off = 0, bytes = 0;
         };
-        std::vector<RawT> raws(static_cast<size_t>(ntens));
+        std::vector<RawT> raws;
         std::unordered_map<std::string, int> rmap;
-        rmap.reserve(size_t(ntens) * 2);
-        for (uint64_t i = 0; i < ntens; ++i) {
-            RawT& t = raws[size_t(i)];
-            uint32_t nd = 0;
-            if (!rstr(t.name) || !r32(nd)) return false;
-            t.dims.resize(nd);
-            for (uint32_t d = 0; d < nd; ++d) if (!r64(t.dims[d])) return false;
-            if (!r32(t.gtype) || !r64(t.rel_off)) return false;
-            t.code = gguf_type_to_metal_code(t.gtype);
-            rmap[t.name] = int(i);
-        }
-        const uint64_t data_start = ((pos + alignment - 1) / alignment) * alignment;
-        for (auto& t : raws) {
-            t.off = data_start + t.rel_off;
-            if (t.code == 0) { err = "unsupported gguf dtype " + std::to_string(t.gtype) + " for " + t.name; return false; }
-            const uint64_t cols = t.dims.empty() ? 1 : t.dims[0];
-            uint64_t rows = 1;
-            for (size_t d = 1; d < t.dims.size(); ++d) rows *= t.dims[d];
-            t.bytes = metal_matrix_bytes(t.code, rows, cols);
-            if (t.off + t.bytes > map_len) { err = "gguf tensor " + t.name + " exceeds file size"; return false; }
+        for (const Shard& sh : shards) {
+            pos = sh.base + 4;
+            pos_end = sh.base + sh.len;
+            uint32_t ver = 0;
+            uint64_t ntens = 0, nkv = 0, alignment = 32;
+            if (sh.len < 24 || memcmp(map + sh.base, "GGUF", 4) != 0) { err = "a model part is not a gguf file"; return false; }
+            if (!r32(ver) || !r64(ntens) || !r64(nkv)) return false;
+            if (ver != 2 && ver != 3) { err = "unsupported gguf version " + std::to_string(ver); return false; }
+            std::string arch;
+            for (uint64_t i = 0; i < nkv; ++i) {
+                std::string k; uint32_t vt = 0;
+                if (!rstr(k) || !r32(vt)) return false;
+                if (k == "general.architecture" && vt == 8) { if (!rstr(arch)) return false; continue; }
+                if (k == "general.alignment" && (vt == 4 || vt == 5)) { uint32_t v = 0; if (!r32(v)) return false; if (v) alignment = v; continue; }
+                if (k == "nemochonk.block_count" && (vt == 4 || vt == 5)) { uint32_t v = 0; if (!r32(v)) return false; n_blocks = int(v); continue; }
+                if (k == "nemochonk.expert_count" && (vt == 4 || vt == 5)) { uint32_t v = 0; if (!r32(v)) return false; n_experts = int(v); continue; }
+                if (!skip_val(vt)) return false;
+            }
+            if (&sh == &shards[0] && arch != "nemochonk") { err = "gguf general.architecture is not nemochonk (got '" + arch + "')"; return false; }
+            const size_t first = raws.size();
+            for (uint64_t i = 0; i < ntens; ++i) {
+                RawT t;
+                uint32_t nd = 0;
+                if (!rstr(t.name) || !r32(nd) || !need(uint64_t(nd) * 8)) return false;
+                t.dims.resize(nd);
+                for (uint32_t d = 0; d < nd; ++d) if (!r64(t.dims[d])) return false;
+                if (!r32(t.gtype) || !r64(t.rel_off)) return false;
+                t.code = gguf_type_to_metal_code(t.gtype);
+                rmap[t.name] = int(raws.size());
+                raws.push_back(std::move(t));
+            }
+            const uint64_t data_start = sh.base + ((pos - sh.base + alignment - 1) / alignment) * alignment;
+            for (size_t i = first; i < raws.size(); ++i) {
+                RawT& t = raws[i];
+                t.off = data_start + t.rel_off;
+                if (t.code == 0) { err = "unsupported gguf dtype " + std::to_string(t.gtype) + " for " + t.name; return false; }
+                const uint64_t cols = t.dims.empty() ? 1 : t.dims[0];
+                uint64_t rows = 1;
+                for (size_t d = 1; d < t.dims.size(); ++d) rows *= t.dims[d];
+                t.bytes = metal_matrix_bytes(t.code, rows, cols);
+                if (t.off + t.bytes > pos_end) { err = "gguf tensor " + t.name + " exceeds file size"; return false; }
+            }
         }
         auto find_raw = [&](const std::string& n) -> const RawT* {
             auto it = rmap.find(n);
             return it == rmap.end() ? nullptr : &raws[size_t(it->second)];
         };
 
-        // Respect macOS recommendedMaxWorkingSetSize for GGUF (#10564 / P12.2): compute working-set guard before creating residency set & scratch
+        // Respect macOS recommendedMaxWorkingSetSize for GGUF (#10564, #11388, #12070):
+        // Automatically stream experts from SSD when the full GGUF exceeds 90% of UMA working set (e.g. 24-32 GB Macs)
+        // or when --expert-arena-mib is explicitly specified.
+        bool auto_stream_gguf = (arena_mib > 0);
         {
-            uint64_t gguf_model_bytes = 0;
-            for (const auto& t : raws) gguf_model_bytes += t.bytes;
-            apply_memory_guard(gguf_model_bytes);
+            uint64_t gguf_model_bytes = 0, non_exp_bytes = 0;
+            for (const auto& t : raws) {
+                gguf_model_bytes += t.bytes;
+                if (t.name.find("exps.weight") == std::string::npos) non_exp_bytes += t.bytes;
+            }
+            const uint64_t ws_cap_pre = (effective_ws_bytes() * 90ull) / 100ull;
+            const uint64_t min_fit = gguf_model_bytes + est_scratch_bytes(256u, std::min(maxctx, kKvResidentMinCells)) +
+                                     est_kv_bytes(std::min(maxctx, kKvResidentMinCells));
+            if (ws_cap_pre > 0 && min_fit > ws_cap_pre) auto_stream_gguf = true;
+            if (auto_stream_gguf) {
+                // Keep scratch compact on <= 36 GiB working-set Macs so the expert streaming arena gets maximum RAM
+                if (!getenv("NC_TMAX") && effective_ws_bytes() > 0 && effective_ws_bytes() < (40ull << 30)) {
+                    TMAX = std::min<uint32_t>(TMAX, 512u);
+                }
+                apply_memory_guard(non_exp_bytes + (uint64_t(arena_mib) << 20));
+                if (!kv_lazy && kv_resident_arg < 0 && kv_grow_arg < 0 && maxctx > 8192u) {
+                    kv_lazy = true;
+                    kv_resident_cells = 8192u;
+                    kv_cap = kv_resident_cells;
+                    kv_plan_reason = "auto (streaming GGUF)";
+                }
+            } else {
+                apply_memory_guard(gguf_model_bytes);
+            }
         }
         if (!tight_ws) {
             if (@available(macOS 15.0, *)) {
@@ -781,8 +1276,10 @@ struct Engine {
                 resset = [dev newResidencySetWithDescriptor:rd error:&e2];
             }
         }
-        init_e8f_and_iq_tables(nullptr);
-        init_ones768();
+        if (!init_e8f_and_iq_tables(nullptr) || !init_ones768()) {
+            err = "failed to allocate GGUF lookup tables";
+            return false;
+        }
 
         // NC_REPACK: 0 = raw all, 1 (default) = repack trunk only (+0.2 GiB, faster decode/prefill, zero expert RAM bloat), 2 = repack trunk + experts within UMA budget
         const int repack_env = getenv("NC_REPACK") ? atoi(getenv("NC_REPACK")) : 1;
@@ -1100,7 +1597,7 @@ struct Engine {
         // Note: repacked tensors drop their raw file mmap pages via MADV_DONTNEED, so net RSS is sum(dst_total) + sec1 + scratch (~6 GiB)
         const uint64_t reserve_bytes = sec1_cursor + (8ull << 30);
         const uint64_t exp_budget = (ws > reserve_bytes) ? (ws - reserve_bytes) : 0ull;
-        if (repack_env >= 2) {
+        if (repack_env >= 2 && !auto_stream_gguf) {
             std::vector<size_t> order(eplans.size());
             for (size_t i = 0; i < order.size(); ++i) order[i] = i;
             std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return eplans[a].prio > eplans[b].prio; });
@@ -1184,7 +1681,50 @@ struct Engine {
         //    breaking across non-expert trunk gaps (> 1 page) so 1.5-1.8 GB of copied trunk bytes are NOT held
         //    in expert GPU buffers/residency sets, and releasing dead copied trunk pages via MADV_DONTNEED.
         std::vector<size_t> raw_idxs;
-        for (size_t i = 0; i < eplans.size(); ++i) if (!eplans[i].do_repack) raw_idxs.push_back(i);
+        const uint32_t plan_kv_cells = kv_lazy ? kv_resident_cells : maxctx;
+        const uint64_t ws_cap = (effective_ws_bytes() * 90ull) / 100ull;
+        const uint64_t fixed_bytes = sec1_cursor + est_scratch_bytes(TMAX, plan_kv_cells) + est_kv_bytes(plan_kv_cells);
+        const bool need_stream = (repacked_exp_bytes == 0) && (auto_stream_gguf || (ws_cap > 0 && fixed_bytes + tot_raw_exp > ws_cap));
+        if (need_stream) {
+            uint64_t want = uint64_t(arena_mib) << 20;
+            if (want == 0) {
+                const uint64_t avail = available_bytes();
+                const uint64_t room_ws = (ws_cap > 0) ? ws_cap : (sec1_cursor + avail);
+                const uint64_t room_av = (avail > 0) ? (sec1_cursor + (avail * 85ull) / 100ull) : room_ws;
+                const uint64_t room = std::min(room_ws, room_av);
+                const uint64_t safety = (512ull << 20);
+                want = (room > fixed_bytes + safety) ? (room - fixed_bytes - safety) : 0ull;
+            }
+            for (const auto& ep : eplans) {
+                uint64_t& b = ep.is_w1 ? xa.w1_bytes : xa.w2_bytes;
+                b = std::max(b, ep.per_exp_raw);
+            }
+            xa.w2_off = align_up_page(xa.w1_bytes);
+            xa.slot_bytes = xa.w2_off + align_up_page(xa.w2_bytes);
+            xa.chunk_slots = std::max<uint64_t>(1ull, std::min<uint64_t>(dev_max, 512ull << 20) / xa.slot_bytes);
+            const uint64_t max_slots = uint64_t(moe_raws.size()) * uint64_t(n_experts);
+            xa.nslots = uint32_t(std::min<uint64_t>(want / xa.slot_bytes, max_slots));
+            // Ensure at least one full MoE layer (512 experts) fits if user/auto room was slightly tight
+            if (xa.nslots < uint32_t(n_experts) && arena_mib == 0) {
+                const uint64_t min_arena = uint64_t(n_experts) * xa.slot_bytes;
+                if (ws_cap == 0 || fixed_bytes + min_arena <= effective_ws_bytes()) xa.nslots = uint32_t(n_experts);
+            }
+            if (xa.nslots < uint32_t(n_experts)) {
+                err = "not enough free memory to stream the experts of this model (need >= " +
+                      std::to_string((uint64_t(n_experts) * xa.slot_bytes) >> 20) + " MiB for 1 layer)";
+                return false;
+            }
+            for (uint32_t s = 0; s < xa.nslots; s += uint32_t(xa.chunk_slots)) {
+                id<MTLBuffer> b = nb(size_t(std::min<uint64_t>(xa.chunk_slots, uint64_t(xa.nslots - s)) * xa.slot_bytes));
+                if (!b) { err = "failed to allocate the expert arena"; return false; }
+                xa.chunks.push_back(b);
+                sec4_chunks.push_back(b);
+            }
+            xa.on = true;
+            madvise(map, map_len, MADV_DONTNEED);
+        } else {
+            for (size_t i = 0; i < eplans.size(); ++i) if (!eplans[i].do_repack) raw_idxs.push_back(i);
+        }
         std::sort(raw_idxs.begin(), raw_idxs.end(), [&](size_t a, size_t b) { return eplans[a].raw->off < eplans[b].raw->off; });
         struct ByteSpan { uint64_t beg, end; };
         std::vector<ByteSpan> raw_spans;
@@ -1201,7 +1741,7 @@ struct Engine {
                 if (r_start_pg > c_end + page) break;
                 const uint64_t need_end = std::min(map_aligned_end, align_up_page(r->off + r->bytes));
                 const uint64_t cand_end = std::max(c_end, need_end);
-                if (cand_end - c_start > raw_chunk_cap) break;
+                if (cand_end - c_start > raw_chunk_cap || &shard_of(r->off) != &shard_of(c_start)) break;
                 c_end = cand_end;
                 ++rpos;
             }
@@ -1219,7 +1759,7 @@ struct Engine {
             }
         }
         // Release dead copied trunk pages in gaps outside all active raw expert spans
-        {
+        if (!xa.on) {
             uint64_t cur = 0;
             uint64_t freed_dead = 0;
             for (const auto& sp : raw_spans) {
@@ -1253,7 +1793,7 @@ struct Engine {
             if (!is_rp_exp_code(ep.dst_code)) all_exp_repacked = false;
             if (ep.is_w1) moe_w1_code[size_t(ep.slot)] = ep.dst_code;
             else moe_w2_code[size_t(ep.slot)] = ep.dst_code;
-            const uint64_t base_addr = [sec4_chunks[size_t(ep.chunk_id)] gpuAddress] + ep.chunk_off;
+            const uint64_t base_addr = xa.on ? 0ull : [sec4_chunks[size_t(ep.chunk_id)] gpuAddress] + ep.chunk_off;
             for (int e = 0; e < n_experts; ++e) {
                 ExpertGpuDesc& d = edst[size_t(ep.slot) * size_t(n_experts) + size_t(e)];
                 if (ep.is_w1) {
@@ -1268,6 +1808,24 @@ struct Engine {
             }
         }
 
+        if (xa.on) {
+            xa.src.resize(total_exps * 2);
+            for (const auto& ep : eplans) {
+                const Shard& sh = shard_of(ep.raw->off);
+                for (int e = 0; e < n_experts; ++e)
+                    xa.src[(size_t(ep.slot) * size_t(n_experts) + size_t(e)) * 2 + (ep.is_w1 ? 0 : 1)] = {
+                        sh.fd, ep.raw->off - sh.base + uint64_t(e) * ep.per_exp_raw, ep.per_exp_raw};
+            }
+            for (const Shard& sh : shards) fcntl(sh.fd, F_NOCACHE, 1);
+            xa.slot_of.assign(total_exps, -1);
+            xa.owner.assign(xa.nslots, -1);
+            xa.heat.assign(total_exps, 0.0);
+            xa.stamp.assign(total_exps, 0u);
+            xa.dir = edst;
+            xa.start(dev);
+            fprintf(stderr, "[metal] experts streamed from the drive: %u of %zu fit in %.2f GiB (%zu chunks, TMAX=%u)\n",
+                    xa.nslots, total_exps, double(uint64_t(xa.nslots) * xa.slot_bytes) / double(1ull << 30), xa.chunks.size(), TMAX);
+        }
         fprintf(stderr, "[metal] GGUF loaded: %d blocks (%zu MoE x %d experts), trunk %.2f GiB (%u repacked, fast=%d), "
                         "experts %zu/%zu repacked (%.2f GiB rp / %.2f GiB raw, all_rp=%d, ws=%.1f GiB) across %zu chunks in %.2fs\n",
                 n_blocks, moe_raws.size(), n_experts, double(sec1_cursor) / double(1ull << 30), n_trunk_repacked,
@@ -1277,7 +1835,8 @@ struct Engine {
 
         if (is_gguf && !getenv("NC_FR1")) fr1 = 4u;
         if (!alloc_scratch(err)) return false;
-        alloc_fast();
+        xa.picks = (const int32_t*)[IDX contents];
+        if (!alloc_fast(err)) return false;
         if (resset) {
             [resset commit];
             [resset requestResidency];
@@ -1308,7 +1867,9 @@ struct Engine {
         if (p == MAP_FAILED) { err = "mmap failed"; return false; }
         map = (uint8_t*)p;
         if (map_len >= 32 && memcmp(map, "GGUF", 4) == 0) {
-            return load_gguf(err);
+            munmap(map, map_len);
+            map = nullptr;
+            return map_gguf_shards(path, err) && load_gguf(err);
         }
         if (!reader.open(path, err, /*metadata_only=*/true)) return false;
         const auto& h = reader.header();
@@ -1359,7 +1920,7 @@ struct Engine {
         }
         if (!tens.count("sq.e8p_tables")) { err = "pack has no sq.e8p_tables"; return false; }
         e8p_off = tens["sq.e8p_tables"].off;
-        init_ones768();
+        if (!init_ones768()) { err = "failed to allocate normalization buffer"; return false; }
         const auto& m = reader.manifest_json();
         (void)m;
         // block lids from manifest
@@ -1369,7 +1930,7 @@ struct Engine {
         for (int i = 0; i < 28; ++i) moe_slot[ml[i]] = i;
         if (is_gguf && !getenv("NC_FR1")) fr1 = 4u;
         if (!alloc_scratch(err)) return false;
-        alloc_fast();
+        if (!alloc_fast(err)) return false;
         if (resset) {
             [resset commit];
             [resset requestResidency];
@@ -1386,7 +1947,7 @@ struct Engine {
     bool build_chunked_sec4(uint8_t* fbase, const StrataFileHeaderV12& h,
                             const std::vector<StrataExpertEntryV11>& exps,
                             id<MTLBuffer> __strong& out_dir, std::vector<id<MTLBuffer>>& out_chunks,
-                            const char* tag, std::string& err) {
+                            const char* tag, std::string& err, bool defer_registration = false) {
         const auto& s4 = h.sections[4];
         out_chunks.clear();
         if (exps.empty() || s4.byte_length == 0) { out_dir = nil; return true; }
@@ -1445,11 +2006,11 @@ struct Engine {
                 return false;
             }
             out_chunks.push_back(buf);
-            track_buf(buf);
-            if (@available(macOS 15.0, *)) { if (resset) [resset addAllocation:buf]; }
+            if (!defer_registration) register_buffer(buf);
         }
 
-        out_dir = nb(exps.size() * sizeof(ExpertGpuDesc));
+        const size_t dir_bytes = exps.size() * sizeof(ExpertGpuDesc);
+        out_dir = defer_registration ? new_shared_buffer(dir_bytes) : nb(dir_bytes);
         if (!out_dir) { err = "failed to allocate GPU expert directory"; return false; }
         ExpertGpuDesc* dst = (ExpertGpuDesc*)[out_dir contents];
         for (size_t i = 0; i < exps.size(); ++i) {
@@ -1474,21 +2035,38 @@ struct Engine {
     }
 
     std::vector<id<MTLBuffer>> on_boundary;  // see nb()
-    id<MTLBuffer> nb(size_t bytes) {
+    id<MTLBuffer> new_shared_buffer(size_t bytes) {
         if (bytes == 0 || uint64_t(bytes) > uint64_t([dev maxBufferLength])) return nil;
         id<MTLBuffer> b = [dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
         // On M1, MPSMatrixMultiplication writes wrong rows where its result buffer crosses a 2 GiB boundary of the GPU address space.
         // Take another buffer then, and keep the rejected (never touched) one, so that nothing else is placed on the boundary.
         const bool m1 = [dev supportsFamily:MTLGPUFamilyApple7] && ![dev supportsFamily:MTLGPUFamilyApple8];
-        for (int i = 0; m1 && b && i < 8 && bytes <= (size_t(1) << 30) && ([b gpuAddress] >> 31) != (([b gpuAddress] + bytes - 1) >> 31); ++i) {
+        const auto crosses_2g = [&](id<MTLBuffer> buf) {
+            return m1 && buf && bytes <= (size_t(1) << 30) && ([buf gpuAddress] >> 31) != (([buf gpuAddress] + bytes - 1) >> 31);
+        };
+        for (int i = 0; i < 16 && crosses_2g(b); ++i) {
             on_boundary.push_back(b);
             b = [dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+        }
+        if (crosses_2g(b)) {
+            on_boundary.push_back(b);
+            fprintf(stderr, "M1 2 GiB GPU-address boundary could not be avoided for %zu-byte buffer\n", bytes);
+            return nil;
         }
         // Metal shared buffers are kernel demand-zeroed on first page fault; skip eager memset on large
         // buffers (> 4 MiB, e.g. 128K-1M KV caches) so unused context pages do not force-fault physical RAM.
         if (b && bytes <= (4u << 20)) memset([b contents], 0, bytes);
-        if (@available(macOS 15.0, *)) { if (resset && b) [resset addAllocation:b]; }
-        if (b) track_buf(b);
+        return b;
+    }
+
+    void register_buffer(id<MTLBuffer> b) {
+        if (@available(macOS 15.0, *)) { if (resset) [resset addAllocation:b]; }
+        track_buf(b);
+    }
+
+    id<MTLBuffer> nb(size_t bytes) {
+        id<MTLBuffer> b = new_shared_buffer(bytes);
+        if (b) register_buffer(b);
         return b;
     }
 
@@ -1515,9 +2093,36 @@ struct Engine {
         const uint64_t old_bytes = kv_total_alloc_bytes();
         const uint32_t new_scores_bq = compute_scores_bq(TMAX, new_cap);
         const size_t new_scores_bytes = size_t(new_scores_bq) * size_t(new_cap) * 4u;
-        const size_t new_k_bytes = size_t(new_cap) * 256u * 2u;
-        const size_t new_v_bytes = size_t(new_cap) * 256u * 2u;
-        const size_t new_ik_bytes = size_t(new_cap) * 128u * 2u;
+        const size_t new_k_bytes = size_t(new_cap) * size_t(kv_row_bytes(256));
+        const size_t new_v_bytes = size_t(new_cap) * size_t(kv_row_bytes(256));
+        const size_t new_ik_bytes = size_t(new_cap) * size_t(kv_row_bytes(128));
+
+        // 0) If expert streaming is active and KV is growing, drain queue and shed tail expert chunks first
+        //    to make UMA room before allocating the larger KV buffers (#11388 + elastic KV invariant).
+        if (xa.on && new_cap > old_cap && !kc.empty()) {
+            @autoreleasepool {
+                id<MTLCommandBuffer> drain = [q commandBuffer];
+                [drain commit];
+                [drain waitUntilCompleted];
+            }
+            const uint64_t want_more = est_kv_plus_scores_bytes(new_cap) > old_bytes ? (est_kv_plus_scores_bytes(new_cap) - old_bytes) : 0ull;
+            uint64_t freed = 0;
+            while (freed < want_more && xa.chunks.size() > 1 &&
+                   uint64_t(xa.chunks.size() - 1) * xa.chunk_slots >= 512ull) {
+                id<MTLBuffer> b = xa.chunks.back();
+                const uint64_t bsz = uint64_t([b length]);
+                xa.drop_chunk();
+                if (!sec4_chunks.empty() && sec4_chunks.back() == b) sec4_chunks.pop_back();
+                untrack_buf(b);
+                if (@available(macOS 15.0, *)) { if (resset) [resset removeAllocation:b]; }
+                freed += bsz;
+            }
+            if (freed > 0) {
+                if (@available(macOS 15.0, *)) { if (resset && resset_committed) [resset commit]; }
+                fprintf(stderr, "[nc-metal] shed %.1f MiB of streamed expert arena for KV growth (%u experts stay in memory)\n",
+                        double(freed) / 1048576.0, xa.nslots);
+            }
+        }
 
         // 1) Allocate all replacement buffers first so failure leaves live buffers intact.
         id<MTLBuffer> new_scores = alloc_kv_buf(new_scores_bytes);
@@ -1542,9 +2147,9 @@ struct Engine {
                 id<MTLCommandBuffer> cb = [q commandBuffer];
                 if (ncopy > 0u) {
                     id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
-                    const size_t ck = size_t(ncopy) * 256u * 2u;
-                    const size_t cv = size_t(ncopy) * 256u * 2u;
-                    const size_t cik = size_t(ncopy) * 128u * 2u;
+                    const size_t ck = size_t(ncopy) * size_t(kv_row_bytes(256));
+                    const size_t cv = size_t(ncopy) * size_t(kv_row_bytes(256));
+                    const size_t cik = size_t(ncopy) * size_t(kv_row_bytes(128));
                     for (int lid : dsa_lids) {
                         [bl copyFromBuffer:kc[lid] sourceOffset:0 toBuffer:new_kc[lid] destinationOffset:0 size:ck];
                         [bl copyFromBuffer:vc[lid] sourceOffset:0 toBuffer:new_vc[lid] destinationOffset:0 size:cv];
@@ -1722,22 +2327,54 @@ struct Engine {
         kv_peak_cap = kv_cap;
         CONVALL = nb(std::max<size_t>(1, gdp_idx.size()) * 16896 * 3 * 4);
         RECALL = nb(std::max<size_t>(1, gdp_idx.size()) * 196608 * 4);
-        if (!Sa || !LOGITS || !SCORES || !CONVALL || !RECALL) { err = "scratch allocation failed"; return false; }
+        if (!Sa || !Sb || !X || !XH || !XS || !PROJ || !CO ||
+            !QN || !KN || !BETA || !DECAY || !OG || !U || !UH || !UPD ||
+            !QB || !KB || !VB || !IKR || !QIN || !QI || !WI ||
+            !SEL || !SCORES || !ATT || !ATTH || !RL || !IDX || !WGT ||
+            !ZIN || !ZINH || !HQ || !AQ || !AHQ || !YQ || !AQH || !AHQH ||
+            !ZN || !XSH || !ZNH || !UPD2 || !HD || !HDH || !SH || !SHH ||
+            !MCNT || !MCUR || !MOFF || !MMETA || !MTILES || !MORD ||
+            !IDS || !LOGITS || !PV || !PI || !OUTTOK || !CONVALL || !RECALL) {
+            err = "scratch allocation failed";
+            return false;
+        }
         return true;
     }
 
-    void reset() {
+    void reset_for(uint32_t next_need_cells) {
         tok_slot = 0;
         chain_ids = false;
         memset([CONVALL contents], 0, [CONVALL length]);
         memset([RECALL contents], 0, [RECALL length]);
-        if (kv_lazy && kv_cap > kv_resident_cells) {
+        if (next_need_cells > 0u) {
+            (void)kv_prepare_for_restore(next_need_cells);
+        } else if (kv_lazy && kv_cap > kv_resident_cells) {
             if (kv_reallocate_to(kv_resident_cells, 0u, /*log_event=*/true, "kv-shrink")) {
                 ++kv_shrink_count;
             }
         }
     }
 
+    void reset() { reset_for(0u); }
+
+    id<MTLComputePipelineState> try_pso(const char* name) {
+        auto pit = pso_ptr.find(name);
+        if (pit != pso_ptr.end()) return pit->second;
+        auto it = pso.find(name);
+        if (it != pso.end()) {
+            pso_ptr.emplace(name, it->second);
+            return it->second;
+        }
+        if (!lib || !dev) return nil;
+        id<MTLFunction> f = [lib newFunctionWithName:[NSString stringWithUTF8String:name]];
+        if (!f) return nil;
+        NSError* ne = nil;
+        id<MTLComputePipelineState> p = [dev newComputePipelineStateWithFunction:f error:&ne];
+        if (!p) return nil;
+        pso[name] = p;
+        pso_ptr.emplace(name, p);
+        return p;
+    }
     id<MTLComputePipelineState> P(const char* name) {
         auto pit = pso_ptr.find(name);
         if (pit != pso_ptr.end()) return pit->second;
@@ -1753,12 +2390,18 @@ struct Engine {
         // These kernels are dispatched with 1024 threads per threadgroup, but on M1 (Apple7) they compile to a lower limit (512 to 896),
         // and dispatching above it gives undefined results. Ask the compiler for a 1024-thread build when the default one is smaller.
         static const std::set<std::string> tg1024 = {"nc_gdp_step", "nc_expert_s1", "nc_gemv_act_rot_1", "nc_gemv_act_rot_2",
-                                                     "nc_gemv_act_rot_3", "nc_gemv_act_rot_4", "nc_gemv_act_rot_8"};
+                                                     "nc_gemv_act_rot_3", "nc_gemv_act_rot_4", "nc_gemv_act_rot_8",
+                                                     "nc_dsa_topk", "nc_dsa_topk_p4", "nc_argmax1", "nc_argmax2"};
         if (p && [p maxTotalThreadsPerThreadgroup] < 1024 && tg1024.count(name)) {
             MTLComputePipelineDescriptor* pd = [[MTLComputePipelineDescriptor alloc] init];
             pd.computeFunction = f;
             pd.maxTotalThreadsPerThreadgroup = 1024;
             p = [dev newComputePipelineStateWithDescriptor:pd options:MTLPipelineOptionNone reflection:nil error:&ne];
+            if (p && [p maxTotalThreadsPerThreadgroup] < 1024) {
+                fprintf(stderr, "PSO %s maxTotalThreadsPerThreadgroup=%lu < 1024\n", name,
+                        (unsigned long)[p maxTotalThreadsPerThreadgroup]);
+                exit(2);
+            }
         }
         if (!p) { fprintf(stderr, "PSO %s failed: %s\n", name, [[ne localizedDescription] UTF8String]); exit(2); }
         pso[name] = p;
@@ -1875,12 +2518,20 @@ struct Engine {
     bool use_dense_mpp = getenv("NC_DENSE_MPP") != nullptr;
     uint32_t mps_min_m = 128;
     id<MTLBuffer> XHH = nil, WHH = nil;
+    bool mps_half_failed = false, mps_float_failed = false;
     std::map<uint64_t, MPSMatrixMultiplication*> mps_cache;
 
-    void mps_gemm(const Tensor& w, id<MTLBuffer> x, uint32_t ldx, id<MTLBuffer> y, size_t yoff, uint32_t ldy, uint32_t M, bool acc) {
+    bool mps_gemm(const Tensor& w, id<MTLBuffer> x, uint32_t ldx, id<MTLBuffer> y, size_t yoff, uint32_t ldy, uint32_t M, bool acc) {
+        if (mps_half_failed) return false;
         if (!XHH) {
-            XHH = nb(size_t(TMAX) * 12288 * 2);
-            WHH = nb(size_t(58) * 1000 * 1000 * 2);
+            // Only retain the pair in the residency set and keepalive list once both exist.
+            id<MTLBuffer> xh = new_shared_buffer(size_t(TMAX) * 12288 * 2);
+            id<MTLBuffer> wh = xh ? new_shared_buffer(size_t(58) * 1000 * 1000 * 2) : nil;
+            if (!wh) { mps_half_failed = true; return false; }
+            XHH = xh;
+            WHH = wh;
+            register_buffer(XHH);
+            register_buffer(WHH);
         }
         GemvP p{w.rows, w.cols, ldx, ldy, M, 0u, w.code, 0};
         PSO_SET("nc_f2h");
@@ -1913,11 +2564,14 @@ struct Engine {
         MPSMatrix* mC = [[MPSMatrix alloc] initWithBuffer:y offset:yoff descriptor:dc];
         [mm encodeToCommandBuffer:cur_cb leftMatrix:mA rightMatrix:mB resultMatrix:mC];
         E = new_encoder();
+        return true;
     }
 
     id<MTLBuffer> WHF = nil;
-    void mps_gemm_f32(const Tensor& w, id<MTLBuffer> x, uint32_t ldx, id<MTLBuffer> y, uint32_t M) {
+    bool mps_gemm_f32(const Tensor& w, id<MTLBuffer> x, uint32_t ldx, id<MTLBuffer> y, uint32_t M) {
+        if (mps_float_failed) return false;
         if (!WHF) WHF = nb(size_t(2) * 1000 * 1000 * 4);
+        if (!WHF) { mps_float_failed = true; return false; }
         GemvP p{w.rows, w.cols, ldx, w.rows, M, 0u, w.code, 0};
         PSO_SET("nc_dequant_f");
         [E setBuffer:sec1 offset:w.off atIndex:0];
@@ -1941,14 +2595,14 @@ struct Engine {
         MPSMatrix* mC = [[MPSMatrix alloc] initWithBuffer:y descriptor:dc];
         [mm encodeToCommandBuffer:cur_cb leftMatrix:mA rightMatrix:mB resultMatrix:mC];
         E = new_encoder();
+        return true;
     }
 
     void gemv(const Tensor& w, id<MTLBuffer> x, size_t xoff, uint32_t ldx, id<MTLBuffer> y, size_t yoff, uint32_t ldy,
               uint32_t M, bool acc, bool exact = false) {
         if (use_mps && exact && !acc && cur_cb && M >= mps_min_m && xoff == 0 && yoff == 0 && w.code != 0 && ldy == w.rows &&
             (w.cols % 256u) == 0u && size_t(w.rows) * w.cols <= 2000000ull) {
-            mps_gemm_f32(w, x, ldx, y, M);
-            return;
+            if (mps_gemm_f32(w, x, ldx, y, M)) return;
         }
         if (use_dense_mpp && use_mpp && !is_gguf && !exact && M >= gemm_min_m && w.code != 0 && (w.cols % 64u) == 0u) {
             const uint32_t bm = (M >= 64) ? 64u : 32u;
@@ -1965,8 +2619,7 @@ struct Engine {
         }
         if (use_mps && !exact && cur_cb && M >= mps_min_m && xoff == 0 && (yoff & 255u) == 0u && w.code != 0 &&
             w.rows >= 64u && (w.cols % 256u) == 0u && size_t(w.rows) * w.cols <= 58000000ull) {
-            mps_gemm(w, x, ldx, y, yoff, ldy, M, acc);
-            return;
+            if (mps_gemm(w, x, ldx, y, yoff, ldy, M, acc)) return;
         }
         if (!exact && M >= gemm_min_m && w.code != 0) {
             const bool big = force_bm ? (force_bm == 64) : (M >= 64);
@@ -2259,7 +2912,7 @@ struct Engine {
         gemv_t(T_(pf + "wk.weight"), X, XH, 3072, KB, 256, T, false);
         gemv_t(T_(pf + "wv.weight"), X, XH, 3072, VB, 256, T, false);
         gemv(T_(pf + "indexer.wk.weight"), X, 0, 3072, IKR, 0, 128, T, false);
-        PSO_SET("nc_dsa_kv_write");
+        PSO_SET(kv_q8 ? "nc_dsa_kv_write_q8" : "nc_dsa_kv_write");
         [E setBuffer:KB offset:0 atIndex:0];
         [E setBuffer:VB offset:0 atIndex:1];
         [E setBuffer:IKR offset:0 atIndex:2];
@@ -2287,7 +2940,7 @@ struct Engine {
             const uint32_t nstride = kv_cap;
             for (uint32_t q0 = qfirst; q0 < T;) {
                 const uint32_t bq = std::min<uint32_t>(T - q0, scores_bq);
-                PSO_SET("nc_dsa_scores");
+                PSO_SET(kv_q8 ? "nc_dsa_scores_q8" : "nc_dsa_scores");
                 [E setBuffer:QI offset:0 atIndex:0];
                 [E setBuffer:WI offset:0 atIndex:1];
                 [E setBuffer:ikc[lid] offset:0 atIndex:2];
@@ -2307,7 +2960,7 @@ struct Engine {
                 q0 += bq;
             }
         }
-        PSO_SET("nc_dsa_attn");
+        PSO_SET(kv_q8 ? "nc_dsa_attn_q8" : "nc_dsa_attn");
         [E setBuffer:QB offset:0 atIndex:0];
         [E setBuffer:kc[lid] offset:0 atIndex:1];
         [E setBuffer:vc[lid] offset:0 atIndex:2];
@@ -2339,6 +2992,7 @@ struct Engine {
         float rs = 3.16f;
         [E setBytes:&rs length:4 atIndex:4];
         [E dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+        stream_cut(uint32_t(slot), T);
         {
             const Tensor& dn = T_(pf + "routed_expert_down_proj.weight");
             if (dn.fwht) fwht(XS, XSH, 3072, T, false);
@@ -2485,10 +3139,6 @@ struct Engine {
 
     // E8P + DeviceIqTables buffer (2048 B E8P at +0, 33952 B DeviceIqTables at +2048)
     id<MTLBuffer> E8F = nil;
-    void build_e8f() {
-        if (!is_gguf) init_e8f_and_iq_tables((const uint8_t*)[sec1 contents] + e8p_off);
-    }
-
     struct FastLayer {
         int lid = 0, gdp_i = -1, mslot = -1;
         bool has_mix = false, is_gdp = false, gdp_split = false, has_ffn = false, is_dense_ffn = false;
@@ -2614,8 +3264,11 @@ struct Engine {
         }
     }
 
-    void alloc_fast() {
-        build_e8f();
+    bool alloc_fast(std::string& err) {
+        if (!is_gguf && !init_e8f_and_iq_tables((const uint8_t*)[sec1 contents] + e8p_off)) {
+            err = "failed to allocate expert lookup tables";
+            return false;
+        }
         const size_t T = TMAX;
         QKV = nb(T * (4096 + 256 + 256 + 128) * 4);
         MOEF = nb(T * (512 + 768) * 4);
@@ -2629,7 +3282,13 @@ struct Engine {
         TOPK_GT   = nb(16u * 2048u * 4u);
         TOPK_EQ_K = nb(16u * 8192u * 4u);
         TOPK_EQ_I = nb(16u * 8192u * 4u);
+        if (!QKV || !MOEF || !QIW || !PACC || !PML || !SMGRP || !SMMETA || !TOPK_HIST ||
+            !TOPK_META || !TOPK_GT || !TOPK_EQ_K || !TOPK_EQ_I) {
+            err = "failed to allocate fast layer buffers";
+            return false;
+        }
         build_fast_layers();
+        return true;
     }
 
     void read2_off(id<MTLBuffer> st, uint64_t rl_off, uint64_t nw_off, uint32_t T, bool want_h, id<MTLBuffer> out, id<MTLBuffer> outh) {
@@ -2792,7 +3451,7 @@ struct Engine {
         const uint32_t nstride = kv_cap;
         for (uint32_t q0 = qfirst; q0 < T;) {
             const uint32_t bq = std::min<uint32_t>(T - q0, scores_bq);
-            PSO_SET("nc_dsa_scores");
+            PSO_SET(kv_q8 ? "nc_dsa_scores_q8" : "nc_dsa_scores");
             [E setBuffer:qi offset:qioff atIndex:0];
             [E setBuffer:wi offset:wioff atIndex:1];
             [E setBuffer:ikc_b offset:0 atIndex:2];
@@ -2889,7 +3548,7 @@ struct Engine {
         const FJob j4[4] = {{&fl.wq, fl.wq.fwht ? 1 : 0, oq, 4096}, {&fl.wk, fl.wk.fwht ? 1 : 0, ok, 256},
                             {&fl.wv, fl.wv.fwht ? 1 : 0, ov, 256}, {&fl.idx_wk, fl.idx_wk.fwht ? 1 : 0, oi, 128}};
         multi_gemv_arr(j4, 4, X, 0, 3072, XH, 3072, QKV, 0, T);
-        PSO_SET("nc_dsa_kv_write");
+        PSO_SET(kv_q8 ? "nc_dsa_kv_write_q8" : "nc_dsa_kv_write");
         [E setBuffer:QKV offset:size_t(ok) * 4 atIndex:0];
         [E setBuffer:QKV offset:size_t(ov) * 4 atIndex:1];
         [E setBuffer:QKV offset:size_t(oi) * 4 atIndex:2];
@@ -2916,7 +3575,7 @@ struct Engine {
         }
         // Unified split count across T=1..8 for bit-exact M=1 vs M=2..4 verify summation parity (P12.2)
         const uint32_t nsplit = 32u;
-        PSO_SET("nc_dsa_attn_part");
+        PSO_SET(kv_q8 ? "nc_dsa_attn_part_q8" : "nc_dsa_attn_part");
         [E setBuffer:QKV offset:0 atIndex:0];
         [E setBuffer:fl.kc_b offset:0 atIndex:1];
         [E setBuffer:fl.vc_b offset:0 atIndex:2];
@@ -2993,6 +3652,7 @@ struct Engine {
             set_u32(fix_exp, 7);
             [E dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(192, 1, 1)];
         }
+        stream_cut(uint32_t(slot), T);
         if (T <= 4 && fused_moe && !skm) {
             struct FusedPH { uint32_t stage, moe_slot, nrouted, T, sh_rows, sh_K, sh_code, R; };
             const size_t shoff = size_t(T) * 10 * 4096 * 4;
@@ -3070,7 +3730,7 @@ struct Engine {
             }
         } else {
         if (!(skm & 2) && s1gen) {
-            PSO_SET(is_gguf ? "nc_expert_gemv_iq" : (er == 2 ? "nc_expert_gemv_r2" : er == 4 ? "nc_expert_gemv_r4" : "nc_expert_gemv"));
+            PSO_SET(is_gguf ? "nc_expert_gemv_iq" : "nc_expert_gemv");
             [E setBuffer:sec3 offset:0 atIndex:1];
             [E setBuffer:IDX offset:0 atIndex:2];
             [E setBuffer:MOEF offset:size_t(T) * 512 * 4 atIndex:3];
@@ -3079,7 +3739,7 @@ struct Engine {
             ExpertP pg{1, uint32_t(slot), T * 10, 0};
             [E setBytes:&pg length:sizeof(pg) atIndex:6];
             [E setBuffer:E8F offset:0 atIndex:7];
-            [E dispatchThreadgroups:MTLSizeMake(1024 / (is_gguf ? 1 : (er > 1 ? er : 1)), T * 10, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            [E dispatchThreadgroups:MTLSizeMake(1024, T * 10, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             PSO_SET("nc_expert_act");
             [E setBuffer:HQ offset:0 atIndex:0];
             [E setBuffer:AQ offset:0 atIndex:1];
@@ -3108,7 +3768,7 @@ struct Engine {
             }
         }
         if (!(skm & 4)) {
-        PSO_SET(is_gguf ? "nc_expert_gemv_iq" : (er == 2 ? "nc_expert_gemv_r2" : er == 4 ? "nc_expert_gemv_r4" : "nc_expert_gemv"));
+        PSO_SET(is_gguf ? "nc_expert_gemv_iq" : "nc_expert_gemv");
         [E setBuffer:sec3 offset:0 atIndex:1];
         [E setBuffer:IDX offset:0 atIndex:2];
         [E setBuffer:AQ offset:0 atIndex:3];
@@ -3117,7 +3777,7 @@ struct Engine {
         ExpertP p2{2, uint32_t(slot), T * 10, 0};
         [E setBytes:&p2 length:sizeof(p2) atIndex:6];
         [E setBuffer:E8F offset:0 atIndex:7];
-        [E dispatchThreadgroups:MTLSizeMake(192 / (is_gguf ? 1 : (er > 1 ? er : 1)), T * 10, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [E dispatchThreadgroups:MTLSizeMake(192, T * 10, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         nobar = true;
         }
         if (!(skm & 32)) gemv(sw2, sw2.fwht ? SHH : SH, 0, 4096, UPD2, 0, 3072, T, false, true);
@@ -3327,6 +3987,26 @@ struct Engine {
     }
 
     bool load_mtp(const std::string& path, std::string& err) {
+        const size_t boundary = on_boundary.size();
+        @autoreleasepool {
+            if (load_mtp_buffers(path, err)) return true;
+            // The base model stays live on failure. Drop the no-copy views
+            // and partial scratch before releasing the file mapping.
+            mtp_ok = false;
+            mtp = {};
+            PAIR = PAIRH = U0 = U1 = HM = HROWS = HFINP = DLG = IDSM = MBUF = DTOKS = nil;
+            RHIST = CHIST = MTP_RES_MASK = MTP_KC = MTP_VC = MTP_KS = MTP_VS = nil;
+            PROXY_DVOCAB = PROXY_CODES = PROXY_SCALES = PROXY_XROT = PROXY_XH = PROXY_XSUM = nil;
+            PROXY_TM = PROXY_TZ = PROXY_CVAL = PROXY_CROW = PROXY_OUT = PROXY_CTX_ROWS = PROXY_CTX_TOKS = nil;
+            on_boundary.resize(boundary);
+        }
+        if (mtp_map) munmap(mtp_map, mtp_len);
+        mtp_map = nullptr;
+        mtp_len = 0;
+        return false;
+    }
+
+    bool load_mtp_buffers(const std::string& path, std::string& err) {
         const double t0 = now_s();
         if (!mtp_reader.open(path, err, true)) return false;
         const auto& h = mtp_reader.header();
@@ -3361,8 +4041,6 @@ struct Engine {
             out = [dev newBufferWithBytesNoCopy:mtp_map + s.file_offset length:s.byte_length
                                         options:MTLResourceStorageModeShared deallocator:nil];
             if (!out) { err = "newBufferWithBytesNoCopy failed (drafter)"; return false; }
-            track_buf(out);
-            if (resset) [resset addAllocation:out];
             return true;
         };
         if (!wrap(1, mtp.sec1)) return false;
@@ -3390,8 +4068,24 @@ struct Engine {
         // Zero-copy mmap of MTP Section 4 (chunked); for Hot-64 mode, mask router to Hot-64 MXFP4 experts so cold experts never page-fault
         const auto& mexps = mtp_reader.experts();
         if (mexps.size() != 512u) { err = "drafter pack expected 512 experts"; return false; }
-        if (!build_chunked_sec4(mtp_map, h, mexps, mtp.sec3, mtp.sec4_chunks, "mtp", err)) return false;
-        MTP_RES_MASK = nb(512);
+        if (!build_chunked_sec4(mtp_map, h, mexps, mtp.sec3, mtp.sec4_chunks, "mtp", err, true)) return false;
+        // Keep the optional drafter out of the keep-alive and residency sets
+        // until all fallible allocations have succeeded.
+        std::vector<id<MTLBuffer>> scratch;
+        auto allocate = [&](size_t bytes) {
+            id<MTLBuffer> buf = new_shared_buffer(bytes);
+            if (buf) scratch.push_back(buf);
+            return buf;
+        };
+        auto publish = [&]() {
+            if (mtp.sec1) register_buffer(mtp.sec1);
+            if (mtp.sec3) register_buffer(mtp.sec3);
+            for (auto buf : mtp.sec4_chunks) register_buffer(buf);
+            for (auto buf : scratch) register_buffer(buf);
+            if (resset) { [resset commit]; [resset requestResidency]; }
+        };
+        MTP_RES_MASK = allocate(512);
+        if (!MTP_RES_MASK) { err = "failed to allocate drafter mask"; return false; }
         uint8_t* rmask = (uint8_t*)[MTP_RES_MASK contents];
         mtp_need_rot = false;
         size_t mtp_exp_bytes = 0;
@@ -3431,19 +4125,28 @@ struct Engine {
             memcpy([E8F contents], (const uint8_t*)[mtp.sec1 contents] + mtp.e8p_off, 2048);
         }
         const size_t T = TMAX;
-        PAIR = nb(T * 6144 * 4); PAIRH = nb(T * 6144 * 4); U0 = nb(T * 3072 * 4); U1 = nb(T * 3072 * 4); HM = nb(T * 3072 * 4);
-        HROWS = nb(16 * 3072 * 4); HFINP = nb(T * 3072 * 4); DLG = nb(32768 * 4); IDSM = nb(T * 4); MBUF = nb(16); DTOKS = nb(16 * 4);
-        RHIST = nb(size_t(8) * 32 * 196608 * 4);
-        CHIST = nb(size_t(8) * 32 * 16896 * 3 * 4);
+        PAIR = allocate(T * 6144 * 4); PAIRH = allocate(T * 6144 * 4); U0 = allocate(T * 3072 * 4); U1 = allocate(T * 3072 * 4); HM = allocate(T * 3072 * 4);
+        HROWS = allocate(16 * 3072 * 4); HFINP = allocate(T * 3072 * 4); DLG = allocate(32768 * 4); IDSM = allocate(T * 4); MBUF = allocate(16); DTOKS = allocate(16 * 4);
+        RHIST = allocate(size_t(8) * 32 * 196608 * 4);
+        CHIST = allocate(size_t(8) * 32 * 16896 * 3 * 4);
         // Bounded symmetric-INT8 NoPE KV ring (~8.1 MiB @ 16K, replaces ~160 MiB @ 128K full FP16+indexer cache)
-        MTP_KC = nb(size_t(mtp_W) * 256u);
-        MTP_VC = nb(size_t(mtp_W) * 256u);
-        MTP_KS = nb(size_t(mtp_W) * 4u);
-        MTP_VS = nb(size_t(mtp_W) * 4u);
+        MTP_KC = allocate(size_t(mtp_W) * 256u);
+        MTP_VC = allocate(size_t(mtp_W) * 256u);
+        MTP_KS = allocate(size_t(mtp_W) * 4u);
+        MTP_VS = allocate(size_t(mtp_W) * 4u);
+        if (!PAIR || !PAIRH || !U0 || !U1 || !HM || !HROWS || !HFINP || !DLG || !IDSM || !MBUF || !DTOKS ||
+            !RHIST || !CHIST || !MTP_KC || !MTP_VC || !MTP_KS || !MTP_VS) {
+            err = "failed to allocate drafter scratch";
+            return false;
+        }
 
         // Cleanroom 2-bit unshrunk least-squares proxy draft head (16,384 base + 512 dynamic context = 16,896 rows)
         const bool have_ids32k = (sec2 != nil && dh_ids_off != 0) || is_gguf;
-        if (mtp_use_proxy && have_ids32k) {
+        if (mtp_use_proxy ? !have_ids32k : (!sec2 || !dh_ids_off || !dh_slab_off)) {
+            err = "draft head unavailable";
+            return false;
+        }
+        if (mtp_use_proxy) {
             std::vector<int32_t> gguf_ids32k;
             const int32_t* ids32k = nullptr;
             if (sec2 != nil && dh_ids_off != 0) {
@@ -3475,25 +4178,31 @@ struct Engine {
             }
             while (base_toks.size() < PROXY_BASE) base_toks.push_back(-1);
 
-            PROXY_DVOCAB = nb(size_t(PROXY_ROWS) * 4u);
-            PROXY_CODES = nb(size_t(PROXY_TILES) * 48u * 32u * 16u);
-            PROXY_SCALES = nb(size_t(PROXY_TILES) * 48u * 32u * 4u);
-            PROXY_XROT = nb(3072u * 4u);
-            PROXY_XH = nb(3072u * 2u);
-            PROXY_XSUM = nb(96u * 4u);
-            PROXY_TM = nb(size_t(PROXY_TILES) * 4u);
-            PROXY_TZ = nb(size_t(PROXY_TILES) * 4u);
-            PROXY_CVAL = nb(size_t(PROXY_TILES) * 4u * 4u);
-            PROXY_CROW = nb(size_t(PROXY_TILES) * 4u * 4u);
-            PROXY_OUT = nb(sizeof(MtpProxyResultH));
-            PROXY_CTX_ROWS = nb(size_t(PROXY_CTX) * 4u);
-            PROXY_CTX_TOKS = nb(size_t(PROXY_CTX) * 4u);
+            PROXY_DVOCAB = allocate(size_t(PROXY_ROWS) * 4u);
+            PROXY_CODES = allocate(size_t(PROXY_TILES) * 48u * 32u * 16u);
+            PROXY_SCALES = allocate(size_t(PROXY_TILES) * 48u * 32u * 4u);
+            PROXY_XROT = allocate(3072u * 4u);
+            PROXY_XH = allocate(3072u * 2u);
+            PROXY_XSUM = allocate(96u * 4u);
+            PROXY_TM = allocate(size_t(PROXY_TILES) * 4u);
+            PROXY_TZ = allocate(size_t(PROXY_TILES) * 4u);
+            PROXY_CVAL = allocate(size_t(PROXY_TILES) * 4u * 4u);
+            PROXY_CROW = allocate(size_t(PROXY_TILES) * 4u * 4u);
+            PROXY_OUT = allocate(sizeof(MtpProxyResultH));
+            PROXY_CTX_ROWS = allocate(size_t(PROXY_CTX) * 4u);
+            PROXY_CTX_TOKS = allocate(size_t(PROXY_CTX) * 4u);
+            if (!PROXY_DVOCAB || !PROXY_CODES || !PROXY_SCALES || !PROXY_XROT || !PROXY_XH || !PROXY_XSUM ||
+                !PROXY_TM || !PROXY_TZ || !PROXY_CVAL || !PROXY_CROW || !PROXY_OUT || !PROXY_CTX_ROWS || !PROXY_CTX_TOKS) {
+                err = "failed to allocate drafter proxy buffers";
+                return false;
+            }
 
             int32_t* dv = (int32_t*)[PROXY_DVOCAB contents];
             for (uint32_t i = PROXY_BASE; i < PROXY_ROWS; ++i) dv[i] = -1;
-            id<MTLBuffer> base_buf = nb(size_t(PROXY_BASE) * 4u);
+            id<MTLBuffer> base_buf = allocate(size_t(PROXY_BASE) * 4u);
+            if (!base_buf) { err = "failed to allocate drafter proxy tokens"; return false; }
             memcpy([base_buf contents], base_toks.data(), size_t(PROXY_BASE) * 4u);
-            if (resset) { [resset commit]; [resset requestResidency]; }
+            publish();
 
             const Tensor& lm = T_("output.weight");
             struct PackP { uint32_t lm_rows, lm_code, has_rows, pad; };
@@ -3515,13 +4224,13 @@ struct Engine {
                     double(size_t(PROXY_TILES) * 48u * 32u * 20u) / 1048576.0, lm.code,
                     mtp_W, double(size_t(mtp_W) * (512u + 8u)) / 1048576.0, mtp_dcut, now_s() - t0);
         } else {
-            if (resset) { [resset commit]; [resset requestResidency]; }
+            publish();
             fprintf(stderr, "[metal] Fast Partial-MTP loaded (legacy 32K head): %u/512 experts (%.1f MiB, top_k=%u), INT8 KV ring W=%u (%.1f MiB) in %.2fs\n",
                     n_loaded_exp, double(mtp_exp_bytes) / 1048576.0, mtp_topk,
                     mtp_W, double(size_t(mtp_W) * (512u + 8u)) / 1048576.0, now_s() - t0);
         }
-        mtp_ok = (mtp_use_proxy && have_ids32k) || (!mtp_use_proxy && sec2 != nil && dh_ids_off != 0 && dh_slab_off != 0);
-        return mtp_ok;
+        mtp_ok = true;
+        return true;
     }
 
     void mtp_reset_ring(uint32_t pos_lo = 0u) { mtp_mpos_lo = pos_lo; }
@@ -3807,7 +4516,8 @@ struct Engine {
             [E dispatchThreads:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             const uint32_t maxtiles = std::min<uint32_t>(512u, n) + (n + ts - 1u) / ts;
             {
-                PSO_SET("nc_mtp_expert_gemm_mpp_32");
+                const uint32_t rbm = use_mpp ? rb_mpp : 64u;
+                PSO_SET(use_mpp ? "nc_mtp_expert_gemm_mpp_32" : "nc_mtp_expert_gemm_32");
                 [E setBuffer:sec3 offset:0 atIndex:1];
                 [E setBuffer:MTILES offset:0 atIndex:2];
                 [E setBuffer:MMETA offset:0 atIndex:3];
@@ -3818,7 +4528,7 @@ struct Engine {
                 ExpertP p1{1u, 0u, n, mtp_topk};
                 [E setBytes:&p1 length:sizeof(p1) atIndex:8];
                 [E setBuffer:E8F offset:0 atIndex:9];
-                [E dispatchThreadgroups:MTLSizeMake((4096u + rb_mpp - 1u) / rb_mpp, maxtiles, 1) threadsPerThreadgroup:MTLSizeMake(rb_mpp * 2u, 1, 1)];
+                [E dispatchThreadgroups:MTLSizeMake((4096u + rbm - 1u) / rbm, maxtiles, 1) threadsPerThreadgroup:MTLSizeMake(rbm * 2u, 1, 1)];
             }
             PSO_SET("nc_expert_act");
             [E setBuffer:HQ offset:0 atIndex:0];
@@ -3826,7 +4536,8 @@ struct Engine {
             [E setBuffer:AHQ offset:0 atIndex:2];
             [E dispatchThreads:MTLSizeMake(size_t(n) * 32u * 32u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             {
-                PSO_SET("nc_mtp_expert_gemm_mpp_32");
+                const uint32_t rbm = use_mpp ? rb_mpp : 64u;
+                PSO_SET(use_mpp ? "nc_mtp_expert_gemm_mpp_32" : "nc_mtp_expert_gemm_32");
                 [E setBuffer:sec3 offset:0 atIndex:1];
                 [E setBuffer:MTILES offset:0 atIndex:2];
                 [E setBuffer:MMETA offset:0 atIndex:3];
@@ -3837,7 +4548,7 @@ struct Engine {
                 ExpertP p2{2u, 0u, n, 1u};
                 [E setBytes:&p2 length:sizeof(p2) atIndex:8];
                 [E setBuffer:E8F offset:0 atIndex:9];
-                [E dispatchThreadgroups:MTLSizeMake((768u + rb_mpp - 1u) / rb_mpp, maxtiles, 1) threadsPerThreadgroup:MTLSizeMake(rb_mpp * 2u, 1, 1)];
+                [E dispatchThreadgroups:MTLSizeMake((768u + rbm - 1u) / rbm, maxtiles, 1) threadsPerThreadgroup:MTLSizeMake(rbm * 2u, 1, 1)];
             }
             PSO_SET("nc_mtp_combine");
             [E setBuffer:YQ offset:0 atIndex:0];
@@ -4604,7 +5315,7 @@ struct MetalSuffixDrafter {
 // UMA-safe automatic host-RAM conversation cache sizing on macOS (P09):
 // 25% of available host RAM above a 4 GiB parking floor, capped at 8192 MiB, stepped by 256 MiB, off below 1024 MiB or when tight_ws.
 static int auto_metal_conv_cache_mib(const Engine& eng) {
-    if (eng.tight_ws) return 0;
+    if (eng.tight_ws || eng.xa.on) return 0;
     vm_size_t page_size = 0;
     mach_port_t host = mach_host_self();
     if (host_page_size(host, &page_size) != KERN_SUCCESS || page_size == 0) page_size = vm_size_t(getpagesize());
@@ -4659,14 +5370,47 @@ struct ServeSpec {
     uint32_t Lm = 0, Tc = 0, next = 0;  // next == number of main-model tokens processed (== cached.size()) when valid
 };
 
-// In-session prefix checkpoint (#11148): DSA KV/indexer caches are position-indexed in unified memory, so rewinding to
-// any earlier prefix position only requires restoring the compact GDP recurrent state (CONVALL + RECALL, ~35 MiB) and
-// optionally the MTP ring state (~4 MiB).
+struct MetalImgSig {
+    uint64_t hash = 0;
+    uint64_t bytes = 0;
+    int n_tokens = 0;
+};
+
+static bool metal_imgs_prefix_match(const std::vector<MetalImgSig>& c_imgs,
+                                    const std::vector<uint64_t>& req_h,
+                                    const std::vector<uint64_t>& req_b) {
+    if (c_imgs.size() > req_h.size()) return false;
+    for (size_t i = 0; i < c_imgs.size(); ++i) {
+        if (c_imgs[i].hash != req_h[i] || c_imgs[i].bytes != req_b[i]) return false;
+    }
+    return true;
+}
+
+static bool metal_imgs_match_live(const std::vector<MetalImgSig>& c_imgs,
+                                  const std::vector<MetalImgSig>& live_imgs) {
+    if (c_imgs.size() > live_imgs.size()) return false;
+    for (size_t i = 0; i < c_imgs.size(); ++i) {
+        if (c_imgs[i].hash != live_imgs[i].hash || c_imgs[i].bytes != live_imgs[i].bytes ||
+            c_imgs[i].n_tokens != live_imgs[i].n_tokens) return false;
+    }
+    return true;
+}
+
+static bool metal_imgs_equal(const std::vector<MetalImgSig>& a, const std::vector<MetalImgSig>& b) {
+    return a.size() == b.size() && metal_imgs_match_live(a, b);
+}
+
+// In-session prefix checkpoint (#11148, #12886): DSA KV/indexer caches are position-indexed in unified memory, so
+// rewinding to any earlier prefix position only requires restoring the compact GDP recurrent state (~35 MiB) and
+// optionally the MTP ring state (~4 MiB). Also tracks complete image signatures for multimodal prefix reuse and
+// explicit `pin=` protection (#12268).
 struct MetalCkpt {
     std::vector<int> toks;
+    std::vector<MetalImgSig> imgs;
     std::vector<uint8_t> conv;
     std::vector<uint8_t> rec;
     bool has_mtp = false;
+    bool pinned = false;
     ServeSpec ss;
     uint32_t mtp_mpos_lo = 0;
     std::vector<uint8_t> mtp_kc, mtp_vc, mtp_ks, mtp_vs, hrows, idsm;
@@ -4677,18 +5421,26 @@ struct MetalCkpt {
     }
 };
 
-// Host-RAM conversation cache (#11148): parks a conversation's active DSA KV slice [0..toks.size()) plus its GDP
-// checkpoints when an intervening session (e.g. subagent or title request) runs, then restores it on return.
+// Host-RAM conversation cache (#11148, #12886): parks a conversation's active DSA KV slice [0..toks.size()) plus its
+// GDP checkpoints and image signatures when an intervening session (e.g. subagent or title request) runs, then
+// restores it on return.
 struct MetalParkedConv {
     std::vector<int> toks;
+    std::vector<MetalImgSig> imgs;
     int prompt_len = 0;
     std::vector<uint8_t> kv_blob;
     std::vector<uint8_t> live_conv;
     std::vector<uint8_t> live_rec;
+    bool live_has_mtp = false;
+    ServeSpec live_ss;
+    uint32_t live_mtp_mpos_lo = 0;
+    std::vector<uint8_t> live_mtp_kc, live_mtp_vc, live_mtp_ks, live_mtp_vs, live_hrows, live_idsm;
     std::vector<MetalCkpt> ckpts;
     uint64_t used = 0;
     size_t total_bytes() const {
-        size_t b = toks.size() * sizeof(int) + kv_blob.size() + live_conv.size() + live_rec.size();
+        size_t b = toks.size() * sizeof(int) + kv_blob.size() + live_conv.size() + live_rec.size() +
+                   live_mtp_kc.size() + live_mtp_vc.size() + live_mtp_ks.size() + live_mtp_vs.size() +
+                   live_hrows.size() + live_idsm.size();
         for (const auto& c : ckpts) b += c.total_bytes();
         return b;
     }
@@ -4702,7 +5454,7 @@ static size_t metal_lcp(const std::vector<int>& a, const std::vector<int>& b, si
 }
 
 static size_t metal_kv_bytes_per_tok(const Engine& eng) {
-    return eng.kc.size() * (256u * 2u + 256u * 2u + 128u * 2u);
+    return eng.kc.size() * size_t(2ull * eng.kv_row_bytes(256) + eng.kv_row_bytes(128));
 }
 
 static void metal_ckpt_save(const Engine& eng, MetalCkpt& c, const ServeSpec& ss, bool save_mtp) {
@@ -4754,12 +5506,14 @@ static void metal_ckpt_restore(Engine& eng, const MetalCkpt& c, ServeSpec& ss) {
 }
 
 static size_t metal_park_save(const Engine& eng, MetalParkedConv& p, const std::vector<int>& live,
-                              const std::vector<MetalCkpt>& cks) {
+                              const std::vector<MetalImgSig>& live_imgs,
+                              const std::vector<MetalCkpt>& cks, const ServeSpec& ss) {
     const size_t len = live.size();
     p.toks = live;
-    const size_t k_b = len * 256u * 2u;
-    const size_t v_b = len * 256u * 2u;
-    const size_t ik_b = len * 128u * 2u;
+    p.imgs = live_imgs;
+    const size_t k_b = len * size_t(eng.kv_row_bytes(256));
+    const size_t v_b = len * size_t(eng.kv_row_bytes(256));
+    const size_t ik_b = len * size_t(eng.kv_row_bytes(128));
     const size_t kv_tot = eng.kc.size() * (k_b + v_b + ik_b);
     p.kv_blob.resize(kv_tot);
     size_t off = 0;
@@ -4775,9 +5529,31 @@ static size_t metal_park_save(const Engine& eng, MetalParkedConv& p, const std::
     p.live_rec.resize(rbytes);
     memcpy(p.live_conv.data(), [eng.CONVALL contents], cbytes);
     memcpy(p.live_rec.data(), [eng.RECALL contents], rbytes);
+    p.live_has_mtp = eng.mtp_ok && ss.valid && ss.next == len &&
+                     eng.MTP_KC != nil && eng.MTP_VC != nil && eng.MTP_KS != nil && eng.MTP_VS != nil;
+    if (p.live_has_mtp) {
+        p.live_ss = ss;
+        p.live_mtp_mpos_lo = eng.mtp_mpos_lo;
+        auto cp_buf = [](id<MTLBuffer> buf, size_t nbytes, std::vector<uint8_t>& dst) {
+            dst.resize(nbytes);
+            if (nbytes > 0) memcpy(dst.data(), [buf contents], nbytes);
+        };
+        cp_buf(eng.MTP_KC, size_t([eng.MTP_KC length]), p.live_mtp_kc);
+        cp_buf(eng.MTP_VC, size_t([eng.MTP_VC length]), p.live_mtp_vc);
+        cp_buf(eng.MTP_KS, size_t([eng.MTP_KS length]), p.live_mtp_ks);
+        cp_buf(eng.MTP_VS, size_t([eng.MTP_VS length]), p.live_mtp_vs);
+        const size_t hb = std::min(size_t([eng.HROWS length]), size_t(ss.Tc) * 3072u * 4u);
+        const size_t ib = std::min(size_t([eng.IDSM length]), size_t(ss.Tc) * 4u);
+        cp_buf(eng.HROWS, hb, p.live_hrows);
+        cp_buf(eng.IDSM, ib, p.live_idsm);
+    } else {
+        p.live_mtp_kc.clear(); p.live_mtp_vc.clear(); p.live_mtp_ks.clear(); p.live_mtp_vs.clear();
+        p.live_hrows.clear(); p.live_idsm.clear();
+    }
     p.ckpts.clear();
     for (const auto& c : cks) {
-        if (c.toks.size() <= len && metal_lcp(c.toks, live, c.toks.size()) == c.toks.size()) {
+        if (c.toks.size() <= len && metal_lcp(c.toks, live, c.toks.size()) == c.toks.size() &&
+            metal_imgs_match_live(c.imgs, live_imgs)) {
             p.ckpts.push_back(c);
         }
     }
@@ -4791,12 +5567,12 @@ static size_t metal_park_restore(Engine& eng, const MetalParkedConv& p, const Me
         fprintf(stderr, "[nc-metal] ERROR: failed to prepare KV capacity for parked conv restore (%zu tokens)\n", use_len);
         return 0;
     }
-    const size_t src_k = total_len * 256u * 2u;
-    const size_t src_v = total_len * 256u * 2u;
-    const size_t src_ik = total_len * 128u * 2u;
-    const size_t dst_k = use_len * 256u * 2u;
-    const size_t dst_v = use_len * 256u * 2u;
-    const size_t dst_ik = use_len * 128u * 2u;
+    const size_t src_k = total_len * size_t(eng.kv_row_bytes(256));
+    const size_t src_v = total_len * size_t(eng.kv_row_bytes(256));
+    const size_t src_ik = total_len * size_t(eng.kv_row_bytes(128));
+    const size_t dst_k = use_len * size_t(eng.kv_row_bytes(256));
+    const size_t dst_v = use_len * size_t(eng.kv_row_bytes(256));
+    const size_t dst_ik = use_len * size_t(eng.kv_row_bytes(128));
     size_t off = 0, copied = 0;
     for (const auto& kv : eng.kc) {
         const int lid = kv.first;
@@ -4812,7 +5588,19 @@ static size_t metal_park_restore(Engine& eng, const MetalParkedConv& p, const Me
         eng.chain_ids = false;
         memcpy([eng.CONVALL contents], p.live_conv.data(), std::min(p.live_conv.size(), size_t([eng.CONVALL length])));
         memcpy([eng.RECALL contents], p.live_rec.data(), std::min(p.live_rec.size(), size_t([eng.RECALL length])));
-        ss.valid = false;
+        if (p.live_has_mtp && eng.mtp_ok && eng.MTP_KC != nil) {
+            ss = p.live_ss;
+            eng.mtp_mpos_lo = p.live_mtp_mpos_lo;
+            memcpy([eng.MTP_KC contents], p.live_mtp_kc.data(), std::min(p.live_mtp_kc.size(), size_t([eng.MTP_KC length])));
+            memcpy([eng.MTP_VC contents], p.live_mtp_vc.data(), std::min(p.live_mtp_vc.size(), size_t([eng.MTP_VC length])));
+            memcpy([eng.MTP_KS contents], p.live_mtp_ks.data(), std::min(p.live_mtp_ks.size(), size_t([eng.MTP_KS length])));
+            memcpy([eng.MTP_VS contents], p.live_mtp_vs.data(), std::min(p.live_mtp_vs.size(), size_t([eng.MTP_VS length])));
+            if (!p.live_hrows.empty()) memcpy([eng.HROWS contents], p.live_hrows.data(), std::min(p.live_hrows.size(), size_t([eng.HROWS length])));
+            if (!p.live_idsm.empty()) memcpy([eng.IDSM contents], p.live_idsm.data(), std::min(p.live_idsm.size(), size_t([eng.IDSM length])));
+            copied += p.live_mtp_kc.size() + p.live_mtp_vc.size() + p.live_mtp_ks.size() + p.live_mtp_vs.size();
+        } else {
+            ss.valid = false;
+        }
         copied += p.live_conv.size() + p.live_rec.size();
     }
     return copied;
@@ -4951,9 +5739,10 @@ static int run_serve_protocol(Engine& eng, uint32_t ctx, int eos_id, const std::
         spec_label = "dmtp5-k" + std::to_string(k_greedy) + (spec_sampled_on ? "-sampled" : "-greedy");
         if (lookup_on) spec_label += "+lookup";
     }
-    printf("INFO engine=strata-nemochonk-serve-0 arch=nemochonk backend=metal gpus=1 blocks=%zu vocab=262144 chunk=%u vram_experts=14336/14336 mtp=%d spec=%s pack=%s images=%d prefix_cache=%d conversation_cache_mib=%d conversation_cache_slots=%d kv_resident=%u\n",
-           eng.lids.size(), eng.TMAX, (spec_on && !spec_force_off) ? 1 : 0, spec_label.c_str(), pack_name.c_str(),
-           eng.vis_ok ? 1 : 0, prefix_cache ? 1 : 0, conv_on ? conv_cache_mib : 0, conv_on ? conv_cache_slots : 0,
+    printf("INFO engine=strata-nemochonk-serve-0 arch=nemochonk backend=metal gpus=1 blocks=%zu vocab=262144 chunk=%u vram_experts=%u/%zu mtp=%d spec=%s pack=%s images=%d vision=%s prefix_cache=%d conversation_cache_mib=%d conversation_cache_slots=%d kv_resident=%u\n",
+           eng.lids.size(), eng.TMAX, eng.xa.on ? eng.xa.nslots : 14336u, eng.xa.on ? (eng.xa.src.size() / 2) : size_t(14336),
+           (spec_on && !spec_force_off) ? 1 : 0, spec_label.c_str(), pack_name.c_str(),
+           eng.vis_ok ? 1 : 0, eng.vision_label(), prefix_cache ? 1 : 0, conv_on ? conv_cache_mib : 0, conv_on ? conv_cache_slots : 0,
            eng.kv_lazy ? eng.kv_resident_cells : 0u);
     printf("READY %u stop hold\n", ctx);
     fflush(stdout);
@@ -4998,6 +5787,7 @@ static int run_serve_protocol(Engine& eng, uint32_t ctx, int eos_id, const std::
         return true;
     };
     std::vector<int> cached;  // tokens whose effect is in the engine state
+    std::vector<MetalImgSig> live_imgs;  // complete images encoded inside `cached`
     int live_prompt_len = 0;
     std::vector<MetalCkpt> cks;
     uint64_t ck_clock = 0;
@@ -5005,29 +5795,97 @@ static int run_serve_protocol(Engine& eng, uint32_t ctx, int eos_id, const std::
     std::vector<std::unique_ptr<MetalParkedConv>> parked;
     size_t parked_bytes = 0;
     uint64_t park_clock = 0, park_evictions = 0;
+    auto imgs_for_prefix = [&](const std::vector<int>& toks, size_t pos_len, const std::vector<MetalImgSig>& src_imgs,
+                               std::vector<MetalImgSig>& out_imgs) -> bool {
+        out_imgs.clear();
+        int n_img_tok = 0;
+        for (size_t i = 0; i < pos_len; ++i) if (toks[i] == 10) ++n_img_tok;
+        if (n_img_tok == 0) return true;
+        int acc = 0;
+        for (const auto& im : src_imgs) {
+            if (acc >= n_img_tok) break;
+            if (acc + im.n_tokens > n_img_tok) return false;  // boundary lands inside an image
+            out_imgs.push_back(im);
+            acc += im.n_tokens;
+        }
+        return acc == n_img_tok;
+    };
+    // #12886: stratified multi-scale checkpoint eviction so 177K+ prompts retain checkpoints across [4K..end]
+    // instead of sliding-tail LRU dropping everything below 114K. Protects pinned checkpoints, the 4 most-recently
+    // used checkpoints, and the earliest anchor, evicting the unpinned interior checkpoint with smallest neighbor gap.
+    auto evict_one_ckpt = [&]() {
+        if (cks.empty()) return;
+        const size_t nc = cks.size();
+        std::vector<size_t> by_pos(nc);
+        for (size_t i = 0; i < nc; ++i) by_pos[i] = i;
+        std::sort(by_pos.begin(), by_pos.end(), [&](size_t a, size_t b) {
+            return cks[a].toks.size() < cks[b].toks.size();
+        });
+        std::vector<size_t> by_used = by_pos;
+        std::sort(by_used.begin(), by_used.end(), [&](size_t a, size_t b) {
+            return cks[a].used > cks[b].used;
+        });
+        std::vector<bool> keep(nc, false);
+        for (size_t i = 0; i < nc; ++i) if (cks[i].pinned) keep[i] = true;
+        const size_t keep_recent = std::min<size_t>(4u, nc);
+        for (size_t r = 0; r < keep_recent; ++r) keep[by_used[r]] = true;
+        if (nc >= 4u) keep[by_pos.front()] = true;  // keep earliest anchor for early edits/subagent branching
+        size_t victim = nc;
+        size_t best_gap = ~size_t(0);
+        for (size_t k = 0; k < nc; ++k) {
+            const size_t idx = by_pos[k];
+            if (keep[idx]) continue;
+            size_t gap = ~size_t(0);
+            if (k > 0 && k + 1 < nc) {
+                gap = cks[by_pos[k + 1]].toks.size() - cks[by_pos[k - 1]].toks.size();
+            } else if (k + 1 < nc) {
+                gap = cks[by_pos[k + 1]].toks.size();
+            } else if (k > 0) {
+                gap = cks[idx].toks.size() - cks[by_pos[k - 1]].toks.size();
+            }
+            if (victim == nc || gap < best_gap || (gap == best_gap && cks[idx].used < cks[victim].used)) {
+                victim = idx;
+                best_gap = gap;
+            }
+        }
+        if (victim == nc) {
+            for (size_t i = 0; i < nc; ++i) {
+                if (cks[i].pinned) continue;
+                if (victim == nc || cks[i].used < cks[victim].used) victim = i;
+            }
+            if (victim == nc) {
+                victim = 0;
+                for (size_t i = 1; i < nc; ++i) if (cks[i].used < cks[victim].used) victim = i;
+            }
+        }
+        cks.erase(cks.begin() + long(victim));
+    };
     auto prune = [&]() {
         for (size_t i = 0; i < cks.size();) {
-            if (metal_lcp(cks[i].toks, cached, cks[i].toks.size()) < cks[i].toks.size())
+            if (metal_lcp(cks[i].toks, cached, cks[i].toks.size()) < cks[i].toks.size() ||
+                !metal_imgs_match_live(cks[i].imgs, live_imgs))
                 cks.erase(cks.begin() + long(i));
             else ++i;
         }
     };
-    auto add_ckpt = [&](size_t pos_len, bool save_mtp) {
+    auto add_ckpt = [&](size_t pos_len, bool save_mtp, bool pin_ckpt = false) {
         if (!prefix_cache || max_ckpts <= 0 || pos_len < 16 || cached.size() < pos_len) return;
+        std::vector<MetalImgSig> c_imgs;
+        if (!imgs_for_prefix(cached, pos_len, live_imgs, c_imgs)) return;
         for (auto& c : cks) {
-            if (c.toks.size() == pos_len && metal_lcp(c.toks, cached, pos_len) == pos_len) {
+            if (c.toks.size() == pos_len && metal_lcp(c.toks, cached, pos_len) == pos_len &&
+                metal_imgs_equal(c.imgs, c_imgs)) {
                 if (save_mtp && !c.has_mtp) metal_ckpt_save(eng, c, ss_, true);
+                if (pin_ckpt) c.pinned = true;
                 c.used = ++ck_clock;
                 return;
             }
         }
-        if (int(cks.size()) >= max_ckpts) {
-            size_t v = 0;
-            for (size_t i = 1; i < cks.size(); ++i) if (cks[i].used < cks[v].used) v = i;
-            cks.erase(cks.begin() + long(v));
-        }
+        while (int(cks.size()) >= max_ckpts) evict_one_ckpt();
         MetalCkpt c;
         c.toks.assign(cached.begin(), cached.begin() + long(pos_len));
+        c.imgs = std::move(c_imgs);
+        c.pinned = pin_ckpt;
         metal_ckpt_save(eng, c, ss_, save_mtp);
         c.used = ++ck_clock;
         cks.push_back(std::move(c));
@@ -5036,16 +5894,18 @@ static int run_serve_protocol(Engine& eng, uint32_t ctx, int eos_id, const std::
         if (!conv_on || int(cached.size()) < conv_min_tokens) return;
         const size_t len = cached.size();
         for (auto& pp : parked) {
-            if (pp->toks.size() == len && metal_lcp(pp->toks, cached, len) == len) {
+            if (pp->toks.size() == len && metal_lcp(pp->toks, cached, len) == len &&
+                metal_imgs_equal(pp->imgs, live_imgs)) {
                 pp->used = ++park_clock;
                 return;
             }
         }
         for (size_t i = 0; i < parked.size();) {
-            const bool strict_full = parked[i]->toks.size() < len &&
+            const bool imgs_ok = metal_imgs_match_live(parked[i]->imgs, live_imgs);
+            const bool strict_full = imgs_ok && parked[i]->toks.size() < len &&
                                      metal_lcp(parked[i]->toks, cached, parked[i]->toks.size()) == parked[i]->toks.size();
             const size_t plen = (parked[i]->prompt_len > 0) ? size_t(parked[i]->prompt_len) : 0;
-            const bool strict_prompt = plen > 0 && plen < len && plen <= parked[i]->toks.size() &&
+            const bool strict_prompt = imgs_ok && plen > 0 && plen < len && plen <= parked[i]->toks.size() &&
                                        metal_lcp(parked[i]->toks, cached, plen) == plen;
             if (parked[i].get() != protect && (strict_full || strict_prompt)) {
                 parked_bytes -= parked[i]->total_bytes();
@@ -5055,8 +5915,13 @@ static int run_serve_protocol(Engine& eng, uint32_t ctx, int eos_id, const std::
             }
         }
         size_t need = len * metal_kv_bytes_per_tok(eng) + size_t([eng.CONVALL length]) + size_t([eng.RECALL length]) + len * sizeof(int);
+        if (eng.mtp_ok && ss_.valid && ss_.next == len && eng.MTP_KC != nil && eng.MTP_VC != nil && eng.MTP_KS != nil && eng.MTP_VS != nil) {
+            need += size_t([eng.MTP_KC length]) + size_t([eng.MTP_VC length]) + size_t([eng.MTP_KS length]) + size_t([eng.MTP_VS length]) +
+                    std::min(size_t([eng.HROWS length]), size_t(ss_.Tc) * 3072u * 4u) + std::min(size_t([eng.IDSM length]), size_t(ss_.Tc) * 4u);
+        }
         for (const auto& c : cks) {
-            if (c.toks.size() <= len && metal_lcp(c.toks, cached, c.toks.size()) == c.toks.size()) need += c.total_bytes();
+            if (c.toks.size() <= len && metal_lcp(c.toks, cached, c.toks.size()) == c.toks.size() &&
+                metal_imgs_match_live(c.imgs, live_imgs)) need += c.total_bytes();
         }
         if (need > conv_cache_bytes) return;
         while (int(parked.size()) >= conv_cache_slots || parked_bytes + need > conv_cache_bytes) {
@@ -5072,7 +5937,7 @@ static int run_serve_protocol(Engine& eng, uint32_t ctx, int eos_id, const std::
         }
         const double tp0 = now_s();
         std::unique_ptr<MetalParkedConv> p(new MetalParkedConv());
-        const size_t pb = metal_park_save(eng, *p, cached, cks);
+        const size_t pb = metal_park_save(eng, *p, cached, live_imgs, cks, ss_);
         p->prompt_len = (live_prompt_len > 0 && size_t(live_prompt_len) <= len) ? live_prompt_len : int(len);
         p->used = ++park_clock;
         const size_t n_ck = p->ckpts.size();
@@ -5094,6 +5959,7 @@ static int run_serve_protocol(Engine& eng, uint32_t ctx, int eos_id, const std::
         ss >> max_new;
         SamplerCfg sc;
         int hold_n = -1, hold_id = -1;
+        long long req_pin = 0;
         bool prefill_only = false;
         std::vector<std::string> image_paths;
         std::string idstr;
@@ -5120,7 +5986,7 @@ static int run_serve_protocol(Engine& eng, uint32_t ctx, int eos_id, const std::
         };
         while (ss >> tok) {
             auto eq = tok.find('=');
-            if (eq == std::string::npos) { idstr = tok; break; }
+            if (eq == std::string::npos) { idstr = tok; continue; }
             const std::string k = tok.substr(0, eq), v = tok.substr(eq + 1);
             if (k == "temperature" || k == "temp") sc.temperature = atof(v.c_str());
             else if (k == "top_p") sc.top_p = atof(v.c_str());
@@ -5134,6 +6000,7 @@ static int run_serve_protocol(Engine& eng, uint32_t ctx, int eos_id, const std::
             else if (k == "prefill") prefill_only = atoi(v.c_str()) != 0;
             else if (k == "image") image_paths.push_back(pct_decode(v));
             else if (k == "hold") parse_hold(v, hold_n, hold_id);
+            else if (k == "pin") req_pin = atoll(v.c_str());
         }
         std::vector<int> ids;
         {
@@ -5151,35 +6018,119 @@ static int run_serve_protocol(Engine& eng, uint32_t ctx, int eos_id, const std::
         if (n == 0) { printf("ERR empty prompt\n"); fflush(stdout); continue; }
         if (n + 1 >= ctx) { printf("ERR prompt of %u tokens does not fit the %u-token context\n", n, ctx); fflush(stdout); continue; }
         max_new = std::min<int>(max_new, int(ctx) - int(n) - 1);
-        // #11505: encode any attached images on CPU via portable Pixtral encoder (with LRU cache + STOP cancellation)
-        std::vector<uint16_t> all_img_bf16;
-        std::vector<int> img_slot_of_pos;
+        // Hash image files upfront so prefix & conversation-cache matching works seamlessly for multimodal histories (#12886).
         const bool has_img = !image_paths.empty();
-        eng.img_patch_n = 0;
+        std::vector<uint64_t> req_img_h, req_img_b;
         if (has_img) {
-            if (!eng.vis_ok || !eng.vis_cpu) {
+            if (!eng.vis_ok) {
                 printf("ERR images_not_enabled (start with --vision PACK)\n");
                 fflush(stdout);
                 continue;
             }
+            req_img_h.assign(image_paths.size(), 0);
+            req_img_b.assign(image_paths.size(), 0);
+            for (size_t k = 0; k < image_paths.size(); ++k) {
+                if (!hash_file(image_paths[k], req_img_h[k], req_img_b[k])) {
+                    req_img_h[k] = 0;
+                    req_img_b[k] = 0;
+                }
+            }
+        }
+        // Prefix reuse (#11148, #12886): pick the longest matching state among live KV, in-session GDP checkpoints,
+        // and host-RAM parked conversations (including multimodal image histories, leaving >= 1 token for logits).
+        uint32_t reused = 0;
+        size_t live_match = 0;
+        if (prefix_cache && !cached.empty() && cached.size() < ids.size()) {
+            if (metal_lcp(cached, ids, cached.size()) == cached.size() &&
+                metal_imgs_prefix_match(live_imgs, req_img_h, req_img_b)) {
+                live_match = cached.size();
+            }
+        }
+        MetalCkpt* best_ck = nullptr;
+        MetalParkedConv* best_parked = nullptr;
+        const MetalCkpt* best_parked_ck = nullptr;
+        size_t best_parked_len = 0;
+        if (prefix_cache) {
+            for (auto& c : cks) {
+                const size_t pc = c.toks.size();
+                if (pc >= ids.size()) continue;
+                if (metal_lcp(c.toks, ids, pc) < pc) continue;
+                if (!metal_imgs_prefix_match(c.imgs, req_img_h, req_img_b)) continue;
+                if (!best_ck || pc > best_ck->toks.size()) best_ck = &c;
+            }
+            if (conv_on) {
+                for (auto& pp : parked) {
+                    if (pp->toks.size() < ids.size() && pp->toks.size() > best_parked_len &&
+                        metal_lcp(pp->toks, ids, pp->toks.size()) == pp->toks.size() &&
+                        metal_imgs_prefix_match(pp->imgs, req_img_h, req_img_b)) {
+                        best_parked = pp.get();
+                        best_parked_ck = nullptr;
+                        best_parked_len = pp->toks.size();
+                    }
+                    for (const auto& c : pp->ckpts) {
+                        const size_t pc = c.toks.size();
+                        if (pc >= ids.size() || pc < best_parked_len) continue;
+                        if (metal_lcp(c.toks, ids, pc) < pc) continue;
+                        if (!metal_imgs_prefix_match(c.imgs, req_img_h, req_img_b)) continue;
+                        // #11800: on an equal-length match for the same parked conversation, prefer an aligned end checkpoint carrying valid MTP state
+                        const bool eq_upgrade = (pc == best_parked_len && best_parked == pp.get() &&
+                                                 best_parked_ck == nullptr && c.has_mtp && c.ss.valid && c.ss.next == pc);
+                        if (pc > best_parked_len || eq_upgrade) {
+                            best_parked = pp.get();
+                            best_parked_ck = &c;
+                            best_parked_len = pc;
+                        }
+                    }
+                }
+            }
+        }
+        const size_t ck_len = best_ck ? best_ck->toks.size() : 0;
+        enum class ReuseKind { Cold, Live, ActiveCkpt, Parked };
+        ReuseKind rkind = ReuseKind::Cold;
+        size_t planned_reused = 0;
+        const std::vector<MetalImgSig>* matched_imgs_ptr = nullptr;
+        if (live_match > 0 && live_match >= ck_len && live_match >= best_parked_len) {
+            rkind = ReuseKind::Live;
+            planned_reused = live_match;
+            matched_imgs_ptr = &live_imgs;
+        } else if (best_ck && ck_len >= best_parked_len) {
+            rkind = ReuseKind::ActiveCkpt;
+            planned_reused = ck_len;
+            matched_imgs_ptr = &best_ck->imgs;
+        } else if (best_parked && best_parked_len > 0) {
+            rkind = ReuseKind::Parked;
+            planned_reused = best_parked_len;
+            matched_imgs_ptr = best_parked_ck ? &best_parked_ck->imgs : &best_parked->imgs;
+        }
+        // #11505 / #12886: encode ONLY trailing images not already inside the matched prefix before touching engine state.
+        std::vector<uint16_t> all_img_bf16;
+        std::vector<int> img_slot_of_pos;
+        std::vector<MetalImgSig> new_live_imgs;
+        bool has_new_img_tokens = false;
+        eng.img_patch_n = 0;
+        if (has_img) {
+            const size_t img_skip = matched_imgs_ptr ? matched_imgs_ptr->size() : 0;
+            if (matched_imgs_ptr) new_live_imgs = *matched_imgs_ptr;
             bool img_cancelled = false, img_failed = false;
             std::string img_err;
             auto cancel_cb = [&]() -> bool {
                 if (lq.take_stop()) { img_cancelled = true; return true; }
                 return img_cancelled;
             };
-            int total_img_toks = 0;
-            for (const auto& ipath : image_paths) {
+            int total_new_img_toks = 0;
+            for (size_t k = img_skip; k < image_paths.size(); ++k) {
                 if (cancel_cb()) break;
-                uint64_t fh = 0, fb = 0;
-                const bool have_h = hash_file(ipath, fh, fb);
+                const std::string& ipath = image_paths[k];
+                const uint64_t fh = req_img_h[k], fb = req_img_b[k];
+                const bool have_h = (fb > 0);
                 bool hit = false;
                 if (have_h) {
                     for (auto& ce : img_cache) {
                         if (ce.hash == fh && ce.bytes == fb) {
                             ce.used = ++img_cache_clock;
                             all_img_bf16.insert(all_img_bf16.end(), ce.emb.begin(), ce.emb.end());
-                            total_img_toks += ce.n_tokens;
+                            total_new_img_toks += ce.n_tokens;
+                            new_live_imgs.push_back(MetalImgSig{fh, fb, ce.n_tokens});
                             hit = true;
                             break;
                         }
@@ -5193,12 +6144,13 @@ static int run_serve_protocol(Engine& eng, uint32_t ctx, int eos_id, const std::
                 }
                 std::vector<uint16_t> out_bf16;
                 double ms[4] = {};
-                if (!eng.vis_cpu->encode(chw.data(), ih, iw, out_bf16, ms, img_err, cancel_cb)) {
+                if (!eng.encode_vision_image(chw.data(), ih, iw, out_bf16, ms, img_err, cancel_cb)) {
                     if (!img_cancelled) img_failed = true;
                     break;
                 }
                 const int n_tok = int(out_bf16.size() / 3072u);
-                total_img_toks += n_tok;
+                total_new_img_toks += n_tok;
+                new_live_imgs.push_back(MetalImgSig{fh, fb, n_tok});
                 all_img_bf16.insert(all_img_bf16.end(), out_bf16.begin(), out_bf16.end());
                 if (have_h && !out_bf16.empty()) {
                     const size_t eb = out_bf16.size() * sizeof(uint16_t);
@@ -5230,96 +6182,95 @@ static int run_serve_protocol(Engine& eng, uint32_t ctx, int eos_id, const std::
             }
             img_slot_of_pos.assign(n, -1);
             int cur_img_tok = 0;
-            for (uint32_t i = 0; i < n; ++i) {
+            for (uint32_t i = uint32_t(planned_reused); i < n; ++i) {
                 if (ids[i] == 10) img_slot_of_pos[i] = cur_img_tok++;
             }
-            if (cur_img_tok != total_img_toks) {
-                printf("ERR image_token_mismatch (prompt=%d encoded=%d)\n", cur_img_tok, total_img_toks);
+            if (cur_img_tok != total_new_img_toks) {
+                printf("ERR image_token_mismatch (prompt=%d encoded=%d)\n", cur_img_tok, total_new_img_toks);
                 fflush(stdout);
                 continue;
             }
+            has_new_img_tokens = (total_new_img_toks > 0);
         }
-        // Prefix reuse (#11148): pick the longest matching state among live KV, in-session GDP checkpoints,
-        // and host-RAM parked conversations (always leaving >= 1 token to prefill for logits).
-        uint32_t reused = 0;
-        size_t live_match = 0;
-        if (prefix_cache && !has_img && !cached.empty() && cached.size() < ids.size()) {
-            if (metal_lcp(cached, ids, cached.size()) == cached.size()) live_match = cached.size();
-        }
-        MetalCkpt* best_ck = nullptr;
-        MetalParkedConv* best_parked = nullptr;
-        const MetalCkpt* best_parked_ck = nullptr;
-        size_t best_parked_len = 0;
-        if (prefix_cache && !has_img) {
-            for (auto& c : cks) {
-                const size_t pc = c.toks.size();
-                if (pc >= ids.size()) continue;
-                if (metal_lcp(c.toks, ids, pc) < pc) continue;
-                if (!best_ck || pc > best_ck->toks.size()) best_ck = &c;
-            }
-            if (conv_on) {
-                for (auto& pp : parked) {
-                    if (pp->toks.size() < ids.size() && pp->toks.size() > best_parked_len &&
-                        metal_lcp(pp->toks, ids, pp->toks.size()) == pp->toks.size()) {
-                        best_parked = pp.get();
-                        best_parked_ck = nullptr;
-                        best_parked_len = pp->toks.size();
-                    }
-                    for (const auto& c : pp->ckpts) {
-                        const size_t pc = c.toks.size();
-                        if (pc >= ids.size() || pc <= best_parked_len) continue;
-                        if (metal_lcp(c.toks, ids, pc) < pc) continue;
-                        best_parked = pp.get();
-                        best_parked_ck = &c;
-                        best_parked_len = pc;
-                    }
-                }
-            }
-        }
-        const size_t ck_len = best_ck ? best_ck->toks.size() : 0;
         const bool greedy = sc.temperature <= 0.0;
-        if (live_match > 0 && live_match >= ck_len && live_match >= best_parked_len) {
+        static const bool prefix_debug = getenv("NC_PREFIX_DEBUG") != nullptr && atoi(getenv("NC_PREFIX_DEBUG")) != 0;
+        if (prefix_debug) {
+            const size_t live_lcp = metal_lcp(cached, ids, ids.size());
+            size_t parked_lcp = 0;
+            if (conv_on) {
+                for (const auto& pp : parked) parked_lcp = std::max(parked_lcp, metal_lcp(pp->toks, ids, ids.size()));
+            }
+            const char* sel = "cold";
+            size_t sel_len = planned_reused;
+            const char* has_mtp_str = "n/a";
+            if (rkind == ReuseKind::Live) {
+                sel = "live";
+                has_mtp_str = (ss_.valid && ss_.next == live_match) ? "1" : "0";
+            } else if (rkind == ReuseKind::ActiveCkpt) {
+                sel = "active-ckpt";
+                has_mtp_str = best_ck->has_mtp ? "1" : "0";
+            } else if (rkind == ReuseKind::Parked) {
+                sel = best_parked_ck ? "parked-ckpt" : "parked";
+                has_mtp_str = best_parked_ck ? (best_parked_ck->has_mtp ? "1" : "0") : (best_parked->live_has_mtp ? "1" : "0");
+            }
+            fprintf(stderr, "[metal] prefix-debug: prefix_cache=%d conv_on=%d ids=%zu cached=%zu live_lcp=%zu parked_lcp=%zu active_ckpt=%zu best_parked=%zu imgs=%zu/%zu pin=%lld selected=%s reused=%zu ckpt_has_mtp=%s\n",
+                    prefix_cache ? 1 : 0, conv_on ? 1 : 0, ids.size(), cached.size(), live_lcp, parked_lcp, ck_len, best_parked_len,
+                    image_paths.size(), live_imgs.size(), req_pin, sel, sel_len, has_mtp_str);
+        }
+        if (rkind == ReuseKind::Live) {
             reused = uint32_t(live_match);
-        } else if (best_ck && ck_len >= best_parked_len) {
+        } else if (rkind == ReuseKind::ActiveCkpt) {
             if (conv_on && cached.size() > ck_len && int(cached.size() - metal_lcp(cached, ids, cached.size())) >= conv_min_tokens)
                 park_live();
             metal_ckpt_restore(eng, *best_ck, ss_);
             reused = uint32_t(ck_len);
             best_ck->used = ++ck_clock;
             cached.resize(reused);
+            live_imgs = best_ck->imgs;
             prune();
-        } else if (best_parked && best_parked_len > 0) {
+        } else if (rkind == ReuseKind::Parked) {
             best_parked->used = ++park_clock;
             park_live(best_parked);
             const double tr0 = now_s();
             const size_t cp_bytes = metal_park_restore(eng, *best_parked, best_parked_ck, ss_);
             reused = uint32_t(best_parked_len);
             cached.assign(best_parked->toks.begin(), best_parked->toks.begin() + long(reused));
+            live_imgs = best_parked_ck ? best_parked_ck->imgs : best_parked->imgs;
             cks.clear();
             for (const auto& c : best_parked->ckpts) {
-                if (c.toks.size() <= reused && metal_lcp(c.toks, cached, c.toks.size()) == c.toks.size()) {
+                if (c.toks.size() <= reused && metal_lcp(c.toks, cached, c.toks.size()) == c.toks.size() &&
+                    metal_imgs_match_live(c.imgs, live_imgs)) {
                     MetalCkpt copy = c;
                     copy.used = ++ck_clock;
                     cks.push_back(std::move(copy));
                 }
             }
-            while (int(cks.size()) > max_ckpts) {
-                size_t v = 0;
-                for (size_t i = 1; i < cks.size(); ++i) if (cks[i].toks.size() < cks[v].toks.size()) v = i;
-                cks.erase(cks.begin() + long(v));
-            }
+            while (int(cks.size()) > max_ckpts) evict_one_ckpt();
             fprintf(stderr, "[metal] conv-cache: restored %u tokens (%.1f MiB) in %.1f ms\n",
                     reused, cp_bytes / 1048576.0, (now_s() - tr0) * 1000.0);
         } else {
             park_live();
-            eng.reset();
+            // #12886: size KV directly for the incoming prompt `n` instead of shrinking to 16,384 and immediately
+            // growing 4x back to 196,608 on every cold request.
+            eng.reset_for(n);
             cached.clear();
+            live_imgs.clear();
             cks.clear();
             live_prompt_len = 0;
             ss_.valid = false;
         }
+        if (has_img) live_imgs = std::move(new_live_imgs);
+        // #12886: pre-size KV capacity ONCE for the full known prompt length `n` (single blit if growing, zero
+        // repeated doubling copies during the 4K prefill loop).
+        if (!eng.ensure_kv_capacity(n, reused)) {
+            printf("ERR kv_oom\n");
+            fflush(stdout);
+            continue;
+        }
         // Speculative drafting: enabled for both greedy (T=0) and sampled (T>0, Target Direct Sample Match) when
-        // drafter state is in step with the conversation cache and context has verify-window headroom.
+        // context has verify-window headroom. If reused > 0 and MTP state was invalidated (e.g., prior turn ended
+        // during backoff cooldown or at final plain token, #11800), recover the MTP sliding ring over the new
+        // prompt suffix [reused, n) during prefill instead of permanently disabling drafting.
         const uint32_t req_k = greedy ? k_greedy : k_sampled;
         const char* skip_reason = nullptr;
         if (!spec_on) skip_reason = "no_drafter";
@@ -5328,7 +6279,7 @@ static int run_serve_protocol(Engine& eng, uint32_t ctx, int eos_id, const std::
         else if (prefill_only) skip_reason = "prefill_only";
         else if (max_new <= 0) skip_reason = "max_new<=0";
         else if (uint64_t(n) + uint64_t(max_new) + 4u + 2u >= uint64_t(ctx)) skip_reason = "ctx_tight";
-        else if (reused > 0 && !(ss_.valid && ss_.next == reused)) skip_reason = "mtp_state_invalid";
+        const bool mtp_recover = (skip_reason == nullptr && reused > 0 && !(ss_.valid && ss_.next == reused));
         const bool use_spec = (skip_reason == nullptr);
         if (spec_on && !use_spec && !prefill_only && max_new > 0) {
             fprintf(stderr, "[serve spec] skipped drafting (T=%.2f, reused=%u): %s\n", sc.temperature, reused, skip_reason);
@@ -5340,15 +6291,29 @@ static int run_serve_protocol(Engine& eng, uint32_t ctx, int eos_id, const std::
         uint32_t pos = reused;
         bool stopped = false;
         const uint32_t saved_fuse = eng.fuse_max_t;
-        const uint32_t first_cell = (use_spec && reused == 0 && n > 1u + eng.mtp_W) ? (n - 1u - eng.mtp_W) : 0u;
-        if (use_spec && reused == 0) eng.mtp_reset_ring(first_cell);
+        const uint32_t first_cell = (use_spec && (reused == 0 || mtp_recover))
+            ? ((n - reused > 1u + eng.mtp_W) ? (n - 1u - eng.mtp_W) : reused)
+            : 0u;
+        if (use_spec && (reused == 0 || mtp_recover)) {
+            eng.mtp_reset_ring(first_cell);
+            if (mtp_recover && (prefix_debug || getenv("NC_SERVE_STATS"))) {
+                fprintf(stderr, "[serve spec] recovering MTP ring over %u new prompt tokens (reused=%u, ring_lo=%u)\n",
+                        n - reused, reused, first_cell);
+            }
+        }
         if (use_spec) ((uint32_t*)[eng.MBUF contents])[0] = 0xFFFFFFFFu;
-        if (use_spec && reused > 0 && ss_.Tc > 0) {
+        if (use_spec && reused > 0 && !mtp_recover && ss_.Tc > 0) {
             // the pairs left pending by the previous request: the last one's next token is the first token of this prompt
             ((int*)[eng.IDSM contents])[ss_.Tc - 1] = ids[reused];
             eng.run_cb([&]() { eng.encode_mtp(ss_.Tc, ss_.Lm, eng.HROWS, 0, true); });
         }
         live_prompt_len = int(n);
+        const uint32_t pin_pos = (prefix_cache && req_pin >= 16 && req_pin < (long long)n) ? uint32_t(req_pin) : 0u;
+        if (pin_pos > 0u && pin_pos <= reused) {
+            for (auto& c : cks) {
+                if (c.toks.size() == pin_pos) c.pinned = true;
+            }
+        }
         uint32_t pre_tail = 0;
         if (prefix_cache && n >= 18) {
             uint32_t pt = n;
@@ -5358,13 +6323,14 @@ static int run_serve_protocol(Engine& eng, uint32_t ctx, int eos_id, const std::
         }
         while (pos < n) {
             uint32_t T = std::min<uint32_t>(n - pos, eng.TMAX);
+            if (pin_pos > pos && pos + T > pin_pos) T = pin_pos - pos;
             if (pre_tail > pos && pos + T > pre_tail) T = pre_tail - pos;
             if (prefix_cache) {
                 const uint32_t to4k = 4096u - (pos % 4096u);
                 if (to4k < T) T = to4k;
             }
             memcpy([eng.IDS contents], ids.data() + pos, T * 4);
-            if (has_img) {
+            if (has_new_img_tokens) {
                 std::vector<float> patch_embs;
                 std::vector<uint32_t> patch_rows;
                 for (uint32_t r = 0; r < T; ++r) {
@@ -5382,7 +6348,8 @@ static int run_serve_protocol(Engine& eng, uint32_t ctx, int eos_id, const std::
                 eng.img_patch_n = 0;
             }
             const bool last = (pos + T == n);
-            const bool ckpt_here = prefix_cache && !last && (((pos + T) % 4096u == 0u) || (pre_tail > 0u && pos + T == pre_tail));
+            const bool is_pin = (pin_pos > 0u && pos + T == pin_pos);
+            const bool ckpt_here = prefix_cache && !last && (((pos + T) % 4096u == 0u) || is_pin || (pre_tail > 0u && pos + T == pre_tail));
             const bool ckpt_mtp_ok = use_spec && ckpt_here && (pos + T - 1u >= first_cell);
             const bool split_pair = last || ckpt_mtp_ok;
             const uint32_t chunk_end = split_pair ? (pos + T - 1u) : (pos + T);
@@ -5410,12 +6377,12 @@ static int run_serve_protocol(Engine& eng, uint32_t ctx, int eos_id, const std::
                     ss_.Lm = pos - 1u;
                     ss_.Tc = 1u;
                     ss_.next = pos;
-                    add_ckpt(pos, true);
+                    add_ckpt(pos, true, is_pin);
                     // Feed the held boundary pair (ids[pos], HROWS[0]) so prefill continues with complete MTP cache
                     ((int*)[eng.IDSM contents])[0] = ids[pos];
                     eng.run_cb([&]() { eng.encode_mtp(1u, pos - 1u, eng.HROWS, 0, true); });
                 } else {
-                    add_ckpt(pos, false);
+                    add_ckpt(pos, false, is_pin);
                 }
             }
             const double el = now_s() - t0;
@@ -5553,7 +6520,7 @@ static int run_serve_protocol(Engine& eng, uint32_t ctx, int eos_id, const std::
                 uint32_t cur_k = req_k;
                 const double* be_tbl = greedy ? be_greedy : be_sampled;
                 ModeSpecStats& mstat = greedy ? st_greedy : st_sampled;
-                if (reused == 0) eng.mtp_begin_request(ids.data(), n);
+                if (reused == 0 || mtp_recover) eng.mtp_begin_request(ids.data(), n);
                 else eng.mtp_note_tokens(ids.data() + reused, n - reused);
                 std::vector<int> hist = ids;
                 MetalSuffixDrafter look;
@@ -5752,14 +6719,14 @@ static int run_serve_protocol(Engine& eng, uint32_t ctx, int eos_id, const std::
 int main(int argc, char** argv) {
     std::string model, metallib, prompts, outf;
     int gen = 16;
-    uint32_t ctx = 32768;
-    bool all_logits = false;
-    std::string trace_path, bench_name; int max_blocks = 1000; uint32_t gemm_min = 16, bench_m = 512, fuse_max = 8, draft_k = 2, golden_chunk = 8; bool user_draft_k = false; std::string spec_pack, vision_pack, vision_mode = "auto"; bool no_mps = false, no_mpp = false, no_pipe = false, no_spec = false, no_vision = false; std::string golden_in, golden_out; bool serve = false; int eos_id = 2; int prefix_cache_arg = 1, max_ckpts_arg = 16, conv_cache_mib_arg = -1, conv_cache_slots_arg = 12, conv_cache_min_tokens_arg = 1024; int kv_resident_arg = -1, kv_grow_arg = -1;
+    uint32_t ctx = 32768, arena_mib = 0;
+    bool all_logits = false, kv_q8 = false;
+    std::string trace_path, bench_name, vision_test_img; int max_blocks = 1000; uint32_t gemm_min = 16, bench_m = 512, fuse_max = 8, draft_k = 2, golden_chunk = 8; bool user_draft_k = false; std::string spec_pack, vision_pack, vision_mode = "auto"; bool no_mps = false, no_mpp = false, no_pipe = false, no_spec = false, no_vision = false; std::string golden_in, golden_out; bool serve = false; int eos_id = 2; int prefix_cache_arg = 1, max_ckpts_arg = 16, conv_cache_mib_arg = -1, conv_cache_slots_arg = 12, conv_cache_min_tokens_arg = 1024; int kv_resident_arg = -1, kv_grow_arg = -1;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         auto nx = [&]() { return std::string(argv[++i]); };
         if (a == "--version") { printf("strata-nemochonk %s (metal)\n", NEMOCHONK_VERSION); return 0; }
-        else if (a == "--help" || a == "-h") { printf("strata-nemochonk %s (metal)\nusage: strata-nemochonk --model PACK [--metallib LIB] (--serve | --prompts FILE) [--gen N] [--ctx N] [--kv-resident N] [--kv-grow | --no-kv-grow]\n  --serve  the line protocol of serve/server.py on stdin / stdout\n", NEMOCHONK_VERSION); return 0; }
+        else if (a == "--help" || a == "-h") { printf("strata-nemochonk %s (metal)\nusage: strata-nemochonk --model PACK [--metallib LIB] (--serve | --prompts FILE) [--gen N] [--ctx N] [--kv bf16|q8_0] [--expert-arena-mib N] [--kv-resident N] [--kv-grow | --no-kv-grow]\n  --serve  the line protocol of serve/server.py on stdin / stdout\n  --kv q8_0  K/V cache in 8 bits\n  --expert-arena-mib N  GGUF: keep N MiB of routed experts in memory and stream the rest from SSD (auto when GGUF exceeds working set)\n", NEMOCHONK_VERSION); return 0; }
         else if (a == "--model") model = nx();
         else if (a == "--metallib") metallib = nx();
         else if (a == "--prompts") prompts = nx();
@@ -5786,9 +6753,16 @@ int main(int argc, char** argv) {
         else if (a == "--golden-chunk") golden_chunk = uint32_t(atoi(nx().c_str()));
         else if (a == "--no-mpp") no_mpp = true;
         else if (a == "--spec-pack") spec_pack = nx();
+        else if (a == "--expert-arena-mib") arena_mib = uint32_t(atoi(nx().c_str()));
+        else if (a == "--kv") {
+            const std::string v = nx();
+            if (v != "bf16" && v != "fp16" && v != "f16" && v != "q8_0") { fprintf(stderr, "--kv takes bf16 or q8_0\n"); return 1; }
+            kv_q8 = (v == "q8_0");
+        }
         else if (a == "--vision") vision_pack = nx();
         else if (a == "--vision-mode") vision_mode = nx();
         else if (a == "--no-vision") no_vision = true;
+        else if (a == "--vision-test") vision_test_img = nx();
         else if (a == "--draft-k") { draft_k = uint32_t(atoi(nx().c_str())); user_draft_k = true; }
         else if (a == "--prefix-cache") prefix_cache_arg = atoi(nx().c_str());
         else if (a == "--max-ckpts") max_ckpts_arg = atoi(nx().c_str());
@@ -5832,11 +6806,68 @@ int main(int argc, char** argv) {
             metallib = (std::filesystem::path(exe).parent_path() / "nc_kernels.metallib").string();
         }
     }
+    if (!vision_test_img.empty()) {
+        if (vision_pack.empty() || metallib.empty()) {
+            fprintf(stderr, "--vision-test requires --vision PACK [--metallib LIB]\n");
+            return 1;
+        }
+        Engine eng;
+        std::string err;
+        if (!eng.init_metal_only(metallib, err)) { fprintf(stderr, "Metal init failed: %s\n", err.c_str()); return 1; }
+        std::vector<float> chw;
+        int ih = 0, iw = 0;
+        if (!ncx_load_image_rgb(vision_test_img, 0, 0, chw, &ih, &iw, 1540)) {
+            fprintf(stderr, "cannot load image: %s\n", vision_test_img.c_str());
+            return 1;
+        }
+        const uint64_t alloc0 = uint64_t([eng.dev currentAllocatedSize]);
+        if (!eng.load_vision(vision_pack, vision_mode, err)) { fprintf(stderr, "load_vision failed: %s\n", err.c_str()); return 1; }
+        const uint64_t alloc_loaded = uint64_t([eng.dev currentAllocatedSize]);
+        std::vector<uint16_t> g_out, c_out;
+        double gms[4] = {}, cms[4] = {};
+        if (!eng.encode_vision_image(chw.data(), ih, iw, g_out, gms, err)) { fprintf(stderr, "GPU vision encode failed: %s\n", err.c_str()); return 1; }
+        const uint64_t alloc_after = uint64_t([eng.dev currentAllocatedSize]);
+        double gms2[4] = {};
+        if (!eng.encode_vision_image(chw.data(), ih, iw, g_out, gms2, err)) { fprintf(stderr, "GPU vision encode 2 failed: %s\n", err.c_str()); return 1; }
+        const uint64_t alloc_after2 = uint64_t([eng.dev currentAllocatedSize]);
+        ncx::Pack pk;
+        if (!pk.open(vision_pack, err)) { fprintf(stderr, "open vision pack failed: %s\n", err.c_str()); return 1; }
+        ncxv::CpuVision ref;
+        ref.cap_70_default = true;
+        ref.round_bf16 = false;
+        if (!ref.load(pk, err) || !ref.encode(chw.data(), ih, iw, c_out, cms, err)) {
+            fprintf(stderr, "CPU ref vision failed: %s\n", err.c_str());
+            return 1;
+        }
+        auto bf_to_f = [](uint16_t u) { uint32_t x = uint32_t(u) << 16; float f; memcpy(&f, &x, 4); return f; };
+        double dot = 0, ng = 0, nc = 0, mad = 0, maxd = 0;
+        size_t exact = 0;
+        const size_t N = std::min(g_out.size(), c_out.size());
+        for (size_t i = 0; i < N; ++i) {
+            if (g_out[i] == c_out[i]) ++exact;
+            const double a = bf_to_f(g_out[i]), b = bf_to_f(c_out[i]);
+            dot += a * b; ng += a * a; nc += b * b;
+            const double d = std::abs(a - b);
+            mad += d; if (d > maxd) maxd = d;
+        }
+        const double cos_sim = (ng > 0 && nc > 0) ? (dot / (std::sqrt(ng) * std::sqrt(nc))) : 0.0;
+        printf("VISION_TEST device=%s mode=%s label=%s img=%dx%d tokens=%zu\n",
+               [[eng.dev name] UTF8String], vision_mode.c_str(), eng.vision_label(), iw, ih, N / 3072u);
+        printf("VISION_TIMING gpu_run1_ms=%.1f gpu_run2_ms=%.1f (pre=%.1f vit=%.1f proj=%.1f) cpu_ms=%.1f speedup=%.2fx\n",
+               gms[3], gms2[3], gms2[0], gms2[1], gms2[2], cms[3], gms2[3] > 0 ? cms[3] / gms2[3] : 0.0);
+        printf("VISION_PARITY cos=%.8f max_abs=%.6f mean_abs=%.7f bf16_exact=%.2f%%\n",
+               cos_sim, maxd, N ? mad / double(N) : 0.0, N ? 100.0 * double(exact) / double(N) : 0.0);
+        printf("VISION_MEM alloc0=%.1fMiB loaded=%.1fMiB after1=%.1fMiB after2=%.1fMiB\n",
+               double(alloc0) / 1048576.0, double(alloc_loaded) / 1048576.0, double(alloc_after) / 1048576.0, double(alloc_after2) / 1048576.0);
+        return (cos_sim >= 0.9999) ? 0 : 2;
+    }
     if (model.empty() || metallib.empty() || (prompts.empty() && !serve && bench_name.empty() && golden_in.empty())) {
         fprintf(stderr, "usage: %s --model PACK --metallib LIB --prompts FILE [--gen N] [--out F] [--ctx N] [--all-logits]\n", argv[0]);
         return 1;
     }
     Engine eng;
+    eng.kv_q8 = kv_q8;
+    eng.arena_mib = arena_mib;
     eng.kv_resident_arg = kv_resident_arg;
     eng.kv_grow_arg = kv_grow_arg;
     std::string err;
@@ -5845,7 +6876,9 @@ int main(int argc, char** argv) {
     fprintf(stderr, "loaded in %.2fs (device %s)\n", now_s() - t0, [[eng.dev name] UTF8String]);
     if (const char* e = getenv("NC_TS")) eng.force_ts = uint32_t(atoi(e));
     if (getenv("NC_CONC")) eng.conc = true;
-    eng.max_blocks = max_blocks; eng.gemm_min_m = gemm_min; eng.fuse_max_t = fuse_max; eng.use_mps = !no_mps; eng.use_mpp = !no_mpp;
+    bool gpu_has_metal4 = false;
+    if (@available(macOS 26.0, *)) { gpu_has_metal4 = [eng.dev supportsFamily:MTLGPUFamilyMetal4]; }
+    eng.max_blocks = max_blocks; eng.gemm_min_m = gemm_min; eng.fuse_max_t = fuse_max; eng.use_mps = !no_mps; eng.use_mpp = !no_mpp && gpu_has_metal4;
     if (getenv("NC_PROF")) eng.prof_init();
     if (const char* sk = getenv("NC_SKIP")) { eng.skip_e = strchr(sk, 'e'); eng.skip_g = strchr(sk, 'g'); eng.skip_a = strchr(sk, 'a'); eng.skip_m = strchr(sk, 'm'); eng.skip_h = strchr(sk, 'h'); }
     if (const char* sm = getenv("NC_SKIPM")) { /* fast_moe parts: g gate+down, 1 stage 1, 2 stage 2, u up_combine, w shared w1, v shared w2 */
@@ -5857,16 +6890,10 @@ int main(int argc, char** argv) {
     if (!spec_pack.empty() && !eng.load_mtp(spec_pack, err)) {
         fprintf(stderr, "[nc] WARNING: drafter failed to load (%s: %s); continuing without speculative drafting\n",
                 spec_pack.c_str(), err.c_str());
-        eng.mtp_ok = false;
-        eng.mtp.sec1 = nil;
-        eng.mtp.sec3 = nil;
-        eng.mtp.sec4_chunks.clear();
-        eng.mtp.tens.clear();
-        if (eng.mtp_map) { munmap(eng.mtp_map, eng.mtp_len); eng.mtp_map = nullptr; eng.mtp_len = 0; }
     }
     if (!vision_pack.empty() && !no_vision) {
         std::string verr;
-        if (!eng.load_vision(vision_pack, verr)) {
+        if (!eng.load_vision(vision_pack, vision_mode, verr)) {
             fprintf(stderr, "[metal] WARNING: vision pack failed to load (%s: %s); continuing without vision\n",
                     vision_pack.c_str(), verr.c_str());
         }
@@ -5965,6 +6992,9 @@ int main(int argc, char** argv) {
             }
         }
         const double td = now_s() - t0;
+        if (eng.xa.on)
+            fprintf(stderr, "[%s] experts: %.2f%% of %llu lookups in memory, %llu read (%.2f s)\n", name.c_str(),
+                    100.0 * double(eng.xa.hits) / double(std::max<uint64_t>(1, eng.xa.lookups)), eng.xa.lookups, eng.xa.reads, eng.xa.read_s);
         if (eng.prof) eng.prof_print(gen - 1);
         if (gen > 1)
             fprintf(stderr, "[%s] decode %d tokens in %.2fs (%.2f tok/s; steady after 8: %.2f tok/s)\n", name.c_str(), gen - 1, td,

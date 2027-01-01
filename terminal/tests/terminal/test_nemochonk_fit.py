@@ -27,8 +27,11 @@ class Numbers(unittest.TestCase):
 
     def test_kv_per_token(self):
         self.assertAlmostEqual(N.kv_gib(1024 * 1024, "bf16", dmtp5=False), 8 * 1280 * 1048576 / 2 ** 30, places=3)       # 10 GiB for a million tokens in bf16 (ncx_main.cu)
-        self.assertLess(N.kv_gib(131072, "q8_0"), N.kv_gib(131072, "bf16"))
-        self.assertLess(N.kv_gib(131072, "q4_0"), N.kv_gib(131072, "q8_0"))
+        for fmt, gib in (("bf16", 5.0), ("q8_0", 3.125), ("q4_0", 2.125)):
+            p = N.launch_plan("Ultra", [card(0, 32)], 128, slots=4, ctx=131072, kv=fmt)
+            self.assertEqual(p["kv_max_gib"], gib)
+            self.assertEqual(p["args"][p["args"].index("--kv") + 1], fmt)
+        self.assertNotIn("--kv", N.launch_plan("Ultra", [card(0, 32)], 128)["args"])
         self.assertGreater(N.kv_gib(4096, "bf16", True), N.kv_gib(4096, "bf16", False))      # DMTP5 adds one DSA layer
 
     def test_fixed_part_follows_the_engines_plan_code(self):
@@ -165,7 +168,8 @@ class Profiles(unittest.TestCase):
         self.assertFalse(small["elastic"])
 
     def test_only_the_engines_slot_count(self):
-        self.assertEqual(N.plan("Ultra", [24], 64, slots=8)["slots"], 1)
+        self.assertEqual(N.plan("Ultra", [24], 64)["slots"], 1)
+        self.assertEqual(N.plan("Ultra", [24], 64, slots=8)["slots"], 4)
 
     def test_recommend_and_contexts(self):
         self.assertEqual(N.RECOMMEND_SSD_GIB, 0.5)
@@ -176,7 +180,8 @@ class Profiles(unittest.TestCase):
         self.assertEqual(N.recommend([24], 64, ram_available_gib=48.0), "Ultra")
         self.assertEqual(N.recommend([24], 64, ram_available_gib=30.0), "Compact")    # live RAM tight -> Compact
         self.assertEqual(N.recommend([24], 32), "Compact")                            # 32 GB RAM -> would spill to SSD on Ultra
-        self.assertEqual(N.recommend([12], 48), "Compact")                            # 48 GB RAM leaves < 6 GiB headroom on Ultra
+        self.assertEqual(N.recommend([12], 48), "Ultra")                              # ALL-GPU dynamic elastic vision leaves RAM free: 48 GB RAM fits Ultra cleanly
+        self.assertEqual(N.recommend([12], 48, ram_available_gib=38.0), "Compact")    # tight live RAM leaves < 6 GiB headroom on Ultra -> Compact
         self.assertEqual(N.recommend([16], 48, ram_available_gib=36.0), "Compact")    # live desktop RAM on 48 GB -> Compact
         self.assertEqual(N.recommend([24], 48, ram_available_gib=32.0), "Compact")    # live RAM margin < 6 GiB -> Compact
         self.assertEqual(N.recommend([8], 32), "Compact")                             # Ultra does not fit / spills to SSD
@@ -375,34 +380,33 @@ class DraftingDefault(unittest.TestCase):
             self.assertNotIn("--dmtp5", off["args"])
 
     def test_a_drafting_card_gets_the_shard_the_flag_and_a_lower_budget(self):
-        # Default on 32 GB RTX 5090: vision defaults to GPU (unified >=24 GB policy), so Fast Partial-MTP (0.35 GiB) + GPU Vision (1.9 GiB) is held back
+        # Default on 32 GB RTX 5090: vision defaults to GPU (v0.2.47 elastic Vision uses 0.00 GiB idle VRAM), so only Fast Partial-MTP (0.35 GiB) is held back
         out = N.launch_plan("Compact", [RTX5090], 128.0, dmtp5_path="/m/D.strata", vision_path="/m/V.strata")
         a = out["args"]
         self.assertEqual(a[a.index("--dmtp5") + 1], "/m/D.strata")
         self.assertTrue(out["dmtp5"] and out["dmtp5_planned"])
         self.assertEqual(out["vision_device"], "gpu")
-        self.assertAlmostEqual(out["vram_hold_gib"], 0.35 + 1.9, places=2)
+        self.assertAlmostEqual(out["vram_hold_gib"], 0.35, places=2)
         m = out["memory_args"]
-        self.assertAlmostEqual(float(m[m.index("--vram-gib") + 1]), round(31.4 - 2.25, 2), places=2)
-        # User explicitly moving Vision to CPU on 32 GB RTX 5090 holds back only Fast Partial-MTP (0.35 GiB)
+        self.assertAlmostEqual(float(m[m.index("--vram-gib") + 1]), round(31.4 - 0.35, 2), places=2)
+        # User explicitly moving Vision to CPU on 32 GB RTX 5090 still holds back only Fast Partial-MTP (0.35 GiB)
         cpu_vis = N.launch_plan("Compact", [RTX5090], 128.0, dmtp5_path="/m/D.strata", vision_path="/m/V.strata", vision_device_choice="cpu")
         self.assertEqual(cpu_vis["vision_device"], "cpu")
         self.assertAlmostEqual(cpu_vis["vram_hold_gib"], 0.35, places=2)
         self.assertAlmostEqual(float(cpu_vis["memory_args"][cpu_vis["memory_args"].index("--vram-gib") + 1]), round(31.4 - 0.35, 2), places=2)
         plain_gpu = N.launch_plan("Compact", [RTX5090], 128.0, dmtp5="off", vision_path="/m/V.strata", vision_device_choice="gpu")
-        m = plain_gpu["memory_args"]                                                # no drafter, GPU pictures, 40 % resident: picture room kept
-        self.assertAlmostEqual(float(m[m.index("--vram-gib") + 1]), round(31.4 - 1.9, 2), places=2)
-        self.assertAlmostEqual(plain_gpu["vram_hold_gib"], 1.9, places=2)
+        self.assertNotIn("--vram-gib", plain_gpu["memory_args"])                    # no drafter, elastic GPU pictures: 0.00 GiB idle holdback
+        self.assertAlmostEqual(plain_gpu["vram_hold_gib"], 0.0, places=2)
         plain = N.launch_plan("Compact", [RTX5090], 128.0, dmtp5="off", vision_path="/m/V.strata", vision_device_choice="cpu")
         self.assertNotIn("--vram-gib", plain["memory_args"])                        # CPU pictures + plain: ALL the card
-        # 96 GB PRO 6000 defaults Vision to GPU
+        # 96 GB PRO 6000 defaults Vision to GPU (0.00 GiB Vision holdback, 0.35 GiB Fast Partial-MTP)
         pro = N.launch_plan("Ultra", [PRO6000], 128.0, dmtp5_path="/m/D.strata", vision_path="/m/V.strata")
         self.assertEqual(pro["vision_device"], "gpu")
-        self.assertAlmostEqual(pro["vram_hold_gib"], 0.35 + 1.9, places=2)
+        self.assertAlmostEqual(pro["vram_hold_gib"], 0.35, places=2)
         p5080 = N.launch_plan("Compact", [RTX5080], 128.0, vision_path="/m/V.strata", dmtp5_path="/m/D.strata")
-        self.assertEqual(p5080["vision_device"], "cpu")
+        self.assertEqual(p5080["vision_device"], "gpu")
         self.assertTrue(p5080["dmtp5"])
-        self.assertAlmostEqual(p5080["vram_hold_gib"], 0.35, places=2)              # 16 GB 5080 drafts with Fast Partial-MTP (0.35 GiB hold), pictures on CPU
+        self.assertAlmostEqual(p5080["vram_hold_gib"], 0.35, places=2)              # 16 GB 5080 drafts with Fast Partial-MTP (0.35 GiB hold), ALL-GPU elastic Vision (0.00 GiB idle)
         nopic = N.launch_plan("Compact", [RTX5090], 128.0, dmtp5="off", vision=False)
         self.assertNotIn("--vram-gib", nopic["memory_args"])
         novis = N.launch_plan("Compact", [RTX5090], 128.0, vision=False, dmtp5_path="/m/D.strata")
@@ -463,8 +467,7 @@ class LaunchPlan(unittest.TestCase):
     def test_q8_kv_and_a_96gb_card(self):
         out = N.launch_plan("Compact", [{**card(0, 96, "12.0"), "name": "NVIDIA RTX PRO 6000 Blackwell"}], 128.0, kv="q8_0", dmtp5="on", dmtp5_path="/m/D.strata")
         a = out["args"]
-        self.assertEqual(a, ["--ctx", str(F.DEFAULT_CONTEXT), "--dmtp5", "/m/D.strata"])
-        self.assertNotIn("--kv", a)                                     # ncx has no KV flag: it plans the KV itself
+        self.assertEqual(a, ["--ctx", str(F.DEFAULT_CONTEXT), "--kv", "q8_0", "--dmtp5", "/m/D.strata"])
         self.assertEqual(out["tier"], "vram")
 
     def test_unified_memory_and_no_card_have_no_gpu_flags_beyond_the_engines(self):
@@ -492,10 +495,54 @@ class LaunchPlan(unittest.TestCase):
         self.assertIn("--peer-device", ultra_20["args"])
         ultra_24 = N.launch_plan("Ultra", two_24, 64.0, backend="cuda")
         self.assertIn("--peer-device", ultra_24["args"])
-        # 2x24 GB HIP Compact: peer mode is CUDA-only -> no --peer-device
+        # 2x24 GB HIP Compact: the peer route on HIP is the host-staged pool -> --peer-device 1 --peer-pool, both cards kept
         hip_24 = N.launch_plan("Compact", two_24, 64.0, backend="hip")
-        self.assertNotIn("--peer-device", hip_24["args"])
-        self.assertEqual(hip_24["mode"], "single_gpu")
+        self.assertIn("--peer-device", hip_24["args"])
+        self.assertEqual(hip_24["args"][hip_24["args"].index("--peer-device") + 1], "1")
+        self.assertIn("--peer-pool", hip_24["args"])
+        self.assertEqual(hip_24["mode"], "peer_pool")
+        self.assertEqual(len(hip_24["cards"]), 2)
+
+    def test_auto_kv_resident_unified_18pct_rule(self):
+        """#12307/#12280/#12313: serve and ncx_kv_stream.hpp share ONE 18% rule (8192 on <=12.5G, 16384 above)."""
+        # RTX 3090 24 GB @ 128K & 256K: OFF (recovers ~120 tok/s); @ 512K & 1M: 16384
+        self.assertIsNone(N.auto_kv_resident_cells(24.0, 131072))
+        self.assertIsNone(N.auto_kv_resident_cells(24.0, 262144))
+        self.assertEqual(N.auto_kv_resident_cells(24.0, 524288), 16384)
+        self.assertEqual(N.auto_kv_resident_cells(24.0, 1048576), 16384)
+        # RTX 5060 Ti 16 GB @ 128K & 256K: OFF (keeps elastic VMM + expert slots); @ 512K: 16384
+        self.assertIsNone(N.auto_kv_resident_cells(16.0, 131072))
+        self.assertIsNone(N.auto_kv_resident_cells(16.0, 262144))
+        self.assertEqual(N.auto_kv_resident_cells(16.0, 524288), 16384)
+        # #12530: 10-12 GB @ 128K & 256K: OFF (no -36% decode drop on RTX 3080 10 GB / 12 GB); @ 512K: 8192
+        self.assertIsNone(N.auto_kv_resident_cells(10.0, 262144))
+        self.assertEqual(N.auto_kv_resident_cells(10.0, 524288), 8192)
+        self.assertIsNone(N.auto_kv_resident_cells(12.0, 131072))
+        self.assertIsNone(N.auto_kv_resident_cells(12.0, 262144))
+        self.assertEqual(N.auto_kv_resident_cells(12.0, 524288), 8192)
+        self.assertEqual(N.auto_kv_resident_cells(8.0, 131072), 8192)
+        self.assertIsNone(N.auto_kv_resident_cells(32.0, 524288))
+        self.assertEqual(N.auto_kv_resident_cells(32.0, 1048576), 16384)
+        # Quantized KV (int8/q8_0) shrinks KV bytes so 12 GB @ 256K fits in VRAM without streaming
+        self.assertIsNone(N.auto_kv_resident_cells(12.0, 262144, kv="int8"))
+        # Explicit --kv-resident and --kv-grow still win
+        self.assertEqual(N.auto_kv_resident_cells(24.0, 524288, explicit=0), 0)
+        self.assertIsNone(N.auto_kv_resident_cells(16.0, 524288, kv_grow=True))
+
+    def test_hip_peer_pool_ultra_two_20_gib_cards(self):
+        # Ultra's 42.2 GiB expert pack fits no single 20 GiB card, but peer-pool holds a shard on the second card + pinned RAM.
+        two_20 = [card(3, 20), card(1, 20)]
+        out = N.launch_plan("Ultra", two_20, 62.0, backend="hip")
+        self.assertIn("--peer-device", out["args"])
+        self.assertEqual(out["args"][out["args"].index("--peer-device") + 1], "1")
+        self.assertIn("--peer-pool", out["args"])
+        self.assertEqual(out["mode"], "peer_pool")
+        self.assertEqual(len(out["cards"]), 2)
+        # One HIP card: no peer flags at all, single-GPU pool+RAM on the lead card.
+        one = N.launch_plan("Ultra", [card(1, 20)], 62.0, backend="hip")
+        self.assertNotIn("--peer-device", one["args"])
+        self.assertNotIn("--peer-pool", one["args"])
+        self.assertEqual(one["mode"], "single_gpu")
 
 
 class VisionDevice(unittest.TestCase):
@@ -503,9 +550,9 @@ class VisionDevice(unittest.TestCase):
     unified-memory PCs (Strix Halo, Mac, DGX Spark) and >=24 GB cards (23.6/24/32/48/96 GB) default to GPU; the person's override (--vision/--vision-mode or STRATA_NEMOCHONK_VISION_DEVICE) always wins."""
 
     def test_the_rule_by_card_size(self):
-        for gb, device in ((8, "cpu"), (10, "cpu"), (12, "cpu"), (16, "cpu"), (20, "cpu"), (22, "cpu"), (23.6, "gpu"), (24, "gpu"), (32, "gpu"), (39.5, "gpu"), (48, "gpu"), (96, "gpu")):
-            self.assertEqual(N.vision_device(None, gb, False, env={}), device, gb)
-            self.assertEqual(N.plan("Compact", [gb], 64, vision_device_choice=None)["vision_device"], device, gb)
+        for gb in (8, 10, 12, 16, 20, 22, 23.6, 24, 32, 39.5, 48, 96):
+            self.assertEqual(N.vision_device(None, gb, False, env={}), "gpu", gb)
+            self.assertEqual(N.plan("Compact", [gb], 64, vision_device_choice=None)["vision_device"], "gpu", gb)
 
     def test_unified_memory_and_no_card(self):
         self.assertEqual(N.vision_device(None, None, True, env={}), "gpu")
@@ -516,30 +563,30 @@ class VisionDevice(unittest.TestCase):
         self.assertEqual(mac["vision_device"], "gpu")
 
     def test_the_ram_it_counts(self):
-        cpu = N.plan("Ultra", [16], 64)
+        gpu16 = N.plan("Ultra", [16], 64)
+        self.assertEqual((gpu16["vision_device"], gpu16["vision_ram_gib"]), ("gpu", 0.0))
+        cpu = N.plan("Ultra", [16], 64, vision_device_choice="cpu")
         self.assertEqual(cpu["vision_device"], "cpu")
         self.assertAlmostEqual(cpu["vision_ram_gib"], 1.62, places=2)
         self.assertIn("processor", cpu["vision_words"])
         self.assertIn("1.62 GiB of RAM", cpu["vision_words"])
-        cpu20 = N.plan("Ultra", [20], 64)
-        self.assertEqual((cpu20["vision_device"], cpu20["vision_ram_gib"]), ("cpu", 1.62))
-        gpu = N.plan("Ultra", [48], 64)
-        self.assertEqual((gpu["vision_device"], gpu["vision_ram_gib"]), ("gpu", 0.0))
-        self.assertIn("on the card", gpu["vision_words"])
-        # on the card the 1.62 GiB comes out of the experts' room, on the processor out of the RAM
+        gpu48 = N.plan("Ultra", [48], 64)
+        self.assertEqual((gpu48["vision_device"], gpu48["vision_ram_gib"]), ("gpu", 0.0))
+        self.assertIn("on the card", gpu48["vision_words"])
+        # v0.2.47 dynamic elastic Vision uses 0.00 GiB idle VRAM on discrete cards (borrowing expert-tail VRAM only during encode)
         gpu32 = N.plan("Ultra", [32], 64, vision_device_choice="gpu")
         no_pic = N.plan("Ultra", [32], 64, vision=False)
-        self.assertGreater(no_pic["experts_vram_gib"], gpu32["experts_vram_gib"])
-        self.assertAlmostEqual(no_pic["experts_vram_gib"] - gpu32["experts_vram_gib"], 1.62 + gpu32["vram_hold_gib"], delta=0.05)     # (+ the picture room a 40 %-resident plain start keeps, vision_hold)
-        self.assertGreater(N.plan("Ultra", [16], 64)["ram_use_gib"], N.plan("Ultra", [16], 64, vision=False)["ram_use_gib"])       # the reader's weights take RAM the experts could have used
+        self.assertAlmostEqual(gpu32["vram_hold_gib"], 0.0, places=2)
+        self.assertAlmostEqual(no_pic["experts_vram_gib"], gpu32["experts_vram_gib"], places=2)
+        self.assertGreater(cpu["ram_use_gib"], N.plan("Ultra", [16], 64, vision=False)["ram_use_gib"])       # explicit CPU reader's weights take RAM
         self.assertIsNone(N.plan("Ultra", [16], 64, vision=False)["vision_device"])
         self.assertEqual(N.plan("Ultra", [16], 64, vision=False)["vision_words"], "pictures are off")
 
     def test_the_person_wins(self):
         self.assertEqual(N.vision_device("gpu", 8, False, env={}), "gpu")
         self.assertEqual(N.vision_device("cpu", 96, False, env={}), "cpu")
-        self.assertEqual(N.vision_device(None, 8, False, env={F.VISION_DEVICE_ENV: "gpu"}), "gpu")
-        self.assertEqual(N.vision_device("on", 8, False, env={F.VISION_DEVICE_ENV: "nonsense"}), "cpu")      #  is no device: the rule decides
+        self.assertEqual(N.vision_device(None, 8, False, env={F.VISION_DEVICE_ENV: "cpu"}), "cpu")
+        self.assertEqual(N.vision_device("on", 8, False, env={F.VISION_DEVICE_ENV: "nonsense"}), "gpu")      # invalid env -> ALL-GPU default rule decides
         self.assertEqual(N.plan("Ultra", [12], 64, vision_device_choice="gpu")["vision_device"], "gpu")
         self.assertEqual(N.plan("Ultra", [48], 96, vision_device_choice="cpu")["vision_device"], "cpu")
 
@@ -547,7 +594,7 @@ class VisionDevice(unittest.TestCase):
         self.assertIsNone(N.ENGINE_FLAGS["vision_device"])
         out = N.launch_plan("Ultra", [card(0, 12)], 64.0, vision_path="/m/V.strata")
         self.assertNotIn("--vision-device", out["args"])
-        self.assertEqual(out["vision_device"], "cpu")
+        self.assertEqual(out["vision_device"], "gpu")
 
 
 if __name__ == "__main__":

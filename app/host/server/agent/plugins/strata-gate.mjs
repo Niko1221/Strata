@@ -11,8 +11,8 @@
  * The command `/strata-gate` lets the host confirm that the gate is loaded before a Manual turn starts: without it the sandbox would be open and nobody asking.
  */
 
-import { readFileSync } from 'node:fs';
-import { isAbsolute, relative, resolve } from 'node:path';
+import { readFileSync, realpathSync } from 'node:fs';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { approvalVersion } from '../approval-version.mjs';
 import { REACHES, TOO_FAR, argumentsOf, blockedDecision, closedPlace, farPath, hiddenIn, idOf, pathForm, reachRefusal, understood } from '../closed-places.mjs';
 import { linkFor } from '../goal-link.mjs';
@@ -311,13 +311,87 @@ const MODE_CHANGED = 'The mode of this chat was changed just now, so this call d
 const GONE = 'This did not run, and no tool can run here now: the chat that this work belongs to is closed, or its mode is not known. End with a short answer that says what is done and what is not.';
 const FILES_FIRST = 'Nothing was run. Each command waits here until the person allows it, and nobody may be there. Look with read, glob and grep, change files with edit and write. If this command is really needed, send it again: then the person is asked.';
 
-/** `web`: { provider: the name of the search service, skipAsk: the person wants no question }. `blocked`: the closed places at the start; `settings`: the file that names those of now (tools-settings.mjs, writeToolFile). */
-export function apply(ctx, { web = {}, blocked: atStart = [], settings, skillCopies } = {}) {
+/**
+ * True when `file` resolves cleanly inside `root` without escaping via `..`, symlinks,
+ * or special files. Uses `approvalVersion` (which rejects every intermediate symlink and
+ * verifies real inode containment) plus `realpathSync.native` on existing ancestors.
+ */
+export function isWithinRealFolder(root, file, cwd = root) {
+  if (typeof root !== 'string' || !root.trim() || typeof file !== 'string' || !file.trim() || /[\0-\x1f]/.test(file)) return false;
+  const target = resolve(cwd || root, file);
+  if (!approvalVersion(root, { name: 'edit', args: { file_path: target } })) return false;
+  try {
+    const realRoot = realpathSync.native(root);
+    let probe = target;
+    const tail = [];
+    for (;;) {
+      try {
+        probe = join(realpathSync.native(probe), ...tail);
+        break;
+      } catch (e) {
+        if (e?.code !== 'ENOENT' || dirname(probe) === probe) return false;
+        tail.unshift(basename(probe));
+        probe = dirname(probe);
+      }
+    }
+    const rel = relative(realRoot, probe);
+    return !!rel && !isAbsolute(rel) && rel !== '..' && !rel.startsWith(`..${sep}`);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * G-21 (#7541): True ONLY for file write/edit calls whose canonical real path lies strictly inside
+ * an explicitly trusted folder AND does not touch any blocked folder. Shell commands, deletes via
+ * shell, and connected MCP tools NEVER match. Blocked folders ALWAYS win.
+ */
+export function isTrustedEditTarget(exec, trusted = [], cwd = null, blocked = []) {
+  if (!EDITS.has(exec?.name) || !Array.isArray(trusted) || !trusted.length) return false;
+  const args = argumentsOf(exec);
+  const file = args.file_path ?? args.path;
+  if (typeof file !== 'string' || !file.trim()) return false;
+  // Blocked folders ALWAYS win — even a blocked folder nested inside a trusted folder!
+  if (Array.isArray(blocked) && blocked.length) {
+    const place = closedPlace(exec, blocked, cwd);
+    if (place || blockedDecision(exec, blocked, cwd, place)) return false;
+  }
+  const target = cwd ? resolve(cwd, file) : resolve(file);
+  for (const entry of trusted) {
+    const root = typeof entry === 'string' ? entry : entry?.shown;
+    if (root && isWithinRealFolder(root, target, root)) return true;
+  }
+  return false;
+}
+
+/** `web`: { provider: the name of the search service, skipAsk: the person wants no question }. `blocked`: the closed places at the start; `trusted`: trusted folders for file writes/edits; `settings`: the file that names those of now (tools-settings.mjs, writeToolFile); `chatGrants`: ephemeral host file holding session-scoped "Allow edits in this chat" grants. */
+export function apply(ctx, { web = {}, blocked: atStart = [], trusted: trustedAtStart = [], settings, chatGrants, skillCopies } = {}) {
   /** A folder blocked in Settings is closed from the next call on, also in the middle of a reply. One that was unblocked opens with the next start. */
-  let added = [], webAsks = false;      // webAsks: the person took "without asking" back since the start
-  const blockedNow = () => {
-    if (settings) try { const { blocked: now, webWithoutAsking } = JSON.parse(readFileSync(settings, 'utf8')); webAsks = webWithoutAsking === false; if (Array.isArray(now)) added = now.filter(f => !atStart.some(b => b.shown === f.shown)); } catch { /* as it was last */ }
-    return [...atStart, ...added];
+  let added = [], trustedList = Array.isArray(trustedAtStart) ? trustedAtStart : [], webAsks = false;      // webAsks: the person took "without asking" back since the start
+  const readSettingsSnapshot = () => {
+    if (!settings) return;
+    try {
+      const parsed = JSON.parse(readFileSync(settings, 'utf8'));
+      webAsks = parsed.webWithoutAsking === false;
+      if (Array.isArray(parsed.blocked)) added = parsed.blocked.filter(f => !atStart.some(b => b.shown === f.shown));
+      if (Array.isArray(parsed.trusted)) trustedList = parsed.trusted;
+    } catch { /* as it was last */ }
+  };
+  const blockedNow = () => { readSettingsSnapshot(); return [...atStart, ...added]; };
+  const trustedNow = () => { readSettingsSnapshot(); return trustedList; };
+  const chatGrantRevokedAt = new WeakMap();
+  const sessionIdOf = session => session?.id ?? session?.header?.id ?? null;
+  const hasChatEditGrant = owner => {
+    if (!chatGrants || !owner) return false;
+    const id = sessionIdOf(owner);
+    if (!id) return false;
+    try {
+      const data = JSON.parse(readFileSync(chatGrants, 'utf8'));
+      const grantedAt = Number(data?.grants?.[id]);
+      if (!Number.isFinite(grantedAt) || grantedAt <= 0) return false;
+      const revokedAt = chatGrantRevokedAt.get(owner) ?? 0;
+      return grantedAt > revokedAt;
+    } catch { return false; }
   };
   const webAllowed = new WeakSet();
   /** The question already on the screen of a chat: two searches started together share one card. */
@@ -361,6 +435,7 @@ export function apply(ctx, { web = {}, blocked: atStart = [], settings, skillCop
       planRevision.set(session, (planRevision.get(session) ?? 0) + 1);
       webAllowed.delete(session);
       webAsking.delete(session);
+      chatGrantRevokedAt.set(session, Date.now());
     }
   });
   // The Harness asks *after* tools/pre-execute. Look again here, between the answer and the call, also for a helper that outlived its parent.
@@ -370,7 +445,10 @@ export function apply(ctx, { web = {}, blocked: atStart = [], settings, skillCop
     reviewed.delete(exec);
     if (!seen || ownerOf(exec.agent.session) !== seen.owner || planRevision.get(seen.owner) !== seen.revision) return MODE_CHANGED;
     if (![seen.preset, BYPASS_PRESET].includes(presetOf(seen.owner))) return MODE_CHANGED;
-    if (free.get(exec) === 'edits' && !mayEdit(seen.owner.header.cwd, exec.arguments?.file_path)) return CHANGED;      // a link can come between the answer and the call
+    const grantedKind = free.get(exec);
+    if (grantedKind === 'edits' && !mayEdit(seen.owner.header.cwd, exec.arguments?.file_path)) return CHANGED;      // a link can come between the answer and the call
+    if (grantedKind === 'chat-edits' && !isWithinRealFolder(seen.owner.header?.cwd, argumentsOf(exec).file_path, folderOf(exec.agent.session))) return CHANGED;
+    if (grantedKind === 'trusted-edits' && !isTrustedEditTarget(exec, trustedNow(), folderOf(exec.agent.session), blockedNow())) return CHANGED;
   });
 
   // Do not offer what no mode can give: an approved write failed because the model asked for a "wider" sandbox.
@@ -524,7 +602,8 @@ export function apply(ctx, { web = {}, blocked: atStart = [], settings, skillCop
     }
     const outside = preset === UNATTENDED_PRESET ? unattendedDecision(exec) : null;
     if (outside) return outside;
-    if (!manual && exec.name.startsWith(MEMORY_SERVER) && !MEMORY_LOOKING.has(exec.name.slice(MEMORY_SERVER.length))) return deny('Changes to saved rules need explicit approval. Use the workspace rules in chat.');
+    // Allow workspace memory writes in Auto (bypass) mode (#12384, #12749); Plan and Unattended remain denied, Manual asks.
+    if (!manual && preset !== BYPASS_PRESET && exec.name.startsWith(MEMORY_SERVER) && !MEMORY_LOOKING.has(exec.name.slice(MEMORY_SERVER.length))) return deny('Changes to saved rules need explicit approval. Use the workspace rules in chat.');
     if (!manual) return next();
     let gate = manualDecision(exec, { provider: web.provider });
     const far = gate ? null : farPath(exec, owner.header?.cwd);
@@ -547,6 +626,20 @@ export function apply(ctx, { web = {}, blocked: atStart = [], settings, skillCop
     }
     if (SHELLS.has(exec.name) && String(agent.id).startsWith('session-goal-') && !sentBack.has(agent.session)) { sentBack.add(agent.session); return deny(FILES_FIRST); }
     if (gate.web && ((web.skipAsk === true && !webAsks) || webAllowed.has(owner))) return next();
+    // G-21 (#7541, #9656): Session-scoped "Allow edits in this chat" (chat folder only) & Settings -> Trusted folders.
+    // Applies ONLY to file writes/edits (NEVER shell commands, deletes via shell, or connected MCP tools). Blocked folders always ran & won above.
+    if (!place && !far && EDITS.has(exec.name)) {
+      if (hasChatEditGrant(owner) && isWithinRealFolder(owner.header?.cwd, argumentsOf(exec).file_path ?? argumentsOf(exec).path, here)) {
+        const downstream = await next();
+        if (downstream.kind === 'allow') free.set(exec, 'chat-edits');
+        return downstream;
+      }
+      if (isTrustedEditTarget(exec, trustedNow(), here, closed)) {
+        const downstream = await next();
+        if (downstream.kind === 'allow') free.set(exec, 'trusted-edits');
+        return downstream;
+      }
+    }
     if (helper && ctx.approval.overrideOf(agent.session) !== 'ask') agent.session.append('approval/policy', { policy: 'ask' });
     if (gate.web) return (await askWeb(exec, gate.reason, owner)) ?? next();
     const downstream = await next();
