@@ -5,6 +5,9 @@
 // Every kernel is SG16; no FP64 anywhere (Arc Pro B70: FP64 is emulated and slow).
 // =============================================================================
 #include <sycl/sycl.hpp>
+#if __has_include(<sycl/ext/oneapi/experimental/group_load_store.hpp>)
+#include <sycl/ext/oneapi/experimental/group_load_store.hpp>
+#endif
 #include <algorithm>
 #include <cstdint>
 #include <cstddef>
@@ -20,6 +23,19 @@ constexpr int kSg = 16;
 enum : int { C_S2K = 2, C_S3K = 3, C_S4K = 4, C_S5K = 5, C_S6K = 6, C_E8P = 7, C_S8K = 8, C_MXFP4 = 9, C_BF16 = 16, C_F32 = 17,
              C_S8R = 30,    // internal, never in a pack: S8_K repacked at load = int8 [N][K] + fp16 group scales [N][K/64] (D * u / 255)
              C_S4R = 31 };  // internal, never in a pack: S4_K repacked at load = q4 [N][K/2] + fp16 half-scales [N][K/64] (0.5 * D * u / 255)
+
+// The tiled S8R variant is only a device layout. A 16-output panel
+// holds consecutive 128-byte rows for one slice of K. Its scale plane
+// has consecutive outputs at each 64-element group.
+constexpr int C_S8T = 0x100 + C_S8R;
+struct S8Panel {
+    static size_t weight(int n, int k, int K) {
+        return static_cast<size_t>(n & ~15) * K + ((k >> 7) * 16 + (n & 15)) * 128 + (k & 127);
+    }
+    static size_t scale(int n, int g, int K) {
+        return static_cast<size_t>(n & ~15) * (K >> 6) + g * 16 + (n & 15);
+    }
+};
 
 inline int sb_bytes(int code) {
     switch (code) { case 2: return 70; case 3: return 102; case 4: return 134; case 5: return 166; case 6: return 198; case 7: return 70; case 8: return 262; default: return 0; }
@@ -723,6 +739,92 @@ inline void gemv_s4r(sycl::queue& q, const uint8_t* W, int N, int K, const float
     }
 }
 
+// A subgroup owns two output channels. Reuse each activation vector
+// across both channels, and each weight across adjacent input rows.
+template <int M>
+inline void s8t_pair(sycl::queue& q, const uint8_t* W, int N, int K, const float* X, float* Y, int blocks = 1) {
+    size_t grid = (static_cast<size_t>(N) / 2 + 3) / 4 * 64;
+    q.parallel_for(sycl::nd_range<2>({static_cast<size_t>(blocks), grid}, {1, 64}), [=](sycl::nd_item<2> it) NCSY_SG16 {
+        const auto sg = it.get_sub_group();
+        const int offset = static_cast<int>(it.get_global_id(0)) * M;
+        unsigned subgroup = static_cast<unsigned>(it.get_global_id(1) / 16);
+        const int row = static_cast<int>(subgroup) * 2;
+        if (row >= N) return;
+        const int l = sg.get_local_linear_id();
+        const auto* scales = reinterpret_cast<const sycl::half*>(W + static_cast<size_t>(N) * K);
+        float acc[M][2] = {};
+        constexpr int unroll_groups = M == 8 ? 1 : 2;
+#pragma unroll unroll_groups
+        for (int g = 0; g < K / 256; ++g) {
+            sycl::uint4 words[2];
+            float sw[2];
+#pragma unroll
+            for (int r = 0; r < 2; ++r) {
+                const int n = row + r, k = g * 256 + l * 16;
+                const size_t pos = S8Panel::weight(n, k, K);
+                words[r] = *reinterpret_cast<const sycl::uint4*>(W + pos);
+            }
+            {
+                const auto* p = scales + S8Panel::scale(row, g * 4 + (l >> 2), K);
+                const auto pair = *reinterpret_cast<const sycl::half2*>(p);
+                sw[0] = static_cast<float>(pair[0]);
+                sw[1] = static_cast<float>(pair[1]);
+            }
+#pragma unroll
+            for (int m = 0; m < M; ++m) {
+                const auto* p = reinterpret_cast<const sycl::float4*>(X + (offset + m) * K + g * 256 + l * 16);
+                sycl::float4 x[4];
+#pragma unroll
+                for (int i = 0; i < 4; ++i) x[i] = p[i];
+#pragma unroll
+                for (int r = 0; r < 2; ++r) {
+                    const auto codes = words[r].as<sycl::vec<int8_t, 16>>();
+                    float dot = 0.f;
+#pragma unroll
+                    for (int j = 0; j < 16; ++j) dot += static_cast<float>(codes[j]) * x[j / 4][j % 4];
+                    acc[m][r] += dot * sw[r];
+                }
+            }
+        }
+#pragma unroll
+        for (int m = 0; m < M; ++m)
+#pragma unroll
+            for (int r = 0; r < 2; ++r) {
+#pragma unroll
+                for (unsigned mask = 8; mask; mask >>= 1)
+                    acc[m][r] += sycl::permute_group_by_xor(sg, acc[m][r], mask);
+            }
+        if (!l) {
+#pragma unroll
+            for (int m = 0; m < M; ++m) {
+                float* out = Y + (offset + m) * N + row;
+                out[0] = acc[m][0];
+                out[1] = acc[m][1];
+            }
+        }
+    });
+}
+
+inline void gemv_s8t(sycl::queue& q, const uint8_t* W, int N, int K, const float* X, float* Y, int M) {
+    if (M >= 8) {
+        s8t_pair<8>(q, W, N, K, X, Y, M / 8);
+        X += (M / 8) * 8 * K;
+        Y += (M / 8) * 8 * N;
+        M %= 8;
+    }
+    if (M >= 4) {
+        s8t_pair<4>(q, W, N, K, X, Y);
+        X += 4 * K;
+        Y += 4 * N;
+        M -= 4;
+    }
+    switch (M) {
+        case 1: return s8t_pair<1>(q, W, N, K, X, Y);
+        case 2: return s8t_pair<2>(q, W, N, K, X, Y);
+        case 3: return s8t_pair<3>(q, W, N, K, X, Y);
+    }
+}
+
 // Row-invariant vectorized F32 GEMV for M=1..8 (K % 64 == 0): 100% bit-exact across M=1 and M=2..8!
 template <int MB, int R>
 inline void gemv_f32_mb_launch(sycl::queue& q, const uint8_t* W, int N, int K, const float* X, float* Y, int M0, int Mcnt) {
@@ -820,7 +922,7 @@ inline void gemv(sycl::queue& q, int code, const uint8_t* W, int N, int K, const
 //   Y row = ymap ? ymap[row] : row ; Y[(row)*N + n] = W[n] . X[row]
 // ---------------------------------------------------------------------------------------------
 // Private device tags. Neither value is a wire format.
-constexpr int C_E8P4 = 32, C_S3K4 = 33;
+constexpr int C_E8P4 = 80, C_S3K4 = 81;
 // Native routed projections are [4096,768] and [768,4096]. In the
 // BMG working copy of E8P and S3K, one group holds the same 256 K
 // positions for four consecutive output channels. Keep the low words,
@@ -1761,6 +1863,44 @@ inline void fwht128(sycl::queue& q, float* X, size_t nblocks, uint32_t row_mask 
 // ---------------------------------------------------------------------------------------------
 // WideResidual: x = rmsnorm(sum_s alpha[s] * st[t][s]) * nw   (one work-group of 256 per token)
 // ---------------------------------------------------------------------------------------------
+// Keep the 12 values owned by each thread across the RMS reduction.
+// The 256-thread mapping and the sequential sum of 16 partials stay fixed.
+inline void compact_read(sycl::queue& q, const float* st, float a0, float a1, float a2, const float* nw, float* out, int T, float eps) {
+    constexpr int D = 3072;
+    q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> partial(sycl::range<1>(16), h);
+        h.parallel_for(sycl::nd_range<1>(size_t(T) * 256, 256), [=](sycl::nd_item<1> it) NCSY_SG16 {
+            const int t = it.get_group(0);
+            const int tid = it.get_local_id(0);
+            const auto sg = it.get_sub_group();
+            const float* src = st + size_t(t) * 3 * D + tid;
+            float m[12], weight[12];
+#pragma unroll
+            for (int j = 0; j < 12; ++j) {
+                const int d = j * 256;
+                m[j] = a0 * src[d] + a1 * src[D + d] + a2 * src[2 * D + d];
+                weight[j] = nw[d + tid];
+            }
+            float ss = 0.f;
+#pragma unroll
+            for (int j = 0; j < 12; ++j) ss += m[j] * m[j];
+            ss = sycl::reduce_over_group(sg, ss, sycl::plus<float>());
+            if (sg.get_local_linear_id() == 0) partial[tid >> 4] = ss;
+            sycl::group_barrier(it.get_group());
+            float total = 0.f;
+            const float mine = partial[sg.get_local_linear_id()];
+#pragma unroll
+            for (int i = 0; i < 16; ++i) total += sycl::select_from_group(sg, mine, i);
+            const float inv = sycl::rsqrt(total / static_cast<float>(D) + eps);
+#pragma unroll
+            for (int j = 0; j < 12; ++j) {
+                const int d = j * 256 + tid;
+                out[size_t(t) * D + d] = m[j] * inv * weight[j];
+            }
+        });
+    });
+}
+
 inline void wide_read_rms(sycl::queue& q, const float* st, float a0, float a1, float a2, const float* nw, float* out, int T, int D, float eps) {
     q.submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> red(sycl::range<1>(16), h);
@@ -2003,6 +2143,78 @@ inline void gdp_conv(sycl::queue& q, const float* proj, int proj_stride, float* 
             nv[r] = (fr < 3) ? prev[static_cast<size_t>(fr) * C + c] : proj[static_cast<size_t>(fr - 3) * proj_stride + c];
         }
         for (int r = 0; r < 3; ++r) prev[static_cast<size_t>(r) * C + c] = nv[r];
+    });
+}
+
+// For even prefill blocks with at least four rows.
+// Compact BF16 prefill: the recurrent scan reads V from co, and consumes
+// Q and K only through their normalized buffers. Keep the four-tap filter
+// and consecutive time steps in the same sub-group.
+inline void compact_conv_prep(sycl::queue& q, const float* proj, float* prev, const uint16_t* wc, float* co, const float* Alog,
+                              const float* dtb, float* qn, float* kn, float* beta, float* decay, int T) {
+    constexpr int Rows = 2, C = 16896, stride = 18528;
+    const size_t groups = static_cast<size_t>(T / Rows) * (C / 128);
+    q.parallel_for(sycl::nd_range<1>(groups * 16, 64), [=](sycl::nd_item<1> it) NCSY_SG16 {
+        auto sg = it.get_sub_group();
+        const int v = it.get_global_id(0) >> 4;
+        const int t = v / (C / 128) * Rows;
+        const int r = v % (C / 128);
+        const int l = sg.get_local_linear_id();
+        float vals[Rows][8];
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            const int c = r * 128 + l + 16 * e;
+            float window[Rows + 3];
+#pragma unroll
+            for (int i = 0; i < Rows + 3; ++i) {
+                const int u = t + i;
+                window[i] = (u < 3) ? prev[u * C + c] : proj[static_cast<size_t>(u - 3) * stride + c];
+            }
+            float w[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) w[i] = bf16f(wc[4 * c + i]);
+#pragma unroll
+            for (int j = 0; j < Rows; ++j) {
+                float a = 0.f;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) a += window[j + i] * w[i];
+                vals[j][e] = a / (1.0f + sycl::exp(-a));
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < Rows; ++j) {
+            const size_t row = t + j;
+            if (r >= 96) {
+#pragma unroll
+                for (int e = 0; e < 8; ++e) co[row * C + r * 128 + l + 16 * e] = vals[j][e];
+            } else {
+                float ss = 0.f;
+#pragma unroll
+                for (int e = 0; e < 8; ++e) ss += vals[j][e] * vals[j][e];
+                ss = sycl::reduce_over_group(sg, ss, sycl::plus<float>());
+                float sc = sycl::rsqrt(ss + 1e-6f);
+                if (r < 24) sc *= 0.08838834764831845f;
+                float* dst = r < 24 ? qn + (row * 24 + r) * 128 : kn + (row * 72 + r - 24) * 128;
+#pragma unroll
+                for (int e = 0; e < 8; ++e) dst[l + 16 * e] = vals[j][e] * sc;
+            }
+        }
+    });
+    // Only update the history after all readers of the old state finish.
+    q.parallel_for(sycl::range<1>(3 * C + static_cast<size_t>(T) * 72), [=](sycl::id<1> id) {
+        const size_t i = id[0];
+        if (i < 3 * C) {
+            prev[i] = proj[(T - 3 + i / C) * stride + i % C];
+            return;
+        }
+        const size_t t = (i - 3 * C) / 72;
+        const int r = (i - 3 * C) % 72;
+        beta[i - 3 * C] = 1.0f / (1.0f + sycl::exp(-proj[t * stride + 18456 + r]));
+        if (r < 24) {
+            const float a = proj[t * stride + 18432 + r] + dtb[r];
+            const float sp = a > 20.f ? a : sycl::log1p(sycl::exp(sycl::fmin(a, 20.f)));
+            decay[t * 24 + r] = sycl::exp(-sycl::exp(Alog[r]) * sp);
+        }
     });
 }
 
@@ -2267,6 +2479,84 @@ struct KvStreamView {
         return host + static_cast<size_t>(pos) * static_cast<size_t>(dim);
     }
 };
+
+inline void dsa_read16(sycl::sub_group sg, const uint16_t* src, uint16_t* dst) {
+#if __has_include(<sycl/ext/oneapi/experimental/group_load_store.hpp>)
+    namespace ex = sycl::ext::oneapi::experimental;
+    auto p = sycl::address_space_cast<sycl::access::address_space::global_space, sycl::access::decorated::yes>(src);
+#pragma unroll
+    for (int i = 0; i < 2; ++i)
+        ex::group_load(sg, p.get_decorated() + i * 128, sycl::span<uint16_t, 8>(dst + i * 8, 8),
+                       ex::properties{ex::data_placement_striped, ex::full_group, ex::alignment<16>});
+#else
+    const int l = sg.get_local_linear_id();
+#pragma unroll
+    for (int e = 0; e < 16; ++e) dst[e] = src[l + 16 * e];
+#endif
+}
+
+template <int H, int B>
+inline void dsa_flat_groups(sycl::queue& q, const float* qv, const uint16_t* K, const uint16_t* V, const int32_t* sel, float* out, int T, int past) {
+    constexpr int block = 16 * 16 / H, topk = 2048;
+    q.parallel_for(sycl::nd_range<1>(size_t(T) * block, 64), [=](sycl::nd_item<1> it) NCSY_SG16 {
+        const int t = static_cast<int>(it.get_global_id(0) / block);
+        const int h0 = (static_cast<int>(it.get_global_id(0)) % block >> 4) * H;
+        const auto sg = it.get_sub_group();
+        const int l = sg.get_local_linear_id();
+        const size_t base = (size_t(t) * 16 + h0) * 256 + l;
+        const int n = past + t + 1;
+        const int S = sycl::min(n, topk);
+        float qr[H][16], acc[H][16] = {};
+        float mx[H], sum[H] = {};
+#pragma unroll
+        for (int h = 0; h < H; ++h) {
+            mx[h] = -3.0e38f;
+#pragma unroll
+            for (int e = 0; e < 16; ++e) qr[h][e] = qv[base + h * 256 + e * 16] * 0.0625f;
+        }
+#pragma unroll 1
+        for (int j = 0; j < S; j += B) {
+            float dot[B][H] = {};
+            uint16_t v[B][16];
+#pragma unroll
+            for (int u = 0; u < B; ++u) {
+                const int idx = sycl::min(j + u, S - 1);
+                const size_t key = n > topk ? sel[size_t(t) * topk + idx] : idx;
+                uint16_t k[16];
+                dsa_read16(sg, K + key * 256, k);
+                dsa_read16(sg, V + key * 256, v[u]);
+#pragma unroll
+                for (int e = 0; e < 16; ++e) {
+                    const float val = bf16f(k[e]);
+#pragma unroll
+                    for (int h = 0; h < H; ++h) dot[u][h] += qr[h][e] * val;
+                }
+#pragma unroll
+                for (int h = 0; h < H; ++h) dot[u][h] = sycl::reduce_over_group(sg, dot[u][h], sycl::plus<float>());
+            }
+#pragma unroll
+            for (int u = 0; u < B; ++u) {
+                if (j + u >= S) continue;
+#pragma unroll
+                for (int h = 0; h < H; ++h) {
+                    const float m = sycl::fmax(mx[h], dot[u][h]);
+                    const float a = mx[h] > -2.5e38f ? sycl::exp(mx[h] - m) : 0.f;
+                    const float p = sycl::exp(dot[u][h] - m);
+                    sum[h] = sum[h] * a + p;
+                    mx[h] = m;
+#pragma unroll
+                    for (int e = 0; e < 16; ++e) acc[h][e] = acc[h][e] * a + p * bf16f(v[u][e]);
+                }
+            }
+        }
+#pragma unroll
+        for (int h = 0; h < H; ++h) {
+            const float inv = sum[h] > 0.f ? 1.0f / sum[h] : 0.f;
+#pragma unroll
+            for (int e = 0; e < 16; ++e) out[base + h * 256 + 16 * e] = acc[h][e] * inv;
+        }
+    });
+}
 
 template <class View>
 inline void dsa_attn_impl(sycl::queue& q, const float* qv, View K, View V, const int32_t* sel, int topk, float* out, int T, int past) {
@@ -3286,6 +3576,75 @@ inline void dsa_topk(sycl::queue& q, const float* scores, size_t stride, int32_t
 // MoE router: logits [T][512] -> sigmoid; select top-10 by (sigmoid + bias) with lower index winning ties;
 // idx[t][10], w[t][10] = sigmoid[idx] / max(sum, 1e-20) * routed_scale
 // ---------------------------------------------------------------------------------------------
+// Rank two or eight candidates per lane. The biased score selects the
+// experts, but normalization uses their original sigmoid values in rank
+// order. For equal scores the smallest expert index wins.
+template <int WG>
+inline void compact_route(sycl::queue& q, const float* logits, const float* bias, int32_t* idx, float* w, int rows, float scale) {
+    static_assert(WG == 64 || WG == 256);
+    constexpr int count = 512 / WG;
+    constexpr int groups = WG / 16;
+    q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> scores(sycl::range<1>(groups), h);
+        sycl::local_accessor<int, 1> ids(sycl::range<1>(groups), h);
+        h.parallel_for(sycl::nd_range<1>(size_t(rows) * WG, WG), [=](sycl::nd_item<1> it) NCSY_SG16 {
+            const int tid = it.get_local_id(0);
+            const int t = it.get_group(0);
+            const auto sg = it.get_sub_group();
+            const int lane = sg.get_local_linear_id();
+            const float* raw = logits + size_t(t) * 512;
+            float item[count];
+#pragma unroll
+            for (int j = 0; j < count; ++j) {
+                const int i = tid + j * WG;
+                item[j] = 1.f / (1.f + sycl::exp(-raw[i])) + bias[i];
+            }
+            constexpr int none = 0x7fffffff;
+            int chosen[10];
+            float weight[10], sum = 0.f;
+            for (int m = 0; m < 10; ++m) {
+                float value = -3.0e38f;
+                int key = none;
+#pragma unroll
+                for (int j = 0; j < count; ++j) {
+                    if (item[j] > value) {
+                        value = item[j];
+                        key = tid + j * WG;
+                    }
+                }
+                const float best = sycl::reduce_over_group(sg, value, sycl::maximum<float>());
+                const int id = sycl::reduce_over_group(sg, value == best ? key : none, sycl::minimum<int>());
+                if (lane == 0) {
+                    scores[tid / 16] = best;
+                    ids[tid / 16] = id;
+                }
+                sycl::group_barrier(it.get_group());
+                const float s = lane < groups ? scores[lane] : -3.4e38f;
+                const float top = sycl::reduce_over_group(sg, s, sycl::maximum<float>());
+                const int entry = lane < groups && s == top ? ids[lane] : none;
+                const int pick = sycl::reduce_over_group(sg, entry, sycl::minimum<int>());
+                sycl::group_barrier(it.get_group());
+                const int winner = pick == none ? 0 : pick;
+#pragma unroll
+                for (int j = 0; j < count; ++j) {
+                    if (tid + j * WG == winner) item[j] = -3.4e38f;
+                }
+                chosen[m] = winner;
+                weight[m] = 1.f / (1.f + sycl::exp(-raw[winner]));
+                sum += weight[m];
+            }
+            if (tid == 0) {
+                const float den = sycl::fmax(sum, 1e-20f);
+#pragma unroll
+                for (int j = 0; j < 10; ++j) {
+                    idx[size_t(t) * 10 + j] = chosen[j];
+                    w[size_t(t) * 10 + j] = weight[j] / den * scale;
+                }
+            }
+        });
+    });
+}
+
 inline void moe_route(sycl::queue& q, const float* logits, const float* bias, int32_t* idx, float* w, int T, float scale) {
     q.submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> sel(sycl::range<1>(512), h);
