@@ -16,6 +16,8 @@ const versionName = /^(.+)\.(rev\d+|rejected-\d+-\d+)\.json$/;
 /** The streaming checkpoint of a chat (#7435) lies beside it as <id>.delta.json. It is a part of that chat, never a chat called "<id>.delta". */
 const DELTA = '.delta.json';
 const chatIdOf = name => (name.endsWith('.json') && !name.endsWith(DELTA) && validChatId(name.slice(0, -5)) ? name.slice(0, -5) : null);
+const legacyCopyMarker = paths => join(paths.home, 'legacy-copy');
+const legacyBackup = paths => paths.legacy + '.migration-backup';
 const unsafe = () => new ChatStoreError('The chat storage layout changed unexpectedly. Keep the profile intact for recovery.', 409, 'storage-layout');
 function file(path) {
   const stat = lstatSync(path);
@@ -281,6 +283,46 @@ async function retireJson(db, root) {
   db.exec('DELETE FROM migrated');
 }
 
+/** Only the copy in history may be rebuilt before publication. Afterwards, remove
+ * old files one at a time, checking their bytes against that durable copy first. */
+async function transferLegacyTree(source, target, retire = false) {
+  const names = files(source);
+  if (!retire) mkdirSync(target, { recursive: true, mode: 0o700 });
+  files(target);    // reject symlinks and junctions before writing any children
+  for (const name of names) {
+    const from = join(source, name), to = join(target, name);
+    if (lstatSync(from).isDirectory()) {
+      await transferLegacyTree(from, to, retire);
+      continue;
+    }
+    file(from);
+    const bytes = readFileSync(from);
+    if (!retire) {
+      if (existsSync(to)) { file(to); unlinkSync(to); }
+      await realIo.writeFile(to, bytes);
+    }
+    file(to);
+    if (!bytes.equals(readFileSync(to))) throw unsafe();
+    if (retire) unlinkSync(from);
+  }
+  if (retire) {
+    rmdirSync(source);
+    await syncDirectory(dirname(source));
+  } else {
+    if (files(target).length !== names.length) throw unsafe();
+    await syncDirectory(target);
+  }
+}
+
+async function finishLegacyCopy(paths) {
+  const copyMarker = legacyCopyMarker(paths);
+  if (!existsSync(copyMarker)) return;
+  const backup = legacyBackup(paths);
+  if (existsSync(backup)) await transferLegacyTree(backup, paths.root, true);
+  unlinkSync(copyMarker);
+  await syncDirectory(paths.home);
+}
+
 async function exportJson(db, paths, progress) {
   const root = join(paths.rollback, 'chats');
   const ids = db.prepare('SELECT id FROM chats').all();
@@ -321,25 +363,33 @@ export async function activate(paths, target, progress) {
     catch { untilWritable(paths.mode); file(paths.mode); await publish(paths.mode, existsSync(paths.database) ? 'sqlite' : 'rollback'); }
   let active = marker(paths.mode);
   const stage = marker(pending);
+  const legacyCopy = marker(legacyCopyMarker(paths));
+  const backup = legacyBackup(paths);
+  const hasBackup = legacyCopy && existsSync(backup);
+  if (legacyCopy && (legacyCopy !== 'sqlite' || stage !== 'sqlite' || active === 'rollback')) throw unsafe();
+  if (hasBackup && !lstatSync(backup).isDirectory()) throw unsafe();
   if (target && !['sqlite', 'rollback'].includes(target)) throw unsafe();
   if (active && (!existsSync(paths.root) || !lstatSync(paths.root).isDirectory())) throw unsafe();
   if (active === 'rollback' && !existsSync(join(paths.rollback, 'chats'))) throw unsafe();
   if (!active && !stage && (existsSync(paths.database) || existsSync(paths.root) || existsSync(paths.rollback))) throw unsafe();
-  if (!active && stage && (stage !== 'sqlite' || (!existsSync(paths.root) && !existsSync(paths.legacy)))) throw unsafe();
-  if (!active && stage && !existsSync(paths.root) && !lstatSync(paths.legacy).isDirectory()) throw unsafe();
+  if (!active && stage && (stage !== 'sqlite' || (!existsSync(paths.root) && !existsSync(paths.legacy) && !hasBackup))) throw unsafe();
+  if (!active && stage && !existsSync(paths.root) && !hasBackup && !lstatSync(paths.legacy).isDirectory()) throw unsafe();
   if (existsSync(paths.legacy) && !lstatSync(paths.legacy).isDirectory()) {
     if (file(paths.legacy).size !== guard.length || readFileSync(paths.legacy, 'utf8') !== guard) {
       if (!active || stage) throw unsafe();
       await publish(paths.legacy, guard, join(paths.home, 'guard.new'));
     }
-  } else if (active || existsSync(paths.root) && existsSync(paths.legacy)) throw unsafe();
+  } else if (active || existsSync(paths.legacy) && (existsSync(paths.root) || hasBackup)) throw unsafe();
 
   if (stage) {
     if (stage === active) {
       // The switch was published. Finish retiring the verified source.
       if (active === 'sqlite') {
         const db = openDatabase(paths.database);
-        try { await retireJson(db, existsSync(paths.rollback) ? join(paths.rollback, 'chats') : paths.root); }
+        try {
+          await finishLegacyCopy(paths);
+          await retireJson(db, existsSync(paths.rollback) ? join(paths.rollback, 'chats') : paths.root);
+        }
         finally { db.close(); }
       } else retireSql(paths);
     } else if (stage === 'sqlite') retireSql(paths);
@@ -353,22 +403,39 @@ export async function activate(paths, target, progress) {
 
   if (!active || active === 'rollback' && target === 'sqlite') {
     if (existsSync(paths.database) || (!active && existsSync(paths.rollback))) throw unsafe();
-    const source = active ? join(paths.rollback, 'chats') : existsSync(paths.root) ? paths.root : paths.legacy;
+    const source = active ? join(paths.rollback, 'chats') : hasBackup ? backup : existsSync(paths.root) ? paths.root : paths.legacy;
     mkdirSync(source, { recursive: true, mode: 0o700 });
     makePrivateDir(source);
     await publish(pending, 'sqlite');
     copyIntoSql(paths, source, progress);
     await syncDirectory(paths.home);
+    let copyFromBackup = source === backup;
     if (source === paths.legacy) {
-      renameSync(source, paths.root);
+      try { renameSync(source, paths.root); }
+      catch (error) {
+        if (process.platform !== 'win32' || !['EPERM', 'EACCES'].includes(error.code)) throw error;
+        if (existsSync(backup)) throw unsafe();
+        // Keep the original in its current private parent if Windows refuses a
+        // directory move into the protected history folder.
+        await publish(legacyCopyMarker(paths), 'sqlite');
+        renameSync(source, backup);
+        copyFromBackup = true;
+      }
       await syncDirectory(paths.home);
       await syncDirectory(dirname(source));
     }
     if (!existsSync(paths.legacy)) await publish(paths.legacy, guard, join(paths.home, 'guard.new'));
+    if (copyFromBackup) {
+      await transferLegacyTree(backup, paths.root);
+      await syncDirectory(paths.home);
+    }
     await publish(paths.mode, 'sqlite');
     progress({ phase: 'published', storage: 'sqlite' });
     const db = openDatabase(paths.database);
-    try { await retireJson(db, active ? source : paths.root); } finally { db.close(); }
+    try {
+      await finishLegacyCopy(paths);
+      await retireJson(db, active ? source : paths.root);
+    } finally { db.close(); }
     if (active) clearRollback(paths);
     await syncDirectory(paths.home);
     unlinkSync(pending);
@@ -434,7 +501,9 @@ export function inspectLibrary(paths) {
         bytes = row.bytes + 4096 * row.conversations + db.prepare('SELECT coalesce(sum(length(envelope)),0) AS size FROM versions').get().size;
       } finally { db.close(); }
     } else {
-      const root = active ? join(paths.rollback, 'chats') : existsSync(paths.root) ? paths.root : paths.legacy;
+      const backup = legacyBackup(paths);
+      const root = active ? join(paths.rollback, 'chats') :
+        marker(legacyCopyMarker(paths)) === 'sqlite' && existsSync(backup) ? backup : existsSync(paths.root) ? paths.root : paths.legacy;
       if (!existsSync(root)) throw unsafe();
       for (const { id, name, deleted, token } of records(root)) {
         const path = join(root, name);
