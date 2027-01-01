@@ -519,6 +519,202 @@ __global__ void __launch_bounds__(1024, 1) k_gdp_scan_prompt_v70(
 
     head_state4[(size_t)(dv0 + wid) * 32 + lane] = s;
 }
+
+// The Gram rows of each 8-token step and head (sG | sAQ of k_gdp_scan_prompt_v70), computed ahead by the same operations; they do not depend on the state.
+constexpr int GRAM_REC = 768;
+constexpr int GRAM_SEG = 512;
+__global__ void __launch_bounds__(1024) k_gdp_gram_v70(const __nv_bfloat16* __restrict__ fused, const float* __restrict__ gates, float* __restrict__ gram, int T, int H) {
+    const int step = blockIdx.x, h = blockIdx.y, tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
+    __shared__ __align__(16) float sX[32][128];
+    __shared__ float s_gr[8][8];
+    const int t0 = step * 8, tc = min(8, T - t0), mc = tc * 3;
+    const float q_scale = rsqrtf(128.0f);
+    const bool isk = wid < 24;
+    const int tl = isk ? wid / 3 : wid - 24;
+    const int u = isk ? wid - tl * 3 : 0;
+    const size_t xoff = isk ? (size_t)(K_OFF + (h * 3 + u) * 128 + lane * 4) : (size_t)(Q_OFF + h * 128 + lane * 4);
+    const bool valid = tl < tc;
+    float4 xv = make_float4(0.f, 0.f, 0.f, 0.f);
+    if (valid) xv = ld_bf16x4(fused + (size_t)(t0 + tl) * FUSED_STRIDE + xoff);
+    const float ss = wsum32(dot4f(xv, xv));
+    float sc = 0.f;
+    if (valid) sc = isk ? rsqrtf(ss + 1e-6f) : rsqrtf(ss + 1e-6f) * q_scale;
+    *reinterpret_cast<float4*>(&sX[wid][lane * 4]) = make_float4(xv.x * sc, xv.y * sc, xv.z * sc, xv.w * sc);
+    if (tid < 64) s_gr[tid >> 3][tid & 7] = gates[((size_t)step * H + h) * GATE_REC + tid];
+    __syncthreads();
+    float* rec = gram + ((size_t)step * H + h) * GRAM_REC;
+    const int q = wid - 24;
+    if (isk ? (wid >= 1 && wid < mc) : (q < tc)) {
+        const int lim = isk ? wid : 3 * (q + 1);
+        const float4 xi = *reinterpret_cast<const float4*>(&sX[wid][lane * 4]);
+        float p[32];
+        #pragma unroll
+        for (int j = 0; j < 32; ++j) p[j] = j < lim ? dot4f(xi, *reinterpret_cast<const float4*>(&sX[j][lane * 4])) : 0.f;
+        const float d = wsum32_t(p, lane);
+        if (isk) {
+            if (lane < wid) rec[wid * 24 + lane] = d * s_gr[wid / 3][lane / 3];
+        } else if (lane < lim) {
+            rec[576 + q * 24 + lane] = d * s_gr[q][lane / 3];
+        }
+    }
+}
+
+// k_gdp_scan_prompt_v70 with the Gram rows read from k_gdp_gram_v70 and two dv rows per warp (16 warps): each shared-memory read of a key feeds both rows.
+__global__ void __launch_bounds__(512, 1) k_gdp_scan_prompt_v70r2(
+    const __nv_bfloat16* __restrict__ fused, const float* __restrict__ gates, const float* __restrict__ gram,
+    float* __restrict__ ssm_state, __nv_bfloat16* __restrict__ out,
+    int T, int H) {
+    const int h = blockIdx.x;
+    const int dv0 = blockIdx.y * 32;
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+
+    __shared__ __align__(16) float sX[32][128];
+    __shared__ float sG[24][25];
+    __shared__ float sAQ[8][25];
+    __shared__ float sV[24][32];
+    __shared__ float sSK[32][24];
+    __shared__ float sSQ[32][8];
+    __shared__ float sU[32][24];
+    __shared__ float s_beta[24];
+    __shared__ float s_gp[8];
+    __shared__ float s_ge[8];
+
+    float4* head_state4 = reinterpret_cast<float4*>(ssm_state + (size_t)h * 64 * 128);
+    float4 s0 = head_state4[(size_t)(dv0 + wid) * 32 + lane];
+    float4 s1 = head_state4[(size_t)(dv0 + wid + 16) * 32 + lane];
+
+    const float q_scale = rsqrtf(128.0f);
+    bool isk[2];
+    int tl[2], u[2];
+    size_t xoff[2];
+    #pragma unroll
+    for (int c = 0; c < 2; ++c) {
+        const int v = wid + 16 * c;
+        isk[c] = v < 24;
+        tl[c] = isk[c] ? v / 3 : v - 24;
+        u[c] = isk[c] ? v - tl[c] * 3 : 0;
+        xoff[c] = isk[c] ? (size_t)(K_OFF + (h * 3 + u[c]) * 128 + lane * 4) : (size_t)(Q_OFF + h * 128 + lane * 4);
+    }
+
+    float4 xv[2] = {make_float4(0.f, 0.f, 0.f, 0.f), make_float4(0.f, 0.f, 0.f, 0.f)};
+    __nv_bfloat16 vraw[2] = {__float2bfloat16(0.f), __float2bfloat16(0.f)}, braw[2] = {__float2bfloat16(0.f), __float2bfloat16(0.f)};
+    float grec = 0.f, gram_r0 = 0.f, gram_r1 = 0.f;
+    auto fetch = [&](int t0) {
+        const int tc = min(8, T - t0);
+        #pragma unroll
+        for (int c = 0; c < 2; ++c) {
+            xv[c] = make_float4(0.f, 0.f, 0.f, 0.f);
+            if (tl[c] < tc) {
+                const __nv_bfloat16* row = fused + (size_t)(t0 + tl[c]) * FUSED_STRIDE;
+                xv[c] = ld_bf16x4(row + xoff[c]);
+                if (isk[c]) {
+                    vraw[c] = row[V_OFF + (h * 3 + u[c]) * 64 + dv0 + lane];
+                    if (lane == 0) braw[c] = row[B_OFF + h * 3 + u[c]];
+                }
+            }
+        }
+        const float* rec = gram + ((size_t)(t0 >> 3) * H + h) * GRAM_REC;
+        if (tid < GATE_REC) grec = gates[((size_t)(t0 >> 3) * H + h) * GATE_REC + tid];
+        gram_r0 = rec[tid];
+        if (tid + 512 < GRAM_REC) gram_r1 = rec[tid + 512];
+    };
+    fetch(0);
+
+    for (int t0 = 0; t0 < T; t0 += 8) {
+        const int tc = min(8, T - t0);
+        const int mc = tc * 3;
+        #pragma unroll
+        for (int c = 0; c < 2; ++c) {
+            const int v = wid + 16 * c;
+            const bool valid = tl[c] < tc;
+            const float ss = wsum32(dot4f(xv[c], xv[c]));
+            float sc = 0.f;
+            if (valid) sc = isk[c] ? rsqrtf(ss + 1e-6f) : rsqrtf(ss + 1e-6f) * q_scale;
+            *reinterpret_cast<float4*>(&sX[v][lane * 4]) = make_float4(xv[c].x * sc, xv[c].y * sc, xv[c].z * sc, xv[c].w * sc);
+            if (isk[c] && valid) {
+                sV[v][lane] = bf2f_u(vraw[c]);
+                if (lane == 0) s_beta[v] = sigmoid_f(bf2f_u(braw[c]));
+            }
+        }
+        if (tid >= 64 && tid < 72) s_gp[tid - 64] = grec;
+        else if (tid >= 72 && tid < GATE_REC) s_ge[tid - 72] = grec;
+        sG[tid / 24][tid % 24] = gram_r0;
+        if (tid + 512 < 576) sG[(tid + 512) / 24][(tid + 512) % 24] = gram_r1;
+        else if (tid + 512 < GRAM_REC) sAQ[(tid + 512 - 576) / 24][(tid + 512 - 576) % 24] = gram_r1;
+        __syncthreads();
+        if (t0 + 8 < T) fetch(t0 + 8);
+
+        {
+            float p0[32], p1[32];
+            #pragma unroll
+            for (int j = 0; j < 32; ++j) {
+                const float4 x = *reinterpret_cast<const float4*>(&sX[j][lane * 4]);
+                p0[j] = dot4f(s0, x);
+                p1[j] = dot4f(s1, x);
+            }
+            const float d0 = wsum32_t(p0, lane);
+            const float d1 = wsum32_t(p1, lane);
+            if (lane < mc) { sSK[wid][lane] = d0; sSK[wid + 16][lane] = d1; }
+            else if (lane >= 24 && lane - 24 < tc) { sSQ[wid][lane - 24] = d0; sSQ[wid + 16][lane - 24] = d1; }
+        }
+        __syncthreads();
+
+        {
+            const int r0 = wid, r1 = wid + 16;
+            const bool act = lane < mc;
+            float acc0 = 0.f, acc1 = 0.f, bl = 0.f, vl0 = 0.f, vl1 = 0.f;
+            if (act) {
+                acc0 = s_gp[lane / 3] * sSK[r0][lane];
+                acc1 = s_gp[lane / 3] * sSK[r1][lane];
+                bl = s_beta[lane];
+                vl0 = sV[lane][r0];
+                vl1 = sV[lane][r1];
+            }
+            #pragma unroll
+            for (int j = 0; j < 24; ++j) {
+                if (j >= mc) break;
+                float uj0 = 0.f, uj1 = 0.f;
+                if (lane == j) { uj0 = bl * (vl0 - acc0); uj1 = bl * (vl1 - acc1); }
+                uj0 = __shfl_sync(0xffffffffu, uj0, j);
+                uj1 = __shfl_sync(0xffffffffu, uj1, j);
+                if (lane == j) { sU[r0][j] = uj0; sU[r1][j] = uj1; }
+                if (lane > j && act) {
+                    const float g = sG[lane][j];
+                    acc0 = fmaf(g, uj0, acc0);
+                    acc1 = fmaf(g, uj1, acc1);
+                }
+            }
+        }
+        __syncthreads();
+
+        if (tid < 256) {
+            const int q = tid >> 5, r = tid & 31;
+            if (q < tc) {
+                float o = s_gp[q] * sSQ[r][q];
+                const int jend = 3 * (q + 1);
+                for (int j = 0; j < jend; ++j) o = fmaf(sAQ[q][j], sU[r][j], o);
+                out[((size_t)(t0 + q) * H + h) * 64 + dv0 + r] = f2bf_u(o);
+            }
+        }
+        const float g_tot = s_gp[tc - 1];
+        s0.x *= g_tot; s0.y *= g_tot; s0.z *= g_tot; s0.w *= g_tot;
+        s1.x *= g_tot; s1.y *= g_tot; s1.z *= g_tot; s1.w *= g_tot;
+        for (int i = 0; i < mc; ++i) {
+            const float4 k4 = *reinterpret_cast<const float4*>(&sX[i][lane * 4]);
+            const float ge = s_ge[i / 3];
+            const float w0 = sU[wid][i] * ge;
+            const float w1 = sU[wid + 16][i] * ge;
+            s0.x = fmaf(w0, k4.x, s0.x); s0.y = fmaf(w0, k4.y, s0.y); s0.z = fmaf(w0, k4.z, s0.z); s0.w = fmaf(w0, k4.w, s0.w);
+            s1.x = fmaf(w1, k4.x, s1.x); s1.y = fmaf(w1, k4.y, s1.y); s1.z = fmaf(w1, k4.z, s1.z); s1.w = fmaf(w1, k4.w, s1.w);
+        }
+        __syncthreads();
+    }
+
+    head_state4[(size_t)(dv0 + wid) * 32 + lane] = s0;
+    head_state4[(size_t)(dv0 + wid + 16) * 32 + lane] = s1;
+}
 #endif  // !STRATA_USE_HIP
 
 #if !defined(STRATA_USE_HIP)
@@ -1753,7 +1949,30 @@ static void launch_gdp_prefill_fused_t(__nv_bfloat16* d_fused, __nv_bfloat16* q_
             s_gates_cap[dev] = cap;
         }
         k_gdp_gates_v70<<<dim3(nsteps, H), 32, 0, st>>>(d_fused, A_log, dt_bias, s_gates[dev], T, H, decay_lower_bound);
-        k_gdp_scan_prompt_v70<<<dim3(H, 2), 1024, 0, st>>>(d_fused, s_gates[dev], ssm, d_o, T, H);
+        static const bool pre_env = !std::getenv("NCX_GDP_GRAM") || std::atoi(std::getenv("NCX_GDP_GRAM")) != 0;
+        static float* s_gram[16] = {};
+        static size_t s_gram_cap[16] = {};
+        static bool s_gram_fail[16] = {};
+        const size_t need_r = (size_t)(GRAM_SEG / 8) * H * GRAM_REC;
+        bool pre = pre_env && T >= 64 && !s_gram_fail[dev];
+        if (pre && need_r > s_gram_cap[dev]) {
+            if (s_gram[dev]) cudaFree(s_gram[dev]);
+            s_gram[dev] = nullptr;
+            s_gram_cap[dev] = 0;
+            if (cudaMalloc(&s_gram[dev], need_r * sizeof(float)) == cudaSuccess) s_gram_cap[dev] = need_r;
+            else { cudaGetLastError(); s_gram_fail[dev] = true; pre = false; }
+        }
+        if (pre) {
+            for (int s0 = 0; s0 < T; s0 += GRAM_SEG) {
+                const int ts = std::min(GRAM_SEG, T - s0);
+                const __nv_bfloat16* fseg = d_fused + (size_t)s0 * FUSED_STRIDE;
+                const float* gseg = s_gates[dev] + (size_t)(s0 / 8) * H * GATE_REC;
+                k_gdp_gram_v70<<<dim3((ts + 7) / 8, H), 1024, 0, st>>>(fseg, gseg, s_gram[dev], ts, H);
+                k_gdp_scan_prompt_v70r2<<<dim3(H, 2), 512, 0, st>>>(fseg, gseg, s_gram[dev], ssm, d_o + (size_t)s0 * H * 64, ts, H);
+            }
+        } else {
+            k_gdp_scan_prompt_v70<<<dim3(H, 2), 1024, 0, st>>>(d_fused, s_gates[dev], ssm, d_o, T, H);
+        }
     } else
 #else
     (void)wy_ws; (void)wy_ws_bytes;

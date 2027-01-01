@@ -2446,6 +2446,7 @@ struct Engine {
 #endif
     }
     // y[M,N] (bf16) = W x[M,K]
+    int small_gemv_T = std::getenv("NCX_SMALL_GEMV_T") ? std::atoi(std::getenv("NCX_SMALL_GEMV_T")) : 64;
     void qlin(const QLin& w, const bf16* x, int M, bf16* y, bool x_prequant = false) {
         if (record_hist && M > 8) {
 #if !defined(STRATA_USE_HIP)
@@ -2465,6 +2466,10 @@ struct Engine {
             return;
         }
         if (w.bf) { bf16_linear(x, w.bf, y, M, w.N, w.K); return; }
+        if (M > 8 && M <= small_gemv_T && acfg.trunk_dp && !w.is_iq() && (w.is_qsub() || ncx::gemv_dm_supported(w.K))) {
+            for (int r0 = 0; r0 < M; r0 += 8) qlin(w, x + (size_t)r0 * w.K, std::min(8, M - r0), y + (size_t)r0 * w.N);
+            return;
+        }
         if (w.is_iq()) {
             if (M <= 8) {
                 if (sm120_v3_trunk_on &&
@@ -2533,6 +2538,10 @@ struct Engine {
                 const int mm = std::min(8, M - r0);
                 qlin_act(w, x + (size_t)r0 * w.K, mm, y + (size_t)r0 * w.N);
             }
+            return;
+        }
+        if (M > 8 && M <= small_gemv_T && acfg.trunk_dp && !w.is_iq() && !w.bf && (w.is_qsub() || ncx::gemv_dm_supported(w.K))) {
+            for (int r0 = 0; r0 < M; r0 += 8) qlin_act(w, x + (size_t)r0 * w.K, std::min(8, M - r0), y + (size_t)r0 * w.N);
             return;
         }
         if (w.is_iq()) {
@@ -3347,6 +3356,7 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
     CK(cudaStreamCreateWithFlags(&stp, cudaStreamNonBlocking));
     ncx::dm_init_slots(st2);
     ncx::dm_set_global(acfg.dm_global);
+    ncx::set_grouped_min_t(std::getenv("NCX_GROUPED_MIN_T") ? std::atoi(std::getenv("NCX_GROUPED_MIN_T")) : (arch.cls == ncx::ArchClass::VOLTA ? 256 : 32));
     CK(cudaEventCreateWithFlags(&ev_pf, cudaEventDisableTiming));
     CK(cudaEventCreateWithFlags(&ev_pfj, cudaEventDisableTiming));
     CK(cudaMalloc(&d_pf_sink, 64));

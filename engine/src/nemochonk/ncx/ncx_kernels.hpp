@@ -14,6 +14,8 @@ struct ExpDesc {
     uint16_t flags;       // bit0 w1 fwht128, bit1 w2 fwht128
 };
 
+void set_grouped_min_t(int t);
+
 struct ExpertScratch {
     float* zp = nullptr;  // [T,768]
     float* zh = nullptr;  // [T,768]
