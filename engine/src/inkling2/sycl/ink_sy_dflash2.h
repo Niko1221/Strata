@@ -60,9 +60,9 @@ inline bool df2_file_exists(const std::string& p) {
     return f.good();
 }
 
-// DFlash 2 on SYCL loads by itself (a dflash2.safetensors beside the model, no switch) only when this is true. It is false for 0.2.23: the port is proven on one hybrid Arc card
-// (A750: acceptance 70-90%, greedy tokens equal to plain), no resident Battlemage card has measured it yet (B70 CI). --draft on and STRATA_INK_DRAFTER=dflash2 load it.
-inline constexpr bool kSyclDflash2DefaultOn = false;
+// DFlash 2 on SYCL loads by default whenever dflash2.safetensors sits beside the model (0.1.101 parity;
+// tight cards are still auto-protected by draft_adjust_reserve + hybrid draft_plain_now, and --draft off disables it).
+inline constexpr bool kSyclDflash2DefaultOn = true;
 
 inline bool df2_requested_env() {
     const char* e = std::getenv("STRATA_INK_DRAFTER");
@@ -1286,6 +1286,44 @@ struct InkSyDFlash2 {
         prompt_hint.clear();
         sfx_state.clear();
         loaded = false;
+    }
+
+    struct RingSnap {
+        int lo = 0, hi = 0;
+        std::vector<uint16_t> rk[df2_cfg::kL], rv[df2_cfg::kL];
+        void clear() {
+            lo = hi = 0;
+            for (int l = 0; l < df2_cfg::kL; ++l) {
+                rk[l].clear(); rk[l].shrink_to_fit();
+                rv[l].clear(); rv[l].shrink_to_fit();
+            }
+        }
+        bool empty() const { return rk[0].empty(); }
+    };
+
+    void save_slot_ring(int slot, RingSnap& out) {
+        out.clear();
+        if (!loaded || slot < 0 || slot >= max_slots || !ring_k[0] || !ring_v[0]) return;
+        const size_t n = (size_t)df2_cfg::kRingCap * df2_cfg::kKV;
+        out.lo = (slot < (int)ctx_lo.size()) ? ctx_lo[slot] : 0;
+        out.hi = (slot < (int)ctx_hi.size()) ? ctx_hi[slot] : 0;
+        for (int l = 0; l < df2_cfg::kL; ++l) {
+            out.rk[l].resize(n);
+            out.rv[l].resize(n);
+            d2h(out.rk[l].data(), ring_k[l] + (size_t)slot * n, n * sizeof(uint16_t));
+            d2h(out.rv[l].data(), ring_v[l] + (size_t)slot * n, n * sizeof(uint16_t));
+        }
+    }
+
+    void restore_slot_ring(int slot, const RingSnap& in) {
+        if (!loaded || slot < 0 || slot >= max_slots || in.empty() || !ring_k[0] || !ring_v[0]) return;
+        const size_t n = (size_t)df2_cfg::kRingCap * df2_cfg::kKV;
+        for (int l = 0; l < df2_cfg::kL; ++l) {
+            h2d(ring_k[l] + (size_t)slot * n, in.rk[l].data(), n * sizeof(uint16_t));
+            h2d(ring_v[l] + (size_t)slot * n, in.rv[l].data(), n * sizeof(uint16_t));
+        }
+        if (slot < (int)ctx_lo.size()) ctx_lo[slot] = in.lo;
+        if (slot < (int)ctx_hi.size()) ctx_hi[slot] = in.hi;
     }
 
     void reset_slot(int s, int pos = 0) {

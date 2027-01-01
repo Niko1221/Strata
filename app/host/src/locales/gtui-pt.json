@@ -71,6 +71,7 @@
  "tr36": "URL do túnel Cloudflare",
  "tr37": "Modelo de solicitação",
  "tr38": "Como funcionam as tarefas agendadas",
+ "tr39": "Aguardando a próxima etapa",
  "hg01": "GGUF · NVIDIA",
  "hg02": "Modelo completo",
  "hg03": "Menos RAM",
@@ -401,5 +402,11 @@
  "hq06": "Melhor qualidade GGUF",
  "hq07": "GSQ-RCO compacto",
  "hq08": "GSQ-RCO equilibrado",
- "hq09": "Melhor qualidade GSQ-RCO"
+ "hq09": "Melhor qualidade GSQ-RCO",
+ "nc07": "Escolha de 2 a 4 para pedidos de texto simultâneos. Cada um precisa de seu próprio contexto. Os rascunhos e o cache de conversas são desativados. As imagens são processadas separadamente.",
+ "nc08": "Recomendado · 99,9% da qualidade de base",
+ "nc09": "Quase sem perdas · 99,8% da qualidade de base",
+ "nc10": "Equilibrado · 98,7% de qualidade (cerca de 95% em 32 GB de VRAM)",
+ "nc11": "Compacto · cabe em 32 GB de VRAM",
+ "nc12": "Recomendado · 26,2 GiB, cabe com folga em 32 GB de VRAM"
 }

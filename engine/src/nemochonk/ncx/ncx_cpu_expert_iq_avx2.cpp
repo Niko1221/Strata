@@ -243,11 +243,13 @@ template <> struct IqDec32Avx2<DC_IQ4_XS> {
 #else
 #define NCX_IQ_FN
 #endif
+namespace {
 namespace iq_vnni {
 NCX_IQ_FN static inline __m256i iq_madd_acc(__m256i acc, __m256i p16, __m256i sc) { return _mm256_dpwssd_avx_epi32(acc, p16, sc); }
 NCX_IQ_FN static inline __m256i iq_dpbusd1(__m256i wa, __m256i xs, __m256i) { return _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), wa, xs); }
 #else
 #define NCX_IQ_FN
+namespace {
 namespace iq_plain {
 static inline __m256i iq_madd_acc(__m256i acc, __m256i p16, __m256i sc) { return _mm256_add_epi32(acc, _mm256_madd_epi16(p16, sc)); }
 static inline __m256i iq_dpbusd1(__m256i wa, __m256i xs, __m256i ones16) { return _mm256_madd_epi16(_mm256_maddubs_epi16(wa, xs), ones16); }
@@ -610,6 +612,7 @@ NCX_IQ_FN void dispatch_iq_m_avx2(int code, const uint8_t* base, int nsb, int r0
 }
 
 }  // namespace iq_plain / iq_vnni
+}  // namespace
 #undef NCX_IQ_FN
 
 #ifndef NCX_IQ_VNNI_PASS

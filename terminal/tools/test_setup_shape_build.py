@@ -78,11 +78,60 @@ class ShapeEngineBuild(unittest.TestCase):
             cfg, _ = self.build(shape_engine.INKLING_SHAPE, {"arch": 86, "archs": [86]}, cards=[card(0, 86)], nvcc=nvcc)
         self.assertIn("-DCMAKE_CUDA_COMPILER=C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v13.1/bin/nvcc.exe", cfg)
 
+    def build_with_meta(self, shape, gpu, *, hip=False, cards=(), nvcc=NVCC):
+        """build_shape_engine with commands recorded; returns (cmake_cfg_cmd, install_build_tools_mock, BUILD.json dict)."""
+        tools = mock.Mock(return_value=(nvcc, None))
+        cmds = []
+        meta = {}
+        with tempfile.TemporaryDirectory() as tmp:
+            src, home = Path(tmp) / "engine", Path(tmp) / "terminal"
+            src.mkdir()
+            home.mkdir()
+            (src / "CMakeLists.txt").write_text("", encoding="utf-8")
+
+            def fake_run(cmd, *args, **kw):
+                cmds.append([str(c) for c in cmd])
+                if "--build" in cmd:                   # the compile: leave the executable where the build puts it
+                    exe = src / f"build-{shape}" / shape_engine.exe_name(shape)
+                    exe.parent.mkdir(parents=True, exist_ok=True)
+                    exe.write_text("", encoding="utf-8")
+
+            with mock.patch.object(setup, "engine_src", return_value=src), \
+                    mock.patch.object(setup, "home", return_value=home), \
+                    mock.patch.object(setup, "run", side_effect=fake_run), \
+                    mock.patch.object(setup, "gpus", return_value=list(cards)), \
+                    mock.patch.object(setup, "install_build_tools", tools), \
+                    mock.patch.object(setup.shutil, "which", side_effect=lambda name: f"/usr/bin/{name}"), \
+                    mock.patch.object(setup.sys, "platform", "linux"), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                out_dir = setup.build_shape_engine(shape, gpu, hip, 13, True)
+                meta = setup.json.loads((out_dir / "BUILD.json").read_text(encoding="utf-8"))
+        return cmds[0], tools, meta
+
+    def test_hy4_cuda_builds_released_hy4_flash_target(self):
+        cfg, _, meta = self.build_with_meta(shape_engine.HY4_SHAPE, {"arch": 89, "archs": [89]}, cards=[card(0, 89)])
+        self.assertIn("-DSTRATA_BUILD_HY4_FLASH=ON", cfg)
+        self.assertIn("-DSTRATA_BUILD_HY4=OFF", cfg)
+        self.assertEqual(meta.get("archs"), ["89"])
+
     def test_hip_gets_no_cuda_options(self):
         for shape in (shape_engine.INKLING_SHAPE, shape_engine.HY4_SHAPE):
             cfg, tools = self.build(shape, {"arch": 86, "archs": [86]}, hip=True)
             self.assertFalse([d for d in cfg if d.startswith("-DCMAKE_CUDA")], shape)
             tools.assert_not_called()
+
+    def test_hip_passes_gpu_architectures_and_writes_build_json_9064(self):
+        for shape in (shape_engine.INKLING_SHAPE, shape_engine.HY4_SHAPE, shape_engine.LING32_SHAPE):
+            cfg, tools, meta = self.build_with_meta(
+                shape, {"arch": "gfx1201", "archs": ["gfx1201"]},
+                hip=True, cards=[card(0, "gfx1201"), card(1, "gfx1100")],
+            )
+            self.assertIn("-DCMAKE_HIP_ARCHITECTURES=gfx1201;gfx1100", cfg, shape)
+            self.assertEqual(meta.get("archs"), ["gfx1201", "gfx1100"], shape)
+            tools.assert_not_called()
+            if shape == shape_engine.LING32_SHAPE:
+                self.assertIn("-DLING32_HIP=ON", cfg)
+                self.assertIn("-DLING32_HIP_ARCH=gfx1201;gfx1100", cfg)
 
 
 if __name__ == "__main__":

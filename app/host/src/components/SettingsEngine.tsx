@@ -1,7 +1,9 @@
 import '../styles/engine-tab.css';
 import { useEffect, useRef, useState } from 'react';
 import { localeTag, tr } from '../lib/i18n';
-import { useNative, refreshNative, type NativeJob } from '../lib/native';
+import { useNative, nativeAction, refreshNative, type NativeJob } from '../lib/native';
+import { currentEngineTabError, dedupeEngineTabError } from '../lib/native-job-diagnostics';
+import { useInstalledVersions, useLastUpdateCheck } from '../lib/update-check';
 import {
   type EngineGroup,
   type EngineOffer,
@@ -66,8 +68,14 @@ function Comparison({ report }: { report: { model: string; runs: { version: stri
   </section>;
 }
 
+const POST_DOWNLOAD_PHASES = new Set(['verify', 'extract', 'unpack', 'install', 'place', 'move', 'test', 'test-start', 'probe', 'switch', 'waiting']);
+
 function jobProgressText(job: NativeJob | undefined, fallbackBytes?: number): string {
   if (!job || job.state !== 'running') return '';
+  const phase = typeof job.progress?.phase === 'string' ? job.progress.phase : '';
+  if (phase && POST_DOWNLOAD_PHASES.has(phase)) {
+    return tr(job.summary || 'Installing engine files…');
+  }
   const done = job.progress?.done;
   const total = job.progress?.total || fallbackBytes;
   const pct = typeof job.progress?.percent === 'number' && Number.isFinite(job.progress.percent)
@@ -77,7 +85,7 @@ function jobProgressText(job: NativeJob | undefined, fallbackBytes?: number): st
   if (mb && pct != null) return `${mb} · ${pct}%`;
   if (pct != null) return `${pct}%`;
   if (mb) return mb;
-  return tr('Downloading…');
+  return tr(job.summary || 'Downloading…');
 }
 
 /** Models → Engines. Streamlined inline engine manager: brand logos, formatted metadata with release dates,
@@ -95,8 +103,13 @@ export function SettingsEngine() {
   const [activateAfter, setActivateAfter] = useState<{ family: string; version: string; identity: string; jobId?: string } | null>(null);
   const autoChecked = useRef(false);
 
-  const job = (activateAfter?.jobId ? native?.jobs.find(j => j.id === activateAfter.jobId) : undefined)
+  const versions = useInstalledVersions();
+  const lastCheck = useLastUpdateCheck(versions);
+  const trackedJob = activateAfter?.jobId ? native?.jobs.find(j => j.id === activateAfter.jobId) : undefined;
+  const job = trackedJob
     ?? native?.jobs.slice().reverse().find(j => ['engine-choice', 'update-engine', 'compare-engines'].includes(j.kind));
+  const bannerErrorJob = (trackedJob?.state === 'error' && !trackedJob.dismissed && !trackedJob.resolvedAt ? trackedJob : undefined)
+    ?? currentEngineTabError(native?.jobs ?? [], lastCheck);
   const jobsActive = !!native?.jobs.some(j => j.state === 'running');
   const running = !!native?.instances.some(i => i.status !== 'error');
   const busy = jobsActive || running || !!list?.busy;
@@ -119,7 +132,12 @@ export function SettingsEngine() {
     setChecking(true);
     void api.post<{ offers?: EngineOffer[] }>('/api/engines/check', {})
       .then(() => reload())
-      .catch(() => undefined)
+      .catch(e => {
+        if (!list?.offers?.length) {
+          const body = e instanceof ApiError ? e.body as { details?: string } | undefined : undefined;
+          setError({ message: e instanceof Error ? e.message : String(e), detail: body?.details });
+        }
+      })
       .finally(() => setChecking(false));
   }, [list?.available, checking, jobsActive, reload]);
 
@@ -129,7 +147,10 @@ export function SettingsEngine() {
     const tracked = activateAfter.jobId ? native?.jobs.find(j => j.id === activateAfter.jobId) : job;
     if (tracked?.state === 'running') return;
     if (tracked?.state === 'error') {
-      setError({ message: tracked.error || tracked.summary || tr('Engine download failed.'), detail: tracked.details });
+      const shownByBanner = currentEngineTabError(native?.jobs ?? [], lastCheck)?.id === tracked.id;
+      if (!shownByBanner) {
+        setError({ message: tracked.error || tracked.summary || tr('Engine download failed.'), detail: tracked.details });
+      }
       setActivateAfter(null);
       return;
     }
@@ -155,7 +176,7 @@ export function SettingsEngine() {
   const switching = review?.action === 'use' && !review.engine.active;
   const version = review?.action === 'stage' ? review.offer.version : picked?.version;
   const actionLabel = review?.action === 'remove' ? tr('Delete engine') :
-    review?.action === 'stage' ? (review.group.engines.some(e => e.active) ? tr('Install beside current') : tr('Get engine')) :
+    review?.action === 'stage' ? (running && !jobsActive ? tr('Unload & update') : review.group.engines.some(e => e.active) ? tr('Install beside current') : tr('Get engine')) :
     review?.action === 'compare' ? tr('Compare performance') :
     switching && busy ? tr('Switch when idle') : review?.policy === 'follow' ? tr('Follow updates') :
     switching ? tr('Use and keep') : tr('Keep this version');
@@ -259,6 +280,10 @@ export function SettingsEngine() {
 
   async function downloadInline(group: EngineGroup, offer: EngineOffer) {
     if (pending || jobsActive) return;
+    if (running && !jobsActive) {
+      open({ action: 'stage', offer, group });
+      return;
+    }
     if (busy) {
       setError({ message: tr('Unload models and wait for active work to finish first.') });
       return;
@@ -269,11 +294,12 @@ export function SettingsEngine() {
     setSaid('');
     try {
       let started: NativeJob | undefined;
-      if (offer.identity && list?.available) {
+      if ((offer.identity || offer.version) && list?.available) {
         const res = await api.post<{ job?: NativeJob }>('/api/engines/stage', {
           family: group.family,
           revision: group.revision,
-          identity: offer.identity,
+          identity: offer.identity || undefined,
+          version: offer.version,
         });
         started = res?.job;
       } else {
@@ -298,12 +324,27 @@ export function SettingsEngine() {
     setPendingKey(`dialog:${action}`);
     setError(null);
     setSaid('');
+    const currentReview = review;
     try {
-      await api.post<{ offers?: EngineOffer[]; queued?: unknown; job?: { id: string } }>('/api/engines/' + action, {
-        family: review?.group.family, revision: review?.group.revision, folder: picked?.folder,
-        identity: review?.action === 'stage' ? review.offer.identity : picked?.identity,
-        policy: review?.action === 'use' ? review.policy : undefined, whenIdle: switching && busy, id: list?.queued?.id, model,
+      const res = await api.post<{ offers?: EngineOffer[]; queued?: unknown; job?: { id: string } }>('/api/engines/' + action, {
+        family: currentReview?.group.family,
+        revision: currentReview?.group.revision,
+        folder: picked?.folder,
+        identity: currentReview?.action === 'stage' ? (currentReview.offer.identity || undefined) : picked?.identity,
+        ...(currentReview?.action === 'stage' ? { version: currentReview.offer.version, stopModel: running && !jobsActive } : {}),
+        policy: currentReview?.action === 'use' ? currentReview.policy : undefined,
+        whenIdle: switching && busy,
+        id: list?.queued?.id,
+        model,
       });
+      if (currentReview?.action === 'stage' && res?.job?.id) {
+        setActivateAfter({
+          family: currentReview.group.family,
+          version: currentReview.offer.version,
+          identity: currentReview.offer.identity,
+          jobId: res.job.id,
+        });
+      }
     } catch (e) {
       const body = e instanceof ApiError ? e.body as { details?: string } | undefined : undefined;
       setError({ message: e instanceof Error ? e.message : String(e), detail: body?.details });
@@ -375,7 +416,7 @@ export function SettingsEngine() {
       released_at: offer.released_at,
     }, localeTag());
     const progress = isDownloading ? (jobProgressText(job, offer.bytes) || tr('Downloading…')) : '';
-    const installable = offer.installable !== false && (!!offer.identity || !enabled);
+    const installable = offer.installable !== false && (!!offer.identity || !enabled || !!offer.version);
     return <li className="engine-version-row engine-version-row--available" key={`avail:${offer.version}:${offer.identity || 'rel'}`}>
       <div className="engine-version-row__info">
         <div className="engine-version-row__top">
@@ -428,8 +469,13 @@ export function SettingsEngine() {
       <p className="small">{tr('Waiting to switch to {0}. Unload all models when ready.', [list.queued.version])}</p>
       <Btn size="sm" disabled={pending} onClick={() => void run('cancel')}>{tr('Cancel switch')}</Btn>
     </div>}
-    {job?.state === 'error' && <ErrorNotice message={job.error || job.summary} detail={job.details}/>}
-    {error && <ErrorNotice message={error.message} detail={error.detail}/>}
+    {(() => {
+      const visibleLocalError = dedupeEngineTabError(bannerErrorJob, error);
+      return <>
+        {bannerErrorJob && <ErrorNotice message={bannerErrorJob.error || bannerErrorJob.summary} detail={bannerErrorJob.details} onDismiss={() => void nativeAction(`operations/${bannerErrorJob.id}/dismiss`).catch(() => undefined)}/>}
+        {visibleLocalError && <ErrorNotice message={visibleLocalError.message} detail={visibleLocalError.detail} onDismiss={() => setError(null)}/>}
+      </>;
+    })()}
     <div role="status" className="small muted engine-message">{said || list?.notice || (job?.state === 'done' && tr(job.summary))}</div>
     {job?.result?.comparison && <Comparison report={job.result.comparison}/>}
     {list?.available && !count && !extraOffers.length && !checking && <p className="small muted">{tr('No engines are installed yet.')}</p>}
@@ -437,10 +483,16 @@ export function SettingsEngine() {
     {groups.map(group => {
       const active = group.engines.find(e => e.active);
       const current = active ?? group.engines[0];
-      const familyOffers = (list?.offers ?? []).filter(o => o.family === group.family && !group.engines.some(e => e.identity === o.identity || e.version === o.version));
+      const familyOffers = (list?.offers ?? []).filter(o => o.family === group.family && (o.repair || !group.engines.some(e => e.identity === o.identity || e.version === o.version)));
       const availableList: EngineOffer[] = [];
       const seenAvail = new Set<string>(group.engines.map(e => e.version));
-      for (const o of [...familyOffers, ...(group.recent_versions ?? [])]) {
+      for (const o of familyOffers) {
+        if (o.repair || !seenAvail.has(o.version)) {
+          seenAvail.add(o.version);
+          availableList.push(o);
+        }
+      }
+      for (const o of (group.recent_versions ?? [])) {
         if (availableList.length >= 3) break;
         if (seenAvail.has(o.version)) continue;
         seenAvail.add(o.version);
@@ -488,7 +540,7 @@ export function SettingsEngine() {
         </div>
       </div>
       <ul className="engine-version-list">
-        {extraOffers.slice(0, 3).map(offer => {
+        {extraOffers.map(offer => {
           const syntheticGroup: EngineGroup = { family: offer.family, shape: offer.family.startsWith('shape:') ? offer.family.slice(6) : undefined, title: null, engines: [] };
           const key = `stage:${syntheticGroup.family}:${offer.identity || offer.version}`;
           const tracked = activateAfter?.family === syntheticGroup.family && activateAfter.version === offer.version;
@@ -534,12 +586,13 @@ export function SettingsEngine() {
 
     <Dialog open={!!review} compact title={review?.action === 'compare' ? tr('Compare performance') : tr('Engine {0}', [version ?? ''])} onClose={() => { if (!pending) setReview(null); }}
       actions={<><Btn disabled={pending} onClick={() => setReview(null)}>{tr('Cancel')}</Btn>
-        <Btn variant={review?.action === 'remove' ? 'danger' : 'primary'} disabled={pending || ((review?.action === 'stage' || review?.action === 'compare') && busy)} onClick={() => review && void run(review.action)}>
+        <Btn variant={review?.action === 'remove' ? 'danger' : 'primary'} disabled={pending || (review?.action === 'compare' && busy) || (review?.action === 'stage' && (jobsActive || (busy && !running)))} onClick={() => review && void run(review.action)}>
           {pending ? tr('Working…') : actionLabel}</Btn></>}>
       {review && <div className="stack">
         <p>{title(review.group)}</p>
         {review.action !== 'compare' && models(review.group) && <p className="small muted">{tr('Used by {0}', [models(review.group)!])}</p>}
         {review.action === 'stage' && <p>{tr('Download {0}, verify the package and check startup. Your selected engine stays in place.', [engineSize(review.offer.bytes, localeTag())])}</p>}
+        {review.action === 'stage' && running && !jobsActive && <p className="small muted">{tr('Unload the loaded model first, then install this engine update.')}</p>}
         {review.action === 'remove' && <p>{tr('Remove this package ({0})? Your models stay in place. This version may be unavailable to download again.', [engineSize(review.engine.bytes, localeTag())])}</p>}
         {review.action === 'use' && <p>{review.policy === 'follow' ? tr('Allow update recommendations. The selected engine stays in place until you switch.') :
           tr('Keep this exact version for future loads. Updates will leave it in place.')}</p>}
@@ -550,7 +603,8 @@ export function SettingsEngine() {
         </>}
         {needNewer.length > 0 && <p className="small">{tr('These models need a newer engine and may not start on it: {0}.', [needNewer.join(', ')])}</p>}
         {busy && switching && <p className="small muted">{tr('Your reply can finish. Strata will wait until all models are unloaded and requests have finished. The switch expires in an hour or when Strata quits.')}</p>}
-        {busy && (review.action === 'stage' || review.action === 'compare') && <p className="small muted">{tr('Unload models and wait for active work to finish first.')}</p>}
+        {busy && review.action === 'compare' && <p className="small muted">{tr('Unload models and wait for active work to finish first.')}</p>}
+        {busy && review.action === 'stage' && (jobsActive || !running) && <p className="small muted">{tr('Unload models and wait for active work to finish first.')}</p>}
       </div>}
     </Dialog>
   </div>;

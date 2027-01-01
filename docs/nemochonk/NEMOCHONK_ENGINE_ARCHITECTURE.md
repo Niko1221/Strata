@@ -102,3 +102,40 @@
    - Replicates the `~4.95 GiB` trunk and partitions all `3,584` (`28 × 128`) experts disjointly across `2` or `4` GPUs via `STRP` heat + byte 2-opt balancing (`< 1%` skew, `100%` VRAM residency with `0` PCIe misses for `Compact` on `2× 24 GB` and `Ultra` on `2× 32 GB` / `4× 16 GB`), sharding `SharedExpert` across ranks and exchanging `1,536 B/row` `BF16` `768`-dim latents (`4×` smaller than `3,072`-dim) with routing-bitmap skip and deterministic rank-order reduction (`EP-1 == EP-2 == EP-4`).
 2. **Root Build Integration & Zero-Day `.strata` Pack Verifier (`STRATA_BUILD_NEMOCHONK`, `--verify-pack`, `nemochonk_pack_audit.py`):**
    - Top-level `engine/CMakeLists.txt` (`STRATA_BUILD_NEMOCHONK=ON`) builds `strata-nemochonk` cleanly with zero external runtime dependencies beyond `zstd` and OS threads; `NemoChonkPackVerifier` and `tools/nemochonk_pack_audit.py` audit all 4 release profiles (`TieredCore`, `UnifiedCore`, `VisionShard`, `DrafterShard`), `16 KiB` alignments, Section-5 golden vectors, and streaming FIPS 180-4 SHA-256 digests.
+
+## Optional output LoRA in the ncx CUDA server
+
+Append `--head-loras a.gguf,b.gguf` to the engine arguments or repeat
+`--head-lora FILE` for up to eight adapters. Use the singular flag for paths
+containing commas. Pick one form per launch. The launcher groups options by
+name, so mixing them could reorder IDs and is rejected.
+Use a trusted NemoChonk GGUF with positive alpha and
+only `output.weight.lora_a` and `output.weight.lora_b` (F16/F32, rank 1–64).
+Each rank uses about 1 MiB on Nano. All adapters start disabled.
+
+In `/v1/chat/completions`, send e.g. `"lora": [{"id": 0, "scale": 1.0}]`.
+IDs follow load order from zero. Scales range from 0 to 2. Unlisted adapters
+stay off. A missing field, `null` and `[]` all disable LoRA for that request,
+even on a server with no loaded adapters.
+Each selected adapter adds `scale * alpha / rank * B(Ah)` to all target rows
+including speculative verification. The draft proxy and KV cache are unchanged.
+
+### Connecting another CUDA engine
+
+Reuse `strata/cuda/head_lora.cuh` and the `head_lora` server module.
+The engine owns the integration. No server-side list of model names is needed.
+
+1. Parse files with `HeadLoRA::Files`. Call `load<Reader>` once with the GGUF
+   architecture, hidden width, vocabulary size and maximum verification rows.
+   The reader must provide the metadata and tensor methods used by
+   `NcGgufDir`. Request input scratch only when converting hidden rows to FP32.
+2. Advertise `head_loras=N` in READY, including zero. Start each GEN with
+   a fresh `Selection` per slot and parse `head_lora=` through `select`.
+   Reject invalid or repeated keys. Do not reuse choices between slots.
+3. Apply the correction to FP32 target logits before sampling or argmax.
+   Group only rows with the same selection. Use one stream per workspace,
+   and a cuBLAS handle on that stream with host scalar pointers.
+   Fused token selection and captured graphs need explicit integration.
+4. Test with adapters absent, disabled and interleaved. Cover prefix reuse,
+   cancellation, slot reuse and speculative rows. A LoRA for internal layers
+   changes hidden states and requires a separate integration and cache policy.

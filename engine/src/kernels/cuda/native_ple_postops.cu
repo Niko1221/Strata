@@ -28,7 +28,14 @@
 #include <cuda_fp16.h>
 #include <cmath>
 #include <cstddef>
+#ifdef STRATA_Q4_LITE
+#include <atomic>
+#include <cstdio>
+#endif
 #include <cstdint>
+#ifdef STRATA_Q4_LITE
+#include <cstdlib>
+#endif
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -97,6 +104,56 @@ __device__ float norm_warp_sum(float value) {
     for (int offset = 16; offset > 0; offset >>= 1) value += __shfl_xor_sync(0xffffffffu, value, offset, 32);
     return value;
 }
+
+#if defined(STRATA_Q4_LITE) && !defined(__HIPCC__)
+// Preserve rms_rep_kernel's 1024-thread lane order and both reduction
+// trees. The first launch computes the independent key and query rows
+// in a single grid (key is in-place). The second mode materializes the
+// rounded gated input while computing its sum of squares. There is no
+// inter-CTA dependency and the scratch outputs keep their public layout.
+template<bool Broadcast>
+__global__ void ple_rms_rows_kernel(const float* x0, const float* gamma0, float* out0,
+                                     const float* x1, const float* gamma1, float* out1,
+                                     const float* gate, float* gated) {
+    constexpr int BlockSize = 1024;
+    constexpr int Span = (N + BlockSize - 1) / BlockSize;
+    const int tid = threadIdx.x;
+    const size_t row = blockIdx.x, offset = row * N;
+    const bool second = blockIdx.y != 0;
+    const float* input = Broadcast ? x0 + (row / H) * N : (second ? x1 : x0) + offset;
+    const float* gamma = (second ? gamma1 : gamma0) + (row % H) * N;
+    float* output = (second ? out1 : out0) + offset;
+    float values[Span];
+    float partial = 0.0f;
+#pragma unroll
+    for (int i = 0; i < Span; ++i) {
+        const int col = tid + i * BlockSize;
+        if (col < N) {
+            float x = input[col];
+            if constexpr (Broadcast) {
+                x = __fmul_rn(x, gate[row]);
+                gated[offset + col] = x;
+            }
+            values[i] = x;
+            partial += x * x;
+        }
+    }
+    __shared__ float sums[32];
+    partial = norm_warp_sum(partial);
+    const int lane = tid % 32;
+    if (lane == 0) sums[tid / 32] = partial;
+    __syncthreads();
+    partial = norm_warp_sum(sums[lane]);
+    const float mean = partial / N;
+    const float scale = rsqrtf(mean + NG_RMS_EPS);
+#pragma unroll
+    for (int i = 0; i < Span; ++i) {
+        const int col = tid + i * BlockSize;
+        if (col < N) output[col] = scale * values[i] * gamma[col];
+    }
+}
+#endif
+
 __global__ void rms_rep_kernel(const float* __restrict__ input, const float* __restrict__ gamma,
                                float* __restrict__ output) {
     constexpr int BlockSize = 1024;             // native_gr_rms_norm_weighted's choice for 2560 columns
@@ -380,11 +437,36 @@ void native_ple_postops_batch(float* key, float* hidden, const float* value, flo
     auto st = static_cast<cudaStream_t>(stream);
     const unsigned rows = unsigned(T) * H;
     const unsigned blocks = unsigned((size_t(T) * D + 255) / 256);
-    rms_rep_kernel<<<rows, 1024, 0, st>>>(key, w.norm_key, key);
-    rms_rep_kernel<<<rows, 1024, 0, st>>>(hidden, w.norm_query, query_norm);
-    gate_kernel<<<rows, 512, 0, st>>>(key, query_norm, gate, 1.0f / std::sqrt(float(N)));
-    broadcast_batch_kernel<<<blocks, 256, 0, st>>>(value, gate, gated, T);
-    rms_rep_kernel<<<rows, 1024, 0, st>>>(gated, w.norm_conv, query_norm);
+#if defined(STRATA_Q4_LITE) && !defined(__HIPCC__)
+    static const bool fused = [] {
+        const char* v = std::getenv("STRATA_PLE_BATCH_FUSED");
+        return v && v[0] == '1' && v[1] == 0;
+    }();
+    if (N == 2048 && fused) {
+        static std::atomic<uint64_t> g_ple_fused_hits{0};
+        static const bool reg = [] {
+            std::atexit([] {
+                const uint64_t h = g_ple_fused_hits.load(std::memory_order_relaxed);
+                if (h > 0) std::fprintf(stderr, "strata q4-dispatch: ple_batch_fused=%llu\n", (unsigned long long) h);
+            });
+            return true;
+        }();
+        (void) reg;
+        g_ple_fused_hits.fetch_add(1, std::memory_order_relaxed);
+        ple_rms_rows_kernel<false><<<dim3(rows, 2), 1024, 0, st>>>(
+            key, w.norm_key, key, hidden, w.norm_query, query_norm, nullptr, nullptr);
+        gate_kernel<<<rows, 512, 0, st>>>(key, query_norm, gate, 1.0f / std::sqrt(float(N)));
+        ple_rms_rows_kernel<true><<<rows, 1024, 0, st>>>(
+            value, w.norm_conv, query_norm, nullptr, nullptr, nullptr, gate, gated);
+    } else
+#endif
+    {
+        rms_rep_kernel<<<rows, 1024, 0, st>>>(key, w.norm_key, key);
+        rms_rep_kernel<<<rows, 1024, 0, st>>>(hidden, w.norm_query, query_norm);
+        gate_kernel<<<rows, 512, 0, st>>>(key, query_norm, gate, 1.0f / std::sqrt(float(N)));
+        broadcast_batch_kernel<<<blocks, 256, 0, st>>>(value, gate, gated, T);
+        rms_rep_kernel<<<rows, 1024, 0, st>>>(gated, w.norm_conv, query_norm);
+    }
     conv_residual_batch_kernel<<<blocks, 256, 0, st>>>(history, query_norm, w.conv1d_f16, hidden, gated, T);
     history_batch_kernel<<<D / 256, 256, 0, st>>>(history, query_norm, T);
     launch_check();

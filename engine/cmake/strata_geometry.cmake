@@ -89,6 +89,17 @@ if(STRATA_Q4S AND NOT STRATA_GEOMETRY_FILE AND STRATA_GEOMETRY STREQUAL "q4_lite
   message(STATUS "strata: Qwen4 .strata (Q4S) expert route compiled in (STRATA_HAVE_Q4S)")
 endif()
 
+# Blackwell sm_120 Qwen4-35B-A3B wide-step / fill-the-card kernel pack (STRATA_Q4_SM120_FILL=1):
+# compiled ONLY into CUDA q4_lite builds (NOT flash_next, NOT HIP/gfx906, NOT Metal/SYCL, NOT CPU-only)
+# so mature Qwen3.8-Flash-Next (strata-engine) and all non-CUDA backends stay 100% untouched.
+set(STRATA_Q4_SM120_FILL_BUILD OFF)
+if(NOT STRATA_GEOMETRY_FILE AND STRATA_GEOMETRY STREQUAL "q4_lite" AND
+   STRATA_ENABLE_CUDA AND NOT STRATA_ENABLE_HIP AND NOT STRATA_HIP_GFX906)
+  set(STRATA_Q4_SM120_FILL_BUILD ON)
+  add_compile_definitions(STRATA_Q4_SM120_FILL=1)
+  message(STATUS "strata: Qwen4 sm_120 wide-step kernel pack compiled in (STRATA_Q4_SM120_FILL)")
+endif()
+
 if(_strata_geo_header)
   set(_strata_geo_out "${CMAKE_BINARY_DIR}/strata_geometry")
   file(MAKE_DIRECTORY "${_strata_geo_out}/strata/core")

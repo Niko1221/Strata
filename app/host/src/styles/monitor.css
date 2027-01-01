@@ -33,6 +33,35 @@
 .mon-identity > b, .mon-identity > .muted { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .mon-identity > .muted { font-size: var(--st-fs-sm); flex: none; max-width: 45%; }
 .main:has(> .main__head .monitor-head-actions) { --screen-width: 1370px; }
+/* G-32 (#11910): Opt-in wide layout expands Monitor past 1220/1370 px across wide displays. */
+.main:has(> .main__head .monitor-head-actions):has(.monitor-dashboard[data-wide='true']) { --screen-width: 100%; }
+.mon-client-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 10px;
+  padding: 4px 10px;
+  border-radius: var(--st-r-pill, 999px);
+  border: 1px solid var(--ui-rule);
+  background: var(--st-surface, var(--ui-card));
+  color: var(--st-ink-soft);
+  max-width: 100%;
+}
+.mon-client-pill strong { font-weight: 500; color: var(--st-ink); }
+.monitor-queue, .monitor-api-keys { padding: var(--ui-inset); display: flex; flex-direction: column; gap: 12px; }
+.monitor-queue__table, .monitor-api-keys__table { width: 100%; border-collapse: collapse; font-size: var(--st-fs-sm); }
+.monitor-queue__table th, .monitor-queue__table td,
+.monitor-api-keys__table th, .monitor-api-keys__table td {
+  text-align: start;
+  padding: 8px 10px;
+  border-top: 1px solid var(--ui-rule);
+}
+.monitor-queue__table thead th, .monitor-api-keys__table thead th {
+  border-top: 0;
+  color: var(--st-ink-muted);
+  font-weight: 500;
+  padding-top: 2px;
+}
 .monitor-dashboard {
   container: monitor / inline-size;
   display: grid;

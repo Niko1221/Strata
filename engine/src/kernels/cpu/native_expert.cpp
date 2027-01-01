@@ -9,6 +9,9 @@
 #include "strata/kernels/cpu/iq_avx2.hpp"
 #include "strata/kernels/cpu/iq_avx1.hpp"
 #include "strata/kernels/cpu/kq_avx2.hpp"
+#if defined(STRATA_Q4_LITE) && (defined(__x86_64__) || defined(_M_X64))
+#include "kq_dots_avx2.hpp"
+#endif
 #include "strata/kernels/cpu/kq_avx512.hpp"
 #include "strata/kernels/cpu/nvfp4_avx2.hpp"
 #include "strata/kernels/cpu/nvfp4_avx512.hpp"
@@ -770,7 +773,15 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
     // Unsloth UD-Q4_K_XL's Q4_K gate/up: the multi-token kernel is bit-exact against ggml's per-token dot (any group
     // size, no #152 rule).  Opt-in, STRATA_KQ256=1: measured no faster in the engine (a window's expert groups hold
     // ~1.4 tokens and the weights stay in L1 across ggml's per-token calls; 1.01-1.13x in native_expert_parity).
+#ifdef STRATA_Q4_LITE
+    static const bool kq = [] {
+        const char* v = std::getenv("STRATA_KQ256");
+        if (v != nullptr && v[0] != '\0') return cpu_avx2_ok() && std::atoi(v) != 0;
+        return cpu_avx2_ok() && !cpu_avx512_ok();
+    }();
+#else
     static const bool kq = [] { const char* v = std::getenv("STRATA_KQ256"); return cpu_avx2_ok() && v != nullptr && std::atoi(v) != 0; }();
+#endif
     // BW-4 (0.2.17): on an AVX-512 VNNI CPU the same rows in 512-bit lanes (kq_avx512.cpp): the integer part of a Q4_K block on vpdpbusd / vpdpwssd, the weights decoded once per row
     // for every token of the group.  Bit-exact against the per-token dot (kq512_ok checks that on first use, per build); STRATA_NO_KQ512=1 never takes them, STRATA_KQ512_MIN=N: from N tokens on (default 8 = the prompt share's jobs; 1 under STRATA_RDNA23=1 on Zen 5 full-width AVX-512 VNNI).
     const bool rdna23_cpu = strata::core::rdna23_cpu_active();
@@ -787,11 +798,27 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
         return;
     }
     // KQ matches the ggml AVX2/FMA dot; other builds keep their own singleton arithmetic.
-    if (kq && (f.gu_type == 12 || f.gu_type == 14) && nt >= 2 &&
+#if defined(STRATA_Q4_LITE) && (defined(__x86_64__) || defined(_M_X64))
+    if (kq && f.gu_type == 13 && f.tail_off == 0 && (Arithmetic == NativeArithmetic::Default || flavour_avx2()) &&
+        kqd::kq256_zen3_enabled() &&
+        kqd::q5k_rows_zen3(blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1)) return;
+#endif
+    if (kq && (f.gu_type == 12 || f.gu_type == 14
+#if defined(STRATA_Q4_LITE) && (defined(__x86_64__) || defined(_M_X64))
+               || (f.tail_off == 0 && kqd::kq256_zen3_enabled() && (f.gu_type == 10 || f.gu_type == 11))
+#endif
+               ) && nt >= 2 &&
         (Arithmetic == NativeArithmetic::Default || (flavour_avx2()))) {   // one token: ggml's own dot below (the same bits, less overhead)
         kq256_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
         return;
     }
+#if defined(STRATA_Q4_LITE) && (defined(__x86_64__) || defined(_M_X64))
+    if (nt == 1 && kq && f.gu_type == 12 && f.n_embd == 2048 && !f.tail_off && r1 - r0 >= 8 &&
+        kqd::kq256_zen3_enabled() && (Arithmetic == NativeArithmetic::Default || flavour_avx2())) {
+        kqd::q4k_gu_rows_zen3(blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
+        return;
+    }
+#endif
     // The trellis types (TQ2_T / TQK6 / TQK7): Strata's own kernels (tq_cpu.hpp), for every group size - they decode
     // a block once for all the tokens and give each token the same bits whatever the group (no #152 rule needed).
     if (tq_rows_own(f.gu_type)) {
@@ -938,7 +965,15 @@ void native_down_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* 
     // block instead of once per token; ggml-cpu's dot is single-token.  STRATA_NO_IQ4NL falls back to it.
     static const bool iq4nl_mt = std::getenv("STRATA_NO_IQ4NL") == nullptr;
     static const int mt_min = [] { const char* e = std::getenv("STRATA_IQ_MT_MIN"); return e ? std::atoi(e) : 2; }();
+#ifdef STRATA_Q4_LITE
+    static const bool kq = [] {
+        const char* v = std::getenv("STRATA_KQ256");
+        if (v != nullptr && v[0] != '\0') return std::atoi(v) != 0;
+        return cpu_avx2_ok() && !cpu_avx512_ok();
+    }();
+#else
     static const bool kq = [] { const char* v = std::getenv("STRATA_KQ256"); return v != nullptr && std::atoi(v) != 0; }();
+#endif
     // Both multi-token kernels below are /arch:AVX2 translation units (kq_avx2.cpp and iq_avx2.cpp),
     // so a CPU without AVX2 has to reach ggml-cpu's vec_dot instead - same reasoning as the gate/up
     // rows above, where `avx512` tested cpu_avx512_ok() and `avx2` did not.
@@ -961,11 +996,29 @@ void native_down_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* 
         kq512_rows(f.d_type, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1, rdna23_cpu);
         return;
     }
-    if (cpu_avx2_ok() && kq && nt >= 2 && (f.d_type == 7 || f.d_type == 8 || f.d_type == 14) &&
+#if defined(STRATA_Q4_LITE) && (defined(__x86_64__) || defined(_M_X64))
+    if (kq && f.d_type == 13 && f.tail_off == 0 && cpu_avx2_ok() &&
+        (Arithmetic == NativeArithmetic::Default || flavour_avx2()) && kqd::kq256_zen3_enabled() &&
+        kqd::q5k_rows_zen3(blob + f.down_off, f.d_row, 0, (int) f.n_ff, hq, nt, out, r0, r1)) return;
+#endif
+    if (cpu_avx2_ok() && kq && nt >= 2 && (f.d_type == 7 || f.d_type == 8 || f.d_type == 14
+#if defined(STRATA_Q4_LITE) && (defined(__x86_64__) || defined(_M_X64))
+                                           || (f.tail_off == 0 && kqd::kq256_zen3_enabled() && (f.d_type == 10 || f.d_type == 11))
+#endif
+                                           ) &&
         (Arithmetic == NativeArithmetic::Default || (flavour_avx2()))) {   // Q5_1 / Q8_0 / Q6_K down: bit-exact, any group size
         kq256_rows(f.d_type, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
         return;
     }
+#if defined(STRATA_Q4_LITE) && (defined(__x86_64__) || defined(_M_X64))
+    // Two Q4_K blocks per down row. Reuse their decoded weights across the short window.
+    if (f.d_type == 12 && f.n_ff == 512 && f.tail_off == 0 && nt >= 2 && nt <= 4 &&
+        kq && cpu_avx2_ok() && kqd::kq256_zen3_enabled() &&
+        (Arithmetic == NativeArithmetic::Default || flavour_avx2())) {
+        kqd::q4k_rows_zen3(blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
+        return;
+    }
+#endif
     // 0.2.12: Q5_0 down rows (ggml-cpu's dot, once a token) in 512-bit lanes, the same bits (q50_512_ok checks that on first use): the weights
     // of a block pair are decoded once for all the tokens.  STRATA_NO_Q50_512=1 keeps ggml's dot; STRATA_Q50_512_MIN=N: from N tokens on (default 2).
     static const bool q50_512 = cpu_vnni_ok() && std::getenv("STRATA_NO_Q50_512") == nullptr;
@@ -974,6 +1027,12 @@ void native_down_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* 
         q50_512_down_rows(blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
         return;
     }
+#if defined(STRATA_Q4_LITE) && (defined(__x86_64__) || defined(_M_X64))
+    // The Q5_1 down rows of one token still share the same Q8_1 scales and sums.
+    if (nt == 1 && kq && f.d_type == 7 && !f.tail_off && cpu_avx2_ok() && kqd::kq256_zen3_enabled() &&
+        (Arithmetic == NativeArithmetic::Default || flavour_avx2()) &&
+        kqd::short_down_rows_zen3(f.d_type, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1)) return;
+#endif
     if (cpu_avx2_ok() && nt >= mt_min && f.d_type == 20 && iq4nl_mt) {   // #152: the same rule as the gate/up rows
         if (Arithmetic == NativeArithmetic::Default || mt_min <= 1) {
             iq4nl256_down_rows(blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);

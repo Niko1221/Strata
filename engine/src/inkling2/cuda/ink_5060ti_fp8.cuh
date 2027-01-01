@@ -15,6 +15,7 @@
 #include <cuda_fp8.h>
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
+#include "ink_sm52_gaps.cuh"   // #12033: __hfma2 shim below sm_53; no-op on sm_53+
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>

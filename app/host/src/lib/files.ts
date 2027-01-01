@@ -27,6 +27,9 @@ export interface DownloadFile { locate_key?: string; source?: string; speed_bps?
 export interface DownloadItem {
   locating?: boolean;
   source?: string; sources?: string[];
+  catalogId?: string | null;
+  folder?: string | null;
+  backgroundCatalog?: boolean;
   id: string; title: string; state: 'queued' | 'running' | 'verifying' | 'paused' | 'done' | 'failed' | 'cancelled';
   percent: number | null; done_bytes: number; total_bytes: number; speed_bps: number; eta_s: number | null; phase: string | null;
   current: string | null; verify_percent?: number; error: string | null; files: DownloadFile[];
@@ -212,6 +215,15 @@ export async function downloadAction(action: DownloadAction, id: string, source?
 export async function startDownload(body: { path: string; dest?: string | null; optional?: boolean },
   onAccepted?: (item: DownloadItem) => void): Promise<DownloadItem> {
   const result = await api.post<{ item: DownloadItem }>('/api/native/downloads', body);
+  onAccepted?.(result.item);
+  await refreshDownloads(true);
+  return result.item;
+}
+/** Queue a reviewed catalog model download in the background without unloading the active chat model (#8338 / F-02). */
+export async function enqueueCatalogDownload(body: {
+  title: string; catalogId?: string; family?: string; model?: string; folder?: string; totalBytes?: number; args: Record<string, unknown>;
+}, onAccepted?: (item: DownloadItem) => void): Promise<DownloadItem> {
+  const result = await api.post<{ item: DownloadItem }>('/api/native/downloads/catalog', body);
   onAccepted?.(result.item);
   await refreshDownloads(true);
   return result.item;

@@ -31,6 +31,12 @@
 #include "strata/core/q4s_header.hpp"
 #include "strata/kernels/cpu/pool.hpp"
 #include "strata/kernels/q4s_expert_sycl.hpp"
+#ifdef STRATA_Q4_LITE
+#include "q4s_prompt_slots.hpp"
+#ifdef STRATA_Q4S_BMG_AOT
+#include "../q4s_bmg_pack.hpp"
+#endif
+#endif
 #ifdef STRATA_HAS_QWEN4_GDN_C16
 #include "b60_mtp_q8_cache.hpp"
 #include "strata/core/vmm.hpp"
@@ -275,6 +281,9 @@ inline uint64_t pf_hash_fnv(const void* p, size_t bytes) {
 }
 // plan v0.3 P6: staging holds the largest blob of the pack (a native pack's blobs differ per layer)
 inline int64_t MAXBLOB() { return (int64_t) strata::kernels::cpu::expert_layout().max_blob; }
+#ifdef STRATA_Q4_LITE
+constexpr size_t q4s_lookahead = 32;
+#endif
 constexpr int STAGE = 8;           // host->device expert staging ring (chunks below stream_all_min())
 constexpr int kSplitHelpRing = 48;  // layer split help: the helper stage's ring slots it streams through (at most)
 // Step 3: from this chunk size on, every non-resident expert of every layer streams in a fixed order through a
@@ -535,6 +544,32 @@ double ms_since(Clock::time_point t) { return std::chrono::duration<double, std:
 struct Alloc {
     uint8_t* base = nullptr;
     uint64_t cap = 0, used = 0;
+#ifdef STRATA_Q4_LITE
+    bool mapped_workspace = false;
+    bool alias_hc = false;
+    void use_embedding_buffer(size_t rows, bool can_alias) {
+#if defined(STRATA_HAVE_Q4S) && defined(STRATA_XMX_SG16)
+        // Keep the original logical loan. The cache partition is an input to CPU routing.
+        // Only switch if the entire chunk fits, so no expert slot is partly overwritten.
+        if (!base || !qwen4_bmg::partial_q4s() || !kernels::cpu::expert_layout().sk) return;
+        const auto* emb = core::native_embed();
+        if (!emb || !emb->prefill_buffer()) return;
+        const size_t room = emb->bytes();
+        if (cap > room) {
+            // The embedding, HC input and gates precede bo, GU and Dm respectively.
+            const size_t saved = rows * ((N + D) * sizeof(float) + D * sizeof(uint16_t));
+            if (!can_alias || cap - room > saved) return;
+            alias_hc = true;
+        }
+        mapped_workspace = true;
+        base = static_cast<uint8_t*>(emb->prefill_buffer());
+        cap = room;
+#else
+        (void) rows;
+        (void) can_alias;
+#endif
+    }
+#endif
     uint64_t failed_bytes = 0;          ///< the take that could not be allocated; the failure message names it
     uint64_t granule = 0;               ///< count_only: each take rounds up to this (cudaMalloc's 2 MiB pages: owned buffers)
     bool count_only = false;
@@ -605,6 +640,24 @@ struct Stager {
     struct Job {
         const uint8_t* src; size_t bytes; core::ExpertSource* from = nullptr; int32_t l = 0, e = 0;
         const core::GgufExpertSource* gsrc = nullptr;
+#ifdef STRATA_Q4_LITE
+        uint8_t* target = nullptr;  // Separate pinned bank, with its own completion event.
+        bool panels = false;
+        bool supply(uint8_t* dst) const {
+#ifdef STRATA_Q4S_BMG_AOT
+            if (panels) {
+                core::BlobPart parts[4];
+                if (from->blob_parts(l, e, parts) == 2 && parts[0].at == 0 && parts[0].n == core::kQ4sHeaderBytes &&
+                    parts[1].at == parts[0].n && parts[1].n + parts[0].n == bytes && parts[0].p && parts[1].p) {
+                    core::Q4sBlobHeader header;
+                    std::memcpy(&header, parts[0].p, sizeof(header));
+                    if (header.body_bytes == parts[1].n && kernels::q4s_bmg::pack_avx2(header, parts[1].p, dst)) return true;
+                }
+            }
+#endif
+            return from->copy_blob(l, e, dst);
+        }
+#endif
     };
     std::vector<uint8_t*> buf;
     std::vector<char> pinned;
@@ -738,14 +791,42 @@ struct Stager {
                     break;
                 }
                 const int b = j % kRing;
+#ifdef STRATA_Q4_LITE
+                const Job& jb = jobs[(size_t) j];
+                if (!jb.target) {
+                    if (j >= kRing) {   // job j - kRing's DMA from this buffer is queued
+#else
                 if (j >= kRing) {   // job j - kRing's DMA from this buffer is queued
+#endif
 #if defined(STRATA_ATOMIC_WAIT)
+#ifdef STRATA_Q4_LITE
+                        if (stager_sleep())
+                            for (int x; (x = issued.load(std::memory_order_acquire)) <= j - kRing;) issued.wait(x);
+                        else
+#else
                     if (stager_sleep())
                         for (int x; (x = issued.load(std::memory_order_acquire)) <= j - kRing;) issued.wait(x);
                     else
 #endif
+#endif
+#ifdef STRATA_Q4_LITE
+                            while (issued.load(std::memory_order_acquire) <= j - kRing) std::this_thread::yield();
+                    }
+                    // and done (#385) - for a generation's first kRing jobs that is the previous generation's last DMA from
+                    // the buffer, which nothing else waits for when a chunk ends without a sync (no MTP)
+                    if (stager_sleep()) {
+                        for (uint32_t spins = 0; !buffer_free(b); ++spins) {
+                            if (spins < 64) std::this_thread::yield();
+                            else std::this_thread::sleep_for(std::chrono::microseconds(50));
+                        }
+                    } else {
+                        while (!buffer_free(b)) std::this_thread::yield();
+                    }
+#else
                         while (issued.load(std::memory_order_acquire) <= j - kRing) std::this_thread::yield();
+#endif
                 }
+#ifndef STRATA_Q4_LITE
                 // and done (#385) - for a generation's first kRing jobs that is the previous generation's last DMA from
                 // the buffer, which nothing else waits for when a chunk ends without a sync (no MTP)
                 if (stager_sleep()) {
@@ -757,6 +838,7 @@ struct Stager {
                     while (!buffer_free(b)) std::this_thread::yield();
                 }
                 const Job& jb = jobs[(size_t) j];
+#endif
                 if (jb.gsrc != nullptr) {
                     if (!jb.gsrc->read_into(jb.l, jb.e, buf[b], jb.bytes)) {
                         std::fprintf(stderr, "prefill: reading expert %d of layer %d from the GGUF failed\n", jb.e, jb.l);
@@ -764,7 +846,11 @@ struct Stager {
                     }
                 } else if (jb.from == nullptr) {
                     std::memcpy(buf[b], jb.src, jb.bytes);
+#ifdef STRATA_Q4_LITE
+                } else if (!jb.supply(jb.target ? jb.target : buf[b])) {
+#else
                 } else if (!jb.from->copy_blob(jb.l, jb.e, buf[b])) {
+#endif
                     std::fprintf(stderr, "prefill: the expert source could not copy expert %d of layer %d\n", jb.e, jb.l);
                     std::abort();
                 }
@@ -812,7 +898,11 @@ struct Stager {
         else
 #endif
             while (!ready[(size_t) j].load(std::memory_order_acquire)) std::this_thread::yield();
+#ifdef STRATA_Q4_LITE
+        return jobs[j].target ? jobs[j].target : buf[j % kRing];
+#else
         return buf[j % kRing];
+#endif
     }
     /// The launching thread queued job j's DMA on `copy`: its buffer is free once that is done.
     /// The launching thread queued job j's DMA on `copy`: its buffer is free once that is done.
@@ -822,6 +912,18 @@ struct Stager {
     // once the ring wrapped: no thread was waiting by then, the GPU sat busy - the event a host thread had waited on
     // was still in a queue's wait list (the v1 adapter and a 256-buffer ring, which never waits, both ran). 2026-10-01
     void issued_one(int j, dpct::queue_ptr copy) {
+#ifdef STRATA_Q4_LITE
+        if (!jobs[j].target) {
+            const uint64_t s = ++issue_seq;
+            want[(size_t) (j % kRing)] = s;
+            if (strata::is_copy_engine_queue(copy)) {   // a copy-only command list runs no kernels (a fill is one): a copy of the value
+                uint64_t* v = src_seq + (size_t) (s % (uint64_t) (4 * kRing));
+                *v = s;
+                copy->memcpy(done_seq + j % kRing, v, sizeof(uint64_t));
+            } else {
+                copy->fill<uint64_t>(done_seq + j % kRing, s, 1);
+            }
+#else
         const uint64_t s = ++issue_seq;
         want[(size_t) (j % kRing)] = s;
         if (strata::is_copy_engine_queue(copy)) {   // a copy-only command list runs no kernels (a fill is one): a copy of the value
@@ -830,6 +932,7 @@ struct Stager {
             copy->memcpy(done_seq + j % kRing, v, sizeof(uint64_t));
         } else {
             copy->fill<uint64_t>(done_seq + j % kRing, s, 1);
+#endif
         }
         issued.store(j + 1, std::memory_order_release);
 #if defined(STRATA_ATOMIC_WAIT)
@@ -1015,6 +1118,142 @@ static int64_t attn_batch_for(size_t T) {
     return std::max<int64_t>(1, std::min<int64_t>(attn_batch_setting(), (int64_t) T));
 }
 
+#ifdef STRATA_Q4_LITE
+#if defined(STRATA_HAVE_Q4S)
+// Prompt-only storage. Neither the adaptive slot table nor the CPU
+// expert pool sees these extra copies. The two host banks are reused
+// only after the ordered copy queue has consumed the previous contents.
+struct Q4sStaging {
+    static constexpr size_t max_rows = 4096, max_routes = 8 * max_rows;
+    static constexpr size_t words = 512 + 528 + 2 * max_routes;
+    static constexpr size_t tiles = max_routes / 32 + 256;
+    static constexpr size_t host_bytes = 192 * q4s_prompt::MiB;
+    bool enabled = false, attempted = false, pending = false;
+    uint64_t published = 0;
+    uint8_t* storage = nullptr;
+    q4s_prompt::Region host;
+    q4s_prompt::PromptSlots slots;
+    int layer = -1, bank = 0;
+    std::optional<sycl::event> consumed[2], stage_read;
+    float *host_input = nullptr, *host_output = nullptr;
+    int32_t *tokens = nullptr, *rows = nullptr, *descriptors = nullptr, *tile_map = nullptr;
+
+    // Upload one contiguous description per group of experts. A tile
+    // word packs the expert index (8 bits), first row (15 bits) and valid
+    // rows (6 bits). The lookup avoids binary searches and empty groups.
+    template<class M> bool describe(M& m, size_t p0, size_t s0, size_t e0, size_t ng, size_t ne,
+                                     int32_t*& device_tiles, int& count) {
+        if (!enabled || p0 + ng > 256 || s0 + ng + 1 > 513 || e0 + ne > max_routes) return false;
+        auto* ptr = reinterpret_cast<const uint8_t**>(descriptors) + p0;
+        auto* start = descriptors + 512 + s0;
+        auto* dst = descriptors + 512 + 528 + e0;
+        auto* tok = dst + max_routes;
+        auto* p = m.q4s_ptr_dev + p0;
+        auto* s = m.q4s_start_dev + s0;
+        auto* d = m.q4s_dst_dev + e0;
+        auto* t = m.q4s_tok_dev + e0;
+        std::copy_n(m.q4s_h_ptrs.data() + p0, ng, ptr);
+        std::copy_n(m.q4s_h_starts.data() + s0, ng + 1, start);
+        std::copy_n(m.q4s_h_dsts.data() + e0, ne, dst);
+        std::copy_n(m.q4s_h_toks.data() + e0, ne, tok);
+        // Each group adds at most one partial tile. Earlier batches
+        // therefore end at or before this offset, without synchronization.
+        const size_t offset = e0 / 32 + p0;
+        auto* map = descriptors + words + offset;
+        auto* tile = tile_map + offset;
+        int ntiles = 0;
+        for (int i = 0; i < int(ng); ++i)
+            for (int row = start[i]; row < start[i + 1]; row += 32)
+                map[ntiles++] = i | (row << 8) | (std::min(32, start[i + 1] - row) << 23);
+        m.cs->parallel_for(sycl::range<1>(std::max(ng + 1, ne)), [=](sycl::id<1> index) {
+            const size_t j = index[0];
+            if (j < ng) p[j] = ptr[j];
+            if (j <= ng) s[j] = start[j];
+            if (j < size_t(ntiles)) tile[j] = map[j];
+            if (j < ne) { d[j] = dst[j]; t[j] = tok[j]; }
+        });
+        device_tiles = tile;
+        count = ntiles;
+        return true;
+    }
+
+    // Keep the original staging ring available if a host allocation
+    // cannot be pinned. Do not retain a partially allocated workspace.
+    template<class M> bool prepare(M& m) {
+        if (attempted) return storage && descriptors && tile_map && host_input && host_output && tokens && rows;
+        attempted = true;
+        const size_t first = m.owned.size();
+        auto keep = [&](auto* ptr) {
+            if (!ptr) throw std::bad_alloc();
+            m.owned.push_back(ptr);
+            return ptr;
+        };
+        try {
+            m.owned.reserve(first + 7);
+            storage = keep(sycl::malloc_host<uint8_t>(host_bytes * 2, *m.cs));
+            descriptors = keep(sycl::malloc_host<int32_t>(words + tiles, *m.cs));
+            tile_map = keep(sycl::malloc_device<int32_t>(tiles, *m.cs));
+            host_input = keep(sycl::malloc_host<float>(max_rows * 2048, *m.cs));
+            host_output = keep(sycl::malloc_host<float>(max_rows * 2048, *m.cs));
+            tokens = keep(sycl::malloc_host<int32_t>(max_rows, *m.cs));
+            rows = keep(sycl::malloc_host<int32_t>(max_rows, *m.cs));
+            return true;
+        } catch (const sycl::exception& e) {
+            if (e.code() != sycl::errc::memory_allocation) throw;
+        } catch (const std::bad_alloc&) {
+        }
+        while (m.owned.size() > first) {
+            sycl::free(m.owned.back(), *m.cs);
+            m.owned.pop_back();
+        }
+        storage = nullptr;
+        descriptors = tile_map = tokens = rows = nullptr;
+        host_input = host_output = nullptr;
+        return false;
+    }
+
+    template<class M> void begin(M& m) {
+        enabled = false;
+#ifdef STRATA_Q4S_BMG_AOT
+        if (kernels::q4s_panels_active() && !m.pp && !m.f16_io && !m.fused_bufs && m.host_res && m.cache &&
+            m.src && m.stager && m.mapped_workspace && m.cs && m.cs->is_in_order() && m.copy && m.copy->is_in_order() &&
+            strata::is_copy_engine_queue(m.copy) && !strata::direct_l0_copy_active()) {
+            enabled = prepare(m);
+        }
+
+        if (enabled && m.q4s_tail && m.T <= 2048) {
+            const auto* embedding = core::native_embed();
+            auto* data = embedding ? static_cast<uint8_t*>(embedding->prefill_buffer()) : nullptr;
+            if (data && m.q4s_tail >= data) {
+                // The verifier rewrites 80 packed HC banks after a prompt.
+                // Never retain a panel in that part of the embedding buffer.
+                static_assert(80 * kernels::q4s_hc::bank_bytes <= 512 * q4s_prompt::MiB);
+                const size_t end = size_t(m.q4s_tail - data) + 2 * q4s_prompt::bank_bytes;
+                const size_t offset = std::max<size_t>(512 * q4s_prompt::MiB, end);
+                if (offset < embedding->bytes()) {
+                    slots.begin(m.q4s_tail, {data + offset, size_t(embedding->bytes()) - offset});
+                    return;
+                }
+            }
+        }
+#endif
+        slots.reset();
+    }
+
+    void next(int l, sycl::queue& copy) {
+        if (layer >= 0) {
+            consumed[bank] = copy.ext_oneapi_submit_barrier();
+            bank ^= 1;
+            if (consumed[bank]) consumed[bank]->wait_and_throw();
+        }
+        layer = l;
+        host = {storage + bank * host_bytes, host_bytes};
+    }
+    uint8_t* reserve(size_t bytes) { return host.take((bytes + 255) & ~size_t(255)); }
+};
+#endif
+
+#endif
 struct Prefill::Impl {
     std::unordered_map<const core::WeightRef*, const uint16_t*> dense_f16;
     bool prepared_dense_f16 = false;
@@ -1040,6 +1279,19 @@ struct Prefill::Impl {
     const int32_t* host_res = nullptr;
     int64_t T = 0, T_max = 0;
     bool borrowed = false;
+#ifdef STRATA_Q4_LITE
+    bool mapped_workspace = false;
+    // Nonresident GPU demand is only a hint for starting immutable weight copies.
+    // It never changes the residency map, expert groups, or CPU assignments.
+    uint8_t* q4s_tail = nullptr;
+    size_t q4s_pitch = 0;
+#if defined(STRATA_HAVE_Q4S)
+    Q4sStaging q4s_stage;
+#endif
+    std::vector<std::array<uint8_t, 256>> q4s_recent;
+    std::vector<int32_t> q4s_saved;
+    std::vector<int> q4s_layer_slot;
+#endif
     dpct::queue_ptr cs = &dpct::get_in_order_queue(),
                     copy = &dpct::get_in_order_queue();
     std::unique_ptr<sycl::queue> copy_without_profiling;
@@ -1493,6 +1745,27 @@ void Prefill::release() {
 namespace {
 constexpr int64_t GEMM_SCRATCH = 32ll << 20;        // FP16 elements for the largest dequantized dense weight
 constexpr size_t GEMM_WS = 32u << 20;               // cuBLAS workspace
+#ifdef STRATA_Q4_LITE
+
+// The size estimate for aliased HC buffers excludes padding and may
+// overestimate reuse. Retry the entire layout on the original loan before
+// binding GEMM to any scratch pointers. A mapped attempt owns no memory.
+template <class Carve>
+bool carve_prompt(Alloc& o, size_t rows, bool can_alias, uint16_t*& gs, void*& ws, Carve carve) {
+    const Alloc loan = o;
+    o.use_embedding_buffer(rows, can_alias);
+    auto attempt = [&] {
+        bool ok = true;
+        gs = o.take<uint16_t>(GEMM_SCRATCH, ok);
+        ws = o.take<uint8_t>(GEMM_WS, ok);
+        return ok && carve();
+    };
+    if (attempt()) return true;
+    if (!o.mapped_workspace) return false;
+    o = loan;
+    return attempt();
+}
+#endif
 
 // THE ATTENTION HALF AND THE MoE HALF SHARE THEIR BUFFERS.  A layer runs its attention (GDN or QSA), writes it back
 // into the residual, and only then its MoE, so the three sets of scratch are never live at once: one region the size
@@ -1960,18 +2233,29 @@ bool Prefill::init(const core::WeightTable &wt, const core::ModelGeometry &g,
     o.cap = borrow_bytes;
     o.owned = &m.owned;
     {
+#ifndef STRATA_Q4_LITE
         uint16_t* gs = o.take<uint16_t>((size_t) GEMM_SCRATCH, ok);
         void* ws = o.take<uint8_t>(GEMM_WS, ok);
         if (!ok) { err = "prefill: GEMM scratch does not fit"; return false; }
         if (!m.gemm.init_external(stream, gs, GEMM_SCRATCH, ws, GEMM_WS, err)) return false;
         // this stage's device decides, once, here (init runs on the stage's own device): its gr_* kernels write the
         // image its GEMMs read, and set_act_f16 writes that device's symbol
+#endif
         const core::OnDevice on_stage(m.device);
         m.f16_io = prompt_f16();
+#ifndef STRATA_Q4_LITE
         m.gemm.set_f16_io(m.f16_io);
         set_act_f16(m.f16_io);
+#endif
     }
+#ifdef STRATA_Q4_LITE
+    uint16_t* gs;
+    void* ws;
+    const bool can_alias = !fused_layout(T, m.src != nullptr) && !gr_unfused();
+    if (!carve_prompt(o, T, can_alias, gs, ws, [&] { return carve(T, &o); })) {
+#else
     if (!carve(T, &o)) {
+#endif
         size_t fb = 0, tb = 0;
         /*
         DPCT1106: 'cudaMemGetInfo' was migrated with the Intel extensions
@@ -1990,6 +2274,14 @@ bool Prefill::init(const core::WeightTable &wt, const core::ModelGeometry &g,
               std::to_string(o.used >> 20) + " MiB taken, the failing buffer wanted " +
               std::to_string(o.failed_bytes >> 20) + " MiB)";
         return false;
+#ifdef STRATA_Q4_LITE
+    }
+    if (!m.gemm.init_external(stream, gs, GEMM_SCRATCH, ws, GEMM_WS, err)) return false;
+    {
+        const core::OnDevice on_stage(m.device);
+        m.gemm.set_f16_io(m.f16_io);
+        set_act_f16(m.f16_io);
+#endif
     }
 #ifdef STRATA_SYCL_TLA_ATTN
     // A JIT build compiles the TLA kernels here, before a prompt reaches them.
@@ -2033,14 +2325,28 @@ bool Prefill::carve(size_t T, void* alloc) {
     }
     const bool reuse_hc = share_gate_workspace(layout_ok, T, m.g->n_expert, fused_layout(T, m.src != nullptr));
     // Embedding broadcast completes before the first block output uses bo.
+#ifdef STRATA_Q4_LITE
+    m.emb = (reuse_hc || o.alias_hc) ? nullptr : o.take<float>(T * N, ok); m.R = o.take<float>(T * D, ok);
+#else
     m.emb = reuse_hc ? nullptr : o.take<float>(T * N, ok); m.R = o.take<float>(T * D, ok);
+#endif
     m.xn = gr_unfused() ? o.take<float>(T * D, ok) : nullptr;   // F-1: not needed (gr_mix_r reads R)
     m.grs = o.take<float>(T * HC, ok);
+#ifdef STRATA_Q4_LITE
+    m.xn16 = o.alias_hc ? nullptr : o.take<uint16_t>(T * (D + (hc_pad() ? XN_PAD : 0)), ok);
+    m.lo = o.take<float>(T * LR, ok); m.lo16 = o.take<uint16_t>(T * LR, ok);
+    m.gated = (reuse_hc || o.alias_hc) ? nullptr : o.take<float>(T * D, ok); m.inj = o.take<float>(T * HC, ok);
+#else
     m.xn16 = o.take<uint16_t>(T * (D + (hc_pad() ? XN_PAD : 0)), ok); m.lo = o.take<float>(T * LR, ok); m.lo16 = o.take<uint16_t>(T * LR, ok);
     m.gated = reuse_hc ? nullptr : o.take<float>(T * D, ok); m.inj = o.take<float>(T * HC, ok);
+#endif
     m.mixed = o.take<float>(T * N, ok); m.mixed_bf = o.take<uint16_t>(T * N, ok);
     m.mixed_h = o.take<uint16_t>(T * N, ok); m.bo = o.take<float>(T * N, ok);
+#ifdef STRATA_Q4_LITE
+    if (reuse_hc || o.alias_hc) m.emb = m.bo;
+#else
     if (reuse_hc) m.emb = m.bo;
+#endif
     if (bf16x2_hc(m.f16_io)) { m.xn16_lo = o.take<uint16_t>(T * D, ok); m.lo16_lo = o.take<uint16_t>(T * LR, ok); }
     if (bf16x2(m.f16_io)) m.mixed_bf_lo = o.take<uint16_t>(T * N, ok);
     m.steps_dev = o.take<int32_t>(T * strata::kernels::kStepCount, ok);
@@ -2066,6 +2372,9 @@ bool Prefill::carve(size_t T, void* alloc) {
             a.sg = a.weight + T * K;
         }
         uint8_t* base = o.take<uint8_t>((size_t) region, ok);
+#ifdef STRATA_Q4_LITE
+        if (!ok) return false;  // A null base would turn the suballocators into owned allocations.
+#endif
         m.region = base;
         // HC finishes mixing its gates before GDN, QSA or MoE uses this arena.
         if (reuse_hc) {
@@ -2114,6 +2423,9 @@ bool Prefill::carve(size_t T, void* alloc) {
         const MmqPlan& mp = mmq_plan();
 #if defined(STRATA_HAVE_Q4S)
         const bool q4s = is_q4s_layout();
+#ifdef STRATA_Q4_LITE
+        if (o.alias_hc && !q4s) return false;
+#endif
         const bool q4s_only = strata::kernels::cpu::expert_layout().sk;
         const bool compact_input = share_routed_input(layout_ok, T, m.g->n_expert, fz);
         m.Xs = (!q4s_only && mp.fallback && !compact_input) ? c.take<uint16_t>(T * K * N, ok) : nullptr;
@@ -2121,6 +2433,14 @@ bool Prefill::carve(size_t T, void* alloc) {
         m.Hh = (reuse.expert_hidden) ? m.mixed_bf : ((!q4s_only && mp.fallback) ? c.take<uint16_t>(T * K * kFF, ok) : nullptr);
         m.Dm = c.take<float>(T * K * N, ok);
         if (q4s) {
+#ifdef STRATA_Q4_LITE
+            if (o.alias_hc) {
+                if (!m.GU || !m.Dm || T * K * N < T * D ||
+                    mb.gu * sizeof(float) < T * (D + (hc_pad() ? XN_PAD : 0)) * sizeof(uint16_t)) return false;
+                m.xn16 = reinterpret_cast<uint16_t*>(m.GU);
+                m.gated = m.Dm;
+            }
+#endif
             m.q4s_xr = c.take<float>(T * N, ok);
             m.q4s_act = c.take<float>(T * K * kFF, ok);
             m.q4s_ptr_dev = c.take<const uint8_t*>((size_t) m.g->n_expert, ok);
@@ -2207,6 +2527,20 @@ bool Prefill::carve(size_t T, void* alloc) {
     take_stage(o, ss, s, m.stage, ok);
     if (o.base != nullptr && ok) {
         m.pp_tracker.configure(o.cap, 0, pre_ring_end, post_ring_lo, o.used, ring_base_off, ring_stride_b, ring_n);
+#ifdef STRATA_Q4_LITE
+        m.mapped_workspace = o.mapped_workspace;
+        m.q4s_tail = nullptr;
+        if (o.mapped_workspace && m.g->n_expert == 256 && MAXBLOB() > 0) {
+            const size_t pitch = (size_t(MAXBLOB()) + 255) & ~size_t(255);
+            if (pitch && (o.cap - o.used) / pitch >= 2 * q4s_lookahead) {
+                // The router waits for the previous layer's compute. Only this
+                // layer's upload can run ahead of it, so two banks suffice.
+                m.q4s_tail = o.base + o.used;
+                m.q4s_pitch = pitch;
+                m.q4s_recent.resize(size_t(m.g->n_layers));
+            }
+        }
+#endif
     } else if (m.borrowed) {
         m.pp_tracker.mark_all_dirty();
     } else {
@@ -2233,12 +2567,38 @@ bool Prefill::idle(std::string& err) try {
 
 bool Prefill::borrow_slot_touched(uint64_t rel_lo, uint64_t rel_hi) const {
     if (!impl_ || !impl_->borrowed) return true;
+#ifdef STRATA_Q4_LITE
+    if (impl_->mapped_workspace) return false;
+#endif
     return impl_->pp_tracker.slot_touched(rel_lo, rel_hi);
 }
 
 void Prefill::reset_borrow_tracking() {
+#ifdef STRATA_Q4_LITE
+    if (!impl_) return;
+    auto& m = *impl_;
+    m.pp_tracker.reset_dirty();
+    m.q4s_saved.clear();
+#else
     if (impl_) impl_->pp_tracker.reset_dirty();
+#endif
 }
+#ifdef STRATA_Q4_LITE
+#if defined(STRATA_HAVE_Q4S) && defined(STRATA_XMX_SG16)
+void Prefill::begin_q4s_loan(int32_t first) {
+    reset_borrow_tracking();
+    if (!impl_) return;
+    auto& m = *impl_;
+    if (first < 0 || !m.mapped_workspace || !m.cache || !m.host_res ||
+        first >= m.cache->slots()) return;
+    m.q4s_saved.resize(size_t(m.g->n_layers * m.g->n_expert), -1);
+    for (size_t i = 0; i < m.q4s_saved.size(); ++i) {
+        int32_t slot = m.host_res[i];
+        if (slot >= first && slot < m.cache->slots()) m.q4s_saved[i] = slot;
+    }
+}
+#endif
+#endif
 
 int Prefill::pp_stg_used_hi() const {
     return impl_ ? impl_->pp_tracker.stg_used_hi() : -1;
@@ -2257,15 +2617,25 @@ bool Prefill::relayout(int64_t chunk, void *borrow, uint64_t borrow_bytes,
         err = "prefill: relayout: the stream failed";
         return false;
     }
+#ifndef STRATA_Q4_LITE
     bool ok = true;
+#endif
     Alloc o;
     o.base = (uint8_t*) borrow;
     o.cap = borrow_bytes;
     o.owned = &m.owned;
+#ifdef STRATA_Q4_LITE
+    uint16_t* gs;
+    void* ws;
+    const size_t T = size_t(chunk);
+    const bool can_alias = !fused_layout(T, m.src != nullptr) && !gr_unfused();
+    if (!carve_prompt(o, T, can_alias, gs, ws, [&] { return carve(T, &o); })) {
+#else
     uint16_t* gs = o.take<uint16_t>((size_t) GEMM_SCRATCH, ok);
     void* ws = o.take<uint8_t>(GEMM_WS, ok);
     if (ok) m.gemm.rebind(gs, GEMM_SCRATCH, ws, GEMM_WS);
     if (!ok || !carve((size_t) chunk, &o)) {
+#endif
         size_t fb = 0, tb = 0;
         /*
         DPCT1106: 'cudaMemGetInfo' was migrated with the Intel extensions
@@ -2285,6 +2655,9 @@ bool Prefill::relayout(int64_t chunk, void *borrow, uint64_t borrow_bytes,
               std::to_string(o.failed_bytes >> 20) + " MiB)";
         return false;
     }
+#ifdef STRATA_Q4_LITE
+    m.gemm.rebind(gs, GEMM_SCRATCH, ws, GEMM_WS);
+#endif
     return true;
 }
 catch (sycl::exception const &exc) {
@@ -3298,10 +3671,66 @@ struct PeTimer {
 }  // namespace
 
 namespace {
+#ifdef STRATA_Q4_LITE
+#if defined(STRATA_HAVE_Q4S)
+// A full streamed batch can be shorter than the transfers for the next one.
+// Fill it with hot resident experts while keeping both calls on the same
+// 64-row, two-component XMX path. The final batch has no transfer to hide.
+std::vector<std::vector<int32_t>> balance_q4s_panels(std::vector<int32_t>& resident,
+                                                     const std::vector<int32_t>& streamed,
+                                                     const std::vector<int32_t>& counts,
+                                                     size_t batch, int64_t tokens) {
+    const size_t batches = (streamed.size() + batch - 1) / batch;
+    if (batches <= 2 || resident.empty()) return {};
+    static const bool standard = !std::getenv("STRATA_Q4S_XMX_1PASS") && !std::getenv("STRATA_Q4S_XMX_MIN") &&
+        !std::getenv("STRATA_Q4S_EXACT") && !std::getenv("STRATA_Q4_ARCH_EXACT") &&
+        !std::getenv("STRATA_Q4S_XMX") && !std::getenv("STRATA_Q4S_GRF");
+    if (!standard) return {};
+    constexpr int min_rows = 48;
+    int left = 0;
+    for (int e : resident) left += counts[e];
+    if (left < min_rows * int(resident.size())) return {};
+    std::vector<int> load(batches, 0);
+    for (size_t j = 0; j < streamed.size(); ++j) load[j / batch] += counts[streamed[j]];
+    auto sorted = resident;
+    std::stable_sort(sorted.begin(), sorted.end(), [&](int a, int b) { return counts[a] > counts[b]; });
+    std::vector<int32_t> first;
+    std::vector<std::vector<int32_t>> extras(batches);
+    for (int e : sorted) {
+        const int rows = counts[e];
+        size_t target = batches;
+        // Retain at least two routes per token to cover startup of the copy queue.
+        if (rows >= min_rows && left - rows > 2 * tokens) {
+            for (size_t j = 0; j + 1 < batches; ++j) {
+                if (load[j] >= min_rows * int(batch) && (target == batches || load[j] < load[target])) target = j;
+            }
+        }
+        if (target == batches) {
+            first.push_back(e);
+        } else {
+            extras[target].push_back(e);
+            load[target] += rows;
+            left -= rows;
+        }
+    }
+    if (first.empty() || left < min_rows * int(first.size())) return {};
+    resident.swap(first);
+    return extras;
+}
+#endif
+
+#endif
 struct StagerDone {
     Stager* st;
     ~StagerDone() { if (st) st->finish(); }
 };
+#ifdef STRATA_Q4_LITE
+
+#ifdef STRATA_HAVE_Q4S
+#include "q4s_prompt_stream.tpp"
+
+#endif
+#endif
 }  // namespace
 }  // namespace strata::prefill
 
@@ -3310,6 +3739,98 @@ struct StagerDone {
 #endif
 
 namespace strata::prefill {
+#ifdef STRATA_Q4_LITE
+#if defined(STRATA_HAVE_Q4S) && defined(STRATA_XMX_SG16)
+bool Prefill::wait_q4s_layer(int64_t layer) const {
+    const auto& m = *impl_;
+    if (m.q4s_layer_slot.empty()) return true;
+    if (size_t(layer) >= m.q4s_layer_slot.size()) return false;
+    // The copy-only queue writes one host sequence per slot. All jobs fit
+    // in one ring, and it cannot be reused until finish_q4s_refill.
+    // Never submit a SYCL operation while the graph waits for its host plan.
+    const int last = m.q4s_layer_slot[size_t(layer)];
+    if (last < 0 || m.stager->buffer_free(last)) return true;
+    const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!m.stager->buffer_free(last)) {
+        if (std::chrono::steady_clock::now() > limit) return false;
+        std::this_thread::yield();
+    }
+    return true;
+}
+void Prefill::finish_q4s_refill() {
+    if (!impl_ || impl_->q4s_layer_slot.empty()) return;
+    impl_->copy->wait_and_throw();
+    impl_->q4s_layer_slot.clear();
+}
+
+bool Prefill::refill_q4s(core::ExpertCache& cache, int32_t first,
+                          const std::vector<std::pair<int32_t, int32_t>>& lent, bool& handled, std::string& err,
+                          bool touched_only, bool overlap, int32_t* device_map, const int32_t* next_map) try {
+    handled = false;
+    if (!impl_ || !impl_->stager || !impl_->copy || !impl_->copy->is_in_order() ||
+        impl_->cache != &cache || !impl_->src || !impl_->g || !impl_->borrowed ||
+        !cache.device_slot(first) || lent.empty() || lent.size() > 65535) return true;
+    auto& m = *impl_;
+    const auto& layout = kernels::cpu::expert_layout();
+    const int ne = int(m.g->n_expert);
+    if (!layout.sk || ne <= 0) return true;
+    handled = true;
+    const uint8_t* base = cache.device_slot(first);
+    std::vector<Stager::Job> jobs;
+    std::vector<int32_t> slots;
+    jobs.reserve(lent.size());
+    slots.reserve(lent.size());
+    for (const auto& [id, slot] : lent) {
+        const uint8_t* dest = cache.device_slot(slot);
+        const int l = id / ne, e = id % ne;
+        if (!dest || slot < first || id < 0 || l >= m.g->n_layers ||
+            layout.blob_bytes(l, e) > cache.slot_capacity(slot)) {
+            err = "Q4S refill outside a lent slot";
+            return false;
+        }
+        const size_t offset = size_t(dest - base);
+        if (touched_only && !borrow_slot_touched(offset, offset + cache.slot_capacity(slot))) continue;
+        jobs.push_back({nullptr, size_t(layout.blob_bytes(l, e)), m.src, l, e});
+#ifdef STRATA_Q4S_BMG_AOT
+        jobs.back().panels = kernels::q4s_panels_active();
+#endif
+        slots.push_back(slot);
+    }
+    if (jobs.empty()) return true;
+    overlap = overlap && !touched_only && strata::is_copy_engine_queue(m.copy) &&
+              slots.size() <= size_t(m.stager->kRing);
+    if (overlap) m.q4s_layer_slot.assign(m.g->n_layers, -1);
+    // The source assembles the header and body in the same host buffer.
+    // issued_one prevents its reuse until the copy queue has consumed it.
+    m.stager->start(std::move(jobs));
+    StagerDone done{m.stager.get()};
+    // Publish the map first. A mapped completion sequence guards each
+    // layer's actual use of the new slots by the CPU-planned verify graph.
+    if (device_map && next_map)
+        m.copy->memcpy(device_map, next_map, size_t(ne * m.g->n_layers) * sizeof(int32_t)).wait_and_throw();
+    for (int i = 0; i < int(slots.size()); ++i) {
+        const core::BlobPart blob{m.stager->wait(i), m.stager->jobs[size_t(i)].bytes, 0};
+        if (!cache.fill_slot_parts(slots[i], &blob, 1, m.copy, err)) {
+            m.copy->wait();
+            return false;
+        }
+        m.stager->issued_one(i, m.copy);
+        if (overlap) m.q4s_layer_slot[size_t(lent[i].first / ne)] = i;
+    }
+    if (overlap) {
+        static std::once_flag first;
+        std::call_once(first, [] { std::fputs("strata: Q4S layer refill active\n", stderr); });
+    } else m.copy->wait_and_throw();
+    static std::once_flag announced;
+    std::call_once(announced, [] { std::fputs("strata prefill: Q4S staged slot refill active\n", stderr); });
+    return true;
+} catch (const sycl::exception& ex) {
+    err = std::string("Q4S refill: ") + ex.what();
+    return false;
+}
+#endif
+
+#endif
 bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                        std::string &err) try {
     err.clear();
@@ -3319,6 +3840,24 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
     const core::ModelGeometry& g = *m.g;
     core::SessionState& ss = *m.ss;
     if (m.borrowed) m.pp_tracker.note_workspace_active();
+#ifdef STRATA_Q4_LITE
+    const uint64_t epoch = m.mapped_workspace
+        ? qwen4_bmg::q4s_workspace_epoch.fetch_add(1, std::memory_order_relaxed) + 1 : 0;
+#if defined(STRATA_HAVE_Q4S)
+    // A different prompt owner may have carved the same embedding space.
+    // A cancelled run may also have reserved slots without uploading them.
+    // Drain only on recovery, before reusing host buffers or slot addresses.
+    if (m.q4s_stage.pending) {
+        m.cs->wait_and_throw();
+        m.copy->wait_and_throw();
+    }
+    if (m.q4s_stage.pending || !epoch || m.q4s_stage.published + 1 != epoch) m.q4s_stage.slots.reset();
+    m.q4s_stage.begin(m);
+    m.q4s_stage.pending = m.q4s_stage.enabled;
+#else
+    (void)epoch;
+#endif
+#endif
     if (!m.co_segs.empty()) {
         for (const auto& csg : m.co_segs) {
             if (csg.ss->shared_kv && csg.len > 0 &&
@@ -3574,6 +4113,26 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
         if (should_stop && should_stop()) { err = "cancelled"; return false; }
         if (std::getenv("STRATA_TRACE")) { std::fprintf(stderr, "strata trace: prompt chunk %lld of %lld\n", (long long) c0, (long long) n); std::fflush(stderr); }
         const int64_t T = chunk_len(c0), p0 = pos0 + c0;
+#ifdef STRATA_Q4_LITE
+#ifdef STRATA_HAVE_Q4S
+        std::future<Q4sPrefetch> next_layer;
+        // The first layer has no predecessor to hide its transfers. Submit
+        // its warm prediction beside embedding and PLE setup, in the same
+        // two-bank sequence as all later layers. Empty history takes the
+        // usual synchronous start, including the first request in a session.
+        if (!c0 && LB == 0 && LE == int64_t(q4s_prompt::layers) && !m.pair_live &&
+            T >= 512 && T <= 2048 && m.q4s_stage.enabled && m.q4s_stage.slots.active() &&
+            !(m.ring > STAGE && T >= stream_all_min()) && m.q4s_recent.size() == q4s_prompt::layers &&
+            std::any_of(m.q4s_recent[0].begin(), m.q4s_recent[0].end(), [](uint8_t score) { return score != 0; })) {
+            next_layer = std::async(std::launch::async, [&m, T] {
+                strata::aux_cpus::pin_current_thread();
+                Q4sPrefetch first;
+                first.start(m, kernels::cpu::expert_layout(), 0, T, false);
+                return first;
+            });
+        }
+#endif
+#endif
         // DFlash2 prompt taps: the rows of this chunk at positions >= tap_first_ (the drafter looks back one window)
         const int64_t tap_t0 = tap_dev_ != nullptr ? std::min<int64_t>(T, std::max<int64_t>(0, tap_first_ - p0)) : T;
         const int64_t tap_rows = T - tap_t0;
@@ -5114,6 +5673,24 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                     pt.mark(kPfRouter, cs);
                     if (!bf16_proj(m.gemm, wr, m.mixed_bf, m.logits, T, v.name("ffn_gate_inp.weight"), err, 0, m.mixed_bf_lo)) return false;
                     route(m.logits, m.ids, out_w, T, m.g->n_expert, m.cs);
+#ifdef STRATA_Q4_LITE
+                    // The host needs only the router IDs. Publish those on
+                    // the in-order queue before the shared projections.
+                    const strata::kernels::cpu::ExpertLayout& lay = strata::kernels::cpu::expert_layout();
+                    std::optional<sycl::event> route_ids, scratch_free;
+#ifdef STRATA_HAVE_Q4S
+                    if (m.q4s_stage.enabled && m.q4s_stage.slots.active() && is_q4s_layer(lay, l) &&
+                        !write_pair && !pt.on &&
+                        T >= 512 && T <= 2048 && m.grp_host && m.grp_dev && m.q4s_xr && m.mixed &&
+                        m.shared != m.mixed && !stream_all) {
+                        const auto* src = reinterpret_cast<const sycl::int4*>(m.ids);
+                        auto* dst = reinterpret_cast<sycl::int4*>(m.grp_dev);
+                        route_ids = m.cs->parallel_for(sycl::range<1>(size_t(T) * K / 4),
+                            [=](sycl::id<1> i) { dst[i[0]] = src[i[0]]; });
+                        strata::kernels::q4s_fwht128(m.mixed, m.q4s_xr, int(T), int(N), m.cs);
+                    }
+#endif
+#endif
                     // the shared expert and its scalar gate
                     if (!native_proj(m, wsg, m.mixed_h, m.sgate, T, v.name("ffn_gate_shexp.weight"), err)) return false;
                     if (!native_proj(m, wsu, m.mixed_h, m.sup, T, v.name("ffn_up_shexp.weight"), err)) return false;
@@ -5124,6 +5701,9 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                     m.gemm.bf16(m.mixed_bf, (const uint16_t*)wgi->data, out_sg, T, 1, N);
                     if (m.mixed_bf_lo)
                         m.gemm.bf16(m.mixed_bf_lo, (const uint16_t*)wgi->data, out_sg, T, 1, N, 0, 1.0f);
+#ifdef STRATA_Q4_LITE
+                    if (route_ids) scratch_free = m.cs->ext_oneapi_submit_barrier();
+#endif
                     // #136: STRATA_PF_FUSED=1 - the Q2_0 pack's experts on the fused int8 kernels (moe_fused.hpp),
                     // grouped on the GPU: no host sync.  Only where every expert's place is known before the routing -
                     // the streamed walk, in which every non-resident expert of the layer comes through the ring in id
@@ -5131,7 +5711,9 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                     // activations in Xq, the int8 H in H, the grouping tables in GU).  Chunks below stream_all_min()
                     // keep MMQ; without the variable nothing here runs.  A native pack's layer takes the native kernels
                     // (moe_fused_iq.hpp) where they cover its two formats, else MMQ (or the FP16 path: IQ1_M).
+#ifndef STRATA_Q4_LITE
                     const strata::kernels::cpu::ExpertLayout& lay = strata::kernels::cpu::expert_layout();
+#endif
                     const bool use_mmq = mmq_plan().any && mmq_plan().layer[(size_t) l];
                     // APR (prism.hadamard): folded gate/up take H (s * x) on the gathered fp16 rows, folded down H (s * h) on
                     // the fp16 SwiGLU output, both rotated in fp16 storage with fp32 arithmetic (as the CUDA FP16 path does).
@@ -5168,6 +5750,9 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                     size_t n_order = 0;                   // the routed experts (the debug report; unknown when fused)
                     bool peer_now = false;                // multi-GPU: the peer computed rows of this layer (MMQ path only)
                     bool device_projected = false;
+#ifdef STRATA_Q4_LITE
+                    bool w4_moep_done = false;
+#endif
 #if defined(STRATA_HAS_QWEN4_GDN_C16) && !defined(STRATA_W_NO_COMB)
                     auto resident_q4s = [&] {
                         if constexpr (N != 2048 || kFF != 512 || K != 8 || NE != 256) return false;
@@ -5207,6 +5792,40 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                         half_down = true;
                         device_projected = true;
                     }
+#ifdef STRATA_Q4_LITE
+                    auto resident_w4_moep = [&] {
+                        if constexpr (N != 2048 || kFF != 512 || K != 8 || NE != 256) return false;
+                        if (!all_cached || m.borrowed || m.pp || m.pair_live || !m.host_res ||
+                            !m.cs->is_in_order() || std::getenv("STRATA_DBG_NAN") || !lay.native || lay.sk ||
+                            use_mmq || fused_l || had_gu || had_d || m.g->n_expert != NE ||
+                            T < 64 || m.shared == m.mixed || m.shared == m.bo || m.mixed == m.bo ||
+                            !strata::kernels::qwen4_xe2_w4_moep_enabled(m.cs))
+                            return false;
+                        const auto& f = lay.fmt[size_t(l)];
+                        if (f.tail_off || !strata::kernels::qwen4_xe2_w4_moep_pair_supported(f.gu_type, f.d_type))
+                            return false;
+                        std::array<const uint8_t*, NE> ptrs{};
+                        const auto* slots = m.host_res + l * NE;
+                        for (int e = 0; e < NE; ++e) {
+                            const int slot = slots[e];
+                            if (slot < 0 || slot >= m.cache->slots()) return false;
+                            ptrs[size_t(e)] = m.cache->device_slot(slot);
+                            if (!ptrs[size_t(e)]) return false;
+                        }
+                        pt.mark(kPfGemmGU, cs);
+                        if (!strata::kernels::qwen4_xe2_w4_try_prompt_moe(
+                                f.gu_type, f.d_type, ptrs.data(), size_t(f.up_off), size_t(f.down_off),
+                                int(NE), int(K), int(N), int(kFF), int(T),
+                                m.logits, m.mixed, out_shared, out_sg, m.bo, m.cs))
+                            return false;
+                        stats_.experts_resident += NE;
+                        return true;
+                    };
+                    if (!device_projected && resident_w4_moep()) {
+                        device_projected = true;
+                        w4_moep_done = true;
+                    }
+#endif
                     auto resident_gguf = [&] {
                         if constexpr (N != 2048 || kFF != 512 || K != 8 || NE != 256) return false;
                         static const bool gguf_dev_i8 = [] {
@@ -5399,6 +6018,18 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                             }
                         }
                     } else {
+#ifdef STRATA_Q4_LITE
+#ifdef STRATA_HAVE_Q4S
+                        Q4sPrefetch ahead;
+                        if (next_layer.valid()) {
+                            // A fully resident layer can skip this host path. Destroy
+                            // any stale jobs before the current layer reuses the stager.
+                            auto prediction = next_layer.get();
+                            if (prediction.layer == l) ahead = std::move(prediction);
+                        }
+                        if (ahead.layer != l) ahead.start(m, lay, int(l), T, stream_all);
+#endif
+#endif
                         // group the (token, k) pairs by expert on the host
                         pt.mark(kPfHostGroup, cs);
                         // (the sync below also orders this layer's writes of slot/src/bounds after the previous
@@ -5407,7 +6038,13 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                         int32_t* ids_h = grp_mapped ? m.grp_host : m.ids_host.data();
                         int32_t* slot_h = grp_mapped ? m.grp_host + m.grp_tk : m.slot_host.data();
                         int32_t* src_h = grp_mapped ? m.grp_host + 2 * m.grp_tk : m.src_host.data();
+#ifdef STRATA_Q4_LITE
+                        if (grp_mapped) {
+                            if (!route_ids) copy_i32(m.grp_dev, m.ids, T * K, m.cs);
+                        }
+#else
                         if (grp_mapped) copy_i32(m.grp_dev, m.ids, T * K, m.cs);
+#endif
                         /*
                         DPCT1124: cudaMemcpyAsync is migrated to
                         asynchronous memcpy API. While the origin API might be
@@ -5425,7 +6062,12 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                         // work), not the host: the watchdog's report says so (only its text changes)
                         core::progress_at("reading the prompt (batched): waiting for the GPU (attention, router) at layer",
                                           l, p0);
+#ifdef STRATA_Q4_LITE
+                        if (route_ids) route_ids->wait_and_throw();
+                        else m.cs->wait();
+#else
                         m.cs->wait();
+#endif
                         core::progress_at("reading the prompt (batched): layer", l, p0);
                         pt.fold();
                         if (pe.on) {   // the peer's marks so far are done: the primary waited for its last rows
@@ -5561,7 +6203,11 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
 #endif
                         if (grp_mapped) {
                             copy_i32(m.slot_dev, m.grp_dev + m.grp_tk, T * K, m.cs);
+#ifdef STRATA_Q4_LITE
+                            if (!route_ids) copy_i32(m.src_dev, m.grp_dev + 2 * m.grp_tk, T * K, m.cs);
+#else
                             copy_i32(m.src_dev, m.grp_dev + 2 * m.grp_tk, T * K, m.cs);
+#endif
                         } else {
                             /*
                             DPCT1124: cudaMemcpyAsync is migrated to
@@ -5586,13 +6232,21 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                         }
                         n_order = order.size();
 #if defined(STRATA_HAVE_Q4S)
+#ifdef STRATA_Q4_LITE
+                        if (is_q4s_layer(lay, l)) {
+#else
                         const bool is_q4s = lay.native && (size_t) l < lay.fmt.size() &&
                                             lay.fmt[(size_t) l].gu_type == strata::core::kNativeTypeQ4s;
                         if (is_q4s) {
+#endif
                             // Q4S (.strata Section 4) prompt branch: FWHT-128 once per layer + grouped resident &
                             // Stager-streamed batches via q4s_prefill_grouped (Xe2 XMX / 0-ULP SG32) + STRATA_PREFILL_CPU_SHARE.
                             pt.mark(kPfGather, cs);
+#ifdef STRATA_Q4_LITE
+                            if (!route_ids) strata::kernels::q4s_fwht128(m.mixed, m.q4s_xr, (int) T, (int) N, m.cs);
+#else
                             strata::kernels::q4s_fwht128(m.mixed, m.q4s_xr, (int) T, (int) N, m.cs);
+#endif
 
                             std::vector<int32_t> res_exps, nonres_exps;
                             res_exps.reserve(order.size());
@@ -5674,16 +6328,31 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                                 m.q4s_h_starts.push_back(ent_rel);
                                 const size_t ng = exps.size();
                                 const size_t ne = (size_t) ent_rel;
+#ifdef STRATA_Q4_LITE
+                                int32_t* tiles = nullptr;
+                                int tile_count = 0;
+                                if (!m.q4s_stage.describe(m, p0, s0, e0, ng, ne, tiles, tile_count)) {
+                                    m.cs->memcpy(m.q4s_ptr_dev + p0, m.q4s_h_ptrs.data() + p0, ng * sizeof(const uint8_t*));
+                                    m.cs->memcpy(m.q4s_start_dev + s0, m.q4s_h_starts.data() + s0, (ng + 1) * sizeof(int32_t));
+                                    m.cs->memcpy(m.q4s_tok_dev + e0, m.q4s_h_toks.data() + e0, ne * sizeof(int32_t));
+                                    m.cs->memcpy(m.q4s_dst_dev + e0, m.q4s_h_dsts.data() + e0, ne * sizeof(int32_t));
+                                }
+#else
                                 m.cs->memcpy(m.q4s_ptr_dev + p0, m.q4s_h_ptrs.data() + p0, ng * sizeof(const uint8_t*));
                                 m.cs->memcpy(m.q4s_start_dev + s0, m.q4s_h_starts.data() + s0, (ng + 1) * sizeof(int32_t));
                                 m.cs->memcpy(m.q4s_tok_dev + e0, m.q4s_h_toks.data() + e0, ne * sizeof(int32_t));
                                 m.cs->memcpy(m.q4s_dst_dev + e0, m.q4s_h_dsts.data() + e0, ne * sizeof(int32_t));
+#endif
                                 pt.mark(kPfGemmGU, cs);
                                 strata::kernels::q4s_prefill_grouped(
                                     m.q4s_ptr_dev + p0, m.q4s_start_dev + s0,
                                     m.q4s_tok_dev + e0, m.q4s_dst_dev + e0,
                                     (int) ng, (int) ne, max_rows,
+#ifdef STRATA_Q4_LITE
+                                    m.q4s_xr, m.GU, m.q4s_act, m.Dm, N, kFF, m.cs, exact, tiles, tile_count);
+#else
                                     m.q4s_xr, m.GU, m.q4s_act, m.Dm, N, kFF, m.cs, exact);
+#endif
                             };
 
                             // Preserve the loan's precision choices without evicting weights.
@@ -5728,16 +6397,123 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                                 nonres_exps.clear();
                             }
 
+#ifdef STRATA_Q4_LITE
+
+                            size_t batch_cap = size_t(std::max(1, stage_slots() / 2));
+                            const bool local = !keep_groups && !stream_all && !m.pp && !m.f16_io &&
+                                qwen4_bmg::partial_q4s() && layer_slots && m.src && m.stager;
+                            if (local) ahead.finalize(m, lay, int(l), nonres_exps, m.cnt);
+                            auto retained = [&](int e) -> const uint8_t* {
+                                if (local && ahead.weight[e]) return ahead.weight[e];
+                                if (!local || m.q4s_saved.empty()) return nullptr;
+                                const auto slot = m.q4s_saved[size_t(l) * m.g->n_expert + e];
+                                return slot >= 0 ? m.cache->device_slot(slot) : nullptr;
+                            };
+                            std::vector<std::vector<int32_t>> extras;
+                            Q4sBatches batches;
+                            if (local && !batches.plan(m, lay, ahead, retained, int(l), T, res_exps, nonres_exps, batch_cap)) {
+                                if (ahead.wide) {
+                                    // The ordinary ring may overwrite speculative slots in order.
+                                    ahead.weight.fill(nullptr);
+                                    batches = {};
+                                }
+                                extras = balance_q4s_panels(res_exps, nonres_exps, m.cnt, batch_cap, T);
+                            }
+                            // Start packing before the CPU gather. A retained slot does not consume a job.
+                            StagerDone early{nullptr};
+                            if (local && !nonres_exps.empty()) {
+                                std::vector<Stager::Job> jobs;
+                                jobs.reserve(nonres_exps.size());
+                                for (int e : nonres_exps) {
+                                    if (retained(e) || ahead.packed[e]) continue;
+                                    const size_t size = lay.blob_bytes(l, e);
+                                    auto* target = ahead.short_chunk || ahead.wide ? m.q4s_stage.reserve(size) : nullptr;
+                                    jobs.push_back({nullptr, size, m.src, int(l), e, nullptr, target, m.q4s_stage.enabled});
+                                }
+                                if (!jobs.empty()) {
+                                    m.stager->start(std::move(jobs));
+                                    early.st = m.stager.get();
+                                }
+                            }
+#endif
                             // Launch CPU share concurrently after copying FWHT-rotated activations to host
-                            std::thread cpu_thr;
+#ifdef STRATA_Q4_LITE
+                            auto& stage = m.q4s_stage;
+                            bool pinned = false;
                             bool cpu_err = false;
+#endif
+                            std::thread cpu_thr;
+#ifdef STRATA_Q4_LITE
+                            struct JoinWorker {
+                                std::thread& worker;
+                                ~JoinWorker() { if (worker.joinable()) worker.join(); }
+                            } join_worker{cpu_thr};
+#else
+                            bool cpu_err = false;
+#endif
                             if (!cpu_exps.empty()) {
+#ifndef STRATA_Q4_LITE
                                 m.q4s_cpu_xr.resize((size_t) T * (size_t) N);
                                 m.cs->memcpy(m.q4s_cpu_xr.data(), m.q4s_xr, (size_t) T * (size_t) N * sizeof(float)).wait();
+#endif
                                 int64_t cpu_rows = 0;
                                 for (int32_t e : cpu_exps) cpu_rows += m.cnt[(size_t) e];
+#ifdef STRATA_Q4_LITE
+                                const bool compact = qwen4_bmg::partial_q4s() && cpu_rows > 0 &&
+                                    cpu_rows * 2 < T && T >= 256;
+                                const float* rotated = m.q4s_xr;
+                                const size_t input_rows = size_t(compact ? cpu_rows : T);
+                                pinned = local && stage.enabled && input_rows <= stage.max_rows &&
+                                         size_t(cpu_rows) <= stage.max_rows;
+                                const bool separate = pinned && route_ids && compact && m.gemm.scratch() &&
+                                    size_t(m.gemm.scratch_elems()) >= size_t(cpu_rows) * N * 2;
+                                if (compact) {
+                                    // The grouped launches below reuse these buffers only after
+                                    // the blocking host copy. Keep expert and rank order intact.
+                                    auto& rows = m.q4s_h_toks;
+                                    for (int32_t e : cpu_exps) {
+                                        const int32_t begin = m.off[size_t(e)];
+                                        rows.insert(rows.end(), src_h + begin, src_h + begin + m.cnt[size_t(e)]);
+                                    }
+                                    const int32_t* list = m.q4s_tok_dev;
+                                    if (pinned) std::copy(rows.begin(), rows.end(), stage.tokens);
+                                    if (pinned && route_ids) list = stage.tokens;
+                                    else m.cs->memcpy(m.q4s_tok_dev, pinned ? stage.tokens : rows.data(),
+                                                      rows.size() * sizeof(int32_t));
+                                    // Dm can be overwritten immediately by resident results.
+                                    // A copy on the blitter uses its own scratch prefix instead.
+                                    float* gather = separate ? reinterpret_cast<float*>(m.gemm.scratch()) : m.Dm;
+                                    strata::kernels::gather_rows(reinterpret_cast<const uint8_t*>(m.q4s_xr),
+                                        N * sizeof(float), list, cpu_rows, reinterpret_cast<uint8_t*>(gather), m.cs);
+                                    rotated = gather;
+                                }
+                                if (!pinned) {
+                                    m.q4s_cpu_xr.resize(input_rows * N);
+                                    m.q4s_cpu_out.resize(size_t(cpu_rows) * N);
+                                }
+                                float* cpu_input = pinned ? stage.host_input : m.q4s_cpu_xr.data();
+                                float* cpu_output = pinned ? stage.host_output : m.q4s_cpu_out.data();
+                                if (separate) {
+                                    m.copy->ext_oneapi_submit_barrier({m.cs->ext_oneapi_submit_barrier()});
+                                    scratch_free.reset();  // the copy queue now orders both uses
+                                }
+                                auto input = (separate ? m.copy : m.cs)->memcpy(cpu_input, rotated, input_rows * N * sizeof(float));
+                                if (!pinned) input.wait_and_throw();
+                                if (compact) {
+                                    static std::once_flag announced;
+                                    std::call_once(announced, [] { std::fputs("strata prefill: Q4S CPU row gather active\n", stderr); });
+                                    m.q4s_h_toks.clear();
+                                }
+                                cpu_thr = std::thread([&, compact, pinned, l_cur = l, cpu_input, cpu_output, input]() mutable {
+                                    if (pinned) {
+                                        strata::aux_cpus::pin_current_thread();
+                                        try { input.wait_and_throw(); }
+                                        catch (const sycl::exception&) { cpu_err = true; return; }
+                                    }
+#else
                                 m.q4s_cpu_out.resize((size_t) cpu_rows * (size_t) N);
                                 cpu_thr = std::thread([&, l_cur = l] {
+#endif
                                     using namespace strata::kernels::cpu;
                                     std::vector<ExpertJobMulti> jobs;
                                     jobs.reserve(cpu_exps.size());
@@ -5757,8 +6533,14 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                                         if (jb.blob == nullptr) { cpu_err = true; return; }
                                         jb.nt = c;
                                         for (int32_t r = 0; r < c; ++r) {
+#ifdef STRATA_Q4_LITE
+                                            const int64_t row = compact ? row_at + r : src_h[size_t(o + r)];
+                                            jb.nact[r] = cpu_input + size_t(row) * N;
+                                            jb.out[r] = cpu_output + (size_t) (row_at + r) * (size_t) N;
+#else
                                             jb.nact[r] = m.q4s_cpu_xr.data() + (size_t) src_h[(size_t) (o + r)] * (size_t) N;
                                             jb.out[r] = m.q4s_cpu_out.data() + (size_t) (row_at + r) * (size_t) N;
+#endif
                                         }
                                         row_at += c;
                                         jobs.push_back(jb);
@@ -5771,20 +6553,70 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                                 });
                             }
 
+#ifdef STRATA_Q4_LITE
+                            // The prefix is covered by a separate fence. Later uploads can
+                            // progress during this first call without delaying the router.
+                            if (!res_exps.empty() || !batches.prefix.empty()) {
+#else
                             // 1) All resident VRAM experts in one grouped launch
                             if (!res_exps.empty()) {
+#endif
                                 std::vector<const uint8_t*> rptrs;
                                 rptrs.reserve(res_exps.size());
                                 for (int32_t e : res_exps) {
                                     rptrs.push_back(m.cache->device_slot(m.host_res[(size_t) l * m.g->n_expert + e]));
                                 }
                                 stats_.experts_resident += (int64_t) res_exps.size();
+#ifdef STRATA_Q4_LITE
+                                if (!batches.prefix.empty()) {
+                                    if (ahead.prefix) m.cs->ext_oneapi_submit_barrier({*ahead.prefix});
+                                    for (int e : batches.prefix) {
+                                        rptrs.push_back(retained(e));
+                                        res_exps.push_back(e);
+                                        if (ahead.weight[e]) ++stats_.experts_streamed;
+                                        else ++stats_.experts_resident;
+                                    }
+                                }
+#endif
                                 launch_q4s_batch(res_exps, rptrs);
                             }
 
+#ifdef STRATA_Q4_LITE
+                            if (local && (ahead.short_chunk || ahead.wide)) {
+                                if (scratch_free) m.copy->ext_oneapi_submit_barrier({*scratch_free});
+                                batches.upload(m, lay, int(l), ahead, nonres_exps, batch_cap);
+                                if (ahead.short_chunk && batches.complete && l + 1 < LE) {
+                                    // All current inputs are queued. Only the next layer can
+                                    // touch the host stager from here until next_layer.get().
+                                    if (early.st) { early.st->finish(); early.st = nullptr; }
+                                    next_layer = std::async(std::launch::async, [&m, l, T, stream_all] {
+                                        strata::aux_cpus::pin_current_thread();
+                                        Q4sPrefetch next;
+                                        next.start(m, kernels::cpu::expert_layout(), int(l) + 1, T, stream_all);
+                                        return next;
+                                    });
+                                }
+                            }
+                            // The in-order copy queue covers the whole prediction, including misses.
+                            // Start the resident batch first, then protect all uses and bank reuse.
+                            if (ahead.last) m.cs->ext_oneapi_submit_barrier({*ahead.last});
+#endif
                             // 2) Streamed non-resident experts
                             if (!stream_all) {
                                 if (!nonres_exps.empty()) {
+#ifdef STRATA_Q4_LITE
+                                    if (!local) {
+                                        std::vector<Stager::Job> js;
+                                        js.reserve(nonres_exps.size());
+                                        for (int32_t e : nonres_exps) {
+                                            if (m.src->transient(l, e)) {
+                                                js.push_back({nullptr, (size_t) lay.blob_bytes(l, e), m.src, (int32_t) l, e});
+                                            } else {
+                                                const uint8_t* b = m.src->blob(l, e);
+                                                if (!b) { if (cpu_thr.joinable()) cpu_thr.join(); err = "prefill: Q4S source has no blob"; return false; }
+                                                js.push_back({b, (size_t) lay.blob_bytes(l, e)});
+                                            }
+#else
                                     std::vector<Stager::Job> js;
                                     js.reserve(nonres_exps.size());
                                     for (int32_t e : nonres_exps) {
@@ -5794,15 +6626,33 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                                             const uint8_t* b = m.src->blob(l, e);
                                             if (!b) { if (cpu_thr.joinable()) cpu_thr.join(); err = "prefill: Q4S source has no blob"; return false; }
                                             js.push_back({b, (size_t) lay.blob_bytes(l, e)});
+#endif
                                         }
+#ifdef STRATA_Q4_LITE
+                                        m.stager->start(std::move(js));
+#endif
                                     }
+#ifdef STRATA_Q4_LITE
+                                    StagerDone q4s_sd{local ? nullptr : m.stager.get()};
+                                    int job_id = batches.issued;
+#else
                                     m.stager->start(std::move(js));
                                     StagerDone q4s_sd{m.stager.get()};
                                     const size_t batch_cap = (size_t) std::max(1, stage_slots() / 2);
+#endif
                                     int stage_next = 0;
                                     const bool l0_direct = strata::direct_l0_copy_active();
+#ifdef STRATA_Q4_LITE
+                                    const bool coalesce = qwen4_bmg::partial_q4s() && m.copy->is_in_order();
+#endif
                                     for (size_t b0 = 0; b0 < nonres_exps.size(); b0 += batch_cap) {
                                         const size_t b1 = std::min(nonres_exps.size(), b0 + batch_cap);
+#ifdef STRATA_Q4_LITE
+                                        int through = 0;
+                                        // Each batch uses the last copy event. Reused slots can
+                                        // share the same producer event on the in-order queue.
+                                        int ordered = -1;
+#endif
                                         std::vector<int32_t> bexps;
                                         std::vector<const uint8_t*> bptrs;
                                         std::vector<int> bslots;
@@ -5811,21 +6661,52 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                                         bslots.reserve(b1 - b0);
                                         for (size_t bi = b0; bi < b1; ++bi) {
                                             const int32_t e = nonres_exps[bi];
+#ifdef STRATA_Q4_LITE
+                                            if (auto* addr = retained(e)) {
+                                                bexps.push_back(e);
+                                                bptrs.push_back(addr);
+                                                through = std::max(through, ahead.wait_for[e]);
+                                                if (ahead.weight[e]) ++stats_.experts_streamed;
+                                                else ++stats_.experts_resident;
+                                                continue;
+                                            }
+                                            const int job = ahead.packed[e] ? -1 : job_id++;
+#endif
                                             const int sl = stage_next;
                                             stage_next = (stage_next + 1) % stage_slots();
                                             m.pp_tracker.note_stg_slot(sl);
                                             const auto th = Clock::now();
+#ifdef STRATA_Q4_LITE
+                                            const uint8_t* hb = job < 0 ? ahead.packed[e] : m.stager->wait(job);
+#else
                                             const uint8_t* hb = m.stager->wait((int) bi);
+#endif
                                             const size_t bytes = (size_t) lay.blob_bytes(l, e);
                                             if (l0_direct) {
                                                 if (m.stage_live[sl]) m.used[m.used_of[sl]]->wait();
                                                 direct_l0_copy_or_queue(m.copy, m.stage_dev[sl], hb, bytes);
+#ifdef STRATA_Q4_LITE
+                                                if (job >= 0) m.stager->completed_direct(job);
+#else
                                                 m.stager->completed_direct((int) bi);
+#endif
                                             } else {
+#ifdef STRATA_Q4_LITE
+                                                if (m.stage_live[sl] && (!coalesce || ordered != m.used_of[sl])) {
+                                                    ordered = m.used_of[sl];
+                                                    m.copy->ext_oneapi_submit_barrier({*m.used[ordered]});
+                                                }
+#else
                                                 if (m.stage_live[sl]) m.copy->ext_oneapi_submit_barrier({*m.used[m.used_of[sl]]});
+#endif
                                                 m.copy->memcpy(m.stage_dev[sl], hb, bytes);
+#ifdef STRATA_Q4_LITE
+                                                if (job >= 0) m.stager->issued_one(job, m.copy);
+                                                if (!coalesce) dpct::sync_barrier(m.copied[sl], m.copy);
+#else
                                                 m.stager->issued_one((int) bi, m.copy);
                                                 dpct::sync_barrier(m.copied[sl], m.copy);
+#endif
                                             }
                                             m.stage_live[sl] = true;
                                             stats_.ms_experts_host += ms_since(th);
@@ -5834,9 +6715,25 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                                             bptrs.push_back(m.stage_dev[sl]);
                                             bslots.push_back(sl);
                                         }
+#ifdef STRATA_Q4_LITE
+                                        if (through && bslots.empty())
+                                            m.cs->ext_oneapi_submit_barrier({ahead.demand[through - 1]});
+#endif
                                         if (!l0_direct && !bslots.empty()) {
+#ifdef STRATA_Q4_LITE
+                                            if (coalesce) dpct::sync_barrier(m.copied[bslots.back()], m.copy);
+#endif
                                             pt.mark(kPfWaitCopy, cs);
                                             m.cs->ext_oneapi_submit_barrier({*m.copied[bslots.back()]});
+#ifdef STRATA_Q4_LITE
+                                        }
+                                        if (!extras.empty()) {
+                                            for (int e : extras[b0 / batch_cap]) {
+                                                bexps.push_back(e);
+                                                bptrs.push_back(m.cache->device_slot(layer_slots[e]));
+                                                ++stats_.experts_resident;
+                                            }
+#endif
                                         }
                                         launch_q4s_batch(bexps, bptrs);
                                         if (!bslots.empty()) {
@@ -5885,6 +6782,9 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                                 }
                             }
 
+#ifdef STRATA_Q4_LITE
+                            if (ahead.wide) m.q4s_stage.stage_read = m.cs->ext_oneapi_submit_barrier();
+#endif
                             // 3) Join CPU share and upload CPU-computed expert rows into m.Dm
                             if (cpu_thr.joinable()) {
                                 cpu_thr.join();
@@ -5892,10 +6792,31 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                                 int64_t row_at = 0;
                                 for (int32_t e : cpu_exps) {
                                     const int32_t o = m.off[(size_t) e], c = m.cnt[(size_t) e];
+#ifdef STRATA_Q4_LITE
+                                    if (pinned) {
+                                        for (int j = 0; j < c; ++j) stage.rows[row_at + j] = o + j;
+                                    } else {
+                                        m.cs->memcpy(m.Dm + size_t(o) * N, m.q4s_cpu_out.data() + size_t(row_at) * N,
+                                                     size_t(c) * N * sizeof(float));
+                                    }
+#else
                                     m.cs->memcpy(m.Dm + (size_t) o * (size_t) N,
                                                  m.q4s_cpu_out.data() + (size_t) row_at * (size_t) N,
                                                  (size_t) c * (size_t) N * sizeof(float));
+#endif
                                     row_at += c;
+#ifdef STRATA_Q4_LITE
+                                }
+                                if (pinned) {
+                                    const auto* dst = stage.rows;
+                                    const auto* from = reinterpret_cast<const sycl::float4*>(stage.host_output);
+                                    auto* to = reinterpret_cast<sycl::float4*>(m.Dm);
+                                    constexpr int width = 2048 / 4;
+                                    m.cs->parallel_for(sycl::range<1>(row_at * width), [=](sycl::id<1> i) {
+                                        const size_t j = i[0];
+                                        to[size_t(dst[j / width]) * width + j % width] = from[j];
+                                    });
+#endif
                                 }
                                 stats_.experts_cpu += (int64_t) cpu_exps.size();
                             }
@@ -7306,6 +8227,9 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                     }
                     // debug: STRATA_DBG_NAN=1 reports the first layer of a chunk whose MoE produced non-finite values
                     static const bool dbg = std::getenv("STRATA_DBG_NAN") != nullptr;
+#ifdef STRATA_Q4_LITE
+                    if (!w4_moep_done) {
+#endif
 #if defined(STRATA_HAS_QWEN4_GDN_C16) && !defined(STRATA_W_NO_COMB)
                     if constexpr (N == 2048 && K == 8 && HC == 4)
                         combine_pending = T >= 256 && ss.q4s_loan_cut >= 0 && !m.pp && !m.f16_io &&
@@ -7326,6 +8250,9 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                         else
                             moe_combine(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.bo, T, m.cs);
                     }
+#ifdef STRATA_Q4_LITE
+                    }
+#endif
                     if (dbg) {
                         m.cs->wait();
                         auto bad = [&](const float *d, int64_t n) {
@@ -7851,6 +8778,14 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
         }
         std::fprintf(stderr, "strata prefill: GDN_HASH %s\n", line.c_str());
     }
+#ifdef STRATA_Q4_LITE
+#if defined(STRATA_HAVE_Q4S)
+    if (!internal_slice && m.q4s_stage.enabled) {
+        m.q4s_stage.published = epoch;
+        m.q4s_stage.pending = false;
+    }
+#endif
+#endif
     return true;
 }
 catch (sycl::exception const &exc) {
