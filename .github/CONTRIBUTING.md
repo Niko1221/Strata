@@ -192,7 +192,20 @@ contribution with honest limits is far easier to review and merge.
 ## Share a benchmark
 
 A results-only PR should contain the human report, raw measurements, sanitized configuration, and supporting
-logs. Keep it separate from engine changes and include poor results and failed requests.
+logs. Keep it separate from engine changes and include poor results and failed requests. Before opening a benchmark
+PR or attaching logs, strip API keys, bearer tokens, MCP server credentials, private hostnames/IPs, and personal
+home directory paths.
+
+## Tracker and comment safety
+
+To protect users from social-engineering and malware-dropper spam on public issue threads:
+
+- **Never post or execute arbitrary remote shell/PowerShell one-liners** (such as `irm ... | iex`, `curl ... | sh`,
+  `powershell -enc ...`, or scripts fetched from third-party repositories/domains) in issue or PR comments.
+- Official Strata downloads live **only** on [github.com/Niko1221/Strata/releases](https://github.com/Niko1221/Strata/releases),
+  WinGet (`Niko1221.Strata`), and `ghcr.io/niko1221/strata` (see [Official download sources](../docs/SAFETY.md#official-download-sources)).
+- Report suspicious comments or impersonation websites immediately using GitHub's report button or
+  [private security reporting](SECURITY.md).
 
 The [current community benchmark guide](../docs/COMMUNITY_BENCHMARKS.md) remains available for measurements made
 with today's tools. The [new protocol](../docs/BENCHMARK_PROTOCOL.md) defines the draft standard and future approval

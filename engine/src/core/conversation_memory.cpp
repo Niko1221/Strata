@@ -519,9 +519,18 @@ std::optional<HostMemoryReading> sample_host_memory() {
     size_t len = sizeof total;
     if (sysctlbyname("hw.memsize", &total, &len, nullptr, 0) != 0 || total == 0) return {};
     const uint64_t pg = (uint64_t) vm_page_size;
+#if defined(STRATA_Q4_LITE)
+    // #10944: HOST_VM_INFO64 counts speculative file pages in free_count; count them once.
+    const uint64_t ext_pages = (uint64_t) vs.external_page_count;
+    const uint64_t spec_pages = (uint64_t) vs.speculative_count;
+    const uint64_t other_file_pages = ext_pages - std::min<uint64_t>(ext_pages, spec_pages);
+    const uint64_t available = ((uint64_t) vs.free_count + (uint64_t) vs.purgeable_count +
+                                std::min<uint64_t>((uint64_t) vs.inactive_count, other_file_pages)) * pg;
+#else
     const uint64_t available = ((uint64_t) vs.free_count + vs.purgeable_count) * pg +
                                std::min<uint64_t>(((uint64_t) vs.inactive_count + vs.speculative_count) * pg,
                                                   (uint64_t) vs.external_page_count * pg);
+#endif
     return combine(available, total, CgroupScan{}, memory_limit_bytes(), true, std::nullopt);
 #else
     return {};

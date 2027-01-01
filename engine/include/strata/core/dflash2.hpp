@@ -19,6 +19,9 @@
 
 #include "strata/core/session.hpp"
 #include "strata/kernels/dflash2.hpp"
+#ifdef STRATA_Q4_LITE
+#include "strata/kernels/vhead_bitplane.hpp"
+#endif
 #include "strata/kernels/window_limits.hpp"
 
 #include <cuda_runtime.h>
@@ -362,7 +365,11 @@ private:
     uint8_t* blob_ = nullptr;
     bool blob_shared_ = false;      ///< blob_ (and the bound head) belong to the parent drafter (clone_for_slot)
     float* landing_ = nullptr;
-    TapRing dpend_;        ///< pinned host (or bounded-pool pageable fallback on STRATA_RTX30_CUDA): deferred taps, row = position % kRing2048
+    TapRing dpend_;        ///< pinned host (with pageable fallback under Q4-Lite): deferred taps, row = position % kRing2048
+#if defined(STRATA_Q4_LITE)
+    uint32_t dpend_pinned_mask_ = 0;   ///< bit i = 1 iff TapRing slot i was allocated via cudaHostAlloc (0 = std::malloc)
+    bool dpend_pageable_logged_ = false;
+#endif
 #ifdef STRATA_RTX30_CUDA
     size_t dpend_bytes_ = 0;
     bool dpend_pinned_ = true;
@@ -388,8 +395,14 @@ private:
     int64_t n_dvocab_ = 0;
     int32_t* dvocab_ = nullptr;
     uint8_t* dhead_ = nullptr;      ///< the draft vocabulary's head rows (owned), or null with head_w_ the whole head
+#ifdef STRATA_Q4_LITE
+    kernels::BitplaneHeadHandle* dhead_hi4_ = nullptr;   ///< #12732: dhead_'s 4-bit planes for Q6_K draft head
+#endif
     SharedHead shared_;             ///< offered by the MTP drafter (DF-05)
     bool dhead_shared_ = false;     ///< dhead_ / dvocab_ are the MTP drafter's, not freed here
+#if defined(STRATA_Q4_LITE)
+    int64_t dhead_planar_q4_rows_ = 0;   ///< >0 when dhead_ is packed in df2_gemm planar Q4_0 layout (padded to 16 rows, #10819)
+#endif
     bool bound_ = false;
 
     // device buffers

@@ -27,6 +27,9 @@
 #include <mutex>
 
 #include "strata/core/emulate.hpp"
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+#include "strata/core/scratch_lane.hpp"
+#endif
 
 namespace strata::prefill::dense_fp4_tc {
 namespace {
@@ -365,12 +368,22 @@ struct DevState {
 };
 
 std::mutex g_mu;
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+DevState g_dev[64];   // [device + 32 x lane]: it holds the activation buffer, which the GPU writes (STRATA_PP_TWIN)
+bool g_checked[64] = {};
+#else
 DevState g_dev[32];
 bool g_checked[32] = {};
+#endif
 
 DevState& dev_state(int dev) {
     std::lock_guard<std::mutex> lk(g_mu);
-    if (!g_checked[dev]) {
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+    const int slot = strata::core::scratch_slot(dev);
+#else
+    const int slot = dev;
+#endif
+    if (!g_checked[slot]) {
         DevState st;
         int major = 0, minor = 0;
         if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
@@ -389,10 +402,10 @@ DevState& dev_state(int dev) {
         } else {
             (void) cudaGetLastError();
         }
-        g_dev[dev] = st;
-        g_checked[dev] = true;
+        g_dev[slot] = st;
+        g_checked[slot] = true;
     }
-    return g_dev[dev];
+    return g_dev[slot];
 }
 
 std::atomic<int> g_enabled_override{-1};

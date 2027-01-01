@@ -2,6 +2,7 @@ import { memo, useId, useMemo, useState } from 'react';
 import { useStore } from '../lib/store';
 import { tr } from '../lib/i18n';
 import { speedScale } from '../lib/monitor-chart';
+import { clientXInRectSpace } from '../lib/overlay-place';
 import type { ReplySample } from '../lib/reply-performance';
 import { formatSpeed } from './TelemetryPopover';
 
@@ -115,7 +116,7 @@ export const ReplySpeedChart = memo(function ReplySpeedChart({ samples, duration
   // time coordinates, which remain uneven after long replies are thinned.
   function nearest(clientX: number, input: HTMLInputElement) {
     const rect = input.getBoundingClientRect();
-    const x = (clientX - rect.left) / rect.width * CHART_W;
+    const x = (clientXInRectSpace(clientX) - rect.left) / (rect.width || 1) * CHART_W;
     let best = 0;
     for (let i = 1; i < points.length; i++) {
       if (Math.abs(points[i].x - x) < Math.abs(points[best].x - x)) best = i;

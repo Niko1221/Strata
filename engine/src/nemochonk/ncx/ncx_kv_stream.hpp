@@ -24,12 +24,16 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #if defined(_WIN32)
@@ -331,22 +335,50 @@ struct KvSsdSpillFile {
     }
 };
 
-/// Shared one-layer E12 staging pool (~2 MiB VRAM + ~2 MiB pinned host RAM total across all 8 DSA layers)
-/// for spilling cold KV writes to SSD and coalescing selective DSA top-K SSD miss fetches into VRAM.
+/// Shared one-layer E12 staging pool (~4 MiB VRAM + double-buffered pinned host RAM across all 8 DSA layers)
+/// for pipelined cold KV spills and 4-worker concurrent coalesced DSA top-K SSD miss fetches into VRAM.
 struct KvSsdStage {
     static constexpr int kMaxMissBatch = 8 * 2048;
     static constexpr int kRunCapRows = 256;
+    static constexpr int kMaxReadWorkers = 4;
+
+    struct SsdRun {
+        int32_t tok0 = 0;
+        int run_len = 0;
+        size_t beg = 0;
+        size_t end = 0;
+    };
+
     uint8_t* h_k = nullptr;
     uint8_t* h_v = nullptr;
+    uint8_t* h_k2 = nullptr;
+    uint8_t* h_v2 = nullptr;
+    cudaEvent_t dma_ev[2] = {nullptr, nullptr};
     void* d_k = nullptr;
     void* d_v = nullptr;
     int32_t* h_miss_tok = nullptr;
     int32_t* h_n_misses = nullptr;
     std::vector<uint8_t> run_k;
     std::vector<uint8_t> run_v;
+    std::vector<uint8_t> w_run_k[kMaxReadWorkers];
+    std::vector<uint8_t> w_run_v[kMaxReadWorkers];
     std::vector<std::pair<int32_t, int32_t>> ssd_work;
+    std::vector<SsdRun> ssd_runs;
     size_t kv_rb = 0;
     int cap_rows = 0;
+
+    // Persistent 3-helper-thread read pool (+ caller = 4 concurrent pread workers).
+    std::mutex r_mu;
+    std::condition_variable r_cv;
+    std::condition_variable r_done_cv;
+    std::vector<std::thread> r_threads;
+    bool r_stop = false;
+    uint64_t r_epoch = 0;
+    int r_active = 0;
+    std::atomic<size_t> r_next_run{0};
+    std::atomic<bool> r_ok{true};
+    const KvSsdSpillFile* r_cur_file = nullptr;
+    int r_cur_ram_cells = 0;
 
     bool init(int rows, size_t row_bytes, size_t* vram_acct, size_t* host_acct) {
         release();
@@ -356,6 +388,8 @@ struct KvSsdStage {
         const size_t buf_b = (size_t)rows * kv_rb;
         if (cudaHostAlloc(&h_k, buf_b, cudaHostAllocDefault) != cudaSuccess ||
             cudaHostAlloc(&h_v, buf_b, cudaHostAllocDefault) != cudaSuccess ||
+            cudaHostAlloc(&h_k2, buf_b, cudaHostAllocDefault) != cudaSuccess ||
+            cudaHostAlloc(&h_v2, buf_b, cudaHostAllocDefault) != cudaSuccess ||
             cudaHostAlloc(&h_miss_tok, (size_t)kMaxMissBatch * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess ||
             cudaHostAlloc(&h_n_misses, sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess ||
             cudaMalloc(&d_k, buf_b) != cudaSuccess ||
@@ -364,29 +398,118 @@ struct KvSsdStage {
             release();
             return false;
         }
+        for (int i = 0; i < 2; ++i) {
+            if (cudaEventCreateWithFlags(&dma_ev[i], cudaEventDisableTiming) != cudaSuccess) {
+                (void)cudaGetLastError();
+                dma_ev[i] = nullptr;
+            }
+        }
         run_k.resize((size_t)kRunCapRows * kv_rb);
         run_v.resize((size_t)kRunCapRows * kv_rb);
         ssd_work.reserve((size_t)rows);
+        ssd_runs.reserve(256);
         if (vram_acct) *vram_acct += 2u * buf_b;
-        if (host_acct) *host_acct += 2u * buf_b + (size_t)kMaxMissBatch * sizeof(int32_t) + sizeof(int32_t);
+        if (host_acct) *host_acct += 4u * buf_b + (size_t)kMaxMissBatch * sizeof(int32_t) + sizeof(int32_t);
         return true;
     }
 
     bool valid() const { return h_k != nullptr && h_v != nullptr && d_k != nullptr && d_v != nullptr && cap_rows > 0; }
 
+    bool execute_ssd_run(int wid, const KvSsdSpillFile& file, int ram_cells, const SsdRun& r) {
+        const size_t need = (size_t)r.run_len * kv_rb;
+        auto& rk = (wid == 0) ? run_k : w_run_k[wid];
+        auto& rv = (wid == 0) ? run_v : w_run_v[wid];
+        if (rk.size() < need) rk.resize(need);
+        if (rv.size() < need) rv.resize(need);
+        if (!file.read_rows(r.tok0 - ram_cells, r.run_len, rk.data(), rv.data())) return false;
+        for (size_t j = r.beg; j < r.end; ++j) {
+            const int off_in_run = ssd_work[j].first - r.tok0;
+            const int dst_slot = ssd_work[j].second;
+            std::memcpy(h_k + (size_t)dst_slot * kv_rb, rk.data() + (size_t)off_in_run * kv_rb, kv_rb);
+            std::memcpy(h_v + (size_t)dst_slot * kv_rb, rv.data() + (size_t)off_in_run * kv_rb, kv_rb);
+        }
+        return true;
+    }
+
+    void read_worker_loop(int wid) {
+        uint64_t seen = 0;
+        for (;;) {
+            {
+                std::unique_lock<std::mutex> lk(r_mu);
+                r_cv.wait(lk, [this, seen] { return r_stop || r_epoch != seen; });
+                if (r_stop) return;
+                seen = r_epoch;
+            }
+            const size_t nr = ssd_runs.size();
+            for (size_t idx; (idx = r_next_run.fetch_add(1, std::memory_order_relaxed)) < nr;) {
+                if (!execute_ssd_run(wid, *r_cur_file, r_cur_ram_cells, ssd_runs[idx]))
+                    r_ok.store(false, std::memory_order_relaxed);
+            }
+            std::lock_guard<std::mutex> lk(r_mu);
+            if (--r_active == 0) r_done_cv.notify_one();
+        }
+    }
+
+    bool run_ssd_reads_parallel(const KvSsdSpillFile& file, int ram_cells) {
+        const size_t nr = ssd_runs.size();
+        if (nr == 0) return true;
+        if (nr == 1) return execute_ssd_run(0, file, ram_cells, ssd_runs[0]);
+        if (r_threads.empty()) {
+            r_threads.reserve(kMaxReadWorkers - 1);
+            for (int w = 1; w < kMaxReadWorkers; ++w)
+                r_threads.emplace_back([this, w] { read_worker_loop(w); });
+        }
+        r_cur_file = &file;
+        r_cur_ram_cells = ram_cells;
+        r_next_run.store(0, std::memory_order_relaxed);
+        r_ok.store(true, std::memory_order_relaxed);
+        {
+            std::lock_guard<std::mutex> lk(r_mu);
+            r_active = (int)r_threads.size();
+            ++r_epoch;
+        }
+        r_cv.notify_all();
+        for (size_t idx; (idx = r_next_run.fetch_add(1, std::memory_order_relaxed)) < nr;) {
+            if (!execute_ssd_run(0, file, ram_cells, ssd_runs[idx]))
+                r_ok.store(false, std::memory_order_relaxed);
+        }
+        std::unique_lock<std::mutex> lk(r_mu);
+        r_done_cv.wait(lk, [this] { return r_active == 0; });
+        return r_ok.load(std::memory_order_relaxed);
+    }
+
     void release() {
+        if (!r_threads.empty()) {
+            {
+                std::lock_guard<std::mutex> lk(r_mu);
+                r_stop = true;
+            }
+            r_cv.notify_all();
+            for (auto& t : r_threads) if (t.joinable()) t.join();
+            r_threads.clear();
+            r_stop = false;
+        }
+        for (int i = 0; i < 2; ++i) {
+            if (dma_ev[i]) { (void)cudaEventDestroy(dma_ev[i]); dma_ev[i] = nullptr; }
+        }
         if (h_k) { cudaFreeHost(h_k); h_k = nullptr; }
         if (h_v) { cudaFreeHost(h_v); h_v = nullptr; }
+        if (h_k2) { cudaFreeHost(h_k2); h_k2 = nullptr; }
+        if (h_v2) { cudaFreeHost(h_v2); h_v2 = nullptr; }
         if (h_miss_tok) { cudaFreeHost(h_miss_tok); h_miss_tok = nullptr; }
         if (h_n_misses) { cudaFreeHost(h_n_misses); h_n_misses = nullptr; }
         if (d_k) { cudaFree(d_k); d_k = nullptr; }
         if (d_v) { cudaFree(d_v); d_v = nullptr; }
         run_k.clear();
         run_v.clear();
+        for (int w = 0; w < kMaxReadWorkers; ++w) { w_run_k[w].clear(); w_run_v[w].clear(); }
         ssd_work.clear();
+        ssd_runs.clear();
         cap_rows = 0;
         kv_rb = 0;
     }
+
+    ~KvSsdStage() { release(); }
 };
 
 struct KvStreamDecision {
@@ -602,6 +725,10 @@ struct KvStreamLayer {
         return VirtualAlloc(p, len, MEM_COMMIT, PAGE_READWRITE) != nullptr;
 #else
         if (mprotect(p, len, PROT_READ | PROT_WRITE) != 0) return false;
+#if defined(MADV_NOHUGEPAGE)
+        // Re-assert MADV_NOHUGEPAGE on every newly committed slice so THP=always never promotes split VMAs (#12387).
+        (void)madvise(p, len, MADV_NOHUGEPAGE);
+#endif
         // Fault every 4 KiB page into CPU page tables before cudaHostRegister/hipHostRegister so AMDKFD userptr /
         // hmm_range_fault never binds unfaulted pte_none / zero-page entries after mprotect(RW) or MADV_DONTNEED (#12264).
         volatile uint8_t* vp = static_cast<volatile uint8_t*>(p);
@@ -615,8 +742,21 @@ struct KvStreamLayer {
 #if defined(_WIN32)
         (void)VirtualFree(p, len, MEM_DECOMMIT);
 #else
+        // Replace the pages with a fresh inaccessible mapping, as kv_lazy_drop() does (strata/core/kv_lazy.hpp). On ROCm,
+        // mprotect(PROT_NONE) on the old mapping after hipHostUnregister breaks the next commit + hipHostRegister of the same
+        // addresses: the first GPU write to them faults "Page not present" (#12264, #12387).
+        int flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED;
+#if defined(MAP_NORESERVE)
+        flags |= MAP_NORESERVE;
+#endif
+        if (mmap(p, len, PROT_NONE, flags, -1, 0) != MAP_FAILED) {
+#if defined(MADV_NOHUGEPAGE)
+            (void)madvise(p, len, MADV_NOHUGEPAGE);  // the new mapping does not inherit va_reserve()'s advice
+#endif
+            return;
+        }
+        // The old mapping is still in place: free its pages, but leave it accessible (PROT_NONE is what breaks re-pinning).
         (void)madvise(p, len, MADV_DONTNEED);
-        (void)mprotect(p, len, PROT_NONE);
 #endif
     }
 
@@ -759,8 +899,59 @@ struct KvStreamLayer {
         return true;
     }
 
-    size_t reset_host_tail() {
+    size_t reset_host_tail(bool* rotated_out = nullptr) {
+        if (rotated_out) *rotated_out = false;
         if (!lazy_host) return 0;
+        if (lazy_chunks.size() <= 1) {
+            flush_pending_ = false;
+            return 0;
+        }
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+        // Issue #12387: on Linux AMDKFD (especially THP=always / kernel 7.x), unregistering + MADV_DONTNEED +
+        // mprotect(PROT_NONE) on chunks 1..N and later re-registering the exact same VA inside the same mmap VMA
+        // triggers deterministic SDMA1 RW page faults (Page not present) on the first long prompt after reset().
+        // Mirror kv_arena.rotate_vas(): reserve brand-new non-overlapping host VAs BEFORE munmap()ing the old VAs
+        // (full VMA teardown via kernel mmu_notifier, zero in-place VMA reuse), then re-pin only chunk 0.
+        size_t freed_rot = 0;
+        for (size_t i = 1; i < lazy_chunks.size(); ++i) {
+            freed_rot += 2 * lazy_chunks[i].kc_len + lazy_chunks[i].ikc_len;
+        }
+        void* new_kc = va_reserve(va_kc_bytes);
+        void* new_vc = new_kc ? va_reserve(va_kc_bytes) : nullptr;
+        void* new_ikc = new_vc ? va_reserve(va_ikc_bytes) : nullptr;
+        if (new_kc && new_vc && new_ikc) {
+            for (const auto& c : lazy_chunks) {
+                (void)cudaHostUnregister(static_cast<uint8_t*>(h_kc) + c.kc_off);
+                (void)cudaHostUnregister(static_cast<uint8_t*>(h_vc) + c.kc_off);
+                (void)cudaHostUnregister(static_cast<uint8_t*>(h_ikc) + c.ikc_off);
+            }
+            lazy_chunks.clear();
+            va_free(h_kc, va_kc_bytes);
+            va_free(h_vc, va_kc_bytes);
+            va_free(h_ikc, va_ikc_bytes);
+            h_kc = new_kc;
+            h_vc = new_vc;
+            h_ikc = new_ikc;
+            d_kc_host = h_kc;
+            d_vc_host = h_vc;
+            d_ikc_host = h_ikc;
+            pinned_cells = 0;
+            unreg_hi_chunks_ = 0;
+            flush_pending_ = false;
+            const int init_cells = std::min(max_ctx, kKvLazyChunkCells);
+            bool defer_flush = false;
+            if (!ensure_host_pinned(init_cells, /*verify_uva=*/true, &defer_flush)) {
+                std::fprintf(stderr, "[kv] FATAL: failed to re-pin rotated lazy host KV chunk 0 after reset()\n");
+                std::exit(5);
+            }
+            base_pinned_cells = pinned_cells;
+            if (rotated_out) *rotated_out = true;
+            return freed_rot;
+        }
+        if (new_kc) va_free(new_kc, va_kc_bytes);
+        if (new_vc) va_free(new_vc, va_kc_bytes);
+        if (new_ikc) va_free(new_ikc, va_ikc_bytes);
+#endif
         if (lazy_chunks.size() > 1 && lazy_chunks.size() > unreg_hi_chunks_) {
             unreg_hi_chunks_ = lazy_chunks.size();
         }
@@ -823,19 +1014,37 @@ struct KvStreamLayer {
             cur += n;
         }
         if (ssd_spill && cur < end && ssd_stg && ssd_stg->valid()) {
+            // Double-buffered NVMe read <-> async H2D DMA pipeline across pinned staging pair (h_k/h_k2).
+            uint8_t* hk[2] = {ssd_stg->h_k, ssd_stg->h_k2 ? ssd_stg->h_k2 : ssd_stg->h_k};
+            uint8_t* hv[2] = {ssd_stg->h_v, ssd_stg->h_v2 ? ssd_stg->h_v2 : ssd_stg->h_v};
+            const bool dbl = (ssd_stg->h_k2 != nullptr && ssd_stg->h_v2 != nullptr &&
+                              ssd_stg->dma_ev[0] != nullptr && ssd_stg->dma_ev[1] != nullptr);
+            int slot = 0;
+            bool armed[2] = {false, false};
             while (cur < end) {
                 const int n = std::min(ssd_stg->cap_rows, end - cur);
-                if (!ssd_file.read_rows(cur - ram_cells, n, d_k ? ssd_stg->h_k : nullptr, d_v ? ssd_stg->h_v : nullptr)) {
+                if (dbl && armed[slot]) (void)cudaEventSynchronize(ssd_stg->dma_ev[slot]);
+                if (!ssd_file.read_rows(cur - ram_cells, n, d_k ? hk[slot] : nullptr, d_v ? hv[slot] : nullptr)) {
                     std::fprintf(stderr, "[kv] FATAL: E12 SSD read failed at cell=%d count=%d\n", cur, n);
                     std::exit(5);
                 }
                 const size_t d_koff = (size_t)(cur - cell0) * kv_rb;
-                if (d_k) cudaMemcpyAsync(static_cast<uint8_t*>(d_k) + d_koff, ssd_stg->h_k, (size_t)n * kv_rb, cudaMemcpyHostToDevice, st);
-                if (d_v) cudaMemcpyAsync(static_cast<uint8_t*>(d_v) + d_koff, ssd_stg->h_v, (size_t)n * kv_rb, cudaMemcpyHostToDevice, st);
-                (void)cudaStreamSynchronize(st);
+                if (d_k) cudaMemcpyAsync(static_cast<uint8_t*>(d_k) + d_koff, hk[slot], (size_t)n * kv_rb, cudaMemcpyHostToDevice, st);
+                if (d_v) cudaMemcpyAsync(static_cast<uint8_t*>(d_v) + d_koff, hv[slot], (size_t)n * kv_rb, cudaMemcpyHostToDevice, st);
+                if (dbl) {
+                    (void)cudaEventRecord(ssd_stg->dma_ev[slot], st);
+                    armed[slot] = true;
+                    slot ^= 1;
+                } else {
+                    (void)cudaStreamSynchronize(st);
+                }
                 ssd_read_rows_cnt += (uint64_t)n;
                 ssd_read_calls_cnt += (uint64_t)((d_k ? 1 : 0) + (d_v ? 1 : 0));
                 cur += n;
+            }
+            if (dbl) {
+                if (armed[0]) (void)cudaEventSynchronize(ssd_stg->dma_ev[0]);
+                if (armed[1]) (void)cudaEventSynchronize(ssd_stg->dma_ev[1]);
             }
         }
     }
@@ -877,18 +1086,54 @@ struct KvStreamLayer {
             cur += n;
         }
         if (ssd_spill && cur < end && ssd_stg && ssd_stg->valid()) {
-            while (cur < end) {
-                const int n = std::min(ssd_stg->cap_rows, end - cur);
-                const size_t d_koff = (size_t)(cur - cell0) * kv_rb;
-                if (d_k) cudaMemcpyAsync(ssd_stg->h_k, static_cast<const uint8_t*>(d_k) + d_koff, (size_t)n * kv_rb, cudaMemcpyDeviceToHost, st);
-                if (d_v) cudaMemcpyAsync(ssd_stg->h_v, static_cast<const uint8_t*>(d_v) + d_koff, (size_t)n * kv_rb, cudaMemcpyDeviceToHost, st);
-                (void)cudaStreamSynchronize(st);
-                if (!ssd_file.write_rows(cur - ram_cells, n, d_k ? ssd_stg->h_k : nullptr, d_v ? ssd_stg->h_v : nullptr)) {
-                    std::fprintf(stderr, "[kv] FATAL: E12 SSD write failed at cell=%d count=%d\n", cur, n);
-                    std::exit(5);
+            // Double-buffered async D2H DMA <-> NVMe O_DIRECT write pipeline across pinned staging pair.
+            uint8_t* hk[2] = {ssd_stg->h_k, ssd_stg->h_k2 ? ssd_stg->h_k2 : ssd_stg->h_k};
+            uint8_t* hv[2] = {ssd_stg->h_v, ssd_stg->h_v2 ? ssd_stg->h_v2 : ssd_stg->h_v};
+            const bool dbl = (ssd_stg->h_k2 != nullptr && ssd_stg->h_v2 != nullptr &&
+                              ssd_stg->dma_ev[0] != nullptr && ssd_stg->dma_ev[1] != nullptr);
+            if (!dbl) {
+                while (cur < end) {
+                    const int n = std::min(ssd_stg->cap_rows, end - cur);
+                    const size_t d_koff = (size_t)(cur - cell0) * kv_rb;
+                    if (d_k) cudaMemcpyAsync(ssd_stg->h_k, static_cast<const uint8_t*>(d_k) + d_koff, (size_t)n * kv_rb, cudaMemcpyDeviceToHost, st);
+                    if (d_v) cudaMemcpyAsync(ssd_stg->h_v, static_cast<const uint8_t*>(d_v) + d_koff, (size_t)n * kv_rb, cudaMemcpyDeviceToHost, st);
+                    (void)cudaStreamSynchronize(st);
+                    if (!ssd_file.write_rows(cur - ram_cells, n, d_k ? ssd_stg->h_k : nullptr, d_v ? ssd_stg->h_v : nullptr)) {
+                        std::fprintf(stderr, "[kv] FATAL: E12 SSD write failed at cell=%d count=%d\n", cur, n);
+                        std::exit(5);
+                    }
+                    ssd_write_rows_cnt += (uint64_t)n;
+                    cur += n;
                 }
-                ssd_write_rows_cnt += (uint64_t)n;
-                cur += n;
+            } else {
+                int pend_cur = cur, pend_n = std::min(ssd_stg->cap_rows, end - cur), pend_slot = 0;
+                {
+                    const size_t d_koff = (size_t)(pend_cur - cell0) * kv_rb;
+                    if (d_k) cudaMemcpyAsync(hk[0], static_cast<const uint8_t*>(d_k) + d_koff, (size_t)pend_n * kv_rb, cudaMemcpyDeviceToHost, st);
+                    if (d_v) cudaMemcpyAsync(hv[0], static_cast<const uint8_t*>(d_v) + d_koff, (size_t)pend_n * kv_rb, cudaMemcpyDeviceToHost, st);
+                    (void)cudaEventRecord(ssd_stg->dma_ev[0], st);
+                }
+                cur += pend_n;
+                while (pend_n > 0) {
+                    int next_cur = cur, next_n = (cur < end) ? std::min(ssd_stg->cap_rows, end - cur) : 0;
+                    const int next_slot = pend_slot ^ 1;
+                    if (next_n > 0) {
+                        const size_t d_koff = (size_t)(next_cur - cell0) * kv_rb;
+                        if (d_k) cudaMemcpyAsync(hk[next_slot], static_cast<const uint8_t*>(d_k) + d_koff, (size_t)next_n * kv_rb, cudaMemcpyDeviceToHost, st);
+                        if (d_v) cudaMemcpyAsync(hv[next_slot], static_cast<const uint8_t*>(d_v) + d_koff, (size_t)next_n * kv_rb, cudaMemcpyDeviceToHost, st);
+                        (void)cudaEventRecord(ssd_stg->dma_ev[next_slot], st);
+                        cur += next_n;
+                    }
+                    (void)cudaEventSynchronize(ssd_stg->dma_ev[pend_slot]);
+                    if (!ssd_file.write_rows(pend_cur - ram_cells, pend_n, d_k ? hk[pend_slot] : nullptr, d_v ? hv[pend_slot] : nullptr)) {
+                        std::fprintf(stderr, "[kv] FATAL: E12 SSD write failed at cell=%d count=%d\n", pend_cur, pend_n);
+                        std::exit(5);
+                    }
+                    ssd_write_rows_cnt += (uint64_t)pend_n;
+                    pend_cur = next_cur;
+                    pend_n = next_n;
+                    pend_slot = next_slot;
+                }
             }
         }
     }
@@ -916,6 +1161,7 @@ struct KvStreamLayer {
                   [](const std::pair<int32_t, int32_t>& a, const std::pair<int32_t, int32_t>& b) {
                       return a.first < b.first;
                   });
+        stg.ssd_runs.clear();
         const size_t nw = stg.ssd_work.size();
         size_t p = 0;
         while (p < nw) {
@@ -929,20 +1175,12 @@ struct KvStreamLayer {
                 ++q;
             }
             const int run_len = (stg.ssd_work[q - 1].first - tok0) + 1;
-            if (!ssd_file.read_rows(tok0 - ram_cells, run_len, stg.run_k.data(), stg.run_v.data())) {
-                return false;
-            }
+            stg.ssd_runs.push_back(KvSsdStage::SsdRun{tok0, run_len, p, q});
             ssd_read_calls_cnt += 2ull;
-            for (size_t j = p; j < q; ++j) {
-                const int off_in_run = stg.ssd_work[j].first - tok0;
-                const int dst_slot = stg.ssd_work[j].second;
-                std::memcpy(stg.h_k + (size_t)dst_slot * kv_rb, stg.run_k.data() + (size_t)off_in_run * kv_rb, kv_rb);
-                std::memcpy(stg.h_v + (size_t)dst_slot * kv_rb, stg.run_v.data() + (size_t)off_in_run * kv_rb, kv_rb);
-            }
             ssd_read_rows_cnt += (uint64_t)(q - p);
             p = q;
         }
-        return true;
+        return stg.run_ssd_reads_parallel(ssd_file, ram_cells);
     }
 
     bool init(int ctx, int resident_cells, size_t kv_row_bytes, size_t* vram_acct, size_t* host_acct,

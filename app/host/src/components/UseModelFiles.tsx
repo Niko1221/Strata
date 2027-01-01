@@ -8,13 +8,13 @@ import { nativeCatalogModels } from '../lib/native-catalog';
 import { captureChatOwner, rememberChatDownload } from '../lib/chat-model-work';
 import { useModelImport } from './ModelImportCheck';
 import { engineMissing } from './EngineWarning';
-import { isQwen4GgufBuild, QWEN4_FAMILY as QWEN4 } from '../lib/qwen4';
+import { isQwen4CatalogGgufBuild, QWEN4_FAMILY as QWEN4 } from '../lib/qwen4';
 import { NativeProgress } from './NativeProgress';
 import { DownloadRow } from './DownloadsPanel';
 import { bytesLabel, downloadAction, ROLE_LABEL, startDownload, useDownloads, VERIFIED_LABEL, type ScanBuild, type ScanResult } from '../lib/files';
 
 interface VerifyStatus { id: string; state: 'running' | 'done' | 'error' | 'cancelled'; name: string | null; percent: number; result: ScanResult | null; error: string | null }
-const isQwen4Gguf = (b: ScanBuild) => b.family === QWEN4 && isQwen4GgufBuild(b.model);
+const isQwen4Gguf = (b: ScanBuild) => b.family === QWEN4 && isQwen4CatalogGgufBuild(b.model);
 const verifyURL = (id: string) => `/api/native/files/verify/${encodeURIComponent(id)}`;
 const cancelCheck = (id: string) => void api.del(verifyURL(id)).catch(() => { /* Late results are ignored even if cancellation fails. */ });
 

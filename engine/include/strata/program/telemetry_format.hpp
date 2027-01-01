@@ -41,6 +41,23 @@ struct StartSummary {
     bool file_has_draft_layer = false;
 };
 
+#ifdef STRATA_Q4_LITE
+// The prompt loan mirrors a subset of the GPU cache in RAM. Count each
+// expert missing from both tiers once, using its actual packed length.
+template<class InRam, class Bytes>
+uint64_t file_only_expert_bytes(const std::vector<int32_t>& gpu_slots, int64_t experts_per_layer,
+                                InRam in_ram, Bytes bytes) {
+    uint64_t total = 0;
+    for (size_t i = 0; i < gpu_slots.size(); ++i) {
+        if (gpu_slots[i] >= 0) continue;
+        const int64_t layer = int64_t(i) / experts_per_layer;
+        const int64_t expert = int64_t(i) % experts_per_layer;
+        if (!in_ram(layer, expert)) total += bytes(layer, expert);
+    }
+    return total;
+}
+#endif
+
 inline std::string sanitize_token(const std::string& s) {
     if (s.empty()) return "none";
     std::string out;

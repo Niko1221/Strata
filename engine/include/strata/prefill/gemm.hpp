@@ -122,6 +122,14 @@ public:
     /// Caller-owned buffers only: the scratch and workspace moved (the prompt path laid its buffers out again).
     void rebind(uint16_t* scratch, int64_t scratch_elems, void* workspace, size_t ws_bytes);
 
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+    /// STRATA_PP_TWIN (two prompt units on one card, each with an instance of its own): takes over every quantized weight
+    /// `other` has cached since the last call.  Pointers only: `other` keeps owning them and must outlive their use here.
+    /// `slab`: from the first call on this instance cuts its MXFP8 weights from `other`'s slab and allocates none.  Both
+    /// instances' streams must be idle, as a cached weight is complete only then.
+    void share_weights(Gemm& other, bool slab);
+#endif
+
     /// STRATA_DEQUANT_SIDE=1 (gemm_dequant_side): a second dequant scratch of scratch_elems() elements, caller-owned
     /// like the first.  native() then dequantizes on a side stream into the two in turn, so a weight's dequant runs
     /// while the kernels queued ahead of its GEMM do; events order every write and read of each scratch, so the
@@ -168,14 +176,22 @@ private:
     // STRATA_PF_W16_CACHE_MIB=N (CUDA, opt-in): native() keeps the FP16 dequantization of up to N MiB of weights, so a
     // repeat product skips the dequant kernel; the FP16 values and the product are the uncached form's, bit for bit.
     // A weight is keyed by its device pointer and shape (the engine's dense weights never move).
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+    struct W16Entry { const void* p; int type; int64_t n, k; uint16_t* d; bool is_bf16 = false; bool owned = true; };   // owned: false = another instance's (share_weights)
+#else
     struct W16Entry { const void* p; int type; int64_t n, k; uint16_t* d; bool is_bf16 = false; };
+#endif
     std::vector<W16Entry> w16_;
     struct WCatEntry { const void *p1, *p2; int t1, t2; int64_t n1, n2, k; uint16_t* d; const void *p3 = nullptr; const void *p4 = nullptr; int64_t n3 = 0, n4 = 0; };
     std::vector<WCatEntry> wcat_;
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
     // Persistent row-scaled W8A8 weight cache (STRATA_PF_GEMM_W8A8=1): caches (int8_t* wi8, float* wsc) once per
     // dense weight matrix while keeping safe VRAM headroom, plus shared X_i8 activation reuse within each HC step.
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+    struct W8A8Entry { const void* p; int type; int64_t n, k; int8_t* wi8; float* wsc; size_t bytes; bool owned = true; };   // owned: as W16Entry's
+#else
     struct W8A8Entry { const void* p; int type; int64_t n, k; int8_t* wi8; float* wsc; size_t bytes; };
+#endif
     std::vector<W8A8Entry> w8a8_;
     int64_t w8a8_budget_ = -1;
     int64_t w8a8_used_ = 0;
@@ -248,6 +264,9 @@ private:
     const uint16_t* unpad_x(const uint16_t* X, int64_t T, int64_t K, int64_t ldx);
     uint16_t* unpadded_x_ = nullptr;
     int64_t unpadded_x_elems_ = 0;
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+    size_t adopted_w16_ = 0, adopted_w8a8_ = 0;   // share_weights: how much of the other instance's lists has been looked at
+#endif
     void* mmq_ctx_ = nullptr;
     void* mmq_buf_ = nullptr;
     bool mmq_failed_ = false;

@@ -42,6 +42,20 @@ LOOP_MODES = ("on", "off")
 QWEN4_FAMILY = "qwen4-35b-a3b"
 #: strata_control/split_engine.py MODES: the all-cards split engine on NVIDIA and AMD gfx1201 cards (auto = by itself where it is supported, the default)
 SPLIT_MODES = ("auto", "on", "off")
+#: Explicit 2-GPU Tensor Parallelism mode (`--tp auto|on|off` or `--tp auto|2|1`; translated per engine at launch)
+TP_MODES = ("auto", "on", "off")
+
+
+def normalize_tp(value: Any) -> str:
+    """Normalize `--tp` values (`auto|on|off|2|1|0`) to canonical LaunchSettings form (`auto|on|off`)."""
+    v = str(value or "").strip().lower()
+    if v in ("auto",):
+        return "auto"
+    if v in ("on", "2", "true", "yes"):
+        return "on"
+    if v in ("off", "1", "0", "false", "no"):
+        return "off"
+    raise ValueError(f"'{value}' is not a tensor parallelism setting. Choose one of: auto, on, off, 2, 1.")
 #: Ling-3.2-Air (strata_control/ling32_family.py THINKING, TIERS; tests/terminal/test_ling32_launch.py keeps them the same)
 THINKING_MODES = ("on", "off")
 TIER_MODES = ("auto", "A", "B", "C")
@@ -206,6 +220,7 @@ class LaunchSettings:
     drafting: str | None = None                # None = Auto (recommended): the table in strata_control/drafting.py; mtp | dflash2 | off choose one. Saved in the launch config
     draft_vocab: str | None = None              # setup's token subset for the MTP/DFlash2 draft head
     split_engine: str | None = None            # None = auto (the all-cards split engine runs by itself where it is supported); on | off. Saved in the preset and the launch config
+    tp: str | None = None                      # None = engine default; auto | on | off (2-GPU tensor parallelism)
     thinking: str | None = None                # Ling-3.2-Air: on | off (None = the model's default, off: it answers at once; a request can ask the other way)
     tier: str | None = None                    # Ling-3.2-Air: auto | A | B | C (None = auto: Strata chooses from video memory, RAM and disk)
     vram_budget: float | None = None           # Ling-3.2-Air: GiB of the card the engine may use (None = what is free)
@@ -222,6 +237,7 @@ class LaunchSettings:
     listen: str | None = None                  # access "address" (#5917): the one address of this computer the server listens on
     port: int = DEFAULT_PORT
     api_key: str | None = None                 # never shown whole; stored only in the private preset file
+    api_key_env: str | None = None             # #12675: env var name supplying api_key so plaintext secret is never persisted on disk
     no_key: bool = False                       # served beyond this computer without a key, on purpose (--no-api-key); a warning, never a refusal
     extra: dict[str, str] = field(default_factory=dict)    # Advanced: --set key=value (flags and STRATA_* variables)
     set_keys: tuple[str, ...] = ()    # the keys --set and the Advanced screen supplied: the launch checks them against the engine's own flag list, so a name it does not have is warned and dropped instead of becoming an engine flag
@@ -241,8 +257,12 @@ class LaunchSettings:
         d = {"schema": SCHEMA, **asdict(self)}
         if self.vision_tokens is None:
             d.pop("vision_tokens")
+        if self.api_key_env is None:
+            d.pop("api_key_env")
+        elif with_key:
+            d["api_key"] = None                # #12675: env-backed keys store only the env var name, never plaintext
         if not with_key:
-            d["api_key"] = "set" if self.api_key else None
+            d["api_key"] = "set" if (self.api_key or self.api_key_env) else None
         return d
 
     @classmethod
@@ -425,7 +445,10 @@ def max_parallel(family: str | None, vendor: str | None = None) -> int:
     """The most slots the engine of this family really runs (one card)."""
     if family in ("inkling-2-mini", "glimmer"):
         return INKLING_MAX_PARALLEL
-    if family in ("hy4-flash", "ling-3.2-air", "nemochonk"):
+    if family == "nemochonk":
+        from strata_control import nemochonk_family
+        return nemochonk_family.PARALLEL_MAX if str(vendor or "").lower() in ("nvidia", "cuda") else 1
+    if family in ("hy4-flash", "ling-3.2-air"):
         return 1
     return QWEN_WINDOW.get(str(vendor or "").lower(), QWEN_WINDOW_OTHER)
 
@@ -524,7 +547,8 @@ def qwen4_parallel_notices(s: LaunchSettings, *, vram_gb: float | None, ram_gb: 
     return out
 
 
-def check_parallel(s: LaunchSettings, *, vram_gb: float | None, fitted: int | None = None, ram_gb: float | None = None, vendor: str | None = None) -> list[Notice]:
+def check_parallel(s: LaunchSettings, *, vram_gb: float | None, fitted: int | None = None, ram_gb: float | None = None, vendor: str | None = None,
+                   cards: list[dict] | None = None) -> list[Notice]:
     out: list[Notice] = []
     if s.parallel is None:
         return out
@@ -546,9 +570,26 @@ def check_parallel(s: LaunchSettings, *, vram_gb: float | None, fitted: int | No
                               "Other requests wait their turn. Inkling-2-Mini runs up to 64 at once."))
         return out
     if s.family == "nemochonk":
-        if int(s.parallel) > 1:
-            out.append(Notice("warn", f"NemoChonk-Nano-95B-A7B answers one request at a time with this engine, so --parallel {s.parallel} is not used.",
-                              "Other requests wait their turn. Inkling-2-Mini runs up to 64 at once."))
+        cap = max_parallel(s.family, vendor)
+        if cards is None:
+            count = len(s.gpus) if s.gpus else int(bool(vram_gb))
+        else:
+            selected = [c for i, c in enumerate(cards) if c.get("usable", True)
+                        and (not s.gpus or c.get("index", i) in s.gpus)]
+            count = len(selected)
+            if _cards_unified(selected, vendor):
+                count = 0
+        if count != 1 or (s.gpus and len(s.gpus) != 1):
+            cap = 1
+        if int(s.parallel) > cap:
+            out.append(Notice("error", f"This NemoChonk setup supports up to {cap} concurrent requests.",
+                              "Use 2 to 4 only with an ncx pack on one NVIDIA GPU."))
+        elif int(s.parallel) > 1 and (s.kv_grow is False or (s.kv_resident or 0) > 0):
+            out.append(Notice("error", "Concurrent NemoChonk requests need growing GPU KV.",
+                              "Remove --no-kv-grow and --kv-resident or use one request."))
+        elif int(s.parallel) > 1:
+            out.append(Notice("warn", "Concurrent NemoChonk requests turn off drafting and conversation parking.",
+                              "Each request has its own context. Image requests run alone."))
         return out
     if s.family == "glimmer":
         if int(s.parallel) > INKLING_MAX_PARALLEL:
@@ -633,10 +674,10 @@ def check_nemochonk(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float |
         gcards = [float(c.get("vram_gb") or 0.0) for c in (cards or []) if str(c.get("vendor") or "").lower() in ("", str(vendor or "").lower()) and c.get("vram_gb")] or ([float(vram_gb)] if vram_gb else [])
         mac = str(vendor or "").lower() == "apple"
         is_unified = bool(unified or mac or _cards_unified(cards, vendor))
-        plan_backend = {"amd": "hip", "intel": "sycl"}.get(str(vendor or "").lower(), "cuda")          # the drafting default is per backend and card (nemochonk_family.default_dmtp5); a Mac keeps its own rule below
-        p = nemochonk_fit.plan(build, gcards, float(ram_gb or 0.0), ctx=int(s.context or nemochonk_family.DEFAULT_CONTEXT), unified=is_unified, mac=mac,
+        plan_backend = {"amd": "hip", "intel": "sycl", "apple": "metal"}.get(str(vendor or "").lower(), "cuda")          # #12070: Mac NemoChonk must plan as metal (not cuda)
+        p = nemochonk_fit.plan(build, gcards, float(ram_gb or 0.0), slots=int(s.parallel or 1), ctx=int(s.context or nemochonk_family.DEFAULT_CONTEXT), unified=is_unified, mac=mac,
                                vision=s.vision not in ("off", "no"), vision_device_choice=s.vision if s.vision in ("cpu", "gpu") else None,
-                               dmtp5=nemochonk_mtp_choice(s), kv=s.kv or nemochonk_family.DEFAULT_KV, tier=s.tier or "auto", backend=plan_backend)
+                               dmtp5=nemochonk_mtp_choice(s), kv=(s.kv or nemochonk_family.DEFAULT_KV).lower(), tier=s.tier or "auto", backend=plan_backend)
     except Exception:                                         # noqa: BLE001 - a plan that cannot be worked out stays silent rather than wrong
         return out
     backend = {"amd": "hip", "intel": "sycl", "apple": "metal"}.get(str(vendor or "").lower(), "cuda")
@@ -691,7 +732,7 @@ def check_ling32(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | No
     out: list[Notice] = []
     is_ling = s.family == "ling-3.2-air"
     chose = [n for n, v in (("--thinking", s.thinking if s.family != QWEN4_FAMILY else None), ("--tier", s.tier if s.tier not in (None, "auto") and s.family != "nemochonk" else None), ("--vram-budget-gib", s.vram_budget if s.family != "nemochonk" else None),
-                            ("--ram-budget-gib", s.ram_budget), ("--turbo-ssd", s.turbo_ssd or None)) if v]
+                            ("--ram-budget-gib", s.ram_budget if s.family != "nemochonk" else None), ("--turbo-ssd", s.turbo_ssd or None)) if v]
     if not is_ling:
         if chose and s.family:
             out.append(Notice("warn", f"{', '.join(chose)} {'is' if len(chose) == 1 else 'are'} for Ling-3.2-Air only and {'is' if len(chose) == 1 else 'are'} not used with this model.", ""))
@@ -981,7 +1022,8 @@ def split_set_flags(extra: dict[str, str], set_keys: tuple[str, ...], engine_fla
 #: Options whose value is a WORD the engine reads (on, off, auto, none): the word goes through as typed (none since DeepSeek's --dspark left, #3959).
 #: --draft (Inkling-2-Mini): `on` asks for DFlash 2 by name, so the engine never leaves it out to keep the model on the card; without this the word "on" read as "the flag is present"
 #: and the engine got a bare `--draft` (`strata launch --set draft=on`, the Advanced screen).
-WORD_VALUE_FLAGS: frozenset[str] = frozenset({"--draft", "--prefetch"})        # --prefetch on|off is Ling-3.2-Air's engine option (the lookahead prefetch): a bare --prefetch would swallow the next flag
+WORD_VALUE_FLAGS: frozenset[str] = frozenset({"--draft", "--prefetch", "--kv-offload", "--tp"})        # --prefetch/--kv-offload/--tp and --draft on|off|<file>: a bare flag would swallow the next token
+_WORD_KEYWORDS: frozenset[str] = frozenset({"on", "off", "true", "false", "yes", "no", "none", "auto", "dflash2", "dspark"})
 
 
 def as_argv_changes(extra: dict[str, str], bool_flags: frozenset[str],
@@ -989,7 +1031,7 @@ def as_argv_changes(extra: dict[str, str], bool_flags: frozenset[str],
     """Turn the Advanced table's values into `tune_knobs.apply_to_argv` changes and environment changes.
 
     A flag without a value (or on/true/yes) is "present"; off/false/no/none removes it; anything else is a value.
-    A word-valued option (WORD_VALUE_FLAGS) keeps its word."""
+    A word-valued option (WORD_VALUE_FLAGS) keeps its word (preserving case for file paths like `--draft /path/DFlash.gguf`, #12789)."""
     args: dict[str, Any] = {}
     env: dict[str, str | None] = {}
     for key, value in extra.items():
@@ -997,7 +1039,7 @@ def as_argv_changes(extra: dict[str, str], bool_flags: frozenset[str],
             low = value.lower()
             if key in word_flags and key not in bool_flags:
                 if low:
-                    args[key] = low
+                    args[key] = low if low in _WORD_KEYWORDS else value
                 continue                          # an empty value is no change, as for every option that takes one (#3504)
             if low == "" and key not in bool_flags:
                 continue                          # an empty value for an option that takes one is no change, never a bare flag (#3504)
@@ -1064,6 +1106,8 @@ def flags_text(s: LaunchSettings, *, preset: str | None = None) -> str:
             parts.append(f"--draft-vocab {s.draft_vocab}")
         if s.split_engine:
             parts.append(f"--split-engine {s.split_engine}")
+        if s.tp:
+            parts.append(f"--tp {s.tp}")
         if s.thinking:
             parts.append(f"--thinking {s.thinking}")
         if s.effort:

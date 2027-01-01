@@ -406,6 +406,27 @@ class TestA24AllTwelveFixes(unittest.TestCase):
         p.feed_token("</think>", is_special=True)
         self.assertEqual(p.state, "content")
 
+    def test_12756_special_think_end_closes_reasoning_even_with_held_tool_prefix(self):
+        """#12756: with tools declared and strict_think_end=True, an unclosed `<function=tools>` prefix held in
+        OutputParser._held must not swallow a real special `</think>` token or strip its is_special=True flag."""
+        tools = [{"type": "function", "function": {"name": "search", "parameters": {"type": "object", "properties": {"q": {"type": "string"}}}}}]
+        p = frontend.OutputParser(tools=tools, thinking=True, recover=True)
+        p.strict_think_end = True
+        evs = []
+        evs += p.feed_token("Checking how ", is_special=False)
+        evs += p.feed_token("<tool_call>\n<function=tools>", is_special=False)
+        self.assertTrue(p._held, "expected _prefixed() to hold the bare prefix")
+        evs += p.feed_token(" works before answering.", is_special=False)
+        evs += p.feed_token("</think>", is_special=True)
+        self.assertEqual(p.state, "content")
+        evs += p.feed_token("\nFinal answer text.", is_special=False)
+        evs += p.finish()
+        content = "".join(e.text for e in evs if e.kind == "content")
+        reasoning = "".join(e.text for e in evs if e.kind == "reasoning")
+        self.assertEqual(content, "Final answer text.")
+        self.assertIn("<function=tools>", reasoning)
+        self.assertNotIn("Final answer text.", reasoning)
+
     def test_11177_nan_infinity_tool_args_sanitized(self):
         bad = {"x": float("nan"), "vals": [1.0, float("inf"), float("-inf"), {"nested": float("nan")}]}
         dumped = frontend.safe_json_dumps(bad)
@@ -415,9 +436,9 @@ class TestA24AllTwelveFixes(unittest.TestCase):
         self.assertIsNone(parsed["vals"][1])
         self.assertIsNone(parsed["vals"][2])
         self.assertIsNone(parsed["vals"][3]["nested"])
-        # coerce_value sanitizes JSON text containing NaN/Infinity into valid Python None
+        # #11177: coerce_value rejects non-finite JSON numbers via strict_json and keeps the raw text intact
         coerced = frontend.coerce_value('{"a": [NaN, Infinity, -Infinity, 2]}', "object")
-        self.assertEqual(coerced, {"a": [None, None, None, 2]})
+        self.assertEqual(coerced, '{"a": [NaN, Infinity, -Infinity, 2]}')
 
     def test_9271_deleted_vision_file_evicted_from_cache(self):
         import hashlib
@@ -550,8 +571,8 @@ class TestHy41AndKvResidentLauncher(unittest.TestCase):
         self.assertEqual(hy4_flash.recommend_quant(64, 24)["build"], "IQ3_XXS")
 
     def test_kv_resident_and_kv_grow_mistral_and_hy41(self):
-        # Mistral nemochonk_fit auto-wires --kv-resident on tight VRAM at 128K+
-        self.assertIsNotNone(nemochonk_fit.auto_kv_resident_cells(12.0, 131072))
+        # Mistral nemochonk_fit auto-wires --kv-resident on tight VRAM at 128K+ (#12530 raised 12 GB cap so full 128K fits; 8 GB spills)
+        self.assertIsNotNone(nemochonk_fit.auto_kv_resident_cells(8.0, 131072))
         self.assertIsNone(nemochonk_fit.auto_kv_resident_cells(32.0, 131072))
         args = nemochonk_fit.pack_args(131072, kv_resident=16384, kv_grow=True)
         self.assertIn("--kv-resident", args)
@@ -566,13 +587,13 @@ class TestHy41AndKvResidentLauncher(unittest.TestCase):
             self.assertIn("--kv-resident", m_args)
             self.assertEqual(m_args[m_args.index("--kv-resident") + 1], "32768")
             self.assertIn("--kv-grow", m_args)
-            with mock.patch.object(nemochonk_kind, "_card_gib", return_value=12.0):
+            with mock.patch.object(nemochonk_kind, "_card_gib", return_value=8.0):
                 auto_args = nemochonk_kind.engine_args(
                     {"backend": "cuda", "args": ["--model", "m.strata", "--ctx", "131072"]},
                     announce=False,
                 )
                 self.assertIn("--kv-resident", auto_args)
-                self.assertEqual(auto_args[auto_args.index("--kv-resident") + 1], "16384")
+                self.assertEqual(auto_args[auto_args.index("--kv-resident") + 1], "8192")
 
         # Explicit --kv-resident 0 stays OFF in nemochonk_fit.plan / launch_plan and is NEVER overridden by nemochonk_kind
         p_off = nemochonk_fit.plan("Compact", [12.0], 64.0, ctx=131072, kv_resident=0)

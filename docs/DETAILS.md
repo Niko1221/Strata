@@ -88,9 +88,15 @@ changes the order only with `--reorder` (your trace's pairs first, then the base
 
 ## Which model?
 
-[MODELS.md](MODELS.md) is the page for choosing a model: sizes, memory, providers and what fits. The families are
-Qwen3.8-Flash-Next (with its Coder, Swift, Gyro, Unsloth and NVFP4 variants) and Qwen3.6-35B-A3B
-([QWEN36.md](QWEN36.md)). The ISTA-DASLab Qwen3.8-Flash-Next packs are:
+[MODELS.md](MODELS.md) is the page for choosing a model: sizes, memory, providers and what fits. The primary shipped
+families are **Qwen4-35B-A3B** ([QWEN4_35B.md](QWEN4_35B.md), `STRATA_Q4_LITE`-fenced with bit-exact Blackwell
+`STRATA_SM120_FILL` `34_wide_steps` default-ON), **Mistral 5 NemoChonk Nano** ([NEMOCHONK.md](NEMOCHONK.md)),
+**Qwen3.8-Flash-Next** (carried `strata-engine`, with its Coder, Swift, Gyro, Unsloth and NVFP4 variants),
+**Tencent Hy4.1-Flash**, **DeepSeek-V4.1-Flash-1214** ([DEEPSEEK41.md](DEEPSEEK41.md)), **Meta Muse-Glimmer 1.5 30B**,
+**Ling 3.2 Air**, and **Inkling-2-Mini** (plus secondary catalog entry [Qwen3.6-35B-A3B](QWEN36.md)).
+The server also supports optional `llguidance`-backed constrained JSON/tool grammar (`terminal/serve/constrain.py`),
+opt-in byte-range GGUF delta updates (`STRATA_DELTA_UPDATE=1`), and fail-closed `api_key_env` credentials.
+The ISTA-DASLab Qwen3.8-Flash-Next packs are:
 
 | Model | Download | RAM it uses | Speed | Quality |
 | --- | ---: | ---: | --- | --- |
@@ -663,10 +669,13 @@ applies at the next start. Network, key, MCP and program keys are not editable t
   changed renders as before. `STRATA_TOOL_ARGS_AS_WRITTEN=0` in the environment turns it off.
 - JSON output: `response_format: {"type":"json_object"}` or `{"type":"json_schema", ...}` on `/v1/chat/completions`. The schema
   must accept only JSON objects at its root (`"type":"object"`, or `anyOf`/`oneOf` of object schemas). Local `#` references
-  work and remote ones are refused. This is schema prompting followed by server validation, not grammar-constrained
-  decoding, with one generation per request. `jsonschema` is used when installed (`python -m pip install "jsonschema>=4.23,<5"`);
+  work and remote ones are refused. This is schema prompting followed by server validation on the ordinary path, or
+  grammar-constrained decoding when the engine takes token masks and `llguidance` is installed (below); one generation
+  per request. `jsonschema` is used when installed (`python -m pip install "jsonschema>=4.23,<5"`);
   without it the answer is only checked to be one JSON object. Malformed output returns **502** with
-  `error.code: structured_output_failed`, an invalid schema **400**. JSON formats combined with tools or MCP are refused.
+  `error.code: structured_output_failed`, an invalid schema **400**. Combined with `tools` the pair answers too
+  (#782: a tool-call turn passes through, the schema binds the final answer); with `strata_mcp` the token masks
+  must be live (**400** otherwise).
   Streaming buffers the answer and emits content only after validation. Math answers often hold LaTeX such as `\alpha`, which is
   not a valid JSON escape. Add `"repair_latex_escapes": true` to the `response_format` (or to `text.format` on `/v1/responses`) and,
   only after the strict parse failed, the server doubles the backslashes that are not valid escapes and checks the answer again.
@@ -752,6 +761,42 @@ applies at the next start. Network, key, MCP and program keys are not editable t
   conversation and one bad value used to come back with every later turn. Four consecutive deep probes of 104,748
   cold prompt tokens then finished with no non-finite logits and nothing to clear, where the previous build poisoned
   on about seven of eight.
+
+This is **schema prompting followed by server validation** on the ordinary path. When the engine takes token masks
+(its INFO line says `token_mask=1`) and the Python package `llguidance` is installed (opt-in: `pip install llguidance` into
+the venv; the default install does not include it, so every deployment pays nothing for the mask path), the chat
+route's JSON formats are also **grammar-constrained**: before every generation window the engine asks the server
+(MQ) and the server answers with the tokens the grammar allows (MK) or free sampling (MF), so every emitted token
+advances the schema; a turn that opens a tool call leaves the grammar. On a batching engine (`--batch` / `parallel`)
+the masks work too: a constrained request runs on the engine's solo path only, never inside a batch slot and never
+with a mask on a `BGEN` line, and it waits for the slots to empty while other requests decode; constrained requests
+run one at a time, the ordinary batch of unconstrained requests is untouched. Without the engine support or the package
+the server says so once and validation after the turn is all there is. Either way one generation is made per
+request, with no hidden retry. Successful responses contain a validated JSON object. Malformed JSON,
+duplicate keys, non-finite numbers, schema violations and incomplete generations return **502** with
+`error.code: structured_output_failed`; invalid request schemas return **400**. While the masks are live the
+chat route also takes `tools` (and `strata_mcp: true`) together with a JSON format: the grammar has two
+branches, so a turn that calls a tool comes back as the call, unchecked against the schema, and only the final
+answer is masked to the schema and validated after the turn. A forced `tool_choice` does not arm the mask; such
+a request answers under schema prompting and the validation after the turn. Where the masks are not live, a
+JSON format combined with `strata_mcp` returns **400**; with plain `tools` the pair still answers (#782) - the
+call passes through and the schema binds the final answer. Without `response_format`, ordinary text and
+tool behavior stays the same, unless `STRATA_TOOL_MASK=1` is set in the environment: then bare tool calls are
+grammar-constrained too - the choice is the call or prose, prose just cannot start with a `<` (a `<tool_call`
+tag, special token or plain text, can only arrive through the call branch, where the tool name sits behind
+`STRATA_TOOL_NAME_ENUM`'s enumeration and the separator after the name frees the turn for the body); a `<`
+later in the prose stays free. The bare-call grammar applies on every API that offers tools and carries no
+JSON format: `/v1/chat/completions`, `/v1/responses` (without `text.format`) and `/v1/messages` (Anthropic -
+its sampling carries no response_format, so bare calls are the only calls the grammar can see there). The
+bare-call grammar is opt-in and off by default, and like every mask
+setting it needs an engine with `token_mask` and the `llguidance` package; without them the request is
+unconstrained exactly as before.
+
+Structured SSE buffers the answer while sending keep-alive comments. It emits content only after validation,
+then usage/timings and `[DONE]`; failures emit an SSE error and `[DONE]` without invalid content deltas.
+`/v1/status.structured_output` advertises the formats, validation method and buffered streaming behavior; its
+`constrained_decoding` says whether the token masks are live for this server, and its `tools_with_json` says
+whether this server takes tools together with a JSON format on `/v1/chat/completions`.
 
 ### Context and limits
 
@@ -929,8 +974,8 @@ system prompt with a billing header that changes on every request; the server pi
 | `--conversation-cache-swap-block-mib N` (opt-in) | Exchange compatible host K/V in blocks when switching between parked conversations, reusing the incoming buffers for the outgoing conversation. Set `N` to any whole number from 1 to 256 MiB (for example `17`); default `0` disables it and keeps the original switch and K/V retention. An existing retained K/V prefix that matches the current conversation uses the ordinary park and restore path instead of exchange. |
 | `--conversation-cache-park-gain N` (opt-in) | Park a conversation again only after it advanced N tokens past the copy it would replace. |
 | `--conversation-cache-rewind-keep N` (opt-in) | When a request continues this conversation and at most N of the engine's newest tokens lie past the point where it resumes (for example, the reasoning that a client strips and does not send back), the conversation is not parked. The follow-up then reads only its new tokens instead of first copying the conversation's whole K/V cache. Those N tokens are read again only if that earlier branch is used again. A request that shares only a small part of the conversation (for example only the system prompt) is parked as before. Default `0` parks as before. |
-| `--conversation-spill-persist` (opt-in) | Keep the SSD tier of the conversation cache across engine restarts and reboots. The tier then lives in `<data>/conversation-spill/fp-<model fingerprint>/`; at start the entries written by the same model and settings are adopted and found by token prefix like spills of the current run (a resumed session reads its tokens back from the SSD instead of prefilling them), and the folders of other models are removed. A second engine of the same model uses its own per-process folder. Entries have no time limit: one goes only when the size cap needs room (least recently used, read or written, first) or when a longer spill of the same conversation replaces it. Reading an entry leaves it on disk. Default off: a per-process folder removed when the engine ends. |
-| `--conversation-spill-idle-s N` (with `--conversation-spill-persist`) | What reaches the persistent SSD tier besides RAM evictions. After N seconds without a request (default `20`) the running conversation and then the parked ones the tier does not hold yet are written, one per wait (the running one as a snapshot held only for the write, again only after it has changed); a graceful stop (QUIT, or the server closing stdin) writes the rest, bounded to 12 s; and a snapshot larger than the RAM budget, or one physical RAM cannot take, is written to the tier at once instead of being dropped. So a conversation survives a restart, an idle unload or a reboot even when RAM never evicted it. `0` turns the idle writes off; the other two stay. Without `--conversation-spill-persist` nothing changes. |
+| `--conversation-spill-persist` (opt-in) | Keep the SSD tier of the conversation cache across engine restarts and reboots. The tier then lives in `<data>/conversation-spill/fp-<model fingerprint>/`; at start the entries written by the same model and settings are adopted and found by token prefix like spills of the current run (a resumed session reads its tokens back from the SSD instead of prefilling them), and the folders of other models are removed. A second engine of the same model uses its own per-process folder. Entries have no time limit: one goes only when the size cap needs room (least recently used, read or written, first) or when a longer spill of the same conversation replaces it. In either kind of tier, the replaced entry stays until the longer one is complete: for that time the tier may pass its size cap by that entry. If the disk has room for the longer one only without it, the replaced entry goes first. Reading an entry leaves it on disk. In the main engine (not Intel Arc/SYCL) every write to the SSD tier, persistent or not, must leave `--session-min-free-mib` free on the disk. When it would not, the tier first deletes its least recently used entries until the write fits, and refuses the write only if all of them are not enough; so when another program fills the disk, each write can leave the tier with fewer, newer conversations. Entries go only as far as a write needs the room. Default off: a per-process folder removed when the engine ends. |
+| `--conversation-spill-idle-s N` (with `--conversation-spill-persist`) | What reaches the persistent SSD tier besides RAM evictions. After N seconds without a request (default `20`) the running conversation and then the parked ones the tier does not hold yet are written, one per wait (the running one as a snapshot held only for the write, again only after it has changed). Each conversation is written once per state: one that a full tier pushed out is not written again until it changes, and the parked ones never push out the running one. A write refused for disk space is tried again in the next quiet period. A graceful stop (QUIT, or the server closing stdin) writes the rest, bounded to 12 s. A snapshot larger than the RAM budget, or one physical RAM cannot take, is written to the tier at once instead of being dropped. So a conversation survives a restart, an idle unload or a reboot even when RAM never evicted it. `0` turns the idle writes off; the other two stay. Without `--conversation-spill-persist` nothing changes. |
 | `--conversation-cache-min-free-mib N` | RAM floor, default 2560. Parking and session files are skipped when less than the snapshot plus the floor is available. |
 | `--memory-limit-mib N` (or `STRATA_MEMORY_LIMIT_MIB`) | Total RAM this engine's container may use, for when a container cannot see its own limit. Config `args`: `"--memory-limit-mib", "102400"`. `0` = none. |
 
@@ -999,7 +1044,7 @@ curl -X POST "http://127.0.0.1:8080/slots/0?action=restore" -H "Content-Type: ap
   Keep `DIR` private to the user that runs Strata.
 - `NAME` must be a plain file name inside `DIR`: no path, drive, stream (`:`), Windows device name, control character, leading
   dot or trailing dot or space. A save checks that the disk has room for the whole file plus `--session-min-free-mib` (engine
-  argument, default 4096, `0` = no check).
+  argument, default 4096, `0` = no check). The conversation cache's SSD tier checks the same minimum at every write (main engine).
 - `--session-save-reclaim` (engine argument, off by default) lets a save that fails its RAM check first release reconstructible
   host caches (retained K/V, oldest unpinned parked conversations, unpinned checkpoints), and the server waits up to 30 s for
   RAM accounting to catch up. It trades later prefix-cache hits for room to save and cannot guarantee a save.
@@ -1015,9 +1060,16 @@ curl -X POST "http://127.0.0.1:8080/slots/0?action=restore" -H "Content-Type: ap
   no room; `500` for other I/O failures or an engine that ended. `error.published: true` means a save failed after its new
   file had replaced the old one. Requests must be `application/json` (else `415`) and come from no browser page, Strata's own
   page or a trusted origin.
-- Not supported with `--layer-split`, `--batch` or `--prompt-cache 0`. The engine has been run on Linux and CUDA
-  only for this feature. Exact token replay across restarts is not guaranteed: expert residency and CPU/GPU rounding can
-  change later output.
+- The reader is fail-closed: the magic, the version and the model-geometry hash are checked before any payload is
+  read, and every count is bounded before its bytes are taken, so an unrelated, older or truncated file is refused
+  rather than partly read.
+- With `--layer-split` a session file holds one image per stage: stage 0's own state, then the count of later stages and
+  each later stage's state, checkpoints and K/V (format v3).  The draft layer's K/V is written once, with the stage that
+  owns the draft head (the last stage when the drafter is loaded there, stage 0 otherwise).  Restore needs the identical
+  split: a file saved with a different stage count or a different layer carve is refused; a checkpoint whose
+  per-stage parts do not cover every stage is not saved in the first place.  Not supported with `--batch` or `--prompt-cache 0`. The
+  engine has been run on Linux and CUDA only for this feature. Exact token replay across restarts is not guaranteed:
+  expert residency and CPU/GPU rounding can change later output.
 
 ### The web page (Chat, Images, Monitor, About)
 
@@ -1268,7 +1320,9 @@ ones are converted to PNG first). Chat apps with image upload work the same way.
 
 **How it works inside.** The encoder turns the picture into rows of the width of the model's word embeddings. Strata puts them
 where the prompt has `<|image_pad|>` tokens and gives each its 2-D position (row and column; interleaved M-RoPE). Answers
-match llama.cpp's multimodal implementation token for token on our test images.
+match llama.cpp's multimodal implementation token for token on our test images. For Muse-Glimmer when falling back to CPU
+vision encoding, `"glimmer_image_max_side"` in the server config caps the image long side (default `1024` px on CPU fallback;
+`0` disables capping, `#12188`) so high-resolution phone photos do not stall CPU encoding.
 
 ---
 
@@ -1371,6 +1425,7 @@ them on your own card.
 | `STRATA_HOST_CORE=last\|sibling` (or `--host-core`) | Windows | `last` puts the host thread on the last physical core, away from the core that gets the GPU's interrupts. `sibling` keeps it on the first core's other hardware thread, so the workers keep every core. The default `first` leaves a hybrid CPU as it is. | One layer-split box went from a ±6% swing to steady and 8% faster. |
 | `--pool-affinity measure` | Hybrid CPUs, native packs | Times the `all` and `p-cores` layouts at start (about a second) and takes the faster. The measurement is taken once; where the E-cores' speed changes while the engine runs, `--pool-affinity p-cores` is the steady choice. | |
 | `STRATA_KEEP_EMPTY_TURNS=1`, `STRATA_TOPK_STREAM=0` | | See [TROUBLESHOOTING.md](TROUBLESHOOTING.md). | |
+| `STRATA_NEMOCHONK_THINK_FIRST=1` | NemoChonk-Nano-95B-A7B, the server's environment | Ends the prompt with the opening of the thinking block, so that the model thinks before every reply. Left to itself it decides with its first token, and on a long prompt it often answers without. | Compact, three hidden lines to find, three wordings of 10 requests each: at 240k tokens of prompt 24 of 30 right without and 30 of 30 with it, at 500k 14 and 28 (RTX 4090). |
 | HIP `STRATA_DENSE_MMQ=1`, `STRATA_HIP_ADAPT_KERNEL_COPY=1` | HIP | See [AMD_HIP.md](AMD_HIP.md#model-and-serving-configuration). | |
 
 ### CUDA opt-in kernels (sm_80 and newer)
@@ -1481,7 +1536,8 @@ Choose a positive threshold up to the context capacity. Unset it or use `0` to d
 `STRATA_SELECT_LONG_AT` controls the [separate long-context selector](OLDER_GPUS.md), which also changes the scorer.
 
 The second graph costs VRAM and capture time. If instantiation runs out of memory, the verifier disables adaptation
-and retries the original graph once. Use one verifier at a time per GPU because the split kernel shares scratch space.
+and retries the original graph once. An original window that finds no VRAM frees the split graphs first.
+Use one verifier at a time per GPU because the split kernel shares scratch space.
 `STRATA_TOPK_SPLIT_TRACE=1` logs graph switches and split captures to stderr.
 
 ### The native Q2_0 pack's prompt experts on the fused int8 kernels (`STRATA_PF_FUSED_Q2N=1`, opt-in, sm_80+)

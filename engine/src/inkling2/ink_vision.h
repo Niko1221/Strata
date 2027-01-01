@@ -8,9 +8,13 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <string>
 #include <unordered_map>
 #include <vector>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 #include "ink_batch.h"
 #include "ink_json.h"
@@ -481,11 +485,15 @@ public:
     }
 
     // Encode one prepared ImageRec -> [grid_h * grid_w, 2304] FP32 embeddings (bypasses LLM embed_norm!)
-    bool encode(const ImageRec& img, std::vector<float>& out, std::string& err) const {
+    // Enforces a 70% CPU thread cap on OpenMP loops so CPU fallback never starves the system/UI.
+    bool encode(const ImageRec& img, std::vector<float>& out, std::string& err,
+                const std::function<bool()>& cancelled = {}) const {
         if (!loaded) {
             err = "vision encoder not loaded";
             return false;
         }
+        if (cancelled && cancelled()) { err = "cancelled"; return false; }
+        const int n_thr = cpu_vision_threads(); (void)n_thr;
         const VitCfg& c = info.c;
         const int merge = c.merge;       // 2
         const int patch = c.patch;       // 20
@@ -545,7 +553,7 @@ public:
         for (int d = 0; d < D; ++d) cur[d] = w_cls[d] + w_cls_pos[d];
 
         const int G = c.posemb_grid;  // 32
-        #pragma omp parallel for schedule(static)
+        #pragma omp parallel for schedule(static) num_threads(n_thr)
         for (int p = 0; p < n_patches; ++p) {
             float* dst = cur.data() + static_cast<size_t>(p + 1) * D;
             const float* xp = patch_buf.data() + static_cast<size_t>(p) * patch_in;
@@ -610,6 +618,7 @@ public:
         const float attn_scale = 1.0f / std::sqrt(static_cast<float>(hd));
 
         for (int il = 0; il < c.layers; ++il) {
+            if (cancelled && cancelled()) { err = "cancelled"; return false; }
             const std::string p = "model.visual.backbone.layers." + std::to_string(il);
             std::memcpy(norm.data(), cur.data(), cur.size() * sizeof(float));
             layer_norm_rows(norm.data(), W(p + ".ln_1.weight"), W(p + ".ln_1.bias"), S, D, c.ln_eps);
@@ -619,7 +628,7 @@ public:
             linear_bias(norm.data(), W(p + ".self_attn.v_proj.weight"), W(p + ".self_attn.v_proj.bias"), v.data(), S, D, D);
 
             // Apply pairwise axial 2D RoPE to Q and K
-            #pragma omp parallel for schedule(static)
+            #pragma omp parallel for schedule(static) num_threads(n_thr)
             for (int t = 0; t < S; ++t) {
                 const float* rc = rope_cos.data() + static_cast<size_t>(t) * hd;
                 const float* rs = rope_sin.data() + static_cast<size_t>(t) * hd;
@@ -638,7 +647,7 @@ public:
             }
 
             // Full non-causal self-attention across all S tokens
-            #pragma omp parallel for schedule(static)
+            #pragma omp parallel for schedule(static) num_threads(n_thr)
             for (int qi = 0; qi < S; ++qi) {
                 std::vector<float> sc(S);
                 for (int h = 0; h < H; ++h) {
@@ -687,6 +696,7 @@ public:
         }
 
         // 6. Drop CLS (index 0), merge 2x2 patches [n_tok, 4096] -> proj_in [4096,4096] -> GELU -> proj_out [2304,4096]
+        if (cancelled && cancelled()) { err = "cancelled"; return false; }
         const int merged_dim = merge * merge * D;  // 4096
         const float* patch_states = cur.data() + D;  // already in [n_tok, merge*merge, D] raster order!
         std::vector<float> mid(static_cast<size_t>(n_tok) * c.proj_hidden);
@@ -704,8 +714,18 @@ private:
         return 0.5f * x * (1.0f + std::erff(x * 0.7071067811865475f));
     }
 
+    static inline int cpu_vision_threads() noexcept {
+#ifdef _OPENMP
+        const int mx = omp_get_max_threads();
+        return std::max(1, static_cast<int>(mx * 0.70));
+#else
+        return 1;
+#endif
+    }
+
     static void layer_norm_rows(float* x, const float* w, const float* b, int rows, int D, float eps) {
-        #pragma omp parallel for schedule(static)
+        const int n_thr = cpu_vision_threads(); (void)n_thr;
+        #pragma omp parallel for schedule(static) num_threads(n_thr)
         for (int r = 0; r < rows; ++r) {
             float* xr = x + static_cast<size_t>(r) * D;
             float mean = 0.0f;
@@ -719,7 +739,8 @@ private:
     }
 
     static void linear_bias(const float* x, const float* w, const float* b, float* y, int M, int N, int K) {
-        #pragma omp parallel for schedule(static)
+        const int n_thr = cpu_vision_threads(); (void)n_thr;
+        #pragma omp parallel for schedule(static) num_threads(n_thr)
         for (int m = 0; m < M; ++m) {
             const float* xm = x + static_cast<size_t>(m) * K;
             float* ym = y + static_cast<size_t>(m) * N;
