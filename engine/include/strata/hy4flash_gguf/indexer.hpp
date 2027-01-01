@@ -77,6 +77,9 @@ bool indexer_cache_init(IndexerCache& c, const std::vector<int32_t>& block_has_i
 
 /// Restore the indexer to the requested sequence position.
 bool indexer_cache_rewind(IndexerCache& c, int pos);
+
+/// Rebuild derived keys from the restored FP32 pools before the next decode.
+bool indexer_cache_rebuild(IndexerCache& c);
 // Queue the accepted-prefix carry restore using a device verdict. No readback.
 // Call only immediately after verification, before the next window overwrites
 // verify_vg; host mirrors are updated separately after collection.

@@ -1788,6 +1788,30 @@ bool indexer_restore_window_async(IndexerCache& c, const std::vector<void*>& win
     return true;
 }
 
+bool indexer_cache_rebuild(IndexerCache& c) {
+    if (c.n_pool <= 0) return true;
+    bool launched = false;
+    bool ok = true;
+    for (std::size_t i = 0; i < c.pooled.size() && ok; ++i) {
+        const auto* pooled = static_cast<const float*>(c.pooled[i]);
+        if (c.cert132_enabled && i < c.pooled_132.size() && c.pooled_132[i] != nullptr) {
+            const auto blocks = static_cast<unsigned>((c.n_pool + 3) / 4);
+            cert132_quantize_commit_k<<<blocks, 128>>>(
+                pooled, static_cast<IdxPool132*>(c.pooled_132[i]), 0, c.kpool, nullptr, 0, c.n_pool);
+            launched = true;
+            ok = cudaGetLastError() == cudaSuccess;
+        }
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+        if (ok && c.legacy_hmma_enabled && i < c.legacy_env.size() && c.legacy_env[i].page_min != nullptr) {
+            launched = true;
+            ok = own::indexer_envelope_build_legacy(pooled, c.n_pool, c.legacy_env[i], nullptr);
+        }
+#endif
+    }
+    // A failed later launch must not race with the caller's cold-prefill recovery.
+    return launched ? cudaStreamSynchronize(nullptr) == cudaSuccess && ok : ok;
+}
+
 bool indexer_force_reset(IndexerCache& c, std::string& err) {
     if (c.counters == nullptr) {
         err = "indexer_force_reset: no device counters";
