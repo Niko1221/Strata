@@ -99,6 +99,27 @@ class PackStarts(unittest.TestCase):
         ultra_3080 = N.launch_plan("Ultra", [card(0, 20), card(1, 20)], 64.0)
         self.assertIn("--peer-device", ultra_3080["args"])
 
+    def test_saved_peer_follows_the_two_visible_cards_after_selection_changes(self):
+        from serve import nemochonk_kind as K
+        cfg = {"arch": "nemochonk", "exe": "component:strata-nemochonk",
+               "args": ["--model", "/m/NemoChonk-Nano-95B-A7B-Compact.strata", "--ctx", "4096",
+                        "--peer-device", "2", "--peer-pool"], "gpu": [2, 1]}
+        args = K.engine_args(cfg, announce=False)
+        self.assertEqual(args[args.index("--peer-device") + 1], "1")
+        self.assertIn("--peer-pool", args)
+        cfg["gpu"] = [1, 2]
+        args = K.engine_args(cfg, announce=False)
+        self.assertEqual(args[args.index("--peer-device") + 1], "1")
+        cfg["gpu"] = [2]
+        args = K.engine_args(cfg, announce=False)
+        self.assertNotIn("--peer-device", args)
+        self.assertNotIn("--peer-pool", args)
+        self.assertEqual(cfg["args"][cfg["args"].index("--peer-device") + 1], "2")
+        cfg["gpu"] = [2, 1]
+        cfg["args"][1] = "/m/NemoChonk-Nano-95B-A7B-Preview-Q4_K_M.gguf"
+        args = K.engine_args(cfg, announce=False)
+        self.assertEqual(args[args.index("--peer-device") + 1], "2")  # legacy engine keeps its own device numbering
+
     def test_a_vram_budget_is_ncxs_vram_gib(self):
         out = N.launch_plan("Ultra", [card(0, 24)], 64.0, vram_budget_gib=20.0, cpu_threads=6)
         self.assertEqual(out["args"], ["--ctx", str(F.DEFAULT_CONTEXT), "--vram-gib", "20", "--cpu-experts", "6"])

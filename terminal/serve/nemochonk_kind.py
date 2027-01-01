@@ -569,6 +569,19 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
     mine = user_args.capture(cfg)
     if mine:
         args = [str(a) for a in user_args.merge(args, mine) if str(a) != "--serve"]
+    # The saved card numbers are physical indices. ncx sees only those cards through
+    # CUDA_VISIBLE_DEVICES / HIP_VISIBLE_DEVICES, so a two-card peer is ordinal 1.
+    # Reconcile a saved peer argument after the person changes the card selection.
+    selected = cfg.get("gpu")
+    ncx_peer = ("--peer-device" in args and _is_ncx_model(_flag_value(args, "--model") or "")
+                and str(cfg.get("backend") or "cuda").lower() in ("cuda", "hip", "rocm"))
+    if ncx_peer and isinstance(selected, (list, tuple)) and len(selected) == 2:
+        pi = args.index("--peer-device")
+        if pi + 1 < len(args) and not args[pi + 1].startswith("--"):
+            args[pi + 1] = "1"
+    elif ncx_peer and (isinstance(selected, int) or isinstance(selected, (list, tuple)) and len(selected) <= 1):
+        args = _drop(args, "--peer-device")
+        args = [a for a in args if a != "--peer-pool"]
     if "--pool-workers" in args:
         pw_val = None
         out_args: list[str] = []
