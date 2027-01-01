@@ -122,7 +122,12 @@ void usage() {
                  "           [--vision on|off] [--vision-mode auto|cpu|gpu] [--vision-resident (--serve: keep the picture tower on the card; default: in RAM between pictures)] [--mmap-experts on|off|auto] [--decode-graphs on|off] [--parallel N (--serve: N conversations at once)]\n"
                  "           (--ids I,J,... [--images FILE] [--n N] [--dump-logits FILE] | --serve\n"
                  "           | --encode-image FILE.rgb --size WxH --dump-image OUT\n"
-                 "           | --pack-info)\n");
+                 "           | --pack-info)\n"
+                 "Layer placement (environment):\n"
+                 "  DS4_DECODE_SPLIT=1  Balance all layers for decode on two GPUs with chunked YOCO prompts.\n"
+                 "                      Keeps the prompt skip; long prompts may take longer.\n"
+                 "  DS4_SPLIT=20,20     Set trunk layer counts per GPU group manually (example for 40 layers).\n"
+                 "                      Overrides automatic placement, including DS4_DECODE_SPLIT.\n");
 }
 
 // stdin lines on a thread, so a request can see STOP while it decodes.  read(2), not std::cin - glibc's exit()

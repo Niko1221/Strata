@@ -3642,17 +3642,26 @@ struct Model::Impl {
                                 const double comp_eff = comp_w * unit_comp * (pw[(size_t) b] - pw[(size_t) a]);
                                 return (stream_eff + comp_eff) / (double) nm;
                             };
-                            double best_y = 1e300;
+                            // Decode visits every layer. Prefer the full-trunk streaming cost on request,
+                            // breaking ties (e.g. both groups fit) with the usual long-prompt estimate.
+                            // Keep the entire YOCO suffix on the second GPU so the exact skip still works.
+                            const bool decode_split = env_tri("DS4_DECODE_SPLIT") == 1;
+                            double best_full = 1e300, best_y = 1e300;
                             int best_a = cut[1][(size_t) NL];
                             for (int a = 1; a <= yl_sp; ++a) {
+                                const double full = decode_split ? std::max(cost(0, 0, a), cost(1, a, NL)) : 0.0;
                                 const double v = std::max(cost_yoco(0, 0, a), cost_yoco(1, a, NL));
-                                if (v < best_y) {
+                                if (full < best_full || (full == best_full && v < best_y)) {
+                                    best_full = full;
                                     best_y = v;
                                     best_a = a;
                                 }
                             }
                             cut[1][(size_t) NL] = best_a;
-                            if (o.verbose)
+                            if (decode_split)
+                                std::fprintf(stderr, "ds4: DS4_DECODE_SPLIT: %d,%d trunk layers (YOCO suffix from %d)\n",
+                                             best_a, NL - best_a, yl_sp);
+                            else if (o.verbose)
                                 std::fprintf(stderr, "ds4: YOCO-aware 2-GPU split: %d,%d (yl=%d, w_yoco=%.2f, comp=%.2f)\n",
                                              best_a, NL - best_a, yl_sp, w_yoco, comp_w);
                         }
