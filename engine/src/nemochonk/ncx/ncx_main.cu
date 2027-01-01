@@ -16,6 +16,7 @@
 #include "strata/cuda/head_lora.cuh"
 #endif
 #include "nc_sampling.hpp"
+#include "strata/core/prompt_checkpoint_grid.hpp"
 #include "strata/core/serve_stop_bound.hpp"
 #include "ncx_arch.hpp"
 #include "ncx_prefill_clamp.hpp"

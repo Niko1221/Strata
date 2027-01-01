@@ -1372,6 +1372,12 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         const bool use_parked = best_parked && best_parked_ckpt && (!best || best_parked_ckpt->toks.size() > best->toks.size());
         const NcxCkpt* chosen = use_parked ? best_parked_ckpt : best;
         const size_t chosen_pc = chosen ? chosen->toks.size() : 0;
+        int shared_at = -1;  // where this prompt parts from the conversation it shares most with: other agents resume there
+        if (prefix_cache && conv_on && !has_img) {
+            size_t common = ncx_lcp(live, ids, std::min(live.size(), ids.size()));
+            for (const auto& p : parked) common = std::max(common, ncx_lcp(p->toks, ids, std::min(p->toks.size(), ids.size())));
+            shared_at = (int)strata::core::shared_start_checkpoint((int64_t)common, (int64_t)chosen_pc, (int64_t)ids.size(), [&](int64_t i) { return ids[(size_t)i] < 1000; });
+        }
         std::vector<NcxImgSig> new_live_imgs;
         bool has_new_img_tokens = false;
         if (has_img) {
@@ -1576,7 +1582,9 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         int pre_tail = prefix_cache && !has_new_img_tokens
             ? ncx::prefill_thinking_boundary(ids.data(), n, reused) : -1;
         if (prefix_cache && !has_new_img_tokens && req_pin >= 16 && req_pin > reused && req_pin < n)
-            pre_tail = (int)req_pin;  // #12268: one extra cut per prompt: the client's comes first
+            pre_tail = shared_at = (int)req_pin;  // #12268: one extra cut per prompt: the client's comes first
+        const auto next_cut = [&](int from) { return shared_at > from && (pre_tail <= from || shared_at < pre_tail) ? shared_at : pre_tail; };
+        const auto at_cut = [&](int end) { return end % ncx::SERVE_CHECKPOINT_ROWS == 0 || end == pre_tail || end == shared_at; };
         const int pp_main_end = (pre_tail > 0 ? pre_tail : n);
 #if defined(STRATA_USE_HIP)
         static const bool serve_super_env = std::getenv("NCX_SERVE_SUPER") && std::atoi(std::getenv("NCX_SERVE_SUPER")) != 0;
@@ -1619,10 +1627,10 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
                 int cur = o;
                 int round_tot = 0;
                 while (cur < pp_main_end) {
-                    const int Tc = ncx::next_serve_prefill_chunk(cur, n, pre_tail, ppc, tmax, e.pp_on, e.Tcap, e.Tmax);
+                    const int Tc = ncx::next_serve_prefill_chunk(cur, n, next_cut(cur), ppc, tmax, e.pp_on, e.Tcap, e.Tmax);
                     if (Tc <= 0 || round_tot + Tc > e.pp_super_T || cur + Tc > pp_main_end) break;
                     const int end_pos = cur + Tc;
-                    const bool want_ck = prefix_cache && (end_pos < n) && (end_pos % ncx::SERVE_CHECKPOINT_ROWS == 0 || end_pos == pre_tail);
+                    const bool want_ck = prefix_cache && (end_pos < n) && at_cut(end_pos);
                     rchunks.push_back(Engine::SuperChunk{round_tot, Tc, want_ck});
                     round_tot += Tc;
                     cur += Tc;
@@ -1745,7 +1753,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
                     continue;
                 }
             }
-            const int T = ncx::next_serve_prefill_chunk(o, n, pre_tail, ppc, tmax, e.pp_on, e.Tcap, e.Tmax);
+            const int T = ncx::next_serve_prefill_chunk(o, n, next_cut(o), ppc, tmax, e.pp_on, e.Tcap, e.Tmax);
             e.pipe_next = e.nxt && o + T < n;
             e.forward(ids.data() + o, T);
             if (mtp_live && e.fin_rows) {  // pipelined layer split: the drafter reads the previous chunk now, its final rows came back with this hand-off
@@ -1756,7 +1764,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             if (mtp_live && !e.pipe_next) mtp_prefill_chunk(e, ids.data(), o, T, n, have_prev, e.d_final_h);
             o += T;
             if (o == n) e.logits(T - 1, 1);
-            if (o < n && (o % ncx::SERVE_CHECKPOINT_ROWS == 0 || o == pre_tail)) { std::vector<int> save(live); live.resize((size_t)o); add_ckpt(mtp_live && have_prev); live = std::move(save); }
+            if (o < n && at_cut(o)) { std::vector<int> save(live); live.resize((size_t)o); add_ckpt(mtp_live && have_prev); live = std::move(save); }
             const double nw = now_s();
             if (nw - last_pp > 0.25 || o == n) {
                 std::printf("PP %d %d %.2f %.2f\n", o, n, (nw - t0) * 1000.0, (o - reused) / std::max(1e-9, nw - t0));
