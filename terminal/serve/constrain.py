@@ -133,6 +133,11 @@ class Vocab:
             return ids[0]
         return None
 
+    def exact_special(self, text: str):
+        """The actual special-marker bytes as well as a one-token special encoding."""
+        one = self.single(text)
+        return one if one is not None and self.bytes_of(one) == SPECIAL_MARK + text.encode() else None
+
     def literal(self, text: str) -> str:
         """`text` in a Lark rule: the special token itself when the model has one for it, else the string."""
         one = self.single(text)
@@ -177,20 +182,26 @@ def format_of(sampling: dict):
 _NAME_SAFE = re.compile(r"[A-Za-z0-9_-]+")    # a tool name safe to put in a grammar regex literal
 
 
-def safe_tool_names(tools) -> list[str]:
+def safe_tool_names(tools, require_all=False) -> list[str]:
     """The declared tool names a grammar can enumerate: the request's tools array (template form {name, ...} or
     OpenAI form {type: function, function: {name, ...}} - the same array the route built from its own
     template_tools()/openai_tools() call), filtered to [A-Za-z0-9_-]+.  A name outside that set is left out and
-    falls back to the free REST branch (a grammar regex literal must not carry stray regex syntax)."""
+    falls back to the free REST branch (a grammar regex literal must not carry stray regex syntax).
+    require_all preserves bare-path compatibility: if any declaration is not safe, do not partially enum."""
     out = []
     for t in tools or []:
         if not isinstance(t, dict):
+            if require_all:
+                return []
             continue
         name = t.get("name")
         if name is None and isinstance(t.get("function"), dict):
             name = t["function"].get("name")
-        if isinstance(name, str) and _NAME_SAFE.fullmatch(name) and name not in out:
-            out.append(name)
+        if isinstance(name, str) and _NAME_SAFE.fullmatch(name):
+            if name not in out:
+                out.append(name)
+        elif require_all:
+            return []
     return out
 
 
@@ -240,27 +251,36 @@ def _custom_calls_grammar(entries, vocab, body_bound=True):
     return "\n".join(lines) + "\n", kept
 
 
-def grammar(rf: dict | None, with_tools: bool, vocab: Vocab, tool_names=None) -> str:
+def grammar(rf: dict | None, with_tools: bool, vocab: Vocab, tool_names=None, xml_names=False) -> str:
     """The Lark grammar: optional whitespace, then the schema's JSON - or, with tools, a tool call.
     With no format but tools and STRATA_TOOL_MASK=1 (the bare-call grammar), the choice is the call or
     PROSE: prose cannot START with '<' (a tag or '<tool_call' text must go through the calls branch, where
-    the name sits behind the enum) but a '<' later in the text stays free (measured: masked=0, EOS ok).
+    the name sits behind the enum). With an exact special opener, a native call may also follow prose;
+    a literal '<' later in the text stays free.
     `tool_names` (opt-in, T3a): when a non-empty list is given, the call's name sits behind a literal
     single-choice regex (only these names, with a maximal-munch lookahead) instead of being free; the body
     after the name stays the free REST, as always (the server's tool-call parser reads it, v3 lesson)."""
-    if rf is None:                                   # the bare-call grammar (STRATA_TOOL_MASK=1)
+    if rf is None or rf.get("type") == "bare":        # the bare-call grammar (STRATA_TOOL_MASK=1)
         if not with_tools:
             raise ValueError("the bare-call grammar needs tools")
         names = [n for n in (tool_names or []) if _NAME_SAFE.fullmatch(n)]
         lines = ["start: WS? answer",
                  "WS: /[ \\t\\r\\n]+/",
-                 "answer: calls | PROSE",
+                 # The native special opener may follow ordinary prose. The existing output parser
+                 # supports it; legacy text-openers retain the prior lexical alternation.
+                 "answer: calls | PROSE calls?" if vocab.exact_special(TOOL_CALL) is not None else "answer: calls | PROSE",
                  "PROSE: /[^<][\\s\\S]*/"]
         if names:
             alt = "|".join(sorted(names, key=lambda n: (-len(n), n)))
-            lines += [f'calls: {vocab.literal(TOOL_CALL)} WS? NAME REST',
-                      f"NAME: /(?:{alt})[\\s<]/",
-                      "REST: /[\\s\\S]*/"]
+            if xml_names:
+                # Qwen4 writes <tool_call> then <function=NAME>; keep the native XML envelope.
+                lines += [f'calls: {vocab.literal(TOOL_CALL)} WS? {vocab.literal(FUNC_START)} NAME REST',
+                          f"NAME: /(?:{alt})>/",
+                          "REST: /[\\s\\S]*/"]
+            else:
+                lines += [f'calls: {vocab.literal(TOOL_CALL)} WS? NAME REST',
+                          f"NAME: /(?:{alt})[\\s<]/",
+                          "REST: /[\\s\\S]*/"]
         else:
             lines += [f"calls: {vocab.literal(TOOL_CALL)} REST",
                       "REST: /[\\s\\S]*/"]
@@ -318,9 +338,15 @@ def grammar(rf: dict | None, with_tools: bool, vocab: Vocab, tool_names=None) ->
             # llguidance's prioritized alternation.  Names are pre-filtered to [A-Za-z0-9_-]+ by _NAME_SAFE,
             # so no regex metacharacter can enter the literal (no re.escape needed).
             alt = "|".join(sorted(names, key=lambda n: (-len(n), n)))
-            lines += [f'calls: {vocab.literal(TOOL_CALL)} WS? NAME REST',
-                      f"NAME: /(?:{alt})[\\s<]/",
-                      "REST: /[\\s\\S]*/"]
+            if xml_names:
+                # Qwen4 writes <tool_call> then <function=NAME>; keep the native XML envelope.
+                lines += [f'calls: {vocab.literal(TOOL_CALL)} WS? {vocab.literal(FUNC_START)} NAME REST',
+                          f"NAME: /(?:{alt})>/",
+                          "REST: /[\\s\\S]*/"]
+            else:
+                lines += [f'calls: {vocab.literal(TOOL_CALL)} WS? NAME REST',
+                          f"NAME: /(?:{alt})[\\s<]/",
+                          "REST: /[\\s\\S]*/"]
         else:
             lines += [f"calls: {vocab.literal(TOOL_CALL)} REST",
                       "REST: /[\\s\\S]*/"]
@@ -390,7 +416,7 @@ def masks_for_window(m, drafts, cut_ids):
 class Constraint:
     """One generation pass of one request: the matcher, and whether the answer (the constrained part) has started."""
     def __init__(self, vocab: Vocab, grammar_text: str, armed: bool, name_enum: bool = False,
-                 custom_calls: bool = False):
+                 custom_calls: bool = False, xml_names: bool = False):
         # T2a (custom_calls): the mask stays live through the whole call; the closing call-end token
         # frees the turn.  call_end is None when the tokenizer has no single token for it (then the
         # release rides on the consume-refusal path only, the probe7 finding).
@@ -409,6 +435,7 @@ class Constraint:
         # the turn; the grammar masks the name's bytes, and a refused consume lands on the existing failed
         # downgrade below (a refused consume is a permanent matcher error, rollback cannot undo it - measured).
         self.name_enum = bool(name_enum)
+        self.xml_names = bool(xml_names)
         self.await_name = False             # the tag was fed under name_enum: the next tokens are the name
         self.name_len = 0                   # name-enum: non-separator tokens consumed since the tag
 
@@ -427,7 +454,12 @@ class Constraint:
         for this window, sent only by an engine that said token_mask=2; empty or None keeps the one-row answer."""
         if drafts and self.armed and self.failed is None and not self.m.is_error():
             try:
-                masks = masks_for_window(self.m, drafts, self.vocab.cut_ids)
+                cut_ids = self.vocab.cut_ids
+                if self.await_name and self.xml_names and not self.custom_calls:
+                    # feed() releases the name mask after the header close. Never tentatively mask
+                    # body tokens beyond that boundary in the same speculative verification window.
+                    cut_ids = cut_ids + [d for d in drafts if d != self.tool_call and b">" in self.vocab.bytes_of(d)]
+                masks = masks_for_window(self.m, drafts, cut_ids)
             except Exception as e:                        # 1-5: rollback or matcher failure - drop the mask, log it
                 self.failed = str(e).splitlines()[0][:160] or "mask lookahead failed"
                 note_once(f"constrained decoding: gave the mask up in a turn ({self.failed}); "
@@ -490,7 +522,15 @@ class Constraint:
             return
         if self.name_enum and self.tool_call is not None and t == self.tool_call:
             self.await_name = True          # the tag sat in the grammar and is consumed: the name is next
-        if self.await_name:
+        if self.await_name and self.xml_names:
+            # The opening tag already contains ">"; only the subsequent function-tag close releases the
+            # name mask. Match the bytes, including fused name/close tokens, not tokenizer boundaries.
+            if t != self.tool_call and b">" in self.vocab.bytes_of(t):
+                self.await_name = False
+                self.armed = False
+                self.failed = "tool call"
+                return
+        elif self.await_name:
             # the separator after the enumerated name frees the turn (_all_free() can never fire on a byte
             # vocabulary: REST compiles to the valid-UTF-8 character set and the invalid single bytes stay
             # masked forever - measured 2026-10-26, 82/263 tokens, so the release below never reached):

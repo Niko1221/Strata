@@ -6955,9 +6955,25 @@ class Service:
             # T3a opt-in (default off): STRATA_TOOL_NAME_ENUM=1 enumerates the request's declared tool names
             # in the grammar.  The names come from the very tools array this request rendered (the same
             # template_tools()/openai_tools() result the route built) - never from a later routes() call.
-            names = constrain.safe_tool_names(tools) if os.environ.get("STRATA_TOOL_NAME_ENUM") == "1" else []
-            c = constrain.Constraint(vocab, constrain.grammar(fmt, bool(tools), vocab, tool_names=names or None),
-                                     armed=not thinking, name_enum=bool(names), custom_calls=custom_calls)
+            names = (constrain.safe_tool_names(tools, require_all=fmt.get("type") == "bare")
+                     if os.environ.get("STRATA_TOOL_NAME_ENUM") == "1" else [])
+            # Use the declared native XML envelope, not a family guess. A non-XML card or a
+            # tokenizer without the exact special opener keeps the existing grammar path.
+            from serve import toolformat
+            native_xml = (getattr(self, "family", None) in (None, "qwen4")
+                          and toolformat.tool_format(getattr(getattr(self, "template", None), "source", None)) == "xml"
+                          and vocab.exact_special(constrain.TOOL_CALL) is not None)
+            if fmt.get("type") == "bare" and not native_xml:
+                # Activating the previously inert bare path on another dialect can prohibit its
+                # real call marker altogether. Keep that route free until its envelope is covered.
+                constrain.note_once("bare tool grammar off for this tokenizer/template: native XML "
+                                    "with an exact special opener is required")
+                return sampling
+            xml_names = bool(names) and native_xml
+            c = constrain.Constraint(vocab, constrain.grammar(fmt, bool(tools), vocab, tool_names=names or None,
+                                                             xml_names=xml_names),
+                                     armed=not thinking, name_enum=bool(names), custom_calls=custom_calls,
+                                     xml_names=xml_names)
         except Exception as e:                           # noqa: BLE001 - an unsupported schema keyword, a vocab problem
             constrain.note_once(f"constrained decoding off for a request: {str(e).splitlines()[0][:200]}")
             return sampling
