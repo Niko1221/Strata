@@ -9,6 +9,7 @@
 #include <cstring>
 #include <string>
 #include <vector>
+#include <unistd.h>
 
 #include "../src/gguf.hpp"
 
@@ -105,7 +106,13 @@ bool write_gguf(const std::string& path, const std::vector<Spec>& ts) {
 
 int main() {
     const char* tmp = std::getenv("TMPDIR");
-    const std::string path = std::string(tmp ? tmp : "/tmp") + "/convert_parallel_test_" + std::to_string((long long) std::rand()) + ".gguf";
+    std::string path = std::string(tmp && *tmp ? tmp : "/tmp") + "/convert_parallel_test_XXXXXX";
+    const int fd = mkstemp(path.data());
+    if (fd < 0) {
+        std::perror("mkstemp");
+        return 2;
+    }
+    close(fd);
     std::vector<Spec> ts;
     ts.push_back(raw("blk.0.ffn_gate_exps.weight", fnx::T_IQ3_S, 256, 8, 256, 110));   // the routed experts: IQ3_S, left as they are
     for (int l = 0; l < 24; ++l) {
