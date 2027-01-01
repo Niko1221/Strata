@@ -1,0 +1,366 @@
+{
+  "format": "non-standard direct-engine community result",
+  "model": {
+    "repo": "ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF",
+    "revision": "e91443894077fb5c48c426c242fe05e277bf9137",
+    "filename": "NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_S.gguf",
+    "bytes": 34051706464,
+    "sha256": "b069ce9b8cccaf8d7fd03c632e9558d175b5d6b530da5990813cab950755816d"
+  },
+  "engine": {
+    "release": "v0.2.48",
+    "version": "0.1.100",
+    "build": "41dcd0ad71a0+cuda13.0-win-x86_64",
+    "sha256": "947a6aa654722b2d00d6ccd9fea96449998d27dc7ba8bcb26ea32eced7799f26"
+  },
+  "hardware": {
+    "gpu": "NVIDIA GeForce RTX 5070 Ti",
+    "vram_mib": 16303,
+    "cpu": "AMD Ryzen 7 9800X3D",
+    "ram_gb": 32,
+    "os": "Windows 11",
+    "driver": "610.60",
+    "storage": "NVMe SSD"
+  },
+  "runs": [
+    {
+      "label": "assistant_preliminary",
+      "power_limit_w": null,
+      "power_limit_source": "not separately captured",
+      "command": [
+        "strata-nemochonk",
+        "--serve",
+        "--model",
+        "NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_S.gguf",
+        "--ctx",
+        "131072",
+        "--gpus",
+        "1",
+        "--vram-gib",
+        "14",
+        "--ram-gib",
+        "3",
+        "--kv",
+        "q8_0",
+        "--kv-resident",
+        "0",
+        "--kv-grow",
+        "--spec",
+        "0",
+        "--no-mtp",
+        "--no-look",
+        "--no-pred",
+        "--conversation-cache-mib",
+        "0"
+      ],
+      "environment": {
+        "NCX_PAGEABLE_RAM_GIB": "0",
+        "NCX_RAM_KEEP_GIB": "8"
+      },
+      "status": {
+        "benchmark_status": "complete",
+        "exit_code": 0,
+        "peak_gpu_temperature": 41.0,
+        "peak_vram_mib": 14490.0,
+        "lowest_free_ram_gib": 7.282535552978516,
+        "configured_context": 131072,
+        "completed_jobs": 3,
+        "official_leaderboard": false
+      },
+      "engine_log_excerpt": [
+        "[ncx] GGUF opened: 40 blocks (28 MoE x 512 experts = 27.86 GiB packed experts, 1 file(s), routing prior: Strata 28x512)",
+        "[ncx] PLAN: context 0.78 + trunk 2.25 + state 0.03 (kv_max 0.78 elastic) + scratch 1.29 + experts 9.28 (pool 3897) = 13.62 GiB of budget 14.00 GiB",
+        "[ncx] host link 28.2 GB/s (pinned H2D): CPU experts off (off at >= 18 GB/s)",
+        "[ncx] pinned RAM tier: 3.00 GiB in 7 slice(s) (512 MiB target, 7 mapped)",
+        "[ncx] experts: POOL 4266 exact-size hot slots + 128 scratch x 2.44 MiB (8.31 GiB VRAM, elastic VMM), pinned RAM 3.00 GiB, pageable RAM 0.00 GiB, seeded 4266 hot experts in 9.7s",
+        "[ncx] READY: trunk 2.68 GiB + experts 8.31 GiB (pool) + state 0.03 GiB; GPU used 14.07 GiB of 15.92 GiB (plan 13.62 GiB, delta 456 MiB); load 11.3s",
+        "[ncx] serve: speculative decode off (experts in VRAM 30%, expected hit mass 69%)",
+        "[kv] pos 256: mapped 0.047 GiB of 0.78 GiB reserved; device used 14.12 GiB",
+        "[kv] slot 0: unmapped 0.047 GiB (mapped now 0.000 GiB), hot slots 4266",
+        "[kv] pos 1024: mapped 0.047 GiB of 0.78 GiB reserved; device used 14.11 GiB",
+        "[kv] slot 0: unmapped 0.047 GiB (mapped now 0.000 GiB), hot slots 4266",
+        "[kv] pos 4096: mapped 0.047 GiB of 0.78 GiB reserved; device used 14.11 GiB",
+        "[pp-pool] prefill chunk 4096 (super 4096, S=1, decode 2048): 0.98 GiB borrowed from 597 hot slots (597 evicted, 14%), 125 stg groups, 0 ms",
+        "[pp-pool] restored 597 experts (0 reused untouched, zero copy), 422 ms issue (prefill 7.49s since begin)"
+      ],
+      "jobs": [
+        {
+          "prompt_tokens": 256,
+          "generated_tokens": 128,
+          "prefill_ms": 4819.43,
+          "decode_ms": 7980.89,
+          "prefill_tps": 53.118314821462285,
+          "decode_tps": 16.03831151663536,
+          "finish": "length",
+          "raw_done": "DONE 128 256 4819.43 7980.89 length 0 0 0 31333 41724 0 0",
+          "token_ids": [1115,1010,4321,1377,1032,1049,1046,10905,10357,204826,24575,1511,5598,62166,4083,16283,40224,157323,29827,1266,120347,1308,19606,91655,56492,74132,30473,52943,1044,33342,94301,40224,33361,29827,12241,39696,55596,52734,7213,106546,135555,3351,1689,38320,20942,109903,49454,70416,30210,56492,74132,96153,2425,1765,9630,174471,1046,1511,5598,62166,4083,16283,40224,157323,29827,1338,48225,12211,3486,1389,228018,1041,7213,12241,53986,56994,23890,95774,56682,74132,54982,34982,214882,1044,100831,210119,7898,97120,132653,65538,33342,94301,40224,29827,182781,33361,1046,1511,5598,62166,18611,11379,27325,56682,92732,23408,33110,55385,9135,1116,13710,58491,45456,72372,48722,29827,24439,34189,104320,80976,33342,43637,68607,118512,52253,7898,69473,66195],
+          "seed": 20270101
+        },
+        {
+          "prompt_tokens": 1024,
+          "generated_tokens": 128,
+          "prefill_ms": 5131.33,
+          "decode_ms": 2647.08,
+          "prefill_tps": 199.5583990895148,
+          "decode_tps": 48.355168714205846,
+          "finish": "length",
+          "raw_done": "DONE 128 1024 5131.33 2647.08 length 0 0 0 33242 43156 0 0",
+          "token_ids": [1032,1050,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048],
+          "seed": 20270102
+        },
+        {
+          "prompt_tokens": 4096,
+          "generated_tokens": 128,
+          "prefill_ms": 7021.98,
+          "decode_ms": 2401.19,
+          "prefill_tps": 583.3112597871256,
+          "decode_tps": 53.30690199442776,
+          "finish": "length",
+          "raw_done": "DONE 128 4096 7021.98 2401.19 length 0 0 0 33760 44148 0 0",
+          "token_ids": [1116,1032,1050,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032],
+          "seed": 20270103
+        }
+      ]
+    },
+    {
+      "label": "owner_launched",
+      "power_limit_w": 300,
+      "power_limit_source": "nvidia-smi recorded before launch",
+      "command": [
+        "strata-nemochonk",
+        "--serve",
+        "--model",
+        "NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_S.gguf",
+        "--ctx",
+        "131072",
+        "--gpus",
+        "1",
+        "--vram-gib",
+        "14",
+        "--ram-gib",
+        "3",
+        "--kv",
+        "q8_0",
+        "--kv-resident",
+        "0",
+        "--kv-grow",
+        "--spec",
+        "0",
+        "--no-mtp",
+        "--no-look",
+        "--no-pred",
+        "--conversation-cache-mib",
+        "0"
+      ],
+      "environment": {
+        "NCX_PAGEABLE_RAM_GIB": "0",
+        "NCX_RAM_KEEP_GIB": "8"
+      },
+      "status": {
+        "benchmark_status": "complete",
+        "exit_code": 0,
+        "peak_gpu_temperature": 40.0,
+        "peak_vram_mib": 14622.0,
+        "lowest_free_ram_gib": 6.7115936279296875,
+        "configured_context": 131072,
+        "completed_jobs": 3,
+        "official_leaderboard": false
+      },
+      "engine_log_excerpt": [
+        "[ncx] GGUF opened: 40 blocks (28 MoE x 512 experts = 27.86 GiB packed experts, 1 file(s), routing prior: Strata 28x512)",
+        "[ncx] PLAN: context 0.78 + trunk 2.25 + state 0.03 (kv_max 0.78 elastic) + scratch 1.29 + experts 9.28 (pool 3897) = 13.62 GiB of budget 14.00 GiB",
+        "[ncx] host link 28.5 GB/s (pinned H2D): CPU experts off (off at >= 18 GB/s)",
+        "[ncx] pinned RAM tier: 3.00 GiB in 7 slice(s) (512 MiB target, 7 mapped)",
+        "[ncx] experts: POOL 4266 exact-size hot slots + 128 scratch x 2.44 MiB (8.31 GiB VRAM, elastic VMM), pinned RAM 3.00 GiB, pageable RAM 0.00 GiB, seeded 4266 hot experts in 10.6s",
+        "[ncx] READY: trunk 2.68 GiB + experts 8.31 GiB (pool) + state 0.03 GiB; GPU used 14.39 GiB of 15.92 GiB (plan 13.62 GiB, delta 788 MiB); load 19.4s",
+        "[ncx] serve: speculative decode off (experts in VRAM 30%, expected hit mass 69%)",
+        "[kv] pos 256: mapped 0.047 GiB of 0.78 GiB reserved; device used 14.43 GiB",
+        "[kv] slot 0: unmapped 0.047 GiB (mapped now 0.000 GiB), hot slots 4266",
+        "[kv] pos 1024: mapped 0.047 GiB of 0.78 GiB reserved; device used 14.42 GiB",
+        "[kv] slot 0: unmapped 0.047 GiB (mapped now 0.000 GiB), hot slots 4266",
+        "[kv] pos 4096: mapped 0.047 GiB of 0.78 GiB reserved; device used 14.42 GiB",
+        "[pp-pool] prefill chunk 4096 (super 4096, S=1, decode 2048): 0.98 GiB borrowed from 597 hot slots (597 evicted, 14%), 125 stg groups, 0 ms",
+        "[pp-pool] restored 597 experts (0 reused untouched, zero copy), 724 ms issue (prefill 7.81s since begin)"
+      ],
+      "jobs": [
+        {
+          "prompt_tokens": 256,
+          "generated_tokens": 128,
+          "prefill_ms": 4809.72,
+          "decode_ms": 10201.81,
+          "prefill_tps": 53.225551591360826,
+          "decode_tps": 12.54679316709486,
+          "finish": "length",
+          "raw_done": "DONE 128 256 4809.72 10201.81 length 0 0 0 31333 41724 0 0",
+          "token_ids": [1115,1010,4321,1377,1032,1049,1046,10905,10357,204826,24575,1511,5598,62166,4083,16283,40224,157323,29827,1266,120347,1308,19606,91655,56492,74132,30473,52943,1044,33342,94301,40224,33361,29827,12241,39696,55596,52734,7213,106546,135555,3351,1689,38320,20942,109903,49454,70416,30210,56492,74132,96153,2425,1765,9630,174471,1046,1511,5598,62166,4083,16283,40224,157323,29827,1338,48225,12211,3486,1389,228018,1041,7213,12241,53986,56994,23890,95774,56682,74132,54982,34982,214882,1044,100831,210119,7898,97120,132653,65538,33342,94301,40224,29827,182781,33361,1046,1511,5598,62166,18611,11379,27325,56682,92732,23408,33110,55385,9135,1116,13710,58491,45456,72372,48722,29827,24439,34189,104320,80976,33342,43637,68607,118512,52253,7898,69473,66195],
+          "seed": 20270101
+        },
+        {
+          "prompt_tokens": 1024,
+          "generated_tokens": 128,
+          "prefill_ms": 5448.28,
+          "decode_ms": 4226.3,
+          "prefill_tps": 187.94922434236128,
+          "decode_tps": 30.286539053072428,
+          "finish": "length",
+          "raw_done": "DONE 128 1024 5448.28 4226.30 length 0 0 0 33242 43156 0 0",
+          "token_ids": [1032,1050,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048],
+          "seed": 20270102
+        },
+        {
+          "prompt_tokens": 4096,
+          "generated_tokens": 128,
+          "prefill_ms": 7041.56,
+          "decode_ms": 3212.23,
+          "prefill_tps": 581.6892847607633,
+          "decode_tps": 39.847707044638774,
+          "finish": "length",
+          "raw_done": "DONE 128 4096 7041.56 3212.23 length 0 0 0 33760 44148 0 0",
+          "token_ids": [1116,1032,1050,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032],
+          "seed": 20270103
+        }
+      ]
+    },
+    {
+      "label": "owner_launched_repeat",
+      "power_limit_w": 300,
+      "power_limit_source": "nvidia-smi recorded before launch",
+      "command": [
+        "strata-nemochonk",
+        "--serve",
+        "--model",
+        "NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_S.gguf",
+        "--ctx",
+        "131072",
+        "--gpus",
+        "1",
+        "--vram-gib",
+        "14",
+        "--ram-gib",
+        "3",
+        "--kv",
+        "q8_0",
+        "--kv-resident",
+        "0",
+        "--kv-grow",
+        "--spec",
+        "0",
+        "--no-mtp",
+        "--no-look",
+        "--no-pred",
+        "--conversation-cache-mib",
+        "0"
+      ],
+      "environment": {
+        "NCX_PAGEABLE_RAM_GIB": "0",
+        "NCX_RAM_KEEP_GIB": "8"
+      },
+      "status": {
+        "benchmark_status": "complete",
+        "exit_code": 0,
+        "peak_gpu_temperature": 41.0,
+        "peak_vram_mib": 14629.0,
+        "lowest_free_ram_gib": 7.515892028808594,
+        "configured_context": 131072,
+        "completed_jobs": 3,
+        "official_leaderboard": false
+      },
+      "engine_log_excerpt": [
+        "[ncx] GGUF opened: 40 blocks (28 MoE x 512 experts = 27.86 GiB packed experts, 1 file(s), routing prior: Strata 28x512)",
+        "[ncx] PLAN: context 0.78 + trunk 2.25 + state 0.03 (kv_max 0.78 elastic) + scratch 1.29 + experts 9.28 (pool 3897) = 13.62 GiB of budget 14.00 GiB",
+        "[ncx] host link 28.2 GB/s (pinned H2D): CPU experts off (off at >= 18 GB/s)",
+        "[ncx] pinned RAM tier: 3.00 GiB in 7 slice(s) (512 MiB target, 7 mapped)",
+        "[ncx] experts: POOL 4266 exact-size hot slots + 128 scratch x 2.44 MiB (8.31 GiB VRAM, elastic VMM), pinned RAM 3.00 GiB, pageable RAM 0.00 GiB, seeded 4266 hot experts in 9.9s",
+        "[ncx] READY: trunk 2.68 GiB + experts 8.31 GiB (pool) + state 0.03 GiB; GPU used 14.31 GiB of 15.92 GiB (plan 13.62 GiB, delta 704 MiB); load 11.5s",
+        "[ncx] serve: speculative decode off (experts in VRAM 30%, expected hit mass 69%)",
+        "[kv] pos 256: mapped 0.047 GiB of 0.78 GiB reserved; device used 14.36 GiB",
+        "[kv] slot 0: unmapped 0.047 GiB (mapped now 0.000 GiB), hot slots 4266",
+        "[kv] pos 1024: mapped 0.047 GiB of 0.78 GiB reserved; device used 14.36 GiB",
+        "[kv] slot 0: unmapped 0.047 GiB (mapped now 0.000 GiB), hot slots 4266",
+        "[kv] pos 4096: mapped 0.047 GiB of 0.78 GiB reserved; device used 14.30 GiB",
+        "[pp-pool] prefill chunk 4096 (super 4096, S=1, decode 2048): 0.98 GiB borrowed from 597 hot slots (597 evicted, 14%), 125 stg groups, 0 ms",
+        "[pp-pool] restored 597 experts (0 reused untouched, zero copy), 755 ms issue (prefill 11.29s since begin)"
+      ],
+      "jobs": [
+        {
+          "prompt_tokens": 256,
+          "generated_tokens": 128,
+          "prefill_ms": 4758.87,
+          "decode_ms": 10298.11,
+          "prefill_tps": 53.79428309661748,
+          "decode_tps": 12.42946521254871,
+          "finish": "length",
+          "raw_done": "DONE 128 256 4758.87 10298.11 length 0 0 0 31333 41724 0 0",
+          "token_ids": [1115,1010,4321,1377,1032,1049,1046,10905,10357,204826,24575,1511,5598,62166,4083,16283,40224,157323,29827,1266,120347,1308,19606,91655,56492,74132,30473,52943,1044,33342,94301,40224,33361,29827,12241,39696,55596,52734,7213,106546,135555,3351,1689,38320,20942,109903,49454,70416,30210,56492,74132,96153,2425,1765,9630,174471,1046,1511,5598,62166,4083,16283,40224,157323,29827,1338,48225,12211,3486,1389,228018,1041,7213,12241,53986,56994,23890,95774,56682,74132,54982,34982,214882,1044,100831,210119,7898,97120,132653,65538,33342,94301,40224,29827,182781,33361,1046,1511,5598,62166,18611,11379,27325,56682,92732,23408,33110,55385,9135,1116,13710,58491,45456,72372,48722,29827,24439,34189,104320,80976,33342,43637,68607,118512,52253,7898,69473,66195],
+          "seed": 20270101
+        },
+        {
+          "prompt_tokens": 1024,
+          "generated_tokens": 128,
+          "prefill_ms": 5423.97,
+          "decode_ms": 7330.32,
+          "prefill_tps": 188.7916046733297,
+          "decode_tps": 17.461720634297002,
+          "finish": "length",
+          "raw_done": "DONE 128 1024 5423.97 7330.32 length 0 0 0 33242 43156 0 0",
+          "token_ids": [1032,1050,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048],
+          "seed": 20270102
+        },
+        {
+          "prompt_tokens": 4096,
+          "generated_tokens": 128,
+          "prefill_ms": 10496.5,
+          "decode_ms": 3205.05,
+          "prefill_tps": 390.225313199638,
+          "decode_tps": 39.93697446217688,
+          "finish": "length",
+          "raw_done": "DONE 128 4096 10496.50 3205.05 length 0 0 0 33760 44148 0 0",
+          "token_ids": [1116,1032,1050,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032,1048,1032],
+          "seed": 20270103
+        }
+      ]
+    }
+  ],
+  "failed_attempt": {
+    "ram_budget_gib": 10,
+    "reason": "external system RAM guard during loading; no engine crash established",
+    "status": {
+      "benchmark_status": "stopped",
+      "exit_code": null,
+      "peak_gpu_temperature": 34.0,
+      "peak_vram_mib": 14440.0,
+      "lowest_free_ram_gib": 1.5085258483886719,
+      "configured_context": 131072,
+      "completed_jobs": 0,
+      "official_leaderboard": false
+    }
+  },
+  "preflight_only_attempts": [
+    {
+      "reason": "production_not_idle; no engine load or jobs",
+      "status": {
+        "benchmark_status": "stopped",
+        "exit_code": null,
+        "peak_gpu_temperature": null,
+        "peak_vram_mib": null,
+        "lowest_free_ram_gib": null,
+        "configured_context": 131072,
+        "completed_jobs": 0,
+        "official_leaderboard": false
+      }
+    },
+    {
+      "reason": "production_not_idle; no engine load or jobs",
+      "status": {
+        "benchmark_status": "stopped",
+        "exit_code": null,
+        "peak_gpu_temperature": null,
+        "peak_vram_mib": null,
+        "lowest_free_ram_gib": null,
+        "configured_context": 131072,
+        "completed_jobs": 0,
+        "official_leaderboard": false
+      }
+    }
+  ]
+}
