@@ -34,7 +34,7 @@ bool iq_esimd_dense(sycl::queue& q, int code, const uint8_t* W, int N, int K, in
 bool f32_esimd_dense(sycl::queue& q, const float* W, int N, int K, int M,
                      const float* X, float* Y);
 bool bf16_esimd_dense(sycl::queue& q, const uint16_t* W, int N, int K, int M,
-                      const float* X, float* Y);
+                      const float* X, float* Y, bool native_bmg);
 
 // T=1 MoE decode: all `nitems` experts (same `code`, SOA-16 or R4_SOA16) in ONE launch.
 bool iq_esimd_moe_multi(sycl::queue& q, int code, const MultiItem* items_d, int nitems, int N, int K,

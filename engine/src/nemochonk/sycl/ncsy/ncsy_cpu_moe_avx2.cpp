@@ -984,6 +984,46 @@ inline void rows_mx_sparse_avx2(const CpuMoeTables& T, const uint8_t* w0, const 
     for (int r = 0; r < R; ++r) out[r] = hsum8(acc[r]);
 }
 
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER)
+// Share the activation loads across 8 output rows. Each 32-value dot
+// keeps the AVX2 lane order and the two independent even/odd accumulators.
+__attribute__((target("avx512f,avx512dq")))
+void rows_mx_dense_512(const CpuMoeTables& T, const uint8_t* w, const uint8_t* sc,
+                       int count, int K, const float* x, float* out) {
+    constexpr int Rows = 8;
+    const auto lut = _mm512_setr_ps(0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);
+    const int blocks = K / 32;
+    for (int row = 0; row < count; row += Rows) {
+        __m256 acc[Rows][2] = {};
+        for (int b = 0; b < blocks; b += 2) {
+#pragma unroll
+            for (int r = 0; r < Rows; ++r) {
+                const auto* p = w + r * (K / 2) + 16 * b;
+                const auto* s = sc + r * blocks + b;
+#pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    const auto raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 16 * j));
+                    const auto shifted = _mm_srli_epi16(raw, 4);
+                    const auto a0 = _mm_unpacklo_epi8(raw, shifted);
+                    const auto a1 = _mm_unpackhi_epi8(raw, shifted);
+                    // VPERMPS only uses the low four index bits.
+                    const auto lo = _mm512_permutexvar_ps(_mm512_cvtepu8_epi32(a0), lut);
+                    const auto hi = _mm512_permutexvar_ps(_mm512_cvtepu8_epi32(a1), lut);
+                    const auto* xp = x + 32 * (b + j);
+                    const auto v = _mm512_mul_ps(lo, _mm512_loadu_ps(xp));
+                    const auto sum = _mm512_fmadd_ps(hi, _mm512_loadu_ps(xp + 16), v);
+                    const auto dot = _mm256_add_ps(_mm512_castps512_ps256(sum), _mm512_extractf32x8_ps(sum, 1));
+                    acc[r][j] = _mm256_fmadd_ps(dot, _mm256_set1_ps(T.mx_half[s[j]]), acc[r][j]);
+                }
+            }
+        }
+        for (int r = 0; r < Rows; ++r) out[row + r] = hsum8(_mm256_add_ps(acc[r][0], acc[r][1]));
+        w += Rows * (K / 2);
+        sc += Rows * blocks;
+    }
+}
+#endif
+
 inline float row_mx_dense_avx2(const CpuMoeTables& T, const uint8_t* w, const uint8_t* sc, int K, const float* x) {
     const __m128i lut = _mm_setr_epi8(0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);
     const __m128i m0f = _mm_set1_epi8(0x0F);
@@ -1113,6 +1153,13 @@ void cpu_rows_dot_avx2(const CpuMoeTables& T, int code, const uint8_t* base, int
                 rows_mx_sparse_avx2<1>(T, base + (size_t)(r0 + i) * rb, scb + (size_t)(r0 + i) * sb, rb, sb, x, nz8, nnz8, out + i);
             return;
         }
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER)
+        static const bool wide = __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512dq");
+        if (wide && nrows % 8 == 0) {
+            return rows_mx_dense_512(T, base + static_cast<size_t>(r0) * rb,
+                                     scb + static_cast<size_t>(r0) * sb, nrows, K, x, out);
+        }
+#endif
         for (int i = 0; i < nrows; ++i) {
             const int r = r0 + i;
             out[i] = row_mx_dense_avx2(T, base + (size_t)r * rb, scb + (size_t)r * sb, K, x);

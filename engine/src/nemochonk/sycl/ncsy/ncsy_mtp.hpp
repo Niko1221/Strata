@@ -63,6 +63,7 @@ struct MtpState {
     MtpLinear sh_w1, sh_w2;
 
     // Hot-64 MXFP4 routed experts
+    bool bmg_mx4 = false;
     uint8_t* d_sec4 = nullptr;
     uint8_t* d_res_mask = nullptr;
     ExpDev* d_exp = nullptr;
