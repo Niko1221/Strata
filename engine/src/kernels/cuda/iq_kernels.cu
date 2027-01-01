@@ -10518,6 +10518,9 @@ volatile uint32_t* native_expert_null_hits_mapped(int device) noexcept {
 namespace {
 bool g_grouped_v1 = env_on("STRATA_GROUPED_V1");
 #include "i8_expert.cuh"   // OWN-I8: our own int8 dot-product kernels (native_expert_i8 below)
+#if defined(STRATA_HIP_GFX906)
+#include "gfx906_expert_w8.cuh"   // the prompt's expert groups as W8A8 products (STRATA_GFX906_EXPERT_W8)
+#endif
 #include "moe_sh9_q4.cuh"   // w4-moe-shared-9th: 9th-route Q8_0 shared expert in q4_lite MoE
 #if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
 #include "expert_fast.cuh"   // STRATA_EXPERT_FAST=1: the same two kernels for IQ4_XS with fewer loads
@@ -10686,6 +10689,9 @@ void native_expert_i8_quantize(const float* x, int64_t n_rows, int64_t n_cols, v
     if (n_cols % 32 != 0) { std::fprintf(stderr, "native_expert_i8_quantize: %lld columns\n", (long long) n_cols); std::exit(1); }
     i8_quantize_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(x, (block_q8_1*) y, n);
     check("native_expert_i8_quantize");
+#if defined(STRATA_HIP_GFX906)
+    w8_note_x(x, n_rows, n_cols, y, (cudaStream_t) stream);
+#endif
 }
 
 namespace {
@@ -10722,6 +10728,13 @@ void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp
     }
     cudaStream_t s = (cudaStream_t) stream;
     // scratch: the H blocks (q8_1, one per 32 features and entry), then the tile table (cap_groups + 1 ints)
+#if defined(STRATA_HIP_GFX906)
+    std::vector<float> w8_out;   // (STRATA_GFX906_EXPERT_W8_CHECK only)
+    if (w8_run(L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_groups, cap_entries, x_q8_1, out, s)) {
+        if (w8_check_left() == 0) return;
+        w8_out = w8_sample(ent_dst, cap_entries, out, s);
+    }
+#endif
     block_q8_1* hq = (block_q8_1*) scratch;
     const size_t hqb = ((size_t) cap_entries * (size_t) (L.n_ff / 32) * sizeof(block_q8_1) + 255) & ~(size_t) 255;
     int32_t* tile_off = (int32_t*) ((uint8_t*) scratch + hqb);
@@ -10810,6 +10823,9 @@ void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp
     else if (L.d_type == 23) i8_launch<23, false>(tm, a, s);
     else i8_launch<42, false>(tm, a, s);
     check("native_expert_i8/down");
+#if defined(STRATA_HIP_GFX906)
+    if (!w8_out.empty()) w8_report(L, cap_groups, cap_entries, w8_out, w8_sample(ent_dst, cap_entries, out, s));
+#endif
 }
 
 void native_expert_set_expdec(int on) { g_expdec = on < 0 ? -1 : (on ? 1 : 0); }
