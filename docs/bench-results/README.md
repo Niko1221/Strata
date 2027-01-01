@@ -4,7 +4,7 @@ Raw results and short reports from measurement runs, one folder per run, named b
 the Strata version, hardware and method of its own day, and none is a statement about a later release. Current numbers are in the
 [docs](../README.md) and the [README](../../README.md); how to measure is in [BENCHMARK_PROTOCOL.md](../BENCHMARK_PROTOCOL.md).
 
-This page is built by `python tools/bench_results_index.py` (`--check` fails when a folder is missing from it). 204 folders and 3 loose files, 2767 files in all.
+This page is built by `python tools/bench_results_index.py` (`--check` fails when a folder is missing from it). 205 folders and 3 loose files, 2769 files in all.
 
 
 ## 2026-09
@@ -163,6 +163,7 @@ This page is built by `python tools/bench_results_index.py` (`--check` fails whe
 
 | Folder | What | Files |
 | --- | --- | ---: |
+| [2026-11-02-community-rtx-3080-20gb-oculink-flash-next](2026-11-02-community-rtx-3080-20gb-oculink-flash-next/) | Community benchmark on RTX 3080 20 GB over OCuLink (Qwen3.8-Flash-Next Q2_0, 262K context) | 2 |
 | [2026-11-07-community-rtx-4060-ti-plus-rtx-3090-ud-q5-k-xl](2026-11-07-community-rtx-4060-ti-plus-rtx-3090-ud-q5-k-xl/) | Community benchmark on NVIDIA GeForce RTX 4060 Ti + NVIDIA GeForce RTX 3090 | 3 |
 | [2026-11-14-rdna2-pcie-auto](2026-11-14-rdna2-pcie-auto/) | PcieAuto on gfx103x: the decode miss split from the CPU pool's speed (#4007) | 3 |
 | [2026-11-20-q36-kv-precision](2026-11-20-q36-kv-precision/) | q36 --kv fp32/fp16/fp8/fp4 — memory width for the K/V cache | 1 |

@@ -92,6 +92,10 @@ and their limits. Report what you actually measured and label estimates separate
 - [2026-12-04: same card, Qwen3.8-Flash-Next IQ3_XXS as the baseline](bench-results/2026-12-04-community-radeon-vii-flash-next/README.md):
   engine 0.1.62 (Strata 0.2.16), 8,192-token context; decode 24.7 tok/s and first token 1.61 s, 162.5 tok/s at a 4K prompt;
   16K and 32K skipped at that context.
+- [2026-11-02: NVIDIA RTX 3080 20 GB over OCuLink (PCIe Gen4 x4), Ryzen 7 8845HS, 64 GB RAM, Fedora 44](bench-results/2026-11-02-community-rtx-3080-20gb-oculink-flash-next/README.md):
+  Strata 0.2.9 (engine 0.1.55) source build with the gpu-unlock kernel module, `Qwen3.8-Flash-Next` Q2_0 at 262,144-token context,
+  `--prefill 16384`, `STRATA_ROUTE_TAIL_SKIP=4`, own scripts: decode 110.5 tok/s in prose, 166.0 in new code, 203.9 in a file rewrite
+  (12 runs each); fresh prompts of 15K / 36K / 74K / 162K read at 1,998 / 1,995 / 2,367 / 2,395 tok/s (one run each).
 - [2026-09-30: RTX 5090, Core Ultra 9 285K, 64 GB RAM](bench-results/2026-09-30-community-rtx-5090/README.md):
   Strata 0.1.29, original Flash-Next IQ2_XS, 131,072-token context; three runs
   each at 4,096, 32,768, and 128,000 prompt tokens, plus six recall checks.

@@ -1,0 +1,388 @@
+{
+ "measured": "2026-11-02",
+ "units": "tok_s: tokens per second from the engine log; prompt_ms: engine log; client_wall_s: seconds seen by the HTTP client",
+ "runs": [
+  {
+   "test": "prose",
+   "server_start": 1,
+   "pass": 1,
+   "generated_tokens": 700,
+   "decode_tok_s": 112.5,
+   "drafts_accepted": 336,
+   "drafts_proposed": 693
+  },
+  {
+   "test": "code",
+   "server_start": 1,
+   "pass": 1,
+   "generated_tokens": 700,
+   "decode_tok_s": 166.7,
+   "drafts_accepted": 495,
+   "drafts_proposed": 578
+  },
+  {
+   "test": "rewrite",
+   "server_start": 1,
+   "pass": 1,
+   "generated_tokens": 700,
+   "decode_tok_s": 204.7,
+   "drafts_accepted": 572,
+   "drafts_proposed": 575
+  },
+  {
+   "test": "prose",
+   "server_start": 1,
+   "pass": 2,
+   "generated_tokens": 700,
+   "decode_tok_s": 112.3,
+   "drafts_accepted": 336,
+   "drafts_proposed": 631
+  },
+  {
+   "test": "code",
+   "server_start": 1,
+   "pass": 2,
+   "generated_tokens": 700,
+   "decode_tok_s": 166.1,
+   "drafts_accepted": 490,
+   "drafts_proposed": 579
+  },
+  {
+   "test": "rewrite",
+   "server_start": 1,
+   "pass": 2,
+   "generated_tokens": 700,
+   "decode_tok_s": 203.4,
+   "drafts_accepted": 572,
+   "drafts_proposed": 575
+  },
+  {
+   "test": "prose",
+   "server_start": 1,
+   "pass": 3,
+   "generated_tokens": 700,
+   "decode_tok_s": 107.2,
+   "drafts_accepted": 318,
+   "drafts_proposed": 691
+  },
+  {
+   "test": "code",
+   "server_start": 1,
+   "pass": 3,
+   "generated_tokens": 700,
+   "decode_tok_s": 164.1,
+   "drafts_accepted": 490,
+   "drafts_proposed": 580
+  },
+  {
+   "test": "rewrite",
+   "server_start": 1,
+   "pass": 3,
+   "generated_tokens": 700,
+   "decode_tok_s": 204.6,
+   "drafts_accepted": 571,
+   "drafts_proposed": 573
+  },
+  {
+   "test": "prose",
+   "server_start": 2,
+   "pass": 1,
+   "generated_tokens": 700,
+   "decode_tok_s": 113.1,
+   "drafts_accepted": 335,
+   "drafts_proposed": 679
+  },
+  {
+   "test": "code",
+   "server_start": 2,
+   "pass": 1,
+   "generated_tokens": 700,
+   "decode_tok_s": 161.0,
+   "drafts_accepted": 486,
+   "drafts_proposed": 590
+  },
+  {
+   "test": "rewrite",
+   "server_start": 2,
+   "pass": 1,
+   "generated_tokens": 700,
+   "decode_tok_s": 203.8,
+   "drafts_accepted": 572,
+   "drafts_proposed": 575
+  },
+  {
+   "test": "prose",
+   "server_start": 2,
+   "pass": 2,
+   "generated_tokens": 700,
+   "decode_tok_s": 108.3,
+   "drafts_accepted": 329,
+   "drafts_proposed": 696
+  },
+  {
+   "test": "code",
+   "server_start": 2,
+   "pass": 2,
+   "generated_tokens": 700,
+   "decode_tok_s": 168.0,
+   "drafts_accepted": 500,
+   "drafts_proposed": 576
+  },
+  {
+   "test": "rewrite",
+   "server_start": 2,
+   "pass": 2,
+   "generated_tokens": 700,
+   "decode_tok_s": 204.4,
+   "drafts_accepted": 571,
+   "drafts_proposed": 578
+  },
+  {
+   "test": "prose",
+   "server_start": 2,
+   "pass": 3,
+   "generated_tokens": 700,
+   "decode_tok_s": 110.2,
+   "drafts_accepted": 336,
+   "drafts_proposed": 659
+  },
+  {
+   "test": "code",
+   "server_start": 2,
+   "pass": 3,
+   "generated_tokens": 700,
+   "decode_tok_s": 166.9,
+   "drafts_accepted": 491,
+   "drafts_proposed": 563
+  },
+  {
+   "test": "rewrite",
+   "server_start": 2,
+   "pass": 3,
+   "generated_tokens": 700,
+   "decode_tok_s": 204.2,
+   "drafts_accepted": 572,
+   "drafts_proposed": 575
+  },
+  {
+   "test": "prose",
+   "server_start": 3,
+   "pass": 1,
+   "generated_tokens": 700,
+   "decode_tok_s": 114.9,
+   "drafts_accepted": 339,
+   "drafts_proposed": 658
+  },
+  {
+   "test": "code",
+   "server_start": 3,
+   "pass": 1,
+   "generated_tokens": 700,
+   "decode_tok_s": 166.0,
+   "drafts_accepted": 493,
+   "drafts_proposed": 586
+  },
+  {
+   "test": "rewrite",
+   "server_start": 3,
+   "pass": 1,
+   "generated_tokens": 700,
+   "decode_tok_s": 201.9,
+   "drafts_accepted": 572,
+   "drafts_proposed": 575
+  },
+  {
+   "test": "prose",
+   "server_start": 3,
+   "pass": 2,
+   "generated_tokens": 700,
+   "decode_tok_s": 109.2,
+   "drafts_accepted": 320,
+   "drafts_proposed": 655
+  },
+  {
+   "test": "code",
+   "server_start": 3,
+   "pass": 2,
+   "generated_tokens": 700,
+   "decode_tok_s": 161.3,
+   "drafts_accepted": 486,
+   "drafts_proposed": 596
+  },
+  {
+   "test": "rewrite",
+   "server_start": 3,
+   "pass": 2,
+   "generated_tokens": 700,
+   "decode_tok_s": 205.1,
+   "drafts_accepted": 572,
+   "drafts_proposed": 575
+  },
+  {
+   "test": "prose",
+   "server_start": 3,
+   "pass": 3,
+   "generated_tokens": 700,
+   "decode_tok_s": 110.6,
+   "drafts_accepted": 340,
+   "drafts_proposed": 703
+  },
+  {
+   "test": "code",
+   "server_start": 3,
+   "pass": 3,
+   "generated_tokens": 700,
+   "decode_tok_s": 173.4,
+   "drafts_accepted": 499,
+   "drafts_proposed": 559
+  },
+  {
+   "test": "rewrite",
+   "server_start": 3,
+   "pass": 3,
+   "generated_tokens": 700,
+   "decode_tok_s": 203.7,
+   "drafts_accepted": 572,
+   "drafts_proposed": 575
+  },
+  {
+   "test": "prose",
+   "server_start": 4,
+   "pass": 1,
+   "generated_tokens": 700,
+   "decode_tok_s": 110.4,
+   "drafts_accepted": 319,
+   "drafts_proposed": 672
+  },
+  {
+   "test": "code",
+   "server_start": 4,
+   "pass": 1,
+   "generated_tokens": 700,
+   "decode_tok_s": 162.1,
+   "drafts_accepted": 488,
+   "drafts_proposed": 590
+  },
+  {
+   "test": "rewrite",
+   "server_start": 4,
+   "pass": 1,
+   "generated_tokens": 700,
+   "decode_tok_s": 199.2,
+   "drafts_accepted": 571,
+   "drafts_proposed": 578
+  },
+  {
+   "test": "prose",
+   "server_start": 4,
+   "pass": 2,
+   "generated_tokens": 700,
+   "decode_tok_s": 107.4,
+   "drafts_accepted": 326,
+   "drafts_proposed": 694
+  },
+  {
+   "test": "code",
+   "server_start": 4,
+   "pass": 2,
+   "generated_tokens": 700,
+   "decode_tok_s": 164.2,
+   "drafts_accepted": 490,
+   "drafts_proposed": 570
+  },
+  {
+   "test": "rewrite",
+   "server_start": 4,
+   "pass": 2,
+   "generated_tokens": 700,
+   "decode_tok_s": 203.3,
+   "drafts_accepted": 572,
+   "drafts_proposed": 575
+  },
+  {
+   "test": "prose",
+   "server_start": 4,
+   "pass": 3,
+   "generated_tokens": 700,
+   "decode_tok_s": 111.2,
+   "drafts_accepted": 342,
+   "drafts_proposed": 689
+  },
+  {
+   "test": "code",
+   "server_start": 4,
+   "pass": 3,
+   "generated_tokens": 700,
+   "decode_tok_s": 165.9,
+   "drafts_accepted": 491,
+   "drafts_proposed": 577
+  },
+  {
+   "test": "rewrite",
+   "server_start": 4,
+   "pass": 3,
+   "generated_tokens": 700,
+   "decode_tok_s": 204.0,
+   "drafts_accepted": 572,
+   "drafts_proposed": 575
+  },
+  {
+   "test": "document",
+   "prompt_tokens": 14690,
+   "reused_tokens": 0,
+   "prompt_ms": 7353,
+   "prompt_tok_s": 1997.9,
+   "generated_tokens": 80,
+   "decode_tok_s": 94.8,
+   "drafts_accepted": 40,
+   "drafts_proposed": 67,
+   "client_wall_s": 8.2
+  },
+  {
+   "test": "document",
+   "prompt_tokens": 36053,
+   "reused_tokens": 0,
+   "prompt_ms": 18072,
+   "prompt_tok_s": 1995.0,
+   "generated_tokens": 79,
+   "decode_tok_s": 114.5,
+   "drafts_accepted": 44,
+   "drafts_proposed": 62,
+   "client_wall_s": 18.8
+  },
+  {
+   "test": "document",
+   "prompt_tokens": 73891,
+   "reused_tokens": 0,
+   "prompt_ms": 31213,
+   "prompt_tok_s": 2367.3,
+   "generated_tokens": 88,
+   "decode_tok_s": 105.0,
+   "drafts_accepted": 45,
+   "drafts_proposed": 74,
+   "client_wall_s": 32.1
+  },
+  {
+   "test": "document",
+   "prompt_tokens": 162343,
+   "reused_tokens": 0,
+   "prompt_ms": 67790,
+   "prompt_tok_s": 2394.8,
+   "generated_tokens": 32,
+   "decode_tok_s": 87.4,
+   "drafts_accepted": 19,
+   "drafts_proposed": 24,
+   "client_wall_s": 68.3
+  },
+  {
+   "test": "whole-file rewrite",
+   "prompt_tokens": 934,
+   "prompt_tok_s": 349.2,
+   "generated_tokens": 890,
+   "decode_tok_s": 187.2,
+   "drafts_accepted": 661,
+   "drafts_proposed": 680,
+   "client_wall_s": 7.4
+  }
+ ]
+}
