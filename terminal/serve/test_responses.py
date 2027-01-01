@@ -998,6 +998,86 @@ class JsonFormatWithTools(Server):
         code, r = self.post(self.request())
         self.assertEqual((code, r["error"]["code"]), (502, "structured_output_failed"))
 
+    def test_text_between_and_after_multiple_tool_calls_keeps_order_and_streams(self):
+        asm = responses.Assembler(self.request(), "m", 10, {}, False, json_mode=True)
+        events = asm.start()
+        events += asm.feed(Event("content", "before1"))
+        events += asm.feed(Event("tool_start", call=ToolCall("exec_command", {}, id="c1")))
+        events += asm.feed(Event("tool_call", call=ToolCall("exec_command", {"cmd": "ls"}, id="c1")))
+        between_ev = asm.feed(Event("content", "between1and2"))
+        # Once a tool call has started, subsequent prose streams immediately rather than waiting for finish()
+        self.assertTrue(any(e["type"] == "response.output_text.delta" and e["delta"] == "between1and2" for e in between_ev), between_ev)
+        events += between_ev
+        events += asm.feed(Event("tool_start", call=ToolCall("exec_command", {}, id="c2")))
+        events += asm.feed(Event("tool_call", call=ToolCall("exec_command", {"cmd": "pwd"}, id="c2")))
+        events += asm.feed(Event("content", "after2"))
+        events += asm.finish({"finish": "stop", "completion_tokens": 5})
+        final = responses.collect(events)
+        summary = [(o["type"], o.get("name") or o["content"][0]["text"]) for o in final["output"]]
+        self.assertEqual(summary, [
+            ("message", "before1"),
+            ("function_call", "exec_command"),
+            ("message", "between1and2"),
+            ("function_call", "exec_command"),
+            ("message", "after2"),
+        ])
+
+    def test_text_after_tool_call_cut_by_length_marks_message_incomplete(self):
+        asm = responses.Assembler(self.request(), "m", 10, {}, False, json_mode=True)
+        events = asm.start()
+        events += asm.feed(Event("tool_start", call=ToolCall("exec_command", {}, id="c1")))
+        events += asm.feed(Event("tool_call", call=ToolCall("exec_command", {"cmd": "ls"}, id="c1")))
+        events += asm.feed(Event("content", "partial trailing text"))
+        events += asm.finish({"finish": "length", "completion_tokens": 5})
+        final = responses.collect(events)
+        self.assertEqual(final["status"], "incomplete")
+        self.assertEqual(final["output"][-1]["type"], "message")
+        self.assertEqual(final["output"][-1]["status"], "incomplete")
+
+    def test_http_and_sse_multi_tool_turn_with_json_formats(self):
+        prefix = ("</think>\n\nBefore call 1.\n\n"
+                  "<tool_call>\n<function=exec_command>\n<parameter=cmd>\nls\n</parameter>\n</function>\n</tool_call>\n\n"
+                  "Between calls.\n\n"
+                  "<tool_call>\n<function=exec_command>\n<parameter=cmd>\npwd\n</parameter>\n</function>\n</tool_call>\n\n")
+        trailing = "After call 2."
+        cut_limit = len(self.tok.encode(prefix + "After", parse_special=True))
+        for fmt in ({"type": "json_object"}, self.FMT):
+            for cut in (False, True):
+                script = prefix + trailing + ("" if cut else "<|im_end|>")
+                extra = {"text": {"format": fmt}}
+                if cut:
+                    extra["max_output_tokens"] = cut_limit
+                for stream in (False, True):
+                    with self.subTest(fmt=fmt["type"], cut=cut, stream=stream):
+                        self.script_with(script)
+                        code, r = self.post(self.request(stream=stream, **extra))
+                        self.assertEqual(code, 200, r)
+                        final = r[-1]["response"] if stream else r
+                        self.assertEqual(final["status"], "incomplete" if cut else "completed")
+                        out = final["output"]
+                        self.assertEqual([o["type"] for o in out],
+                                         ["message", "function_call", "message", "function_call", "message"])
+                        self.assertEqual(out[0]["content"][0]["text"].strip(), "Before call 1.")
+                        self.assertEqual(json.loads(out[1]["arguments"]), {"cmd": "ls"})
+                        self.assertEqual(out[2]["content"][0]["text"].strip(), "Between calls.")
+                        self.assertEqual(json.loads(out[3]["arguments"]), {"cmd": "pwd"})
+                        self.assertEqual(out[4]["content"][0]["text"].strip(), "After" if cut else trailing)
+                        self.assertEqual([o["status"] for o in out],
+                                         ["completed", "completed", "completed", "completed",
+                                          "incomplete" if cut else "completed"])
+                        if stream:
+                            done_items = [e["item"] for e in r if e["type"] == "response.output_item.done"]
+                            self.assertEqual([(it["type"], it["status"]) for it in done_items],
+                                             [(o["type"], o["status"]) for o in out])
+                            by_idx = {}
+                            for e in r:
+                                if e["type"] == "response.output_text.delta":
+                                    by_idx[e["output_index"]] = by_idx.get(e["output_index"], "") + e["delta"]
+                            self.assertEqual(sorted(by_idx), [0, 2, 4])
+                            self.assertEqual(by_idx[0].strip(), "Before call 1.")
+                            self.assertEqual(by_idx[2].strip(), "Between calls.")
+                            self.assertEqual(by_idx[4].strip(), "After" if cut else trailing)
+
 
 class ForcingEngine(MockEngine):
     """Thinks, then answers in text - unless its prompt already opens a call (a forced tool_choice): then it finishes
