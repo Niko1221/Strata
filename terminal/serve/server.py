@@ -1225,17 +1225,60 @@ class ConvCacheLog:
             st["restores"] += 1
             st["last_event"], st["last_tokens"], st["last_at"] = "restored", int(m.group(1)), now
 
+    DS4_METRICS = re.compile(
+        r"ds4 slots: metrics (ready|parked|restored|dropped|shutdown) (\d+) ram=(\d+)/(\d+) bytes=(\d+) "
+        r"disk=(\d+) disk_bytes=(\d+)/(\d+) parks=(\d+) restores=(\d+) evictions=(\d+) writes=(\d+) reads=(\d+)$")
+    DS4_MARK = b"ds4 slots: metrics "
+
+    def _ds4_line(self, line: str, now: float) -> None:
+        m = self.DS4_METRICS.search(line)
+        if not m:
+            return
+        (tokens, parked, self._log_slots, size, files, disk, cap,
+         parks, restores, evictions, writes, reads) = map(int, m.groups()[1:])
+        self.state.update(parked=parked, bytes=size, disk_on=True, disk_files=files,
+                          disk_mib=disk / 1048576, disk_cap_mib=cap / 1048576,
+                          parks=parks, restores=restores, evictions=evictions, disk_writes=writes, disk_reads=reads)
+        if m[1] in ("parked", "restored"):
+            self.state.update(last_event=m[1], last_tokens=tokens, last_at=now)
+
+    def _last_ds4_snapshot(self, path: str, begin: int, end: int) -> str | None:
+        """The latest DS4 snapshot line in [begin, end), read backwards from `end`.  A log that grew
+        past READ_MAX can put the snapshot in the skipped part with no newer snapshot in the tail."""
+        if end <= begin:
+            return None
+        block = 65536
+        overlap = len(self.DS4_MARK) - 1
+        try:
+            with open(path, "rb") as f:
+                pos = end
+                while pos > begin:
+                    lo = max(begin, pos - block)
+                    read_from = max(begin, lo - overlap)
+                    f.seek(read_from)
+                    chunk = f.read(pos - read_from)
+                    idx = chunk.rfind(self.DS4_MARK)
+                    if idx != -1:
+                        f.seek(read_from + idx)
+                        return f.readline().decode("utf-8", "replace").rstrip("\r\n")
+                    pos = lo
+        except OSError:
+            return None
+        return None
+
     def _poll(self, path, start) -> dict:
         if not path or start is None:
             return dict(self.state)
         if self.key != (path, start):                   # another start of the engine: its cache starts empty
             self.key, self.pos = (path, start), start
             self.reset()
+        skipped = None
         try:
             size = os.path.getsize(path)
             if size < self.pos:                         # the log was emptied or replaced
                 self.pos = 0
             if size - self.pos > self.READ_MAX:
+                skipped = (self.pos, size - self.READ_MAX)
                 self.pos = size - self.READ_MAX
             with open(path, "rb") as f:
                 f.seek(self.pos)
@@ -1245,7 +1288,14 @@ class ConvCacheLog:
         end = data.rfind(b"\n") + 1                     # whole lines only: the rest is read next time
         self.pos += end
         now = time.time()
+        if skipped is not None and self.DS4_MARK not in data[:end]:
+            line = self._last_ds4_snapshot(path, skipped[0], min(size, skipped[1] + len(self.DS4_MARK)))
+            if line is not None:
+                self._ds4_line(line, now)
         for line in data[:end].decode("utf-8", "replace").splitlines():
+            if "ds4 slots: metrics " in line:
+                self._ds4_line(line, now)
+                continue
             if "[ink-serve]" in line:
                 self._ink_line(line, now)
                 continue
