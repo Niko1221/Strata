@@ -756,16 +756,17 @@ void mtp_forward_batch(Engine& E, const int32_t* tok, const float* hidden, int N
     int done = 0;
     while (done < N) {
         const int c = std::min(m.scratch_rows, N - done);
+        sycl::event uploaded;
         if (te.dev) {
             std::memcpy(m.tok_h, tok + done, static_cast<size_t>(c) * sizeof(int32_t));
-            E.q.memcpy(m.tok_d, m.tok_h, static_cast<size_t>(c) * sizeof(int32_t));
+            uploaded = E.q.memcpy(m.tok_d, m.tok_h, static_cast<size_t>(c) * sizeof(int32_t));
             embed_rows(E.q, te.code, te.dev, m.tok_d, m.emb, c, D, E.e8p);
         } else {
             for (int i = 0; i < c; ++i) {
                 std::memcpy(m.emb_raw_h + static_cast<size_t>(i) * E.emb_row_bytes,
                             te.host + static_cast<size_t>(tok[done + i]) * E.emb_row_bytes, E.emb_row_bytes);
             }
-            E.q.memcpy(m.emb_raw_d, m.emb_raw_h, static_cast<size_t>(c) * E.emb_row_bytes);
+            uploaded = E.q.memcpy(m.emb_raw_d, m.emb_raw_h, static_cast<size_t>(c) * E.emb_row_bytes);
             embed_rows(E.q, te.code, m.emb_raw_d, nullptr, m.emb, c, D, E.e8p);
         }
         if (te.fwht) fwht128(E.q, m.emb, static_cast<size_t>(c) * (D / 128));
@@ -786,7 +787,10 @@ void mtp_forward_batch(Engine& E, const int32_t* tok, const float* hidden, int N
             m.mpos_lo = std::max(m.mpos_lo, m.mpos - m.W_mtp);
         }
         done += c;
-        if (done < N) E.q.wait();  // protect m.tok_h before next chunk overwrite
+        // LOOK can submit the next batch immediately. Both host buffers
+        // are also reused by the next draft step, even across calls.
+        if (done < N) E.q.wait();
+        else uploaded.wait();
     }
 }
 
