@@ -182,6 +182,26 @@ class Official1214TemplateAndDsml(unittest.TestCase):
         self.assertEqual([e.call.name for e in events if e.kind == "tool_call"], ["ping"])
         self.assertEqual("".join(e.text for e in events if e.kind == "content"), "Hello world\nNext line.")
 
+        # 4. Bare <｜DSML｜ invoke> followed by a closing </｜DSML｜ calls> (missing opener) consumes the closer cleanly
+        for sep in ("\n", "  ", ""):
+            stray_close = f'<｜DSML｜ invoke name="ping"></｜DSML｜ invoke>{sep}</｜DSML｜ calls>'
+            for size in (len(stray_close), 5, 1):
+                with self.subTest(sep=sep, size=size):
+                    parser = dsml.DsmlOutputParser(thinking=False, tools=tools)
+                    events = []
+                    for i in range(0, len(stray_close), size):
+                        events.extend(parser.feed(stray_close[i:i + size]))
+                    events.extend(parser.finish("stop"))
+                    self.assertEqual([e.call.name for e in events if e.kind == "tool_call"], ["ping"])
+                    self.assertEqual("".join(e.text for e in events if e.kind == "content"), "")
+
+        # 5. Once prose starts after a bare invoke, a later literal </｜DSML｜ calls> in prose stays literal text
+        prose_then_tag = '<｜DSML｜ invoke name="ping"></｜DSML｜ invoke> See </｜DSML｜ calls> docs.'
+        for size in (len(prose_then_tag), 5, 1):
+            t = dsml.DsmlTranslator()
+            got = "".join(t.feed(prose_then_tag[i:i + size]) for i in range(0, len(prose_then_tag), size)) + t.flush()
+            self.assertEqual(got, '<tool_call>\n<function=ping>\n</function>\n</tool_call>\n See </｜DSML｜ calls> docs.', size)
+
 
 class Dsv41SamplingKindAndVision(unittest.TestCase):
     def test_official_sampling_defaults(self):
