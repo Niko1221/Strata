@@ -727,9 +727,11 @@ class PreloadBeforeOwnerGuard(unittest.TestCase):
                 raise RuntimeError("stop-before-engine")
 
             # With os.name "nt", Path() makes a WindowsPath, which another system refuses: keep this system's own class.
+            # limit_own_arenas loads the C library, and ctypes of Python 3.12 imports a Windows module for that under the same name.
             with mock.patch.object(server_mod.os, "name", "nt"), \
                     mock.patch.object(server_mod, "Path", type(cfg)), \
                     mock.patch.object(server_mod.lifeline, "install_stop_handlers"), \
+                    mock.patch.object(server_mod, "limit_own_arenas"), \
                     mock.patch.object(server_mod.images_api, "preload_png_deps", side_effect=lambda: order.append("preload")), \
                     mock.patch.object(server_mod.owner_guard, "start", side_effect=stop_after_guard):
                 with self.assertRaisesRegex(RuntimeError, "stop-before-engine"):
@@ -753,6 +755,7 @@ class PreloadBeforeOwnerGuard(unittest.TestCase):
 
                     with mock.patch.object(server_mod.os, "name", os_name), \
                             mock.patch.object(server_mod.lifeline, "install_stop_handlers"), \
+                            mock.patch.object(server_mod, "limit_own_arenas"), \
                             mock.patch.object(server_mod.images_api, "preload_png_deps", side_effect=lambda: order.append("preload")), \
                             mock.patch.object(server_mod.owner_guard, "start", side_effect=stop_after_guard):
                         with self.assertRaisesRegex(RuntimeError, "stop-before-engine"):
