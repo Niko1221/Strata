@@ -32,3 +32,6 @@ Medians of 3:
 - One run per setting. Nothing here says which setting is better for an agent workload.
 - Seen on the same machine but not part of these runs: with TP=2, a custom Q4_K_S GGUF of a Qwen4 derivative stops the engine
   (`dequant: unsupported type 10 or shape 512 x 2048`).
+
+To keep this report small, the folder holds only the two run reports and `results.json` (same data, written compactly).
+The raw outputs, config and corpus files of each run are kept by the reporter and can be added on request.

@@ -4,7 +4,7 @@ Raw results and short reports from measurement runs, one folder per run, named b
 the Strata version, hardware and method of its own day, and none is a statement about a later release. Current numbers are in the
 [docs](../README.md) and the [README](../../README.md); how to measure is in [BENCHMARK_PROTOCOL.md](../BENCHMARK_PROTOCOL.md).
 
-This page is built by `python tools/bench_results_index.py` (`--check` fails when a folder is missing from it). 205 folders and 3 loose files, 2782 files in all.
+This page is built by `python tools/bench_results_index.py` (`--check` fails when a folder is missing from it). 205 folders and 3 loose files, 2772 files in all.
 
 
 ## 2026-09
@@ -235,7 +235,7 @@ This page is built by `python tools/bench_results_index.py` (`--check` fails whe
 
 | Folder | What | Files |
 | --- | --- | ---: |
-| [2027-01-01-community-2x-rtx-pro-4500-qwen4-ultra](2027-01-01-community-2x-rtx-pro-4500-qwen4-ultra/) | Community benchmark: 2x RTX PRO 4500 Blackwell, Qwen4-35B-A3B Ultra, Strata 0.2.48: TP=2 vs layer split | 15 |
+| [2027-01-01-community-2x-rtx-pro-4500-qwen4-ultra](2027-01-01-community-2x-rtx-pro-4500-qwen4-ultra/) | Community benchmark: 2x RTX PRO 4500 Blackwell, Qwen4-35B-A3B Ultra, Strata 0.2.48: TP=2 vs layer split | 5 |
 
 ## Loose files
 

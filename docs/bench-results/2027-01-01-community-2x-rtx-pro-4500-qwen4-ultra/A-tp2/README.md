@@ -2,7 +2,7 @@
 
 Protocol `strata-qwen38-thinking-v1-draft.1` (draft), run `20270101T081553Z-ee019cad`, started 2027-01-01T08:15:53Z. **Status: complete.**
 
-Written by `strata bench run`. The machine-readable result is [results.json](results.json); every request, its raw usage and timings and the client event offsets are in [outputs.jsonl](outputs.jsonl).
+Written by `strata bench run`. The machine-readable result is [results.json](results.json).
 
 ## Hardware and software
 
@@ -20,7 +20,7 @@ Written by `strata bench run`. The machine-readable result is [results.json](res
 - Track: **custom** (Qwen4-35B-A3B Ultra on 2x RTX PRO 4500 Blackwell, tensor parallelism TP=2 (--parallel 1), 256K context, int8 KV, MTP, vision on)
 - Context 262144 tokens; server capacity 1 slot(s)
 - Sampling: temperature 1.0, top_p 0.95, top_k 20, min_p 0.0, presence_penalty 0.0, repetition_penalty 1.0, reasoning_effort xhigh; thinking on, preserved
-- Engine options: `config.json`; chat template: `provenance/chat_template.jinja`
+- Engine options and chat template: not included in this copy.
 
 ## Method
 
