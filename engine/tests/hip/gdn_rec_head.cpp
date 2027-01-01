@@ -2,6 +2,7 @@
 // against the column-split kernels + the norm kernel (variant 0, the default before it):
 // y, its FP16 bits and the final state must be BITWISE equal, over chunk lengths around the 8-token staging and a
 // long one, from a nonzero state.  Synthetic inputs in the model's ranges (unit q/k rows, log-decay gates < 0).
+#include "strata/core/geometry.hpp"
 #include "strata/prefill/kernels.hpp"
 
 #include <cuda_runtime.h>
@@ -15,7 +16,8 @@
 #include <vector>
 
 namespace {
-constexpr int S = 128, HK = 16, HV = 48, C = 10240;
+constexpr auto kG = strata::core::kCompiledGeometry;   // the shape the kernels of this build have
+constexpr int S = kG.ssm_state_size, HK = kG.ssm_k_heads, HV = kG.ssm_v_heads, C = kG.ssm_conv_channels;
 void ck(cudaError_t e, const char* w) {
     if (e != cudaSuccess) { std::fprintf(stderr, "%s: %s\n", w, cudaGetErrorString(e)); std::exit(2); }
 }

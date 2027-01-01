@@ -8,6 +8,7 @@
 //   gdn_stage_bench [T ...]        default T = 4096 16384 32768
 //   env GDN_BENCH_REPS=N           timed repeats (median), default 7
 //   env GDN_BENCH_SPLIT=0          skip the split-call hash
+#include "strata/core/geometry.hpp"
 #include "strata/prefill/kernels.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include <cuda_runtime.h>
@@ -21,7 +22,8 @@
 #include <vector>
 
 namespace {
-constexpr int S = 128, HK = 16, HV = 48, C = 10240, ROW = HV * S;
+constexpr auto kG = strata::core::kCompiledGeometry;   // the shape the kernels of this build have
+constexpr int S = kG.ssm_state_size, HK = kG.ssm_k_heads, HV = kG.ssm_v_heads, C = kG.ssm_conv_channels, ROW = HV * S;
 void ck(cudaError_t e, const char* where) {
     if (e != cudaSuccess) { std::fprintf(stderr, "%s: %s\n", where, cudaGetErrorString(e)); std::exit(2); }
 }

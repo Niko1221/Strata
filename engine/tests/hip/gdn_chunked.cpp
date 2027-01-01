@@ -1,5 +1,6 @@
 // Exercise the public opt-in dispatch, including tails, padded rows and a nonzero carried state.  The FP32
 // recurrence is the all-head reference; short cases also use an independent double-precision CPU recurrence.
+#include "strata/core/geometry.hpp"
 #include "strata/prefill/kernels.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include <cuda_runtime.h>
@@ -14,7 +15,8 @@
 #include <vector>
 
 namespace {
-constexpr int S = 128, HK = 16, HV = 48, C = 10240, ROW = HV * S;
+constexpr auto kG = strata::core::kCompiledGeometry;   // the shape the kernels of this build have
+constexpr int S = kG.ssm_state_size, HK = kG.ssm_k_heads, HV = kG.ssm_v_heads, C = kG.ssm_conv_channels, ROW = HV * S;
 constexpr uint16_t SENTINEL = 0x7bff;
 void ck(cudaError_t e, const char* where) {
     if (e != cudaSuccess) { std::fprintf(stderr, "%s: %s\n", where, cudaGetErrorString(e)); std::exit(2); }
@@ -105,6 +107,7 @@ bool compare(const Input& in, int ld, const Output& ref, const Output& got, bool
         for (int d = 0; d < ROW; ++d) {
             y.add(half(ref.y[t * ld + d]), half(got.y[t * ld + d]));
             bits &= ref.y[t * ld + d] == got.y[t * ld + d];
+            guards &= ref.y[t * ld + d] != SENTINEL && got.y[t * ld + d] != SENTINEL;   // every output column was written
         }
         for (int d = ROW; d < ld; ++d) guards &= got.y[t * ld + d] == SENTINEL;
     }
@@ -120,7 +123,7 @@ bool compare(const Input& in, int ld, const Output& ref, const Output& got, bool
 }
 bool cpu_check(const Input& in, int ld, const Output& got) {
     Error y, state;
-    for (int vh : {0, 23, 47}) {
+    for (int vh : {0, HV / 2 - 1, HV - 1}) {
         const int qh = vh % HK;
         std::vector<double> s(S * S), output(S), delta(S);
         for (int r = 0; r < S; ++r)
