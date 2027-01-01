@@ -130,6 +130,7 @@ from serve.server_parts.base import (  # noqa: F401  (moved unchanged, file spli
     focused_recovery_prompt,
     listen_problem,
     reasoning_repeat_coverage,
+    ReasoningNgramWatch,
     reasoning_word_chain,
     rttime_limit_note,
     write_temporary,
@@ -9801,6 +9802,7 @@ class Service:
         recovery_count, reasoning_text, repeat_coverage = 0, "", 0.0
         looped, next_loop_check = False, LOOP_CHECK_EVERY       # #728: reasoning that repeats whole passages
         loop_wrap = False       # a loop closed like the budget (no effort sentence to swap)
+        ngram_watch = ReasoningNgramWatch() if self.reasoning_loop_recovery else None
         raw_ids = []                                    # every generated id (STRATA_DEBUG: dump raw model text)
         admission_rejected = False                      # #3040: the engine's batch slots refused it before it read anything
         emb, self.embeddings.path = getattr(self.embeddings, "path", None), None   # this run's to delete now
@@ -10054,9 +10056,13 @@ class Service:
                                 for ev in evs:
                                     if self.reasoning_loop_recovery and ev.kind == "reasoning":
                                         reasoning_text += ev.text or ""
+                                        if ngram_watch is not None and ev.text:
+                                            ngram_watch.feed_text(ev.text)
                                     if ev.kind in ("content", "tool_start", "tool_call"):
                                         answered = True
                                     yield "event", ev
+                                if ngram_watch is not None:
+                                    ngram_watch.token(t, parser.state == "reasoning" or getattr(parser, "reasoning_now", False))
                                 if evs:
                                     last_out = time.perf_counter()
                                 elif time.perf_counter() - last_out >= KEEPALIVE_S:
@@ -10091,8 +10097,13 @@ class Service:
                                     next_loop_check = n + LOOP_CHECK_EVERY
                                     repeat_coverage = reasoning_repeat_coverage(reasoning_text)
                                     chain_loop = reasoning_word_chain(reasoning_text)
-                                    if repeat_coverage >= LOOP_COVERAGE or chain_loop:
-                                        loop_rule = "repeat" if repeat_coverage >= LOOP_COVERAGE else "word-chain"
+                                    ngram_loop = ngram_watch.loop_reason() if ngram_watch is not None else ""
+                                    if ngram_loop or repeat_coverage >= LOOP_COVERAGE or chain_loop:
+                                        if ngram_loop and ngram_watch is not None:
+                                            repeat_coverage = max(repeat_coverage, ngram_watch.repeat_ratio())
+                                        loop_rule = ngram_loop or ("repeat" if repeat_coverage >= LOOP_COVERAGE else "word-chain")
+                                        if ngram_watch is not None:
+                                            ngram_watch.reset()
                                         if self.reasoning_loop_recovery == "stop":
                                             print(f"[strata] repeated reasoning detected at {n} tokens "
                                                   f"(rule={loop_rule}, coverage={repeat_coverage:.3f}); stopping reply "

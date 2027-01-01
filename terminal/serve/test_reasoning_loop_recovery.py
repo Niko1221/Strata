@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 from serve.frontend import ChatTemplate
 from serve.server import (Service, ByteTokenizer, MockEngine, HIGH_EFFORT, LOW_EFFORT, REASONING_WRAP_UP,
-                          reasoning_repeat_coverage, focused_recovery_prompt)
+                          ReasoningNgramWatch, reasoning_repeat_coverage, focused_recovery_prompt)
 
 
 class Tokenizer(ByteTokenizer):
@@ -417,11 +417,11 @@ class NemochonkReasoningGuards(unittest.TestCase):
         self.assertLess(events[-1][1]['completion_tokens'], 20000)
 
     def test_budget_wrap_up_takes_precedence_over_loop_stop(self):
-        # At n=2560, reasoning_loop_recovery="stop" triggers on self.loop (coverage=1.0).
-        # With reasoning_budget_tokens=2560, the thinking budget must wrap up cleanly instead of aborting.
+        # At n=1024, reasoning_loop_recovery="stop" triggers on self.loop (5-gram ratio=1.0).
+        # With reasoning_budget_tokens=1024, the thinking budget must wrap up cleanly instead of aborting.
         engine, service = self._service([self.loop, 'Final answer.</s>'])
         service.reasoning_loop_recovery = 'stop'
-        service.reasoning_budget_tokens = 2560
+        service.reasoning_budget_tokens = 1024
         events = list(service.run(self.ids, True, [], 40000, {}, threading.Event()))
         self.assertEqual(len(engine.calls), 2)
         self.assertEqual(events[-1][1]['finish'], 'stop')
@@ -450,6 +450,78 @@ class NemochonkReasoningGuards(unittest.TestCase):
             events = list(service.run(self.ids, True, [], 64, {}, threading.Event()))
         self.assertEqual(events[-1][1]['finish'], 'length')
         self.assertIn('reached max tokens while still thinking', buf.getvalue())
+
+
+class ReasoningNgramWatchTests(unittest.TestCase):
+    def _feed_text(self, text: str, tok=None) -> ReasoningNgramWatch:
+        tok = tok or Tokenizer()
+        w = ReasoningNgramWatch()
+        for t in tok.encode(text, parse_special=False):
+            w.feed_text(tok.token_bytes(t).decode("utf-8", errors="replace"))
+            w.token(t, True)
+        return w
+
+    def test_cjk_long_clause_loop_caught_when_word_regex_misses(self):
+        # Unspaced CJK clauses >64 chars bypass LOOP_TAIL_PERIOD and collapse into few \w+ words in reasoning_repeat_coverage.
+        clause = "我们必须先检查代理端口是否正在监听本地环回地址然后再尝试测试本地网络连接状态并且逐项核对配置文件里每一项参数设置是否正确最后再决定要不要重新扫描整个端口段"
+        text = (clause + "。") * 40
+        self.assertGreater(len(clause) + 1, 64)
+        self.assertEqual(reasoning_repeat_coverage(text), 0.0)
+        w = self._feed_text(text)
+        self.assertTrue(w.loop_reason().startswith("5-gram("))
+        self.assertGreaterEqual(w.repeat_ratio(), 0.92)
+
+    def test_cjk_loop_recovers_end_to_end_in_service_run(self):
+        tok = Tokenizer()
+        ids = tok.encode(
+            '<|im_start|>system\n' + HIGH_EFFORT +
+            '<|im_end|>\n<|im_start|>user\nCheck proxy port<|im_end|>\n'
+            '<|im_start|>assistant\n<think>\n', parse_special=True
+        )
+        clause = "我们必须先检查代理端口是否正在监听本地环回地址然后再尝试测试本地网络连接状态并且逐项核对配置文件里每一项参数设置是否正确最后再决定要不要重新扫描整个端口段"
+        cjk_loop = (clause + "。") * 40
+        engine = RecordingEngine(tok, [cjk_loop, "Done.\n</think>\nPort 7890 is closed."])
+        service = Service(engine, tok, None)
+        service.answer_room = False
+        service.reasoning_loop_recovery = "recover"
+        events = list(service.run(ids, True, [], 40000, {}, threading.Event()))
+        self.assertEqual(len(engine.calls), 2)
+        self.assertEqual(events[-1][1]['reasoning_recoveries'], 1)
+        self.assertGreaterEqual(service.history[-1]['reasoning_repeat_coverage'], 0.92)
+        content = ''.join(e.text or '' for kind, e in events if kind == 'event' and e.kind == 'content')
+        self.assertIn("Port 7890 is closed.", content)
+
+    def test_shuffled_phrase_loop_caught(self):
+        phrases = [
+            "检查本地代理端口状态，",
+            "确认路由表没有异常，",
+            "再测一次上游连通性，",
+            "看看防火墙有没有拦截，",
+        ]
+        order = [0, 1, 2, 3, 2, 0, 3, 1, 1, 3, 0, 2, 3, 2, 1, 0] * 8
+        text = "".join(phrases[i] for i in order)
+        self.assertEqual(reasoning_repeat_coverage(text), 0.0)
+        w = self._feed_text(text)
+        self.assertTrue(w.loop_reason().startswith("5-gram("))
+
+    def test_structured_json_table_and_code_have_no_false_positives(self):
+        json_text = "\n".join(
+            '{\n  "item_id": %d,\n  "status": "ok",\n  "payload": "record_%04d"\n}' % (i, i)
+            for i in range(80)
+        )
+        table_text = "\n".join(f"| row_{i:03d} | val_{i * 7:05d} | pass |" for i in range(120))
+        code_text = "\n".join(f"    result_{i} = compute_step(input_data[{i}], factor={i + 3})" for i in range(100))
+        for label, sample in (("json", json_text), ("table", table_text), ("code", code_text)):
+            with self.subTest(label=label):
+                w = self._feed_text(sample)
+                self.assertEqual(w.loop_reason(), "")
+
+    def test_reset_clears_watch_state(self):
+        w = self._feed_text(("Alpha beta gamma delta epsilon. " * 60))
+        self.assertTrue(w.loop_reason().startswith("5-gram("))
+        w.reset()
+        self.assertEqual(w.loop_reason(), "")
+        self.assertEqual(w.repeat_ratio(), 0.0)
 
 
 if __name__ == '__main__':
