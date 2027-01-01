@@ -34,6 +34,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 HERE = Path(__file__).resolve().parent
@@ -77,7 +78,10 @@ PROFILES = {
     "nvidia-24gb": {"ram_gb": 64.0, "gpus": [{"index": 0, "name": "RTX 4090", "vram_gb": 24.0, "usable": True, "vendor": "nvidia", "arch": "89"}], "cpu": {"avx2": True}},
     "nvidia-8gb": {"ram_gb": 32.0, "gpus": [{"index": 0, "name": "RTX 3060 Ti", "vram_gb": 8.0, "usable": True, "vendor": "nvidia", "arch": "86"}], "cpu": {"avx2": True}},
     "amd-16gb": {"ram_gb": 64.0, "gpus": [{"index": 0, "name": "RX 7800 XT", "vram_gb": 16.0, "usable": True, "vendor": "amd", "arch": "gfx1101"}], "cpu": {"avx2": True}},
-    "mac-64gb": {"ram_gb": 64.0, "mac": True, "gpus": [], "cpu": {}},
+    # Match Strata._mac_hardware. An empty GPU list makes the fit checks fall back to CUDA.
+    "mac-64gb": {"ram_gb": 64.0, "mac": {"chip": "Apple Silicon", "unified_gb": 64.0}, "cpu": {},
+                 "gpus": [{"index": 0, "name": "Apple Silicon", "vendor": "apple", "usable": True,
+                           "vram_gb": 0.0, "unified_gb": 64.0, "arch": "apple-gpu"}]},
     # an Intel Arc card (the SYCL engine: Ling-3.2-Air, Inkling-2-Mini and the Qwen3.8-Flash-Next IQ1_M / IQ2_XS / IQ3_S sizes; where the route is not offered the plan says so in plain words, see LEGIT_PLAN_REFUSALS)
     "intel-arc-16gb": {"ram_gb": 64.0, "gpus": [{"index": 0, "name": "Intel(R) Arc(TM) A770 Graphics", "vram_gb": 16.0, "usable": True, "vendor": "intel", "arch": "alchemist"}], "cpu": {"avx2": True}},
 }
@@ -323,7 +327,8 @@ def setup_parses(S, args: list) -> str | None:
 
 def stage_plans(S, root: Path) -> None:
     import strata_mcp as M
-    from strata_control import qwen4_family
+    from strata_control import dsv41_family, engine_component, glimmer_family, intel_app, nemochonk_family, qwen4_family
+    platform_key = nemochonk_family.platform_key
     refusals_seen: dict = {}
     planned: set = set()
     failed: dict = {}
@@ -332,7 +337,23 @@ def stage_plans(S, root: Path) -> None:
         with tempfile.TemporaryDirectory(prefix="gate-plan-") as tmp:
             s = M.Strata(Path(tmp), root)
             t = M.Tools(s)
-            with mock.patch.object(s, "hardware", return_value=hw), mock.patch.object(s, "disk_free", return_value=5000.0), contextlib.redirect_stdout(io.StringIO()):
+            # The package checks also read the host OS and CPU. A simulated
+            # Radeon on Apple Silicon needs the PC's feed row, just like on CI.
+            system = "darwin" if hw.get("mac") else "win32" if sys.platform == "win32" else "linux"
+            arch = "arm64" if hw.get("mac") else "x86_64"
+            row = platform_key(system, arch)
+            # Hy4 also calls detect_backend() while building the model list.
+            # Give that probe the profile's card so it never runs nvidia-smi.
+            backend = s.qwen4_backend(hw["gpus"])
+            with (mock.patch.object(s, "hardware", return_value=hw),
+                  mock.patch.object(s, "disk_free", return_value=5000.0),
+                  mock.patch.dict(os.environ, {engine_component.ENV_BACKEND: backend}),
+                  mock.patch.object(glimmer_family, "host_platform", lambda: row),
+                  mock.patch.object(dsv41_family, "host_platform", lambda: row),
+                  mock.patch.object(nemochonk_family, "platform_key", lambda platform=None, machine=None: platform_key(platform or system, machine or arch)),
+                  mock.patch.object(nemochonk_family, "macos_major", lambda: nemochonk_family.METAL_MIN_MACOS if hw.get("mac") else 0),
+                  mock.patch.object(intel_app, "sys", SimpleNamespace(platform=system)),
+                  contextlib.redirect_stdout(io.StringIO())):
                 models, families, contexts, _src = s.tables()
                 schema = next(d for d in t.defs() if d["name"] == "strata_install")["inputSchema"]
                 for family in families:
