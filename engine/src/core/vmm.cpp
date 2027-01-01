@@ -215,7 +215,11 @@ VmmChunk VmmRange::unmap(int64_t i) {
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <mutex>
+#if defined(__linux__)
+#include <sys/resource.h>
+#endif
 #endif
 
 #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && defined(HIP_VERSION_MAJOR) && HIP_VERSION_MAJOR >= 6
@@ -243,9 +247,48 @@ bool hip_vmm_flush_enabled() {
     }();
     return on;
 }
+// Each hipMemCreate opens a dma-buf and keeps that descriptor until hipMemRelease.  An 8 GiB expert arena is about
+// 4100 chunks of 2 MiB, and a full K/V context adds about as many again.  A soft RLIMIT_NOFILE of 1024 dies near
+// chunk 1017.  ROCm then returns hipErrorOutOfMemory while the card still has free memory.  The descriptor has to
+// stay open: the handle is fd-backed, and closing it breaks hipMemRelease and hipMemUnmap.
+void raise_nofile_for_vmm() {
+#if defined(__linux__)
+    struct rlimit rl {};
+    if (getrlimit(RLIMIT_NOFILE, &rl) != 0) return;
+    constexpr rlim_t kWant = 65536;
+    if (rl.rlim_cur >= kWant) return;
+    const rlim_t cap = rl.rlim_max == RLIM_INFINITY ? kWant : rl.rlim_max;
+    const rlim_t target = cap < kWant ? cap : kWant;
+    if (target > rl.rlim_cur) {
+        struct rlimit up = rl;
+        up.rlim_cur = target;
+        if (setrlimit(RLIMIT_NOFILE, &up) == 0) rl.rlim_cur = target;
+    }
+    if (rl.rlim_cur >= kWant) return;
+    const unsigned long long hard = rl.rlim_max == RLIM_INFINITY ? ~0ull : (unsigned long long) rl.rlim_max;
+    std::fprintf(stderr,
+                 "strata: HIP virtual memory: open-file limit is %llu (hard %llu). Each 2 MiB chunk keeps one "
+                 "descriptor, and a limit near 1024 makes hipMemCreate report out of memory while the card still "
+                 "has free memory. Raise the hard limit (LimitNOFILE or ulimit -n) to at least %llu.\n",
+                 (unsigned long long) rl.rlim_cur, hard, (unsigned long long) kWant);
+#else
+    return;
+#endif
+}
 void fail(const char* what, hipError_t e) {
     static int n = 0;
-    if (n++ < 8) std::fprintf(stderr, "strata: HIP virtual memory: %s failed: %s\n", what, hipGetErrorString(e));
+    if (n++ < 8) {
+        std::fprintf(stderr, "strata: HIP virtual memory: %s failed: %s\n", what, hipGetErrorString(e));
+#if defined(__linux__)
+        struct rlimit rl {};
+        if (e == hipErrorOutOfMemory && std::strcmp(what, "hipMemCreate") == 0 && getrlimit(RLIMIT_NOFILE, &rl) == 0 &&
+            rl.rlim_cur < 65536)
+            std::fprintf(stderr,
+                         "strata: HIP virtual memory: hipMemCreate keeps one descriptor per chunk; the open-file "
+                         "limit is %llu, which ROCm reports as out of memory.\n",
+                         (unsigned long long) rl.rlim_cur);
+#endif
+    }
     (void) hipGetLastError();
 }
 hipMemAllocationProp alloc_prop(int dev) {
@@ -310,6 +353,7 @@ const Api& api() {
         // gfx1201 reports a 4 KiB minimum granularity; the elastic range works in 2 MiB chunks like CUDA's (any multiple of the minimum)
         const uint64_t want = 2ull << 20;
         a.gran = g >= want ? g : (want + g - 1) / g * g;
+        raise_nofile_for_vmm();
         a.ok = true;
     });
     return a;
