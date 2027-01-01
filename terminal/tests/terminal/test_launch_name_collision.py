@@ -37,3 +37,63 @@ def test_a_first_launch_and_an_unreadable_earlier_one_are_left_alone():
     refuse_other_models_launch(None, {"model_name": "qwen4-35b-a3b-ud-iq4-xs"}, PATH)
     refuse_other_models_launch({}, {"model_name": "x"}, PATH)
     refuse_other_models_launch({"other": 1}, {"model_name": "x"}, PATH)
+
+
+def test_shared_quant_and_context_keep_separate_launches(tmp_path, monkeypatch):
+    from strata_cli.launch import runner
+    from strata_cli.launch.catalog import Catalog
+    from strata_cli.launch.settings import LaunchSettings
+
+    monkeypatch.setattr(runner, "launch_dir", lambda create: tmp_path)
+    catalog = Catalog()
+    s = LaunchSettings(family="qwen4-35b-a3b", model="GSQ-RCO-IQ3_XXS", context=131072)
+    original = "gsq-rco-iq3_xxs-128k"
+    assert runner.launch_name_of(s, catalog) == original + "-a0ecd6"
+    path = tmp_path / f"{original}.json"
+    path.write_text('{"model_name":"qwen4-35b-a3b-gsq-rco-iq3_xxs"}')
+    assert runner.launch_name_of(s, catalog) == original
+
+    s.family = "glimmer"
+    separate = original + "-4033af"
+    assert runner.launch_name_of(s, catalog) == separate
+    (tmp_path / f"{separate}.json").write_text('{"model_name":"glimmer-gsq-rco-iq3_xxs"}')
+    path.unlink()
+    assert runner.launch_name_of(s, catalog) == separate
+    s.name = original
+    assert runner.launch_name_of(s, catalog) == original
+
+
+def test_long_custom_ids_keep_context_and_distinct_hashes(tmp_path, monkeypatch):
+    from strata_cli.launch import runner
+    from strata_cli.launch.settings import LaunchSettings
+
+    monkeypatch.setattr(runner, "launch_dir", lambda create: tmp_path)
+    s = LaunchSettings(family="qwen", model="IQ3_S", context=131072, custom_id="custom-" + "a" * 50)
+    first = runner.launch_name_of(s)
+    s.custom_id += "-2"
+    second = runner.launch_name_of(s)
+    assert len(first) == len(second) == 48
+    assert first[:-6] == second[:-6] == "custom-" + "a" * 29 + "-128k-"
+    assert first != second
+
+
+def test_custom_context_creates_a_valid_serving_profile(tmp_path, monkeypatch):
+    import json
+    from strata_cli.launch import runner
+    from strata_cli.launch.catalog import Catalog
+    from strata_cli.launch.settings import LaunchSettings, parse_context
+    from strata_control import profiles
+
+    monkeypatch.setattr(runner, "launch_dir", lambda create=True: tmp_path)
+    monkeypatch.setenv("STRATA_PROFILE_DIR", str(tmp_path / "사용자" / "profiles"))
+    settings = LaunchSettings(family="glimmer", model="GSQ-RCO-IQ3_XXS", context=parse_context("12345"),
+                              port=8080, parallel=1)
+    launch = runner.Runner(settings, catalog=Catalog())
+    config = tmp_path / "run.json"
+    config.write_text(json.dumps({"exe": "test-engine", "tokenizer": "test-tokenizer", "args": []}),
+                      encoding="utf-8")
+
+    launch.ensure_profile(config)
+
+    assert launch.profile == "launch-gsq-rco-iq3_xxs-12-345k-4033af"
+    assert profiles.load(launch.profile)[0]["source_config"] == str(config.resolve())

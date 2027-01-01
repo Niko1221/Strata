@@ -23,7 +23,8 @@ def gguf(tmp_path):
     return path
 
 
-def test_an_unnamed_hy4_gguf_launch_is_named_hy4_flash(gguf):
+def test_an_unnamed_hy4_gguf_launch_is_named_hy4_flash(gguf, tmp_path, monkeypatch):
+    monkeypatch.setattr("strata_cli.launch.runner.launch_dir", lambda create=True: tmp_path)
     s = S.LaunchSettings(family="hy4-flash", model_path=str(gguf), context=131072)
     assert S.unnamed_hy4_gguf_name(s) == "hy4-flash"
     assert launch_name_of(s) == "hy4-flash"
@@ -32,10 +33,10 @@ def test_an_unnamed_hy4_gguf_launch_is_named_hy4_flash(gguf):
     # a name the person gave is theirs; another model, a custom build and the .strata family keep their old names
     assert launch_name_of(S.LaunchSettings(family="hy4-flash", model_path=str(gguf), name="Office")) == "office"
     assert S.unnamed_hy4_gguf_name(S.LaunchSettings(family="qwen", model="IQ3_S")) is None
-    assert launch_name_of(S.LaunchSettings(family="qwen", model="IQ3_S", context=131072)) == "iq3_s-128k"
+    assert launch_name_of(S.LaunchSettings(family="qwen", model="IQ3_S", context=131072)).startswith("iq3_s-128k-")
     strata = S.LaunchSettings(family="hy4-flash", model="SQ-64")
     assert S.unnamed_hy4_gguf_name(strata) is None
-    assert launch_name_of(strata) == "sq-64-default"
+    assert launch_name_of(strata).startswith("sq-64-default-")
     assert S.unnamed_hy4_gguf_name(S.LaunchSettings(family="hy4-flash", model_path=str(gguf), custom_id="my-tune")) is None
 
 
