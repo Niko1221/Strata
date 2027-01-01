@@ -1084,10 +1084,28 @@ void test_donor_pins_serialization_clear_accounting_and_multivictim_cap() {
                   recA.rows == pA.rows,
               "PinMax1: load_verified_open recovers A byte-for-byte");
         open_io.close();
+        bool need_reconcile = false;
         {
             std::lock_guard<std::mutex> lk(tier_mu);
             mgr.unpin_ssd_restore(mA.ssd_path);
+            need_reconcile = mgr.ssd_over_quota();
         }
+        check(need_reconcile, "PinMax1: ssd_over_quota detects temporary 2-file overcommit after unpin");
+        writer.request_quota_reconcile();
+        writer.flush();
+        std::size_t disk_files = 0;
+        uint64_t disk_bytes = 0;
+        for (const auto& entry : std::filesystem::directory_iterator(dg.path)) {
+            if (entry.is_regular_file() && entry.path().extension() == ".stpark") {
+                ++disk_files;
+                disk_bytes += entry.file_size();
+            }
+        }
+        const auto pathB = mgr.ssd_store().path_for_record(pB);
+        check(disk_files == 1 && !std::filesystem::exists(mA.ssd_path) && std::filesystem::exists(pathB),
+              "PinMax1: quota reconciliation after unpin evicts A and leaves only B on disk");
+        check(mgr.ssd_entry_count() == 1 && mgr.stats().ssd_bytes_used == disk_bytes && !mgr.ssd_over_quota(),
+              "PinMax1: index entry count and byte total match reconciled disk quota");
 
         // Ghost-entry guard: commit_ssd_write with a vanished file path must reject instead of inserting a ghost.
         SessionPayload pGhost = make_session(3, mkey, gkey, kvfmt, 32, 8192, 0);
@@ -1183,18 +1201,16 @@ void test_donor_pins_serialization_clear_accounting_and_multivictim_cap() {
               "DonorClear: untracked_write_bytes drops to 0 after write finishes while donor0 stays intact");
     }
 
-    // 3. Multi-victim park (10 small resident sessions evicted for 1 large session) strictly honors kMaxUrgentJobs=8.
+    // 3. Barrier-driven kMaxUrgentJobs=8 test: hold the worker on job 0, queue exactly 8 urgent jobs,
+    //    verify a 9th write_sync_direct submission blocks until a slot opens, and drain cleanly.
     {
         DirGuard dg{make_temp_dir("multivictim")};
         const std::size_t small_rows = 4096;
         SessionPayload sample_small = make_session(100, mkey, gkey, kvfmt, 16, small_rows, 0);
         const std::size_t small_sz = sample_small.memory_bytes();
-        // Make `big` ~9.5x `small_sz` so 10 small sessions fit in RAM budget, and parking `big` must evict all 10.
-        SessionPayload big = make_session(200, mkey, gkey, kvfmt, 16, small_rows + small_sz * 9, 0);
-        const std::size_t big_sz = big.memory_bytes();
 
         Session3TierConfig cfg{};
-        cfg.ram_budget_bytes = small_sz * 10;
+        cfg.ram_budget_bytes = small_sz * 20;  // generous byte headroom so kMaxUrgentJobs=8 is the active bound
         cfg.ram_max_slots = 12;
         cfg.ssd_dir = dg.path.string();
         cfg.ssd_max_bytes = 64ull << 20;
@@ -1204,60 +1220,110 @@ void test_donor_pins_serialization_clear_accounting_and_multivictim_cap() {
         std::mutex tier_mu;
         Session3TierManager mgr(cfg);
         AsyncSessionSpillWriter writer(tier_mu, mgr);
+
+        std::mutex bmu;
+        std::condition_variable bcv;
+        bool hold = true;
+        bool active_entered = false;
+        writer.set_before_execute_hook([&](const SessionPayload&, uint64_t) {
+            std::unique_lock<std::mutex> lk(bmu);
+            active_entered = true;
+            bcv.notify_all();
+            bcv.wait(lk, [&] { return !hold; });
+        });
         writer.start(cfg.ram_budget_bytes, /*debounce_ms=*/0);
 
-        for (int i = 0; i < 10; ++i) {
-            Session3TierManager::DeferredSpillList evs;
-            std::pair<uint64_t, std::shared_ptr<const SessionPayload>> dir;
-            std::lock_guard<std::mutex> lk(tier_mu);
-            check(mgr.park_defer_evicts(make_session(100 + i, mkey, gkey, kvfmt, 16, small_rows, 0),
-                                        0, nullptr, evs, dir, false, AsyncSessionSpillWriter::kMaxUrgentJobs) ==
-                      Session3TierManager::ParkOutcome::ParkedRam &&
-                      evs.empty(),
-                  "MultiVictim: small session parked");
+        // Pin the worker inside job 0 behind the barrier.
+        Session3TierManager::DeferredSpillList seed_evs;
+        seed_evs.emplace_back(0, std::make_shared<SessionPayload>(make_session(99, mkey, gkey, kvfmt, 16, small_rows, 0)));
+        writer.enqueue_urgent(seed_evs, nullptr);
+        {
+            std::unique_lock<std::mutex> lk(bmu);
+            bcv.wait(lk, [&] { return active_entered; });
         }
-        auto shared_big = std::make_shared<SessionPayload>(std::move(big));
-        std::size_t peak_q = 0;
-        bool flushed_empty = false;
-        Session3TierManager::ParkOutcome final_out = Session3TierManager::ParkOutcome::Skipped;
-        for (;;) {
-            const std::size_t avail = writer.available_urgent_slots();
-            if (avail == 0) {
-                std::size_t res = 0;
-                { std::lock_guard<std::mutex> lk(tier_mu); res = mgr.ram_resident_bytes(); }
-                writer.wait_for_write_budget(big_sz, res);
-                continue;
-            }
-            Session3TierManager::DeferredSpillList evs;
-            std::pair<uint64_t, std::shared_ptr<const SessionPayload>> dir;
-            bool need_drain = false;
-            {
-                std::lock_guard<std::mutex> lk(tier_mu);
-                final_out = mgr.park_shared_defer_evicts(shared_big, 0, nullptr, evs, dir, false, avail, &need_drain);
-            }
-            const bool had_batch = !evs.empty() || dir.second != nullptr;
-            writer.enqueue_urgent(evs, &dir);
-            peak_q = std::max(peak_q, writer.urgent_queue_size());
-            if (!need_drain) break;
-            if (!had_batch) {
-                if (flushed_empty) break;
-                writer.flush();
-                flushed_empty = true;
-            } else {
-                flushed_empty = false;
-                std::size_t res = 0;
-                { std::lock_guard<std::mutex> lk(tier_mu); res = mgr.ram_resident_bytes(); }
-                writer.wait_for_write_budget(big_sz, res);
-            }
+
+        // Fill all 8 urgent queue slots while the worker is blocked on job 0.
+        Session3TierManager::DeferredSpillList batch_evs;
+        for (int i = 0; i < 8; ++i) {
+            batch_evs.emplace_back(0, std::make_shared<SessionPayload>(make_session(100 + i, mkey, gkey, kvfmt, 16, small_rows, 0)));
         }
+        writer.enqueue_urgent(batch_evs, nullptr);
+        check(writer.urgent_queue_size() == AsyncSessionSpillWriter::kMaxUrgentJobs &&
+                  writer.available_urgent_slots() == 0,
+              "MultiVictim: urgent queue deterministically reaches kMaxUrgentJobs (8) behind barrier");
+
+        // A 9th explicit write_sync_direct submission MUST block until the barrier releases a slot!
+        std::atomic<bool> ninth_done{false};
+        bool ninth_ok = false;
+        std::thread ninth_producer([&] {
+            ninth_ok = writer.write_sync_direct(
+                std::make_shared<SessionPayload>(make_session(200, mkey, gkey, kvfmt, 16, small_rows, 0)));
+            ninth_done.store(true, std::memory_order_release);
+        });
+        writer.wait_until_producer_blocked();
+        check(!ninth_done.load(std::memory_order_acquire) &&
+                  writer.urgent_queue_size() == AsyncSessionSpillWriter::kMaxUrgentJobs,
+              "MultiVictim: 9th write_sync_direct blocks at kMaxUrgentJobs (8) instead of creating a 9th job");
+
+        {
+            std::lock_guard<std::mutex> lk(bmu);
+            hold = false;
+        }
+        bcv.notify_all();
+        ninth_producer.join();
         writer.flush();
         writer.stop();
-        check(final_out == Session3TierManager::ParkOutcome::ParkedRam,
-              "MultiVictim: large session parked cleanly in RAM after bounded draining");
-        check(peak_q <= AsyncSessionSpillWriter::kMaxUrgentJobs,
-              "MultiVictim: urgent queue never exceeded kMaxUrgentJobs (8)");
-        check(mgr.ssd_entry_count() == 10 && mgr.ram_entry_count() == 1,
-              "MultiVictim: all 10 evicted small victims serialized cleanly to SSD");
+        check(ninth_ok && mgr.ssd_entry_count() == 10 && writer.urgent_queue_size() == 0,
+              "MultiVictim: all 10 serialized SSD writes complete cleanly after barrier release");
+    }
+
+    // 4. Partial enqueue std::bad_alloc wakes the worker for already-queued jobs so flush()/stop() never deadlock.
+    {
+        DirGuard dg{make_temp_dir("partial_badalloc")};
+        Session3TierConfig cfg{};
+        cfg.ram_budget_bytes = 512u << 10;
+        cfg.ram_max_slots = 1;
+        cfg.ssd_dir = dg.path.string();
+        cfg.ssd_max_bytes = 64ull << 20;
+        cfg.ssd_max_files = 8;
+        cfg.ssd_min_free_bytes = 0;
+
+        std::mutex tier_mu;
+        Session3TierManager mgr_inj(cfg);
+        AsyncSessionSpillWriter writer_inj(tier_mu, mgr_inj);
+        writer_inj.start(cfg.ram_budget_bytes, /*debounce_ms=*/0);
+        Session3TierManager::DeferredSpillList inj_evs;
+        std::pair<uint64_t, std::shared_ptr<const SessionPayload>> inj_dir;
+        {
+            std::lock_guard<std::mutex> lk(tier_mu);
+            mgr_inj.park_defer_evicts(make_session(310, mkey, gkey, kvfmt, 16, 4096, 0), 0, nullptr, inj_evs, inj_dir);
+            mgr_inj.park_defer_evicts(make_session(311, mkey, gkey, kvfmt, 16, 4096, 0), 0, nullptr, inj_evs, inj_dir);
+            mgr_inj.park_defer_evicts(make_session(312, mkey, gkey, kvfmt, 16, 4096, 0), 0, nullptr, inj_evs, inj_dir);
+            mgr_inj.park_defer_evicts(make_session(313, mkey, gkey, kvfmt, 16, 4096, 0), 0, nullptr, inj_evs, inj_dir);
+        }
+        check(inj_evs.size() == 3, "PartialBadAlloc: 3 evicted victims prepared");
+        writer_inj.set_enqueue_hook_for_test([](std::size_t qsz) {
+            if (qsz >= 1) throw std::bad_alloc();
+        });
+        bool threw = false;
+        try {
+            writer_inj.enqueue_urgent(inj_evs, nullptr);
+        } catch (const std::bad_alloc&) {
+            threw = true;
+            std::lock_guard<std::mutex> lk(tier_mu);
+            for (const auto& ev : inj_evs) {
+                if (ev.first != 0) mgr_inj.complete_inflight_evict(ev.first);
+            }
+            inj_evs.clear();
+        }
+        writer_inj.set_enqueue_hook_for_test(nullptr);
+        check(threw, "PartialBadAlloc: injected std::bad_alloc after 1st insertion");
+        // Must wake worker & drain the 1st accepted job without hanging!
+        writer_inj.flush();
+        writer_inj.stop();
+        check(mgr_inj.inflight_ram_count() == 0 && mgr_inj.inflight_ram_bytes() == 0 &&
+                  mgr_inj.ssd_entry_count() == 1 && mgr_inj.ram_used_bytes() == mgr_inj.ram_resident_bytes(),
+              "PartialBadAlloc: accepted job drained cleanly and unqueued IDs released without hang");
     }
 }
 

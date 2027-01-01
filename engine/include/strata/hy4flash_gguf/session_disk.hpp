@@ -700,7 +700,8 @@ public:
                      bool* rejected_for_floor = nullptr,
                      std::vector<std::filesystem::path>* evicted_out = nullptr,
                      bool skip_dir_supersede_scan = false,
-                     const std::vector<std::filesystem::path>* extra_protected = nullptr) const {
+                     const std::vector<std::filesystem::path>* extra_protected = nullptr,
+                     bool skip_prune = false) const {
         if (rejected_for_floor) *rejected_for_floor = false;
         if (!enabled() || rec.ids.empty() || rec.ids.size() > session_disk_detail::kMaxTokens ||
             rec.image_spans.size() > session_disk_detail::kMaxImageSpans) {
@@ -808,7 +809,7 @@ public:
             }
         }
 
-        prune_disk(evicted_out, &final_path, extra_protected);
+        if (!skip_prune) prune_disk(evicted_out, &final_path, extra_protected);
         if (out_path) *out_path = final_path.string();
         return true;
     }
