@@ -10,6 +10,7 @@
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
+#include <math_constants.h>
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -1039,16 +1040,23 @@ __global__ void k_bias_transpose_bf16(const uint16_t* __restrict__ in,
 }
 
 // Row-wise softmax over scores [n_head * qt, T] FP32 -> probabilities BF16.
-__global__ void k_softmax_f32_to_bf16(const float* __restrict__ scores,
+__global__ void k_softmax_f32_to_bf16(float* __restrict__ scores,
                                       uint16_t* __restrict__ probs,
-                                      int T) {
+                                      int T, int grid_w, int qb, int qt, bool windowed) {
     const size_t row = static_cast<size_t>(blockIdx.x);
-    const float* sr = scores + row * static_cast<size_t>(T);
+    float* sr = scores + row * static_cast<size_t>(T);
     uint16_t* pr = probs + row * static_cast<size_t>(T);
     __shared__ float s_red[256];
 
-    float mx = -INFINITY;
+    // Scores are scratch. Mask before both reductions, preserving raster
+    // order for RoPE and the projector. Each head has qt rows in this chunk.
+    const int query = qb + static_cast<int>(row) % qt;
+    float mx = -CUDART_INF_F;
     for (int s = static_cast<int>(threadIdx.x); s < T; s += 256) {
+        if (windowed && ((s % grid_w) / 32 != (query % grid_w) / 32 ||
+                         (s / grid_w) / 32 != (query / grid_w) / 32)) {
+            sr[s] = -CUDART_INF_F;
+        }
         const float val = sr[s];
         if (val > mx) mx = val;
     }
@@ -1733,6 +1741,8 @@ bool cuda_vision_encode(const ModelView& model, const float* patch_plus_pos_f32,
             d_v.ptr, d_v_b, d_v_bh.ptr, T, n_head, head_dim);
 
         const long long stride_qkv = static_cast<long long>(T) * static_cast<long long>(head_dim);
+        // Match the CPU encoder: every fourth layer and the final layer are global.
+        const bool windowed = (grid_w > 32 || grid_h > 32) && (l + 1) % 4 != 0 && l != L - 1;
         for (int qb = 0; qb < T; qb += q_chunk) {
             const int qt = std::min(q_chunk, T - qb);
             const long long stride_s = static_cast<long long>(T) * static_cast<long long>(qt);
@@ -1754,7 +1764,7 @@ bool cuda_vision_encode(const ModelView& model, const float* patch_plus_pos_f32,
                 return false;
             }
             k_softmax_f32_to_bf16<<<static_cast<unsigned>(n_head * qt), 256, 0, compute_s>>>(
-                d_s_chunk.ptr, d_p_chunk.ptr, T);
+                d_s_chunk.ptr, d_p_chunk.ptr, T, grid_w, qb, qt, windowed);
             st = cublasGemmStridedBatchedEx(
                 blas_h,
                 CUBLAS_OP_N, CUBLAS_OP_N,

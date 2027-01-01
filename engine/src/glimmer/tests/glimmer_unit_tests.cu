@@ -4340,6 +4340,55 @@ static void test_vision_cuda_parity() {
     std::printf("[PASS] test_vision_cuda_parity (bf16_gemm_tiled + attn_heads_kernel max_err=%.2e)\n", max_err);
 }
 
+// Zero Q/K gives uniform probabilities. Only the bottom-right patch carries a
+// signal. It can reach the other three patches of its 2x2 edge window, but
+// cannot cross either window boundary until the first global layer.
+static void test_vision_cuda_windows(const cudaDeviceProp& prop) {
+    if (prop.major < 8) {
+        std::printf("[SKIP] test_vision_cuda_windows requires BF16 (sm_80+)\n");
+        return;
+    }
+    using namespace strata::glimmer::vision_detail;
+    constexpr int W = 34, H = 34, D = 32, L = 6;
+    std::vector<float> zero(4 * D * D), one(D, 1.f), eye(D * D);
+    for (int i = 0; i < D; ++i) eye[i * D + i] = 1.f;
+    const auto matrix = [](const std::vector<float>& data, int cols) {
+        return TensorView{reinterpret_cast<const uint8_t*>(data.data()), 0, cols, D, cols * sizeof(float)};
+    };
+    LayerView layer{};
+    layer.ln1_w = layer.ln2_w = one.data();
+    layer.ln1_b = layer.ln2_b = layer.q_b = layer.k_b = layer.v_b = layer.out_b =
+        layer.ffn_up_b = layer.ffn_down_b = zero.data();
+    layer.q_w = layer.k_w = layer.ffn_up_w = layer.ffn_down_w = matrix(zero, D);
+    layer.v_w = layer.out_w = matrix(eye, D);
+    std::vector<LayerView> layers(L, layer);
+    ModelView model{};
+    model.n_embd = model.n_ff = model.proj_dim = D;
+    model.n_head = model.merge_size = 2;
+    model.pre_ln_w = model.post_ln_w = one.data();
+    model.pre_ln_b = model.post_ln_b = zero.data();
+    model.mm0 = matrix(zero, 4 * D);
+    model.mm1 = model.mm2 = matrix(eye, D);
+    model.layers = layers.data();
+    std::vector<float> x(W * H * D);
+    x[(W * H - 1) * D] = 1.f;
+    for (auto mode : {VisionGpuMode::Stream2Slot, VisionGpuMode::Resident}) {
+        for (int count : {L, 2}) {
+            model.n_layers = count;
+            CudaVisionStatePtr state;
+            GpuResult out;
+            std::string err;
+            CHECK_TRUE(cuda_vision_encode(model, x.data(), W, H, mode, true, state, out, err), err);
+            CHECK_TRUE(out.layer0_out[(32 * W + 32) * D] > 1.f, "edge window did not normalize locally");
+            CHECK_TRUE(out.layer0_out[(32 * W + 31) * D] == 0.f, "attention crossed an x boundary");
+            CHECK_TRUE(out.layer0_out[(31 * W + 32) * D] == 0.f, "attention crossed a y boundary");
+            // The middle trace is layer 4 of 6, or the final layer of 2.
+            CHECK_TRUE(out.mid_out[0] > 0.f, "global attention did not reach the first patch");
+        }
+    }
+    std::printf("[PASS] test_vision_cuda_windows\n");
+}
+
 // A small random encoder: encode_tower against the single operations above with the host's steps between them.
 static void test_vision_tower_parity() {
     SplitMix64 rng(0x70E4ULL);
@@ -5364,6 +5413,7 @@ int main(int argc, char** argv) {
         };
         run_if("test_image_placeholder_policy", [&]() { test_image_placeholder_policy(); });
         run_if("test_vision_cuda_parity", [&]() { test_vision_cuda_parity(); });
+        run_if("test_vision_cuda_windows", [&]() { test_vision_cuda_windows(prop); });
         run_if("test_vision_tower_parity", [&]() { test_vision_tower_parity(); });
         run_if("test_segmented_kv_prefill", [&]() { test_segmented_kv_prefill(prop); });
         run_if("test_gather_embed_superblock", [&]() { test_gather_embed_superblock(); });
