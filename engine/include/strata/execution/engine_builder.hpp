@@ -38,6 +38,9 @@ enum class EvidenceKind : std::uint8_t {
     none = 0,
     bitwise_parity = 1,
     bounded_drift_gate = 2,
+    zero_ulp_parity = 3,
+    greedy_token_parity = 5,
+    speculative_lossless_parity = 6,
 };
 
 struct AcceptancePolicy {
@@ -67,6 +70,16 @@ struct ExecutionContract {
             return true;
         case Quality::bitwise:
             return evidence_required == EvidenceKind::bitwise_parity;
+        case Quality::zero_ulp:
+            return evidence_required == EvidenceKind::zero_ulp_parity ||
+                   evidence_required == EvidenceKind::bitwise_parity;
+        case Quality::greedy_token_parity:
+            return evidence_required == EvidenceKind::greedy_token_parity ||
+                   evidence_required == EvidenceKind::speculative_lossless_parity ||
+                   evidence_required == EvidenceKind::zero_ulp_parity ||
+                   evidence_required == EvidenceKind::bitwise_parity;
+        case Quality::speculative_parity:
+            return evidence_required == EvidenceKind::speculative_lossless_parity;
         case Quality::bounded_drift:
             return evidence_required == EvidenceKind::bounded_drift_gate && drift_limits.valid();
         }
@@ -181,7 +194,273 @@ struct BuiltExecutionPlan {
     models::FamilyId family = models::FamilyId::unknown;
     Nvfp4ExecutionPlan nvfp4{};
     ExecutionSchedule execution{};
+    int planned_sequences = 1;
+    int planned_decode_writers = 0;
+    bool allows_split_windows = false;
+    DrafterKind planned_drafter = DrafterKind::none;
+    int planned_draft_tokens = 0;
+    bool planned_grow_kv = false;
+    VisionMode planned_vision = VisionMode::disabled;
+    int min_expert_pool_slots = 0;
 };
+
+// Checkpoint II: post-allocation reconciliation before advertising READY.
+// Catches silent post-plan shrinkage or feature fallback (e.g. batch slot cap,
+// verify window shrink, silent KV format downgrade, drafter disable, or pool
+// erosion below the required expert floor).
+enum class ReconcileError : std::uint8_t {
+    ok = 0,
+    invalid_plan,
+    silent_fallback,
+    sequence_deficit,
+    writer_deficit,
+    verify_row_deficit,
+    residency_downgrade,
+    kv_format_mismatch,
+    feature_downgrade,
+    drafter_downgrade,
+    vision_downgrade,
+    expert_pool_below_floor,
+};
+
+struct AllocationSnapshot {
+    int allocated_sequences = 0;
+    int allocated_decode_writers = 0;
+    int allocated_verify_rows = 0;
+    std::optional<memory::KvFormat> allocated_kv{};
+    bool kv_growing = false;
+    DrafterKind drafter_loaded = DrafterKind::none;
+    int drafter_max_tokens = 0;
+    VisionMode vision_mode = VisionMode::disabled;
+    bool all_resident_actual = false;
+    int expert_pool_slots = 0;
+    bool silent_fallback_occurred = false;
+};
+
+struct ReconcileResult {
+    ReconcileError error = ReconcileError::ok;
+    const char* reason = "";
+
+    constexpr bool ok() const noexcept { return error == ReconcileError::ok; }
+    constexpr explicit operator bool() const noexcept { return ok(); }
+};
+
+namespace detail {
+
+inline ExecutionSchedule legacy_plan_schedule(const BuiltExecutionPlan& plan) noexcept {
+    const int writers = plan.planned_decode_writers > 0
+        ? plan.planned_decode_writers
+        : (std::min)(plan.planned_sequences, plan.effective_window_rows);
+    ExecutionSchedule synth{};
+    synth.sequences = plan.planned_sequences;
+    synth.decode_rows = writers;
+    synth.verify_rows = plan.verification.rows;
+    synth.drafter = plan.planned_drafter;
+    synth.draft_tokens = plan.planned_draft_tokens;
+    synth.draft_reservation = SpeculationReservation::mandatory_per_writer;
+    synth.split_windows = plan.allows_split_windows;
+    synth.kv = plan.runtime_policy.kv_format();
+    synth.grow_kv = plan.planned_grow_kv;
+    synth.vision = plan.planned_vision;
+    synth.min_expert_pool_slots = plan.min_expert_pool_slots;
+    return synth;
+}
+
+inline ReconcileResult reconcile_schedule_fields(const ExecutionSchedule& schedule,
+                                                 const AllocationSnapshot& actual) noexcept {
+    if (actual.silent_fallback_occurred) {
+        return {ReconcileError::silent_fallback, "allocator reported a silent post-plan fallback"};
+    }
+    if (actual.allocated_sequences < schedule.sequences) {
+        return {ReconcileError::sequence_deficit, "allocated sequences fell below planned residency"};
+    }
+    if (actual.allocated_decode_writers < schedule.decode_rows) {
+        return {ReconcileError::writer_deficit, "allocated decode writers fell below planned window width"};
+    }
+    const int need_verify_rows = (std::max)(schedule.verify_rows, schedule.required_verify_rows());
+    if (actual.allocated_verify_rows < need_verify_rows) {
+        return {ReconcileError::verify_row_deficit, "allocated verification rows fell below planned budget"};
+    }
+    if (schedule.kv) {
+        if (!actual.allocated_kv || !memory::valid_format(*actual.allocated_kv) ||
+            *actual.allocated_kv != *schedule.kv) {
+            return {ReconcileError::kv_format_mismatch,
+                    "allocated KV format missing or differs from planned KV format"};
+        }
+    }
+    if (schedule.grow_kv && !actual.kv_growing) {
+        return {ReconcileError::feature_downgrade, "allocated KV cache lost required dynamic growth"};
+    }
+    if (actual.drafter_loaded != schedule.drafter ||
+        (schedule.drafter != DrafterKind::none && actual.drafter_max_tokens < schedule.draft_tokens)) {
+        return {ReconcileError::drafter_downgrade, "allocated drafter differs from or caps planned speculation"};
+    }
+    if (actual.vision_mode < schedule.vision) {
+        return {ReconcileError::vision_downgrade, "allocated vision scheduling fell below planned mode"};
+    }
+    if (schedule.min_expert_pool_slots > 0 && actual.expert_pool_slots < schedule.min_expert_pool_slots) {
+        return {ReconcileError::expert_pool_below_floor, "allocated expert pool fell below minimum slot floor"};
+    }
+    return {ReconcileError::ok, ""};
+}
+
+}  // namespace detail
+
+// Checkpoint II (State 4: Actual Allocation): post-allocation reconciliation
+// directly against an ExecutionSchedule before advertising READY.
+inline ReconcileResult reconcile_allocation(const ExecutionSchedule& schedule,
+                                            const AllocationSnapshot& actual) noexcept {
+    if (!schedule) {
+        return {ReconcileError::invalid_plan, "cannot reconcile against an invalid execution schedule"};
+    }
+    return detail::reconcile_schedule_fields(schedule, actual);
+}
+
+inline ReconcileResult reconcile_allocation(const BuiltExecutionPlan& plan,
+                                            const AllocationSnapshot& actual) noexcept {
+    if (plan.effective_window_rows <= 0 || plan.verification.rows <= 0 || plan.planned_sequences < 1) {
+        return {ReconcileError::invalid_plan, "cannot reconcile against an unbuilt or invalid execution plan"};
+    }
+    const ExecutionSchedule sched = plan.execution ? plan.execution : detail::legacy_plan_schedule(plan);
+    if (const auto base = detail::reconcile_schedule_fields(sched, actual); !base) return base;
+    if (plan.all_resident && !actual.all_resident_actual) {
+        return {ReconcileError::residency_downgrade, "all-resident execution silently downgraded to hybrid"};
+    }
+    if (!actual.allocated_kv || !memory::valid_format(*actual.allocated_kv) ||
+        *actual.allocated_kv != plan.runtime_policy.kv_format()) {
+        return {ReconcileError::kv_format_mismatch, "allocated KV format missing or differs from planned KV format"};
+    }
+    return {ReconcileError::ok, ""};
+}
+
+// Checkpoint III (State 5: Runtime Eligibility): lightweight step boundary guard.
+// Pure constexpr POD check so hot loops can reject writer overruns, verify-row
+// overruns, proposal-eligibility violations, unplanned window splits, or dynamic
+// pool erosion without heap allocation.
+enum class RuntimeViolation : std::uint8_t {
+    ok = 0,
+    invalid_plan,
+    sequence_limit_exceeded,
+    writer_limit_exceeded,
+    verify_row_limit_exceeded,
+    drafter_budget_exceeded,
+    unplanned_window_split,
+    expert_pool_below_floor,
+};
+
+struct RuntimeStepState {
+    int active_sequences = 1;
+    int staged_writers = 1;
+    int step_verify_rows = 1;
+    int draft_tokens_per_writer = 0;
+    int current_expert_pool_slots = 0;
+    bool split_window_used = false;
+    // Optional explicit total proposal rows in this step (-1 derives from draft_tokens_per_writer).
+    int step_proposal_rows = -1;
+};
+
+struct RuntimeGuardResult {
+    RuntimeViolation violation = RuntimeViolation::ok;
+    const char* reason = "";
+
+    constexpr bool ok() const noexcept { return violation == RuntimeViolation::ok; }
+    constexpr explicit operator bool() const noexcept { return ok(); }
+};
+
+inline RuntimeGuardResult check_runtime_step(const ExecutionSchedule& schedule,
+                                             const RuntimeStepState& step) noexcept {
+    if (!schedule) {
+        return {RuntimeViolation::invalid_plan, "cannot validate step against an invalid execution schedule"};
+    }
+    if (step.active_sequences < 1 || step.active_sequences > schedule.sequences) {
+        return {RuntimeViolation::sequence_limit_exceeded, "active sequences outside planned residency bounds"};
+    }
+    if (step.staged_writers < 1 || step.staged_writers > schedule.decode_rows ||
+        step.staged_writers > step.active_sequences) {
+        return {RuntimeViolation::writer_limit_exceeded, "staged writers exceed planned decode width or active sequences"};
+    }
+    if (step.draft_tokens_per_writer < 0 ||
+        (step.draft_tokens_per_writer > 0 &&
+         (schedule.drafter == DrafterKind::none ||
+          step.draft_tokens_per_writer > schedule.draft_tokens))) {
+        return {RuntimeViolation::drafter_budget_exceeded, "step draft tokens exceed planned drafter budget"};
+    }
+    const int max_props = schedule.max_step_proposals(step.staged_writers);
+    if (step.step_proposal_rows >= 0) {
+        if (step.step_proposal_rows > max_props) {
+            return {RuntimeViolation::drafter_budget_exceeded,
+                    "step proposal rows exceed runtime eligibility for active writers"};
+        }
+        const std::int64_t expected_rows =
+            std::int64_t(step.staged_writers) + std::int64_t(step.step_proposal_rows);
+        if (step.step_verify_rows < expected_rows || step.step_verify_rows > schedule.verify_rows) {
+            return {RuntimeViolation::verify_row_limit_exceeded, "step verify rows violate planned verification budget"};
+        }
+    } else {
+        switch (schedule.draft_reservation) {
+        case SpeculationReservation::mandatory_per_writer: {
+            const std::int64_t min_rows =
+                std::int64_t(step.staged_writers) * (1 + std::int64_t(step.draft_tokens_per_writer));
+            if (step.step_verify_rows < min_rows || step.step_verify_rows > schedule.verify_rows) {
+                return {RuntimeViolation::verify_row_limit_exceeded,
+                        "step verify rows violate planned verification budget"};
+            }
+            break;
+        }
+        case SpeculationReservation::opportunistic_spare_rows: {
+            if (step.draft_tokens_per_writer > 0 && max_props == 0) {
+                return {RuntimeViolation::drafter_budget_exceeded,
+                        "opportunistic drafter cannot emit proposals when zero spare verify rows remain"};
+            }
+            const std::int64_t min_rows = step.draft_tokens_per_writer > 0
+                ? (std::int64_t(step.staged_writers) + 1)
+                : std::int64_t(step.staged_writers);
+            const std::int64_t max_allowed =
+                std::int64_t(step.staged_writers) + std::int64_t(max_props);
+            if (step.step_verify_rows < min_rows ||
+                step.step_verify_rows > max_allowed ||
+                step.step_verify_rows > schedule.verify_rows) {
+                return {RuntimeViolation::verify_row_limit_exceeded,
+                        "step verify rows violate opportunistic verification budget"};
+            }
+            break;
+        }
+        case SpeculationReservation::solo_only_in_batch: {
+            if (step.staged_writers > 1 && step.draft_tokens_per_writer > 0) {
+                return {RuntimeViolation::drafter_budget_exceeded,
+                        "solo-only drafter cannot emit proposals in a batched step"};
+            }
+            const std::int64_t min_rows = step.staged_writers == 1
+                ? (1 + std::int64_t(step.draft_tokens_per_writer))
+                : std::int64_t(step.staged_writers);
+            const std::int64_t max_allowed =
+                std::int64_t(step.staged_writers) + std::int64_t(max_props);
+            if (step.step_verify_rows < min_rows ||
+                step.step_verify_rows > max_allowed ||
+                step.step_verify_rows > schedule.verify_rows) {
+                return {RuntimeViolation::verify_row_limit_exceeded,
+                        "step verify rows violate planned verification budget"};
+            }
+            break;
+        }
+        }
+    }
+    if (step.split_window_used && !schedule.split_windows) {
+        return {RuntimeViolation::unplanned_window_split, "runtime split a decode window without plan authorization"};
+    }
+    if (schedule.min_expert_pool_slots > 0 && step.current_expert_pool_slots < schedule.min_expert_pool_slots) {
+        return {RuntimeViolation::expert_pool_below_floor, "runtime expert pool shrunk below minimum floor"};
+    }
+    return {RuntimeViolation::ok, ""};
+}
+
+inline RuntimeGuardResult check_runtime_step(const BuiltExecutionPlan& plan,
+                                             const RuntimeStepState& step) noexcept {
+    if (plan.effective_window_rows <= 0 || plan.verification.rows <= 0 || plan.planned_sequences < 1) {
+        return {RuntimeViolation::invalid_plan, "cannot validate step against an unbuilt or invalid execution plan"};
+    }
+    return check_runtime_step(plan.execution ? plan.execution : detail::legacy_plan_schedule(plan), step);
+}
 
 struct BuildResult {
     BuildError error = BuildError::ok;
@@ -202,7 +481,11 @@ public:
     // Engines with a native verifier can resolve the schedule alone. No
     // kernel, memory placement or numerical evidence is inferred here.
     ExecutionSchedule build_schedule(const ExecutionRequest& request, int available_rows) const noexcept {
-        if (!capabilities_) return {0, 0, "missing execution capabilities"};
+        if (!capabilities_) {
+            ExecutionSchedule fail{};
+            fail.error = "missing execution capabilities";
+            return fail;
+        }
         return resolve_execution(*capabilities_, request, available_rows);
     }
 
@@ -236,6 +519,16 @@ public:
         return *this;
     }
 
+    EngineBuilder& with_provider(
+        const backends::ProviderContract& provider,
+        backends::OptimizationTier required_tier = backends::OptimizationTier::portable,
+        backends::OperationMask required_ops = backends::kAllOperationMask) noexcept {
+        provider_.emplace(provider);
+        required_tier_ = required_tier;
+        required_ops_ = required_ops;
+        return *this;
+    }
+
     EngineBuilder& with_free_bytes(std::uint64_t free_bytes, std::uint64_t reserve_bytes = 0) noexcept {
         free_bytes_ = free_bytes;
         reserve_bytes_ = reserve_bytes;
@@ -250,12 +543,10 @@ public:
         const backends::ProviderContract& provider,
         const ExecutionContract& contract,
         bool all_resident,
-        backends::OptimizationTier tier = backends::OptimizationTier::portable) noexcept {
+        backends::OptimizationTier tier = backends::OptimizationTier::portable,
+        backends::OperationMask required_ops = backends::kAllOperationMask) noexcept {
         if (!provider.consistent() || !contract.accepts(provider.backend, all_resident)) return false;
-        for (const auto op : backends::kAllOperations) {
-            if (!provider.supports(op, tier, contract.numerical.quality, all_resident)) return false;
-        }
-        return true;
+        return provider.supports_mask(required_ops, tier, contract.numerical.quality, all_resident);
     }
 
     static constexpr bool validate_nvfp4_against_provider(
@@ -304,6 +595,15 @@ public:
         const bool all_resident = config_.placement_facts.eligible();
         if (!contract_.accepts(config_.backend_caps.backend, all_resident)) {
             return {BuildError::invalid_contract, "numerical contract rejected for backend/placement", {}};
+        }
+        if (provider_) {
+            if (provider_->backend != config_.backend_caps.backend ||
+                !validate_against_provider(*provider_, contract_, all_resident,
+                                           required_tier_, required_ops_)) {
+                return {BuildError::backend_mismatch,
+                        "backend provider does not satisfy required operations, tier, quality, or residency",
+                        {}};
+            }
         }
         if (!config_.drafter.valid()) {
             return {BuildError::invalid_drafter, "invalid drafter policy", {}};
@@ -385,11 +685,16 @@ public:
                 return {BuildError::invalid_nvfp4_contract,
                         "NVFP4 routed experts require 16-byte global scale tail", {}};
             }
+            if (provider_ && !validate_nvfp4_against_provider(*provider_, nvfp4_)) {
+                return {BuildError::backend_unsupported_nvfp4,
+                        "backend provider does not support NVFP4 routed decode", {}};
+            }
 
             const bool sm120_family = config_.backend_caps.backend == Backend::cuda &&
                                       (config_.reported_device_code == 120 || config_.reported_device_code == 121);
             const bool pair_nvfp4 = nvfp4_.gate_up_type == kNvfp4 && nvfp4_.down_type == kNvfp4;
-            const bool can_w4a4 = sm120_family && nvfp4_.fp4_tc_available && pair_nvfp4;
+            const bool provider_allows_w4a4 = !provider_ || provider_->supports_nvfp4_prefill_w4a4();
+            const bool can_w4a4 = sm120_family && nvfp4_.fp4_tc_available && pair_nvfp4 && provider_allows_w4a4;
             const char* req_env = "w4a8";
             if (nvfp4_.requested_prefill == Nvfp4PrefillPolicy::w4a4) {
                 req_env = "w4a4";
@@ -403,6 +708,10 @@ public:
             if (path == prefill::Nvfp4PrefillPath::FusedW4A4) {
                 resolved_prefill = Nvfp4PrefillPolicy::w4a4;
             } else if (path == prefill::Nvfp4PrefillPath::LegacyMmqOrF16) {
+                resolved_prefill = Nvfp4PrefillPolicy::fp16_reference;
+            }
+            if (resolved_prefill == Nvfp4PrefillPolicy::w4a8 &&
+                provider_ && !provider_->supports_nvfp4_prefill_w4a8()) {
                 resolved_prefill = Nvfp4PrefillPolicy::fp16_reference;
             }
             nvfp4_plan.enabled = true;
@@ -444,6 +753,18 @@ public:
             if (!execution) return {BuildError::unsupported_execution, execution.error, {}};
         } else if (contract_.features) {
             return {BuildError::unsupported_execution, "missing execution capabilities", {}};
+        } else if (config_.drafter.kind != DrafterKind::none) {
+            // Enforce verify-row conservation even when capabilities_ is omitted:
+            // without explicit split-window authorization, planned writers * (1 + draft_tokens)
+            // must fit within verification.rows so Checkpoints I, II, and III agree.
+            const int legacy_writers = (std::min)(contract_.acceptance.max_slots, verification.rows);
+            const std::int64_t required_rows =
+                std::int64_t(legacy_writers) * (1 + std::int64_t(config_.drafter.max_draft_tokens));
+            if (required_rows > std::int64_t(verification.rows)) {
+                return {BuildError::invalid_window_budget,
+                        "verification rows cannot fit planned slots and draft tokens without split windows",
+                        {}};
+            }
         }
 
         std::uint64_t allocatable = 0;
@@ -467,6 +788,16 @@ public:
         built.moe_max_active_groups = moe_groups;
         built.family = has_model_ ? model_.id : models::FamilyId::unknown;
         built.nvfp4 = nvfp4_plan;
+        built.planned_sequences = contract_.acceptance.max_slots;
+        built.planned_decode_writers = capabilities_
+            ? execution.decode_rows
+            : (std::min)(contract_.acceptance.max_slots, verification.rows);
+        built.allows_split_windows = capabilities_ ? capabilities_->split_windows : false;
+        built.planned_drafter = config_.drafter.kind;
+        built.planned_draft_tokens = config_.drafter.max_draft_tokens;
+        built.planned_grow_kv = contract_.features ? contract_.features->grow_kv : false;
+        built.planned_vision = contract_.features ? contract_.features->vision : VisionMode::disabled;
+        built.min_expert_pool_slots = capabilities_ ? capabilities_->min_expert_pool_slots : 0;
         return {BuildError::ok, "", std::move(built)};
     }
 
@@ -484,6 +815,9 @@ private:
     bool has_moe_ = false;
     bool has_model_ = false;
     bool has_nvfp4_ = false;
+    std::optional<backends::ProviderContract> provider_;
+    backends::OptimizationTier required_tier_ = backends::OptimizationTier::portable;
+    backends::OperationMask required_ops_ = backends::kAllOperationMask;
 };
 
 } // namespace strata::execution

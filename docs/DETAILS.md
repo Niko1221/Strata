@@ -1320,7 +1320,9 @@ ones are converted to PNG first). Chat apps with image upload work the same way.
 
 **How it works inside.** The encoder turns the picture into rows of the width of the model's word embeddings. Strata puts them
 where the prompt has `<|image_pad|>` tokens and gives each its 2-D position (row and column; interleaved M-RoPE). Answers
-match llama.cpp's multimodal implementation token for token on our test images.
+match llama.cpp's multimodal implementation token for token on our test images. For Muse-Glimmer when falling back to CPU
+vision encoding, `"glimmer_image_max_side"` in the server config caps the image long side (default `1024` px on CPU fallback;
+`0` disables capping, `#12188`) so high-resolution phone photos do not stall CPU encoding.
 
 ---
 

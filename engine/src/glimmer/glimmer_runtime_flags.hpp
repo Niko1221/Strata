@@ -34,6 +34,13 @@ enum class VisionFastMode : std::uint8_t {
     Resident = 2,
 };
 
+enum class Df2SelectorMode : std::uint8_t {
+    Greedy = 0,
+    Bellman = 1,
+    Viterbi = 2,
+    Tree = 3,
+};
+
 namespace detail {
 
 constexpr char ascii_lower(char c) noexcept {
@@ -232,6 +239,18 @@ constexpr DraftDevicePref parse_draft_device_pref(const char* val) noexcept {
     return DraftDevicePref::Auto;
 }
 
+constexpr Df2SelectorMode parse_df2_selector_mode(const char* val) noexcept {
+    if (val == nullptr || val[0] == '\0') {
+        return Df2SelectorMode::Tree;
+    }
+    const std::string_view sv(val);
+    if (detail::eq_ascii_icase(sv, "greedy"))  return Df2SelectorMode::Greedy;
+    if (detail::eq_ascii_icase(sv, "bellman")) return Df2SelectorMode::Bellman;
+    if (detail::eq_ascii_icase(sv, "viterbi")) return Df2SelectorMode::Viterbi;
+    if (detail::eq_ascii_icase(sv, "tree"))    return Df2SelectorMode::Tree;
+    return Df2SelectorMode::Tree;
+}
+
 // Typed snapshot of all Muse-Glimmer runtime environment flags across v0.2.38,
 // the opt-in CUDA/ViT perf flags, and the Volta sm_70 packing flags.
 struct GlimmerRuntimeFlags {
@@ -245,6 +264,8 @@ struct GlimmerRuntimeFlags {
     static constexpr int kMaxV70Blocks = 4096;
     static constexpr int kDefaultTiles70Warps = 8;
     static constexpr int kMaxNcDeqMib = 16384;
+    static constexpr int kMinVramReserveMib = 64;
+    static constexpr int kMaxVramReserveMib = 131072;
     static constexpr double kMinVramGibCap = 4.0;
 
     // ---- v0.2.38 glimmer_engine.cu flags ----
@@ -263,6 +284,7 @@ struct GlimmerRuntimeFlags {
     int tc16_bm_mode = 0;                     // GLIMMER_TC16_BM (0=auto, 16/32/64)
     int kv_resident_override = -1;            // GLIMMER_KV_RESIDENT (-1=auto, 0..13)
     double vram_gib_cap = 0.0;                // GLIMMER_VRAM_GIB (0=disabled, else >= 4.0)
+    int vram_reserve_mib = 0;                 // GLIMMER_VRAM_RESERVE_MIB (0=auto, else 64..131072 MiB; #11621)
     int kv_flash_fp32_override = -1;          // GLIMMER_KV_FLASH_FP32 (-1=auto, 0=off, 1=on)
     int sm61_dp4a_override = -1;              // GLIMMER_SM61_DP4A (-1=auto, 0=off, 1=on)
     int prefill_chunk = 0;                    // GLIMMER_PREFILL_CHUNK (0=auto, else 64..8192)
@@ -273,6 +295,8 @@ struct GlimmerRuntimeFlags {
     int tap_pinned_override = -1;             // GLIMMER_TAP_PINNED (-1=auto, 0=off, 1=on)
     bool disable_iq_repack = false;           // GLIMMER_DISABLE_IQ_REPACK
     bool disable_sm86_tiled = false;          // GLIMMER_DISABLE_SM86_TILED
+    bool tiles_sm75 = false;                  // GLIMMER_TILES_SM75
+    int tiles_sm75_override = -1;             // GLIMMER_TILES_SM75 (-1=auto [ON on sm_75], 0=off, 1=on)
     bool fuse_q8_epi = true;                  // GLIMMER_FUSE_Q8_EPI
     bool pf_q8tile = true;                    // GLIMMER_PF_Q8TILE
     int nc_deq_mib = -1;                      // GLIMMER_NC_DEQ_MIB (-1=auto, 0=full, >0 MiB)
@@ -288,9 +312,12 @@ struct GlimmerRuntimeFlags {
     int q4k_group_repack_override = -1;   // GLIMMER_Q4K_GROUP_REPACK (-1=auto, 0=off, 1=on)
     bool kvq_tc_split = false;            // GLIMMER_KVQ_TC_SPLIT
     int kvq_tc_split_override = -1;       // GLIMMER_KVQ_TC_SPLIT (-1=auto, 0=off, 1=on)
+    bool kv_split_rs = false;             // GLIMMER_KV_SPLIT_RS
+    int kv_split_rs_override = -1;        // GLIMMER_KV_SPLIT_RS (-1=auto [ON for SIMT Split-KV], 0=off, 1=on)
     bool sm86_int8_prefill = false;       // GLIMMER_SM86_INT8_PREFILL
     bool batch_sync_consolidate = false;  // GLIMMER_BATCH_SYNC_CONSOLIDATE
     bool vision_gpu_fast = false;         // GLIMMER_VISION_GPU_FAST
+    int vision_gpu_fast_override = -1;    // GLIMMER_VISION_GPU_FAST (-1=auto [ON sm_80+], 0=off, 1=on)
     bool vision_gpu_resident = false;     // GLIMMER_VISION_GPU_RESIDENT
 
     // ---- Volta sm_70 packing flags ----
@@ -298,6 +325,17 @@ struct GlimmerRuntimeFlags {
     bool tiles70 = true;                        // GLIMMER_TILES70
     int v70_blocks = kDefaultV70Blocks;         // GLIMMER_V70_BLOCKS (unified default, [1, 4096])
     int tiles70_warps = kDefaultTiles70Warps;   // GLIMMER_TILES70_WARPS (4, 8, or 16)
+
+    // ---- DFlash-2 selector / adaptive / tree / suffix flags ----
+    Df2SelectorMode df2_selector = Df2SelectorMode::Tree;   // GLIMMER_DF2_SELECTOR
+    float df2_tau = 1.5f;                                   // GLIMMER_DF2_TAU [0.1, 10.0]
+    float df2_beta0 = 0.5f;                                 // GLIMMER_DF2_BETA0 [0.0, 2.0]
+    float df2_beta_deep = 0.5f;                             // GLIMMER_DF2_BETA_DEEP [0.0, 2.0]
+    float df2_gamma = 1.0f;                                 // GLIMMER_DF2_GAMMA [0.1, 1.0]
+    float df2_logz = 0.0f;                                  // GLIMMER_DF2_LOGZ [0.0, 2.0]
+    float df2_tau_ramp = 0.0f;                              // GLIMMER_DF2_TAU_RAMP [0.0, 1.0]
+    bool df2_adaptive = false;                              // GLIMMER_DF2_ADAPTIVE
+    bool suffix_strict = true;                              // GLIMMER_SUFFIX_STRICT
 
     constexpr bool ze_spec() const noexcept {
         return spec_mode == SpecMode::Ze;
@@ -331,6 +369,11 @@ struct GlimmerRuntimeFlags {
         if (!(vram_gib_cap >= kMinVramGibCap)) {
             vram_gib_cap = 0.0;
         }
+        if (vram_reserve_mib < kMinVramReserveMib) {
+            vram_reserve_mib = 0;
+        } else if (vram_reserve_mib > kMaxVramReserveMib) {
+            vram_reserve_mib = kMaxVramReserveMib;
+        }
         if (kv_flash_fp32_override < -1 || kv_flash_fp32_override > 1) {
             kv_flash_fp32_override = -1;
         }
@@ -361,6 +404,24 @@ struct GlimmerRuntimeFlags {
         }
         if (tiles70_warps != 4 && tiles70_warps != 8 && tiles70_warps != 16) {
             tiles70_warps = kDefaultTiles70Warps;
+        }
+        if (!(df2_tau >= 0.1f && df2_tau <= 10.0f)) {
+            df2_tau = (df2_tau > 10.0f) ? 10.0f : ((df2_tau < 0.1f && df2_tau > 0.0f) ? 0.1f : 1.5f);
+        }
+        if (!(df2_beta0 >= 0.0f && df2_beta0 <= 2.0f)) {
+            df2_beta0 = (df2_beta0 > 2.0f) ? 2.0f : 0.5f;
+        }
+        if (!(df2_beta_deep >= 0.0f && df2_beta_deep <= 2.0f)) {
+            df2_beta_deep = (df2_beta_deep > 2.0f) ? 2.0f : 0.5f;
+        }
+        if (!(df2_gamma >= 0.1f && df2_gamma <= 1.0f)) {
+            df2_gamma = (df2_gamma > 1.0f) ? 1.0f : ((df2_gamma < 0.1f && df2_gamma > 0.0f) ? 0.1f : 1.0f);
+        }
+        if (!(df2_logz >= 0.0f && df2_logz <= 2.0f)) {
+            df2_logz = (df2_logz > 2.0f) ? 2.0f : 0.0f;
+        }
+        if (!(df2_tau_ramp >= 0.0f && df2_tau_ramp <= 1.0f)) {
+            df2_tau_ramp = (df2_tau_ramp > 1.0f) ? 1.0f : 0.0f;
         }
     }
 
@@ -394,6 +455,8 @@ struct GlimmerRuntimeFlags {
         }
 
         f.vram_gib_cap = parse_env_double(lookup("GLIMMER_VRAM_GIB"), kMinVramGibCap, 0.0);
+        f.vram_reserve_mib = parse_env_int(lookup("GLIMMER_VRAM_RESERVE_MIB"),
+                                           kMinVramReserveMib, kMaxVramReserveMib, 0);
         f.kv_flash_fp32_override = parse_env_tristate(lookup("GLIMMER_KV_FLASH_FP32"));
         f.sm61_dp4a_override = parse_env_tristate(lookup("GLIMMER_SM61_DP4A"));
         f.prefill_chunk = parse_env_int_clamped(lookup("GLIMMER_PREFILL_CHUNK"),
@@ -405,6 +468,8 @@ struct GlimmerRuntimeFlags {
         f.tap_pinned_override = parse_env_tristate(lookup("GLIMMER_TAP_PINNED"));
         f.disable_iq_repack = parse_env_bool(lookup("GLIMMER_DISABLE_IQ_REPACK"), false);
         f.disable_sm86_tiled = parse_env_bool(lookup("GLIMMER_DISABLE_SM86_TILED"), false);
+        f.tiles_sm75_override = parse_env_tristate(lookup("GLIMMER_TILES_SM75"));
+        f.tiles_sm75 = (f.tiles_sm75_override == 1);
         f.fuse_q8_epi = parse_env_bool(lookup("GLIMMER_FUSE_Q8_EPI"), true);
         f.pf_q8tile = parse_env_bool(lookup("GLIMMER_PF_Q8TILE"), true);
         f.nc_deq_mib = parse_env_int(lookup("GLIMMER_NC_DEQ_MIB"), 0, kMaxNcDeqMib, -1);
@@ -426,9 +491,12 @@ struct GlimmerRuntimeFlags {
         f.q4k_group_repack = (f.q4k_group_repack_override == 1);
         f.kvq_tc_split_override = parse_env_tristate(lookup("GLIMMER_KVQ_TC_SPLIT"));
         f.kvq_tc_split = (f.kvq_tc_split_override == 1);
+        f.kv_split_rs_override = parse_env_tristate(lookup("GLIMMER_KV_SPLIT_RS"));
+        f.kv_split_rs = (f.kv_split_rs_override == 1);
         f.sm86_int8_prefill = parse_env_bool(lookup("GLIMMER_SM86_INT8_PREFILL"), false);
         f.batch_sync_consolidate = parse_env_bool(lookup("GLIMMER_BATCH_SYNC_CONSOLIDATE"), false);
-        f.vision_gpu_fast = parse_env_bool(lookup("GLIMMER_VISION_GPU_FAST"), false);
+        f.vision_gpu_fast_override = parse_env_tristate(lookup("GLIMMER_VISION_GPU_FAST"));
+        f.vision_gpu_fast = (f.vision_gpu_fast_override == 1);
         f.vision_gpu_resident = parse_env_bool(lookup("GLIMMER_VISION_GPU_RESIDENT"), false);
 
         // Volta sm_70 packing flags
@@ -438,6 +506,17 @@ struct GlimmerRuntimeFlags {
                                              1, kMaxV70Blocks, kDefaultV70Blocks);
         f.tiles70_warps = parse_tiles70_warps(lookup("GLIMMER_TILES70_WARPS"),
                                               kDefaultTiles70Warps);
+
+        // DFlash-2 redesign flags
+        f.df2_selector = parse_df2_selector_mode(lookup("GLIMMER_DF2_SELECTOR"));
+        f.df2_tau = static_cast<float>(parse_env_double(lookup("GLIMMER_DF2_TAU"), 0.1, 1.5));
+        f.df2_beta0 = static_cast<float>(parse_env_double(lookup("GLIMMER_DF2_BETA0"), 0.0, 0.5));
+        f.df2_beta_deep = static_cast<float>(parse_env_double(lookup("GLIMMER_DF2_BETA_DEEP"), 0.0, 0.5));
+        f.df2_gamma = static_cast<float>(parse_env_double(lookup("GLIMMER_DF2_GAMMA"), 0.1, 1.0));
+        f.df2_logz = static_cast<float>(parse_env_double(lookup("GLIMMER_DF2_LOGZ"), 0.0, 0.0));
+        f.df2_tau_ramp = static_cast<float>(parse_env_double(lookup("GLIMMER_DF2_TAU_RAMP"), 0.0, 0.0));
+        f.df2_adaptive = parse_env_bool(lookup("GLIMMER_DF2_ADAPTIVE"), false);
+        f.suffix_strict = parse_env_bool(lookup("GLIMMER_SUFFIX_STRICT"), true);
 
         f.normalize();
         return f;

@@ -9,7 +9,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 // Render the two actual Models branches with snapshots in place of polling a live engine.
 const require = createRequire(import.meta.url);
 const snapshots = {
-  native: 'module.exports = { useNative: () => globalThis.fixture.native, installedListPending: () => false, nativeSettled: () => true };',
+  native: 'module.exports = { useNative: () => globalThis.fixture.native, installedListPending: () => false, nativeSettled: () => true, isTp2Active: i => !!i && (i.tpDegree === 2 || Number(i.metrics?.engine?.tp) >= 2 || i.metrics?.engine?.tp_active === true || i.metrics?.engine?.tp2 === true) };',
   store: 'module.exports = { useStore: fn => fn(globalThis.fixture.store), useLifecycle: () => ({ allowed: true }) };',
 };
 const bundle = await build({

@@ -69,6 +69,35 @@ class MuseGlimmerServingVision(unittest.TestCase):
         Image.new("RGB", (w, h), "blue").save(buf, "PNG")
         return buf.getvalue()
 
+    def test_cpu_picture_cap_follows_effective_glimmer_mode(self):
+        from serve import muse_kind
+        cfg = {"exe": "component:strata-glimmer", "args": ["--mmproj", "vision.gguf", "--vision-mode", "cpu"]}
+        limit = muse_kind.cpu_image_max_side
+        self.assertEqual(limit(cfg), 0)
+        cfg["glimmer_image_max_side"] = 672
+        self.assertEqual(limit(cfg), 672)
+        self.assertEqual(limit(dict(cfg, glimmer_image_max_side=0)), 0)
+        self.assertEqual(limit(dict(cfg, exe="component:strata-muse")), 0)
+        self.assertEqual(limit(dict(cfg, ui_vision_enabled=False)), 0)
+        self.assertEqual(limit(dict(cfg, args=["--mmproj", "vision.gguf"])), 0)
+        for mode in ("gpu", "auto"):
+            self.assertEqual(limit(dict(cfg, user_args=["--vision-mode", mode])), 0)
+        for bad in (True, -1, 0.5, "672", None, 8193):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "glimmer_image_max_side"):
+                limit(dict(cfg, glimmer_image_max_side=bad))
+
+    def test_cpu_picture_cap_preserves_shape_and_checks_the_original(self):
+        from serve import muse_kind
+        large = self._png_bytes(700, 1200)
+        small = self._png_bytes(672, 392)
+        self.assertEqual(muse_kind.normalize_image(large), large)
+        self.assertEqual(muse_kind.normalize_image(small, max_side=672), small)
+        limited = muse_kind.normalize_image(large, max_side=672)
+        self.assertEqual(muse_kind._header_dims(limited), (392, 672))
+        for invalid in (large[:-12], self._png_bytes(8193, 1)):
+            with self.assertRaises(ValueError):
+                muse_kind.normalize_image(invalid, max_side=672)
+
     def test_normalize_image_rejects_gif_and_truncated_png(self):
         from serve import muse_kind
         gif = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\xff\xff\xff\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;"
@@ -78,6 +107,55 @@ class MuseGlimmerServingVision(unittest.TestCase):
             muse_kind.normalize_image(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR")
         good = self._png_bytes()
         self.assertEqual(muse_kind.normalize_image(good), good)
+
+    def test_11880_mpo_phone_jpeg_accepted_in_normalize_and_rgb(self):
+        """#11880: Phone JPEGs with embedded secondary gain-map/depth image (MPO, is_animated=True) must be accepted."""
+        try:
+            from PIL import Image
+        except ImportError:
+            self.skipTest("Pillow not installed")
+        from serve import muse_kind, muse_vision
+        buf1, buf2 = io.BytesIO(), io.BytesIO()
+        Image.new("RGB", (24, 16), (200, 40, 20)).save(buf1, "JPEG")
+        Image.new("RGB", (12, 8), (10, 20, 30)).save(buf2, "JPEG")
+        j1, j2 = buf1.getvalue(), buf2.getvalue()
+        # Construct a valid 2-frame MPO with APP2 MPF header right after SOI (FF D8) so Pillow detects format == "MPO"
+        mpf_body = (
+            b"II\x2a\x00" + struct.pack("<I", 8)
+            + struct.pack("<H", 3)
+            + struct.pack("<HHII", 0xB000, 7, 4, int.from_bytes(b"0100", "little"))
+            + struct.pack("<HHII", 0xB001, 4, 1, 2)
+            + struct.pack("<HHII", 0xB002, 7, 32, 50)
+            + struct.pack("<I", 0)
+            + struct.pack("<IIII", 0x00030000, len(j1), 0, 0)
+            + struct.pack("<IIII", 0x00000000, len(j2), 0, 0)
+        )
+        # Recompute offsets relative to MPF TIFF header start (index 10 after SOI+FF E2+len+MPF\0)
+        app2_hdr_len = 2 + 2 + 4 + len(mpf_body)
+        img1_size = len(j1) + app2_hdr_len
+        img2_offset = img1_size - (2 + 2 + 2 + 4)  # relative to II* header inside APP2
+        mpf_body = (
+            b"II\x2a\x00" + struct.pack("<I", 8)
+            + struct.pack("<H", 3)
+            + struct.pack("<HHII", 0xB000, 7, 4, int.from_bytes(b"0100", "little"))
+            + struct.pack("<HHII", 0xB001, 4, 1, 2)
+            + struct.pack("<HHII", 0xB002, 7, 32, 50)
+            + struct.pack("<I", 0)
+            + struct.pack("<IIII", 0x00030000, img1_size, 0, 0)
+            + struct.pack("<IIII", 0x00000000, len(j2), img2_offset, 0)
+        )
+        app2 = b"\xff\xe2" + struct.pack(">H", 2 + 4 + len(mpf_body)) + b"MPF\x00" + mpf_body
+        mpo = j1[:2] + app2 + j1[2:] + j2
+        with Image.open(io.BytesIO(mpo)) as check_im:
+            self.assertEqual(check_im.format, "MPO")
+            self.assertTrue(getattr(check_im, "is_animated", False))
+        out_png = muse_kind.normalize_image(mpo)
+        self.assertTrue(out_png.startswith(b"\x89PNG\r\n\x1a\n"))
+        self.assertEqual(muse_kind._header_dims(out_png), (24, 16))
+        rgb = muse_vision.rgb(mpo)
+        w, h = struct.unpack_from("<II", rgb, 0)
+        self.assertEqual((w, h), (24, 16))
+        self.assertEqual(len(rgb), 8 + 24 * 16 * 3)
 
     def test_tool_image_validation_replaces_gif_and_truncated_png_with_omission(self):
         import base64
@@ -147,11 +225,9 @@ class MuseGlimmerServingVision(unittest.TestCase):
             self.assertEqual(max_new, 64)
             svc.drop_embeddings()
 
-    def test_default_image_budget_accounts_for_projected_rows(self):
+    def test_image_budget_accounts_for_the_picture_sent_to_glimmer(self):
         import base64
-        from serve import server
-        png = self._png_bytes(16, 16)
-        src = f"data:image/png;base64,{base64.b64encode(png).decode()}"
+        from serve import muse_kind, server
         class _Eng:
             muse_engine = True
             max_context = 4096
@@ -163,14 +239,24 @@ class MuseGlimmerServingVision(unittest.TestCase):
             source = ""
         svc = server.Service(_Eng(), _Tok(), _Tpl(), model_name="muse-glimmer")
         svc._encode_prompt = lambda messages, tools, kwargs: ([1, vision.PATCH, 2], False)
-        ids, _, max_new = svc.prepare(
-            [{"role": "user", "content": [{"type": "image", "source": src}]}],
-            None, {}, max_new=None,
-        )
-        # 3 tokens + (64 projected rows + 2 boundaries - 1 placeholder) = 68 positions; slack 8 -> room 4020
-        self.assertEqual(len(ids), 3)
-        self.assertEqual(max_new, 4096 - server.CTX_SLACK - 68)
-        svc.drop_embeddings()
+        for size, cap, expected, rows in (
+            ((16, 16), 0, (16, 16), 64),
+            ((1200, 700), 672, (672, 392), 336),
+        ):
+            with self.subTest(size=size, cap=cap):
+                src = "data:image/png;base64," + base64.b64encode(self._png_bytes(*size)).decode()
+                svc.glimmer_image_max_side = cap
+                try:
+                    ids, _, max_new = svc.prepare(
+                        [{"role": "user", "content": [{"type": "image", "source": src}]}],
+                        None, {}, max_new=None,
+                    )
+                    self.assertEqual(muse_kind._image_dims(svc.embeddings.hy4[0]), expected)
+                    self.assertEqual(len(ids), 3)
+                    # The server budgets a square upper bound plus two boundaries in place of one placeholder.
+                    self.assertEqual(max_new, 4096 - server.CTX_SLACK - (3 + rows + 1))
+                finally:
+                    svc.drop_embeddings()
 
     def test_muse_image_request_runs_exclusive_solo_gen_in_batch_mode(self):
         import queue
@@ -328,5 +414,45 @@ class MuseGlimmerServingVision(unittest.TestCase):
             with self.assertRaises(ValueError):
                 muse_kind.normalize_image(good_png[:-12])
             self.assertEqual(muse_kind.normalize_image(good_png), good_png)
+            self.assertEqual(muse_kind.normalize_image(good_png, max_side=16), good_png)
+            with self.assertRaisesRegex(ValueError, "Pillow"):
+                muse_kind.normalize_image(good_png, max_side=8)
         finally:
             builtins.__import__ = real_import
+
+    def test_projected_rows_matches_glimmer_aspect_ratio_grid(self):
+        from serve import muse_kind
+        cases = [
+            (482, 1048, 629), (479, 915, 544), (600, 1150, 924), (1392, 132, 250),
+            (1085, 170, 228), (1085, 236, 304), (1085, 341, 456), (1086, 220, 312),
+            (1086, 420, 585), (1086, 450, 624), (590, 465, 374), (599, 658, 483),
+            (655, 658, 576), (831, 873, 960), (966, 765, 918), (1005, 849, 986),
+            (1082, 1016, 1023), (1180, 930, 1008), (1211, 908, 972), (1468, 810, 989),
+            (16, 16, 64), (None, None, 1024),
+        ]
+        for w, h, expected in cases:
+            with self.subTest(w=w, h=h):
+                self.assertEqual(muse_kind.projected_rows(w, h), expected)
+
+    def test_rectangular_images_do_not_overcount_budget_in_prepare(self):
+        import base64
+        from serve import server
+        png = self._png_bytes(482, 1048)
+        src = f"data:image/png;base64,{base64.b64encode(png).decode()}"
+        class _Eng:
+            muse_engine = True
+            max_context = 4096
+            info = {"images": 1}
+        class _Tok:
+            def encode(self, text, parse_special=False):
+                return [1, vision.PATCH, 2, vision.PATCH, 3] if parse_special else [99]
+        class _Tpl:
+            source = ""
+        svc = server.Service(_Eng(), _Tok(), _Tpl(), model_name="muse-glimmer")
+        svc._encode_prompt = lambda messages, tools, kwargs: ([1, vision.PATCH, 2, vision.PATCH, 3], False)
+        _, _, max_new = svc.prepare(
+            [{"role": "user", "content": [{"type": "image", "source": src}, {"type": "image", "source": src}]}],
+            None, {}, max_new=None,
+        )
+        self.assertEqual(max_new, 4096 - server.CTX_SLACK - (5 + 2 * (629 + 1)))
+        svc.drop_embeddings()

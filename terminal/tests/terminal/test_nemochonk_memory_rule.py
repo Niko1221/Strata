@@ -267,7 +267,7 @@ class Pack(unittest.TestCase):
 
     def test_only_ncx_flags_are_added(self):
         a = Start(64, 60, (24.0, 24.0)).args(cfg("work", vram_reserve_mib=1024, gpu=[0, 1]))
-        self.assertLessEqual({x for x in a if x.startswith("--")} - {"--serve"}, {"--model", "--ctx", "--ram-gib", "--vram-gib", "--vram-gib1"})
+        self.assertLessEqual({x for x in a if x.startswith("--")} - {"--serve"}, {"--model", "--ctx", "--ram-gib", "--vram-gib", "--vram-gib1", "--peer-device", "--peer-pool"})
 
 
 class Others(unittest.TestCase):

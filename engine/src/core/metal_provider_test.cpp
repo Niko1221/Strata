@@ -77,6 +77,26 @@ int main() {
     CHECK(ns_c.supports(OperationKind::moe, OptimizationTier::family, Quality::bitwise, true));
     CHECK(!ns_c.supports(OperationKind::moe, OptimizationTier::family, Quality::bitwise, false));
 
+    // Norms/RoPE and recurrence honestly declare portable tier (not family).
+    CHECK(m4_c.supports(OperationKind::norms_rope, OptimizationTier::portable, Quality::bitwise, false));
+    CHECK(!m4_c.supports(OperationKind::norms_rope, OptimizationTier::family, Quality::bitwise, false));
+
+    // Device without BF16 support degrades honestly to bounded_drift quality.
+    DeviceSnapshot no_bf16 = m4;
+    no_bf16.supports_bfloat16 = false;
+    const auto nbf_c = to_provider_contract(no_bf16);
+    CHECK(nbf_c.consistent());
+    CHECK(!nbf_c.supports(OperationKind::moe, OptimizationTier::family, Quality::bitwise, true));
+    CHECK(nbf_c.supports(OperationKind::moe, OptimizationTier::family, Quality::bounded_drift, true));
+
+    // Device without Metal residency sets caps tier honestly at portable.
+    DeviceSnapshot no_res = m4;
+    no_res.supports_residency_sets = false;
+    const auto nres_c = to_provider_contract(no_res);
+    CHECK(nres_c.consistent() && nres_c.profile.max_tier == OptimizationTier::portable);
+    CHECK(!nres_c.supports(OperationKind::moe, OptimizationTier::family, Quality::bitwise, true));
+    CHECK(nres_c.supports(OperationKind::moe, OptimizationTier::portable, Quality::bitwise, true));
+
     // Uninitialized device reports zero supported operations.
     const DeviceSnapshot empty{};
     const auto empty_c = to_provider_contract(empty);
