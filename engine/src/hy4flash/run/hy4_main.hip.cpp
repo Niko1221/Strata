@@ -1073,6 +1073,7 @@ int main(int argc, char** argv) {
         }
         fprintf(stderr, "[prefill] %d/%d tokens, %.2f s, %.1f tok/s\n", done, T0, now_s() - t0, done / (now_s() - t0));
     }
+    r.sc_free();
     r.pf_eng_tok = nullptr;
     r.pf_eng_total = 0;
     double t_pf = now_s() - t0;
