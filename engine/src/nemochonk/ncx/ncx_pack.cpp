@@ -1,9 +1,11 @@
 #include "ncx_pack.hpp"
 #include "ncx_gguf_prior.hpp"
+#include "ncx_mxsq.hpp"
 
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <functional>
 #include <thread>
@@ -308,7 +310,206 @@ static void mxfp4_blocks_to_planes(const uint8_t* src, size_t n_blocks, uint8_t*
     }
 }
 
+static constexpr uint32_t MXSQ_NIB = 4096u * 768u / 2u;
+
+// squeeze decisions of one pack file and mode (<pack>.mxsq<mode>): the startup scan reads ~1.7 MB per expert, the cache 12 B
+namespace {
+struct MxsqHdr {
+    char magic[8];
+    uint64_t size, mtime_ns, n;
+    uint32_t mode, ver;
+};
+struct MxsqRec {
+    uint32_t bytes, w2off;
+    uint8_t c1, c2, sq, pad;
+};
+}  // namespace
+
+bool Pack::squeeze_mx(int threads, int mode, std::string& err) {
+    if (is_gguf || experts.empty()) return true;
+    const auto t0 = std::chrono::steady_clock::now();
+#if defined(__linux__)
+    const std::string cpath = path + ".mxsq" + std::to_string(mode);
+    struct stat pst {};
+    MxsqHdr want{};
+    const bool cacheable = fstat(fd, &pst) == 0;
+    if (cacheable) {
+        std::memcpy(want.magic, "NCXMXSQ1", 8);
+        want.size = (uint64_t)pst.st_size;
+        want.mtime_ns = (uint64_t)pst.st_mtim.tv_sec * 1000000000ull + (uint64_t)pst.st_mtim.tv_nsec;
+        want.n = experts.size();
+        want.mode = (uint32_t)mode;
+        want.ver = 1;
+        if (FILE* f = std::fopen(cpath.c_str(), "rb")) {
+            MxsqHdr h{};
+            std::vector<MxsqRec> rec(experts.size());
+            const bool got = std::fread(&h, sizeof h, 1, f) == 1 && std::memcmp(&h, &want, sizeof h) == 0 &&
+                             std::fread(rec.data(), sizeof(MxsqRec), rec.size(), f) == rec.size();
+            std::fclose(f);
+            if (got) {
+                uint64_t before = 0, after = 0, n_sq = 0;
+                for (size_t i = 0; i < experts.size(); ++i) {
+                    Expert& x = experts[i];
+                    const MxsqRec& r = rec[i];
+                    before += x.bytes;
+                    if (r.sq) {
+                        x.fbytes = x.bytes;
+                        x.fw2off = x.w2off;
+                        x.sq = r.sq;
+                        x.c1 = r.c1;
+                        x.c2 = r.c2;
+                        x.w2off = r.w2off;
+                        x.bytes = r.bytes;
+                        x.w1_raw_bytes = r.w2off;
+                        x.w2_raw_bytes = r.bytes - r.w2off;
+                        n_sq += (r.sq & 1) + (r.sq >> 1);
+                    }
+                    after += x.bytes;
+                }
+                mx_squeezed = n_sq > 0;
+                std::fprintf(stderr, "[ncx] MXFP4 scale squeeze (mode %d, from %s): %llu matrices, experts %.2f -> %.2f GiB\n", mode, cpath.c_str(),
+                             (unsigned long long)n_sq, before / 1073741824.0, after / 1073741824.0);
+                return true;
+            }
+        }
+    }
+#endif
+    std::atomic<size_t> next{0};
+    std::atomic<bool> ok{true};
+    std::atomic<uint64_t> n_mx{0}, n_sq{0}, before{0}, after{0}, n_dead{0}, n_dexp{0};
+    std::vector<std::thread> th;
+    for (int t = 0; t < std::max(1, threads); ++t)
+        th.emplace_back([&]() {
+            std::vector<uint8_t> s(4096 * 24), w1buf, w2nib;
+            uint64_t bm[64];
+            for (;;) {
+                const size_t i = next.fetch_add(1);
+                if (i >= experts.size() || !ok.load()) break;
+                Expert& x = experts[i];
+                before += x.bytes;
+                if (x.bytes == 0 || (x.c1 != C_MXFP4 && x.c2 != C_MXFP4)) { after += x.bytes; continue; }
+                uint32_t w1b = x.w2off, w2b = x.bytes - x.w2off;
+                uint8_t sq = 0, c1n = 0, c2n = 0;
+                const bool v3 = mode == 4 || mode == 5, dmode = mode == 3 || mode == 5;
+                auto mx_size = [&](const uint8_t* sc, int R, int K, uint8_t* code) {
+                    uint32_t n2, n3;
+                    if (v3 && mxs3_plan(sc, R, K, &n2, &n3)) {
+                        *code = (uint8_t)C_MXFP4_SQ3;
+                        return mxs3_bytes((uint32_t)R, (uint32_t)K, n2, n3);
+                    }
+                    const uint32_t nw = mxsq_count_wide(sc, R, K);
+                    *code = (uint8_t)C_MXFP4_SQ;
+                    return mxsq_scale_bytes((uint32_t)R, (uint32_t)K, nw);
+                };
+                bool dead = false;
+                if (dmode && x.c1 == C_MXFP4 && x.c2 == C_MXFP4) {
+                    w2nib.resize(MXSQ_NIB);
+                    if (!pread_all(w2nib.data(), x.off + x.w2off, MXSQ_NIB)) { ok = false; break; }
+                    const int nl = mxd_live_map(w2nib.data(), bm);
+                    if (nl < 4096) {
+                        w1buf.resize(x.w2off);
+                        if (!pread_all(w1buf.data(), x.off, x.w2off)) { ok = false; break; }
+                        std::vector<uint8_t> lsc;
+                        mxd_gather_scales(w1buf.data(), bm, lsc);
+                        uint8_t cc;
+                        const uint32_t b = MXD_MAP + (uint32_t)nl * 384u + mx_size(lsc.data(), nl, 768, &cc);
+                        if (b < w1b) {
+                            ++n_mx;
+                            w1b = b;
+                            sq |= 1;
+                            c1n = cc == C_MXFP4_SQ3 ? (uint8_t)C_MXFP4_SQD3 : (uint8_t)C_MXFP4_SQD;
+                            dead = true;
+                            n_dead += (uint64_t)(4096 - nl);
+                            ++n_dexp;
+                        }
+                    }
+                }
+                if (x.c1 == C_MXFP4 && !dead) {
+                    ++n_mx;
+                    if (!pread_all(s.data(), x.off + MXSQ_NIB, 4096 * 24)) { ok = false; break; }
+                    uint8_t cc;
+                    const uint32_t b = MXSQ_NIB + mx_size(s.data(), 4096, 768, &cc);
+                    if (b < w1b) { w1b = b; sq |= 1; c1n = cc; }
+                }
+                if (x.c2 == C_MXFP4) {
+                    ++n_mx;
+                    if (!pread_all(s.data(), x.off + x.w2off + MXSQ_NIB, 768 * 128)) { ok = false; break; }
+                    uint8_t cc;
+                    const uint32_t b = MXSQ_NIB + mx_size(s.data(), 768, 4096, &cc);
+                    if (b < w2b) { w2b = b; sq |= 2; c2n = cc; }
+                }
+                if (sq) {
+                    n_sq += (sq & 1) + (sq >> 1);
+                    x.fbytes = x.bytes;
+                    x.fw2off = x.w2off;
+                    x.sq = sq;
+                    if (sq & 1) x.c1 = c1n;
+                    if (sq & 2) x.c2 = c2n;
+                    x.w2off = w1b;
+                    x.bytes = w1b + w2b;
+                    x.w1_raw_bytes = w1b;
+                    x.w2_raw_bytes = w2b;
+                }
+                after += x.bytes;
+            }
+        });
+    for (auto& t : th) t.join();
+    if (!ok) { err = "expert scale read failed"; return false; }
+    mx_squeezed = n_sq > 0;
+#if defined(__linux__)
+    if (cacheable) {
+        std::vector<MxsqRec> rec(experts.size());
+        for (size_t i = 0; i < experts.size(); ++i) rec[i] = MxsqRec{experts[i].bytes, experts[i].w2off, experts[i].c1, experts[i].c2, experts[i].sq, 0};
+        const std::string tmp = cpath + ".tmp";
+        if (FILE* f = std::fopen(tmp.c_str(), "wb")) {
+            const bool w = std::fwrite(&want, sizeof want, 1, f) == 1 && std::fwrite(rec.data(), sizeof(MxsqRec), rec.size(), f) == rec.size();
+            if (std::fclose(f) == 0 && w) std::rename(tmp.c_str(), cpath.c_str());
+            else std::remove(tmp.c_str());
+        }
+    }
+#endif
+    std::fprintf(stderr, "[ncx] MXFP4 scale squeeze: %llu of %llu matrices, experts %.2f -> %.2f GiB (%.1fs)\n", (unsigned long long)n_sq.load(),
+                 (unsigned long long)n_mx.load(), before.load() / 1073741824.0, after.load() / 1073741824.0,
+                 std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+    if (mode == 3 || mode == 5)
+        std::fprintf(stderr, "[ncx] dead neurons (all-zero w2 column) dropped from w1: %llu in %llu experts\n", (unsigned long long)n_dead.load(), (unsigned long long)n_dexp.load());
+    return true;
+}
+
 bool Pack::pread_expert(const Expert& x, void* dst) const {
+    if (x.sq) {
+        thread_local std::vector<uint8_t> raw;
+        raw.resize(x.fbytes);
+        if (!pread_all(raw.data(), x.off, x.fbytes)) return false;
+        uint8_t* d = (uint8_t*)dst;
+        if (x.c1 == C_MXFP4_SQD || x.c1 == C_MXFP4_SQD3) {
+            uint64_t bm[64];
+            mxd_live_map(raw.data() + x.fw2off, bm);
+            if (mxd_pack_w1(raw.data(), bm, d, x.c1 == C_MXFP4_SQD3) != x.w2off) return false;
+        } else if (x.c1 == C_MXFP4_SQ3) {
+            std::memcpy(d, raw.data(), MXSQ_NIB);
+            if (MXSQ_NIB + mxs3_pack(raw.data() + MXSQ_NIB, 4096, 768, d + MXSQ_NIB) != x.w2off) return false;
+        } else if (x.sq & 1) {
+            std::memcpy(d, raw.data(), MXSQ_NIB);
+            const uint32_t nw = mxsq_pack(raw.data() + MXSQ_NIB, 4096, 768, d + MXSQ_NIB);
+            if (MXSQ_NIB + mxsq_scale_bytes(4096, 768, nw) != x.w2off) return false;
+        } else {
+            std::memcpy(d, raw.data(), x.fw2off);
+        }
+        uint8_t* d2 = d + x.w2off;
+        const uint8_t* r2 = raw.data() + x.fw2off;
+        if (x.c2 == C_MXFP4_SQ3) {
+            std::memcpy(d2, r2, MXSQ_NIB);
+            if (x.w2off + MXSQ_NIB + mxs3_pack(r2 + MXSQ_NIB, 768, 4096, d2 + MXSQ_NIB) != x.bytes) return false;
+        } else if (x.sq & 2) {
+            std::memcpy(d2, r2, MXSQ_NIB);
+            const uint32_t nw = mxsq_pack(r2 + MXSQ_NIB, 768, 4096, d2 + MXSQ_NIB);
+            if (x.w2off + MXSQ_NIB + mxsq_scale_bytes(768, 4096, nw) != x.bytes) return false;
+        } else {
+            std::memcpy(d2, r2, x.fbytes - x.fw2off);
+        }
+        return true;
+    }
 #if defined(_WIN32)
     if (!is_gguf) {
         WinHandleLease lease(this);
