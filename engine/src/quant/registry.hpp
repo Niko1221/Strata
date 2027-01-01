@@ -36,6 +36,8 @@ ActTable avx2_act_table() noexcept;      // x86/act_avx2.cpp
 ActTable avx512_act_table() noexcept;    // x86/act_avx512.cpp   (Arith::Avx2 bits in 512-bit lanes, Isa::Avx512)
 DotTable avx512_dot_table() noexcept;    // x86/dot_avx512.cpp   (Arith::Avx2 bits in 512-bit lanes, Isa::Avx512)
 DotX4Table avx512_dot_x4_table() noexcept; // x86/dot_avx512.cpp (4-row shared-activation VPDPBUSD/VPDPWSSD kernels)
+DotTable avx512_gather_dot_table() noexcept; // x86/dot_avx512.cpp (kernels that gather their grid rows: offered only
+                                             // where caps().gather_fast)
 #endif
 
 #ifdef STRATA_QUANT_ARM_TIERS

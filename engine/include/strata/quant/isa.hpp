@@ -33,6 +33,8 @@ struct Caps {
     bool avx512 = false;    ///< AVX-512 F, DQ, BW, VL with OS support
     bool avx512_vnni = false;
     bool avx_vnni = false;
+    bool gather_fast = false;   ///< an Intel CPU with AVX-VNNI (Alder Lake, Sapphire Rapids and later): VPGATHER at full
+                                ///< speed, not slowed by the Downfall (GDS) microcode - expert_layout.cpp's cpu_gather_fast
     bool neon = false;      ///< arm64
     bool dotprod = false;
     bool i8mm = false;

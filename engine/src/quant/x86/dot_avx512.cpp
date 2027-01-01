@@ -5,7 +5,8 @@
 //   1. Ported ggml x86 dots whose mul_sum_us8_pairs_float helper takes VPDPBUSD (`__AVX512VNNI__ && __AVX512VL__`), and
 //   2. Dedicated 512-bit ZMM AVX512BW + AVX512_VNNI dots for Q4_K, Q5_K, Q6_K, Q8_0, IQ4_XS, IQ3_XXS, and IQ3_S (`*_zmm`),
 //      using VPDPWSSD/VPDPBUSD, dual accumulators, precomputed 64B scale shuffles, and L1 prefetching while preserving
-//      the exact 8-lane int32 sums and float superblock accumulation order of dot_avx2.cpp (0 ULP diff, zero VBMI).
+//      the exact 8-lane int32 sums and float superblock accumulation order of dot_avx2.cpp (0 ULP diff, zero VBMI);
+//      IQ1_S, IQ1_M, IQ2_XXS and IQ2_XS: grid rows by 64-bit gathers from indices made in a ZMM.
 //   3. 4-row shared-activation VPDPBUSD/VPDPWSSD (`dot_*_x4`) kernels for Q4_0, MXFP4, Q4_K, Q5_K, Q6_K, Q8_0, IQ4_XS, IQ3_XXS.
 // Compiled with the AVX-512 flags of cmake/backends/quant.cmake; only ever called when caps() says AVX-512 F/DQ/BW/VL + VNNI (Isa::Avx512).
 #include "tier_common.hpp"
@@ -1046,6 +1047,230 @@ void dot_iq3_xxs_q8_K_x4(int n, float out[4], const void* STRATA_RESTRICT w_base
     for (int r = 0; r < 4; ++r) out[r] = 0.25f * hsum_float_8(accumf[r]);
 }
 
+// ---- IQ1_S x Q8_K, ZMM: dot_iq1_s_q8_K's sums, bit for bit ----
+// Per superblock the 32 grid indices are made in one ZMM of u16 (qs | ((qh[g / 4] >> 3 * (g % 4)) & 7) << 8), the grid
+// rows fetched by four 64-bit gathers, and each pair of sub-blocks summed by one VPDPBUSD: the unsigned operand is the
+// sub-block scale where the grid value is non-zero (pshufb of the scale bytes, no VBMI), the signed one the activation,
+// negated (0 - q in 8 bits, as _mm256_sign_epi8: -128 stays -128) where the grid value is -1.  Int32 lane j (0..7) of each
+// half holds values 4j..4j+3 of its sub-block - the lanes of the AVX2 dot's maddubs + madd - so after the two halves are
+// added the eight lane sums are its sumi; the shift term (sumi1) is an integer sum (madd of bsums times the signed
+// scales); the float steps are the AVX2 dot's.
+void dot_iq1_s_q8_K_zmm(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT vx, const void* STRATA_RESTRICT vy) {
+    assert(n % QK_K == 0);
+    const block_iq1_s* STRATA_RESTRICT x = (const block_iq1_s*) vx;
+    const block_q8_K* STRATA_RESTRICT y = (const block_q8_K*) vy;
+    const int nb = n / QK_K;
+    alignas(64) static const uint16_t kQhWord[32] = {0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3,
+                                                     4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 6, 6, 7, 7, 7, 7};
+    alignas(64) static const uint16_t kQhShift[32] = {0, 3, 6, 9, 0, 3, 6, 9, 0, 3, 6, 9, 0, 3, 6, 9,
+                                                      0, 3, 6, 9, 0, 3, 6, 9, 0, 3, 6, 9, 0, 3, 6, 9};
+    const __m512i qh_word = _mm512_load_si512(kQhWord), qh_shift = _mm512_load_si512(kQhShift);
+    __m512i scale_sel[4];   // pair p: its first 32 bytes take scale byte 2p, the next 32 byte 2p + 1
+    for (int p = 0; p < 4; ++p)
+        scale_sel[p] = _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_set1_epi8((char) (2 * p))), _mm256_set1_epi8((char) (2 * p + 1)), 1);
+    __m256 accum = _mm256_setzero_ps();
+    float accum1 = 0;
+    for (int i = 0; i < nb; ++i) {
+        const __m128i qh = _mm_loadu_si128((const __m128i*) x[i].qh);
+        const __m512i hi3 = _mm512_and_si512(_mm512_srlv_epi16(_mm512_permutexvar_epi16(qh_word, _mm512_castsi128_si512(qh)), qh_shift),
+                                             _mm512_set1_epi16(7));
+        const __m512i idx = _mm512_or_si512(_mm512_cvtepu8_epi16(_mm256_loadu_si256((const __m256i*) x[i].qs)), _mm512_slli_epi16(hi3, 8));
+        const __m128i ls = _mm_add_epi16(_mm_slli_epi16(_mm_and_si128(_mm_srli_epi16(qh, 12), _mm_set1_epi16(7)), 1), _mm_set1_epi16(1));
+        const __m128i ls_signed = _mm_sign_epi16(ls, _mm_or_si128(qh, _mm_set1_epi16(1)));   // bit 15 of qh: -ls
+        const __m256i bsum2 = _mm256_madd_epi16(_mm256_loadu_si256((const __m256i*) y[i].bsums), _mm256_set1_epi16(1));
+        const int sumi1 = _mm512_reduce_add_epi32(_mm512_zextsi256_si512(_mm256_mullo_epi32(bsum2, _mm256_cvtepi16_epi32(ls_signed))));
+        const __m512i ls_bytes = _mm512_broadcast_i32x4(_mm_packus_epi16(ls, ls));
+        const int8_t* q8 = y[i].qs;
+        __m512i acc = _mm512_setzero_si512();
+        for (int p = 0; p < 4; ++p) {
+            const __m256i idx16 = p < 2 ? _mm512_castsi512_si256(idx) : _mm512_extracti64x4_epi64(idx, 1);
+            const __m256i idx32 = _mm256_cvtepu16_epi32((p & 1) ? _mm256_extracti128_si256(idx16, 1) : _mm256_castsi256_si128(idx16));
+            const __m512i g = _mm512_i32gather_epi64(idx32, (const void*) iq1s_grid, 8);
+            const __m512i q = _mm512_loadu_si512((const void*) (q8 + 64 * p));
+            const __m512i sq = _mm512_mask_sub_epi8(q, _mm512_movepi8_mask(g), _mm512_setzero_si512(), q);
+            acc = _mm512_dpbusd_epi32(acc, _mm512_maskz_shuffle_epi8(_mm512_test_epi8_mask(g, g), ls_bytes, scale_sel[p]), sq);
+        }
+        const __m256i sumi = _mm256_add_epi32(_mm512_castsi512_si256(acc), _mm512_extracti64x4_epi64(acc, 1));
+        const float d = y[i].d * h2f(x[i].d);
+        accum = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(sumi), accum);
+        accum1 += d * sumi1;
+    }
+    *s = hsum_float_8(accum) + IQ1S_DELTA * accum1;
+}
+
+// ---- IQ2_XXS / IQ2_XS x Q8_K, ZMM: dot_iq2_xxs_q8_K's / dot_iq2_xs_q8_K's sums, bit for bit ----
+// 8-bit sign patterns of the IQ2 formats: 7 stored bits, the 8th their parity (an even number of minus signs)
+static inline __m512i full_signs_epi32(__m512i s7) {
+    __m512i p = _mm512_xor_si512(s7, _mm512_srli_epi32(s7, 4));
+    p = _mm512_xor_si512(p, _mm512_srli_epi32(p, 2));
+    p = _mm512_xor_si512(p, _mm512_srli_epi32(p, 1));
+    return _mm512_or_si512(s7, _mm512_slli_epi32(_mm512_and_si512(p, _mm512_set1_epi32(1)), 7));
+}
+static inline __m512i full_signs_epi16(__m512i s7) {
+    __m512i p = _mm512_xor_si512(s7, _mm512_srli_epi16(s7, 4));
+    p = _mm512_xor_si512(p, _mm512_srli_epi16(p, 2));
+    p = _mm512_xor_si512(p, _mm512_srli_epi16(p, 1));
+    return _mm512_or_si512(s7, _mm512_slli_epi16(_mm512_and_si512(p, _mm512_set1_epi16(1)), 7));
+}
+
+// IQ2_XXS: per sub-block two u32 - four grid bytes; four 7-bit sign indices and a 4-bit scale (top bits).
+// Per pair of sub-blocks: grid rows by one 64-bit gather, -q where the sign bit is set (0 - q in 8 bits, as
+// _mm256_sign_epi8), maddubs (the AVX2 dot's int16 pairs), then VPDPWSSD with the scale words (its madd + add).
+void dot_iq2_xxs_q8_K_zmm(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT vx, const void* STRATA_RESTRICT vy) {
+    const block_iq2_xxs* STRATA_RESTRICT x = (const block_iq2_xxs*) vx;
+    const block_q8_K* STRATA_RESTRICT y = (const block_q8_K*) vy;
+    const int nb = n / QK_K;
+    // entry g (0..31): its sign word is u32 2 * (g / 4) + 1, shifted by 7 * (g % 4)
+    alignas(64) static const int32_t kSgnWordA[16] = {1, 1, 1, 1, 3, 3, 3, 3, 5, 5, 5, 5, 7, 7, 7, 7};
+    alignas(64) static const int32_t kSgnWordB[16] = {9, 9, 9, 9, 11, 11, 11, 11, 13, 13, 13, 13, 15, 15, 15, 15};
+    alignas(64) static const int32_t kSgnShift[16] = {0, 7, 14, 21, 0, 7, 14, 21, 0, 7, 14, 21, 0, 7, 14, 21};
+    const __m512i wa = _mm512_load_si512(kSgnWordA), wbv = _mm512_load_si512(kSgnWordB), shs = _mm512_load_si512(kSgnShift);
+    const __m512i m127 = _mm512_set1_epi32(127);
+    __m256 accumf = _mm256_setzero_ps();
+    for (int i = 0; i < nb; ++i) {
+        const float d = h2f(x[i].d) * y[i].d;
+        const __m512i q2 = _mm512_loadu_si512((const void*) x[i].qs);   // 16 u32
+        const __m512i sA = full_signs_epi32(_mm512_and_si512(_mm512_srlv_epi32(_mm512_permutexvar_epi32(wa, q2), shs), m127));
+        const __m512i sB = full_signs_epi32(_mm512_and_si512(_mm512_srlv_epi32(_mm512_permutexvar_epi32(wbv, q2), shs), m127));
+        alignas(32) uint64_t sg[4];
+        _mm_store_si128((__m128i*) sg, _mm512_cvtepi32_epi8(sA));
+        _mm_store_si128((__m128i*) (sg + 2), _mm512_cvtepi32_epi8(sB));
+        // the 32 grid bytes (the even u32, in entry order) and the scales 2 * (odd u32 >> 28) + 1, kept in registers
+        const __m512i par = _mm512_permutexvar_epi32(_mm512_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15), q2);
+        const __m256i gbytes = _mm512_castsi512_si256(par);
+        const __m256i odd = _mm512_extracti64x4_epi64(par, 1);
+        const __m256i sc32 = _mm256_add_epi32(_mm256_slli_epi32(_mm256_srli_epi32(odd, 28), 1), _mm256_set1_epi32(1));
+        // scale words of pair p: its first 16 words scale 2p, the next 16 scale 2p + 1 (sc32 lanes, low 16 bits)
+        const __m512i sc16 = _mm512_castsi256_si512(_mm256_packus_epi32(sc32, sc32));   // words 0..3 / 8..11: lanes 0..3 / 4..7
+        const int8_t* q8 = y[i].qs;
+        __m512i acc = _mm512_setzero_si512();
+        for (int p = 0; p < 4; ++p) {
+            const __m128i g8 = (p < 2) ? _mm256_castsi256_si128(gbytes) : _mm256_extracti128_si256(gbytes, 1);
+            const __m256i gi = _mm256_cvtepu8_epi32((p & 1) ? _mm_srli_si128(g8, 8) : g8);
+            const __m512i g = _mm512_i32gather_epi64(gi, (const void*) iq2xxs_grid, 8);
+            const __m512i q = _mm512_loadu_si512((const void*) (q8 + 64 * p));
+            const __m512i sq = _mm512_mask_sub_epi8(q, _cvtu64_mask64(sg[p]), _mm512_setzero_si512(), q);
+            const __m512i dot = _mm512_maddubs_epi16(g, sq);
+            // packus order: words 0..3 = lanes 0..3 (sub-blocks 0..3), words 8..11 = lanes 4..7 (sub-blocks 4..7)
+            const int w1 = (2 * p < 4) ? 2 * p : 2 * p + 4, w2 = (2 * p + 1 < 4) ? 2 * p + 1 : 2 * p + 5;
+            const __m512i sc = _mm512_permutexvar_epi16(_mm512_inserti64x4(_mm512_castsi256_si512(_mm256_set1_epi16((short) w1)),
+                                                                          _mm256_set1_epi16((short) w2), 1), sc16);
+            acc = _mm512_dpwssd_epi32(acc, dot, sc);
+        }
+        const __m256i sumi = _mm256_add_epi32(_mm512_castsi512_si256(acc), _mm512_extracti64x4_epi64(acc, 1));
+        accumf = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(sumi), accumf);
+    }
+    *s = 0.125f * hsum_float_8(accumf);
+}
+
+// IQ2_XS: 32 u16 a superblock (9-bit grid index, 7-bit sign index), a 4-bit scale per 16 values.
+void dot_iq2_xs_q8_K_zmm(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT vx, const void* STRATA_RESTRICT vy) {
+    const block_iq2_xs* STRATA_RESTRICT x = (const block_iq2_xs*) vx;
+    const block_q8_K* STRATA_RESTRICT y = (const block_q8_K*) vy;
+    const int nb = n / QK_K;
+    // pair p's scale words: maddubs word w covers values 2w, 2w + 1 -> scale 4p + w / 8
+    __m512i sel[4];
+    for (int p = 0; p < 4; ++p) {
+        alignas(64) int16_t c[32];
+        for (int w = 0; w < 32; ++w) c[w] = (int16_t) (4 * p + w / 8);
+        sel[p] = _mm512_load_si512(c);
+    }
+    __m256 accumf = _mm256_setzero_ps();
+    for (int i = 0; i < nb; ++i) {
+        const float d = h2f(x[i].d) * y[i].d;
+        const __m512i q2 = _mm512_loadu_si512((const void*) x[i].qs);   // 32 u16
+        const __m512i idx = _mm512_and_si512(q2, _mm512_set1_epi16(511));
+        const __m512i sg16 = full_signs_epi16(_mm512_srli_epi16(q2, 9));
+        alignas(32) uint64_t sg[4];
+        _mm256_store_si256((__m256i*) sg, _mm512_cvtepi16_epi8(sg16));
+        uint64_t sc8;
+        std::memcpy(&sc8, x[i].scales, 8);
+        const __m128i st = _mm_set1_epi64x((long long) sc8);
+        const __m128i sc_b = _mm_add_epi8(_mm_slli_epi16(_mm_unpacklo_epi8(_mm_and_si128(st, _mm_set1_epi8(0xf)),
+                                                                           _mm_and_si128(_mm_srli_epi16(st, 4), _mm_set1_epi8(0xf))), 1),
+                                          _mm_set1_epi8(1));   // 16 scale bytes 2s + 1, lo / hi nibble per sub-block
+        const __m512i sc16 = _mm512_castsi256_si512(_mm256_cvtepi8_epi16(sc_b));
+        const int8_t* q8 = y[i].qs;
+        __m512i acc = _mm512_setzero_si512();
+        for (int p = 0; p < 4; ++p) {
+            const __m256i i16 = p < 2 ? _mm512_castsi512_si256(idx) : _mm512_extracti64x4_epi64(idx, 1);
+            const __m256i i32 = _mm256_cvtepu16_epi32((p & 1) ? _mm256_extracti128_si256(i16, 1) : _mm256_castsi256_si128(i16));
+            const __m512i g = _mm512_i32gather_epi64(i32, (const void*) iq2xs_grid, 8);
+            const __m512i q = _mm512_loadu_si512((const void*) (q8 + 64 * p));
+            const __m512i sq = _mm512_mask_sub_epi8(q, _cvtu64_mask64(sg[p]), _mm512_setzero_si512(), q);
+            acc = _mm512_dpwssd_epi32(acc, _mm512_maddubs_epi16(g, sq), _mm512_permutexvar_epi16(sel[p], sc16));
+        }
+        const __m256i sumi = _mm256_add_epi32(_mm512_castsi512_si256(acc), _mm512_extracti64x4_epi64(acc, 1));
+        accumf = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(sumi), accumf);
+    }
+    *s = 0.125f * hsum_float_8(accumf);
+}
+
+// ---- IQ1_M x Q8_K, ZMM: dot_iq1_m_q8_K's sums, bit for bit ----
+// IQ1_M: per superblock qs[32] (grid index low bytes), qh[16] (entry e: nibble e % 2 of qh[e / 2] - 3 high index bits and,
+// in bit 3, the delta sign), scales[8] (4 u16: 3-bit scales per 16 values in bits 0..11, the fp16 scale in the top nibbles).
+// sumi1: grid . q (maddubs of |g| and q negated where g < 0, as mul_add_epi8) times the scales; sumi2: the delta-signed q
+// (maddubs of ones, as the AVX2 dot) times the same scales; both by VPDPWSSD (its madd + add, the same int32 lanes).
+void dot_iq1_m_q8_K_zmm(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT vx, const void* STRATA_RESTRICT vy) {
+    const block_iq1_m* STRATA_RESTRICT x = (const block_iq1_m*) vx;
+    const block_q8_K* STRATA_RESTRICT y = (const block_q8_K*) vy;
+    const int nb = n / QK_K;
+    alignas(64) static const uint16_t kQhByte[32] = {0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7,
+                                                     8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13, 14, 14, 15, 15};
+    alignas(64) static const uint16_t kQhShift[32] = {0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4,
+                                                      0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4};
+    // scale v = 4j + h (j: u16 word, h: 3-bit field): (sc[j] >> 3h) & 7
+    alignas(32) static const uint16_t kScWord[16] = {0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3};
+    alignas(32) static const uint16_t kScShift[16] = {0, 3, 6, 9, 0, 3, 6, 9, 0, 3, 6, 9, 0, 3, 6, 9};
+    const __m512i qh_byte = _mm512_load_si512(kQhByte), qh_shift = _mm512_load_si512(kQhShift);
+    const __m256i sc_word = _mm256_load_si256((const __m256i*) kScWord), sc_shift = _mm256_load_si256((const __m256i*) kScShift);
+    __m512i sel[4];   // pair p, word w of a maddubs result (values 2w, 2w + 1): scale 4p + w / 8
+    for (int p = 0; p < 4; ++p) {
+        alignas(64) int16_t c[32];
+        for (int w = 0; w < 32; ++w) c[w] = (int16_t) (4 * p + w / 8);
+        sel[p] = _mm512_load_si512(c);
+    }
+    const __m512i ones8 = _mm512_set1_epi8(1);
+    iq1m_scale_t scale;
+    __m256 accum1 = _mm256_setzero_ps();
+    __m256 accum2 = _mm256_setzero_ps();
+    for (int i = 0; i < nb; ++i) {
+        const uint16_t* sc = (const uint16_t*) x[i].scales;
+        scale.u16 = (sc[0] >> 12) | ((sc[1] >> 8) & 0x00f0) | ((sc[2] >> 4) & 0x0f00) | (sc[3] & 0xf000);
+        const __m256i scw = _mm256_castsi128_si256(_mm_loadl_epi64((const __m128i*) sc));
+        const __m256i s16 = _mm256_add_epi16(_mm256_slli_epi16(_mm256_and_si256(_mm256_srlv_epi16(_mm256_permutexvar_epi16(sc_word, scw), sc_shift),
+                                                                                  _mm256_set1_epi16(7)), 1), _mm256_set1_epi16(1));
+        const __m512i s16z = _mm512_castsi256_si512(s16);
+        const __m512i nib = _mm512_srlv_epi16(_mm512_permutexvar_epi16(qh_byte, _mm512_castsi256_si512(_mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i*) x[i].qh)))),
+                                              qh_shift);
+        const __m512i idx = _mm512_or_si512(_mm512_cvtepu8_epi16(_mm256_loadu_si256((const __m256i*) x[i].qs)),
+                                            _mm512_slli_epi16(_mm512_and_si512(nib, _mm512_set1_epi16(7)), 8));
+        // delta sign of entry e: 0xFF / 0x00 bytes, entry order
+        const __m256i dflag = _mm512_cvtepi16_epi8(_mm512_sub_epi16(_mm512_setzero_si512(), _mm512_and_si512(_mm512_srli_epi16(nib, 3), _mm512_set1_epi16(1))));
+        const int8_t* q8 = y[i].qs;
+        __m512i acc1 = _mm512_setzero_si512(), acc2 = _mm512_setzero_si512();
+        for (int p = 0; p < 4; ++p) {
+            const __m256i i16 = p < 2 ? _mm512_castsi512_si256(idx) : _mm512_extracti64x4_epi64(idx, 1);
+            const __m256i i32 = _mm256_cvtepu16_epi32((p & 1) ? _mm256_extracti128_si256(i16, 1) : _mm256_castsi256_si128(i16));
+            const __m512i g = _mm512_i32gather_epi64(i32, (const void*) iq1s_grid, 8);
+            const __m512i q = _mm512_loadu_si512((const void*) (q8 + 64 * p));
+            const __m512i sq = _mm512_mask_sub_epi8(q, _mm512_movepi8_mask(g), _mm512_setzero_si512(), q);
+            const __m128i d8 = (p < 2) ? _mm256_castsi256_si128(dflag) : _mm256_extracti128_si256(dflag, 1);
+            const __mmask64 dneg = _mm512_movepi8_mask(_mm512_cvtepi8_epi64((p & 1) ? _mm_srli_si128(d8, 8) : d8));
+            const __m512i dq = _mm512_mask_sub_epi8(q, dneg, _mm512_setzero_si512(), q);
+            const __m512i scv = _mm512_permutexvar_epi16(sel[p], s16z);
+            acc1 = _mm512_dpwssd_epi32(acc1, _mm512_maddubs_epi16(_mm512_abs_epi8(g), sq), scv);
+            acc2 = _mm512_dpwssd_epi32(acc2, _mm512_maddubs_epi16(ones8, dq), scv);
+        }
+        const __m256i sumi1 = _mm256_add_epi32(_mm512_castsi512_si256(acc1), _mm512_extracti64x4_epi64(acc1, 1));
+        const __m256i sumi2 = _mm256_add_epi32(_mm512_castsi512_si256(acc2), _mm512_extracti64x4_epi64(acc2, 1));
+        const __m256 d = _mm256_set1_ps(y[i].d * h2f(scale.f16));
+        accum1 = _mm256_fmadd_ps(d, _mm256_cvtepi32_ps(sumi1), accum1);
+        accum2 = _mm256_fmadd_ps(d, _mm256_cvtepi32_ps(sumi2), accum2);
+    }
+    *s = hsum_float_8(accum1) + IQ1M_DELTA * hsum_float_8(accum2);
+}
+
 }  // namespace avx512
 
 namespace {
@@ -1058,6 +1283,12 @@ const DotKernel kTable[] = {
     ENTRY(NVFP4, Q8_0, nvfp4_q8_0),
     ENTRY_ZMM(Q4_K, Q8_K, q4_K_q8_K), ENTRY_ZMM(Q5_K, Q8_K, q5_K_q8_K), ENTRY_ZMM(Q6_K, Q8_K, q6_K_q8_K),
     ENTRY_ZMM(IQ4_XS, Q8_K, iq4_xs_q8_K), ENTRY_ZMM(IQ3_XXS, Q8_K, iq3_xxs_q8_K), ENTRY_ZMM(IQ3_S, Q8_K, iq3_s_q8_K),
+};
+// (VPGATHERQQ of the grid rows: the dispatcher offers these only on a CPU whose gathers run at full speed; elsewhere the
+// AVX2 kernels of the same contract stay)
+const DotKernel kGatherTable[] = {
+    ENTRY_ZMM(IQ1_S, Q8_K, iq1_s_q8_K), ENTRY_ZMM(IQ1_M, Q8_K, iq1_m_q8_K), ENTRY_ZMM(IQ2_XXS, Q8_K, iq2_xxs_q8_K),
+    ENTRY_ZMM(IQ2_XS, Q8_K, iq2_xs_q8_K),
 };
 const DotX4Kernel kX4Table[] = {
     ENTRY_X4(Q4_0, Q8_0, q4_0_q8_0),
@@ -1075,6 +1306,7 @@ const DotX4Kernel kX4Table[] = {
 }  // namespace
 
 DotTable avx512_dot_table() noexcept { return {kTable, (int) (sizeof kTable / sizeof kTable[0])}; }
+DotTable avx512_gather_dot_table() noexcept { return {kGatherTable, (int) (sizeof kGatherTable / sizeof kGatherTable[0])}; }
 DotX4Table avx512_dot_x4_table() noexcept { return {kX4Table, (int) (sizeof kX4Table / sizeof kX4Table[0])}; }
 
 }  // namespace strata::quant
