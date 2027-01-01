@@ -25,13 +25,13 @@ async function startHost(home) {
     },
   });
   const exited = once(host, 'exit');
-  const [ready] = await Promise.race([
+  const stop = async () => { if (host.exitCode === null && host.signalCode === null) host.kill(); await exited; };
+  await Promise.race([
     once(host, 'message', { signal: AbortSignal.timeout(15000) }),
     exited.then(([code]) => { throw new Error(`Host exited during startup (${code})`); }),
-  ]);
-  assert.equal(ready.type, 'strata-ready');
+  ]).then(([ready]) => assert.equal(ready.type, 'strata-ready'))
+    .catch(async error => { await stop(); throw error; });   // a host left running would keep this test file from exiting
   const url = `http://127.0.0.1:${port}`;
-  const stop = async () => { if (host.exitCode === null && host.signalCode === null) host.kill(); await exited; };
   return { url, stop };
 }
 
