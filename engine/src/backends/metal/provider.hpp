@@ -136,8 +136,8 @@ constexpr ResidencyCapabilities resolve_residency(const DeviceSnapshot& d) noexc
 
 constexpr backends::BackendProfile snapshot_profile(const DeviceSnapshot& d) noexcept {
     const bool ready = d.gpu_cores > 0 && d.phys_bytes > 0 && d.working_set_bytes > 0;
-    const auto max_tier = ready ? backends::OptimizationTier::family
-                                : backends::OptimizationTier::portable;
+    const auto max_tier = (ready && d.supports_residency_sets) ? backends::OptimizationTier::family
+                                                               : backends::OptimizationTier::portable;
     const execution::DeviceLimits limits{
         d.gpu_cores > 0 ? d.gpu_cores : 0,
         0,
@@ -170,13 +170,19 @@ constexpr backends::BackendProfile snapshot_profile(const DeviceSnapshot& d) noe
 constexpr backends::ProviderContract to_provider_contract(const DeviceSnapshot& d) noexcept {
     const auto profile = snapshot_profile(d);
     const bool ready = d.gpu_cores > 0 && d.phys_bytes > 0 && d.working_set_bytes > 0;
-    return {
-        backends::BackendKind::metal,
-        profile,
-        backends::make_operations(ready, ready, ready, ready, ready, ready,
-                                  profile.max_tier, execution::Quality::bitwise,
-                                  ready && d.supports_ssd_streaming),
-    };
+    const bool hybrid_ok = ready && d.supports_ssd_streaming;
+    const auto quality = !ready ? execution::Quality::unchecked
+                       : (d.supports_bfloat16 ? execution::Quality::bitwise
+                                              : execution::Quality::bounded_drift);
+    const std::array<backends::OperationSupport, backends::kOperationCount> ops{{
+        {backends::OperationKind::moe,        ready, profile.max_tier, quality, hybrid_ok},
+        {backends::OperationKind::projection, ready, profile.max_tier, quality, hybrid_ok},
+        {backends::OperationKind::recurrence, ready, backends::OptimizationTier::portable, quality, hybrid_ok},
+        {backends::OperationKind::attention,  ready, profile.max_tier, quality, hybrid_ok},
+        {backends::OperationKind::lm_head,    ready, profile.max_tier, quality, hybrid_ok},
+        {backends::OperationKind::norms_rope, ready, backends::OptimizationTier::portable, quality, hybrid_ok},
+    }};
+    return {backends::BackendKind::metal, profile, ops};
 }
 
 } // namespace strata::metal_provider

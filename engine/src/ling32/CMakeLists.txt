@@ -79,6 +79,10 @@ target_compile_definitions(strata-ling32 PRIVATE LING32_VERSION="${LING32_VERSIO
 target_link_libraries(strata-ling32 PRIVATE ling32_core)
 
 enable_testing()
+foreach(mode IN ITEMS jobs genjobs dump-hidden-jobs mm-runs)
+  add_test(NAME ling32_serve_rejects_${mode} COMMAND strata-ling32 --serve --engine-builder --${mode} offline.jsonl)
+  set_tests_properties(ling32_serve_rejects_${mode} PROPERTIES PASS_REGULAR_EXPRESSION "cannot combine --serve with offline jobs")
+endforeach()
 find_package(Python3 COMPONENTS Interpreter)
 set(_tests_dir "${engine_root}/tests/ling32")
 set(_fixture "${CMAKE_BINARY_DIR}/ling32_fixture.strata")
@@ -96,6 +100,7 @@ function(ling32_cpu_test name)
   add_test(NAME ${name} COMMAND ${name} ${ARGN})
 endfunction()
 
+add_test(NAME ling32_cli_version COMMAND strata-ling32 --version)
 ling32_cpu_test(ling32_reader_test ${_fixture})
 ling32_cpu_test(ling32_codec_test ${_tests_dir}/data ${_fixture} ${CMAKE_BINARY_DIR}/codec_vectors)
 # picture path: needs Ling-3.2-Air-Vision.strata and the golden set of phaseA-tests/ling32/vision, so it is not a ctest entry; run it by hand (see the test's header)
