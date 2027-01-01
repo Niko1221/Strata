@@ -12726,6 +12726,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_DISPATCH_DUMP",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/expert_source.cpp",
+     "line": 6702,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "2026-12-31",
+   "since": "unreleased",
+   "last_commit": "",
+   "last_date": "2026-12-31",
+   "status": "research",
+   "owner": "core",
+   "note": "Opt-in file path to append per-dispatch lane selection lines after pinning, staging limits, and helper fallback; off by default.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_DISPATCH_REPORT",
    "backends": [
     "cuda-hip"
