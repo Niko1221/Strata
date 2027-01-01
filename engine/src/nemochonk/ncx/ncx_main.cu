@@ -6822,7 +6822,7 @@ int Engine::pp_begin(int n_tokens, int tmax, bool allow_super) {
     if (pp_on) return pp_T;
     tmax = ncx::clamp_prefill_tmax(tmax, Tmax);
     if (kv_elastic && pos + n_tokens <= max_ctx) {
-        if (!ensure_kv_for(pos + n_tokens)) { std::fprintf(stderr, "elastic KV: out of memory growing to %d tokens\n", pos + n_tokens); std::exit(5); }
+        if (!ensure_kv_for(pos + n_tokens, prefill_slot)) { std::fprintf(stderr, "elastic KV: out of memory growing to %d tokens\n", pos + n_tokens); std::exit(5); }
     }
 #if defined(STRATA_USE_HIP)
     if (hip_dyn_kv && pos + n_tokens <= max_ctx) kv_ensure(pos + n_tokens);
@@ -7434,7 +7434,7 @@ bool Engine::prefill_super_chunks(const int* ids, const std::vector<SuperChunk>&
     for (const auto& ch : chunks) M_tot += ch.len;
     if (pos + M_tot > max_ctx) { std::fprintf(stderr, "prefill_super: pos=%d + M=%d exceeds max_ctx=%d\n", pos, M_tot, max_ctx); std::exit(4); }
     if (kv_elastic) {
-        if (!ensure_kv_for(pos + M_tot)) { std::fprintf(stderr, "elastic KV: out of memory growing to %d tokens\n", pos + M_tot); std::exit(5); }
+        if (!ensure_kv_for(pos + M_tot, prefill_slot)) { std::fprintf(stderr, "elastic KV: out of memory growing to %d tokens\n", pos + M_tot); std::exit(5); }
     }
     if (kv_stream_on) ensure_kv_host_for(pos + M_tot);
     kv_ensure(pos + M_tot);
@@ -7491,10 +7491,11 @@ bool Engine::prefill_super_chunks(const int* ids, const std::vector<SuperChunk>&
         const int ci = ckpt_slot[(size_t)c];
         if (ci < 0) return;
         uint8_t* b = (*ckpt_blobs)[(size_t)ci].data() + (size_t)gdp_idx * gdp_lb;
-        CK(cudaMemcpyAsync(b, l.gdp.q_conv, (size_t)DQ * 6, cudaMemcpyDeviceToHost, st));
-        CK(cudaMemcpyAsync(b + (size_t)DQ * 6, l.gdp.k_conv, (size_t)DK * 6, cudaMemcpyDeviceToHost, st));
-        CK(cudaMemcpyAsync(b + (size_t)(DQ + DK) * 6, l.gdp.v_conv, (size_t)DV * 6, cudaMemcpyDeviceToHost, st));
-        CK(cudaMemcpyAsync(b + (size_t)(DQ + DK + DV) * 6, l.gdp.ssm, (size_t)GDP_HEADS * GDP_V * GDP_QK * 4, cudaMemcpyDeviceToHost, st));
+        const GdpState gst = l.gdp.state(prefill_slot);
+        CK(cudaMemcpyAsync(b, gst.q_conv, (size_t)DQ * 6, cudaMemcpyDeviceToHost, st));
+        CK(cudaMemcpyAsync(b + (size_t)DQ * 6, gst.k_conv, (size_t)DK * 6, cudaMemcpyDeviceToHost, st));
+        CK(cudaMemcpyAsync(b + (size_t)(DQ + DK) * 6, gst.v_conv, (size_t)DV * 6, cudaMemcpyDeviceToHost, st));
+        CK(cudaMemcpyAsync(b + (size_t)(DQ + DK + DV) * 6, gst.ssm, (size_t)GDP_HEADS * GDP_V * GDP_QK * 4, cudaMemcpyDeviceToHost, st));
     };
     auto begin_dsa_mirror = [&](Layer& ly) -> bool {
         dsa_mir_kc = nullptr;

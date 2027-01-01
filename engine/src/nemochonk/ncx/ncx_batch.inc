@@ -235,11 +235,77 @@ struct NcxBatch {
         e.prefill_slot = i;
         e.pos = reused;
         uint64_t hits = 0, misses = 0;
+        static const bool batch_super_on = std::getenv("NCX_BATCH_SUPER") && std::atoi(std::getenv("NCX_BATCH_SUPER")) != 0;
+        static const int super_cap_max = std::getenv("NCX_BATCH_SUPER_MAX") ? std::max(4096, std::atoi(std::getenv("NCX_BATCH_SUPER_MAX"))) : 16384;
         while (e.pos < n && !stopped()) {
-            // Borrow scratch for one GEN window, never its multi-window super-batch.
             // Check KV first so exhaustion rejects this request before pp_begin.
             const int automatic = running ? concurrent_cap : solo_cap;
             const int window_cap = std::max(quantum, borrow_limit < 0 ? automatic : borrow_limit);
+            const int main_end = (pre_tail > e.pos) ? pre_tail : n;
+            const int rem_main = main_end - e.pos;
+            // Opt-in layer-major super-batch prefill amortizes PCIe expert uploads across S=2..4 chunks.
+            if (batch_super_on && window_cap >= 4096 && rem_main > 4096) {
+                const int super_req = std::min(rem_main, super_cap_max);
+                if (!e.ensure_kv_for(e.pos + super_req, i)) {
+                    e.prefill_slot = 0;
+                    discard(i);
+                    std::printf("ERR context_memory\n");
+                    std::fflush(stdout);
+                    return;
+                }
+                (void)e.pp_begin(super_req, quantum, /*allow_super=*/true);
+                if (e.pp_on && e.pp_lm_on && e.pp_super_T > e.pp_T) {
+                    const int round_limit = std::min(e.pp_super_T, super_req);
+                    std::vector<Engine::SuperChunk> rchunks;
+                    int cur = e.pos;
+                    int round_tot = 0;
+                    while (cur < main_end && round_tot < round_limit) {
+                        const int left = std::min(main_end - cur, round_limit - round_tot);
+                        const int Tc = std::min(e.pp_T, left);
+                        if (Tc <= 0) break;
+                        rchunks.push_back(Engine::SuperChunk{round_tot, Tc, false});
+                        round_tot += Tc;
+                        cur += Tc;
+                    }
+                    if (rchunks.size() >= 2) {
+                        const int old_pos = e.pos;
+                        const uint64_t h0 = e.tier.hits, m0 = e.tier.misses;
+                        auto layer_cb = [&](int, int) -> bool { return !stopped(); };
+                        const bool want_logits = (old_pos + round_tot == n) && (limit > 0);
+                        const bool ok = e.prefill_super_chunks(ids.data() + old_pos, rchunks, want_logits, nullptr, layer_cb);
+                        hits += e.tier.hits - h0;
+                        misses += e.tier.misses - m0;
+                        if (!ok) {
+                            e.pp_end();
+                            break;
+                        }
+                        if (e.pos == pre_tail && !stopped()) {
+                            s.turn.toks.assign(ids.begin(), ids.begin() + e.pos);
+                            ncx_ckpt_save(e, s.turn, i);
+                        }
+                        std::printf("PP %d %d %.2f %.2f\n", e.pos, n, (now_s() - start) * 1000.,
+                                    (e.pos - reused) / std::max(1.e-9, now_s() - start));
+                        std::fflush(stdout);
+                        e.pp_end();
+                        if (e.pos < n) {
+                            if (running && !stopped()) {
+                                const double deadline = decode_steps > 1 ? now_s() + 0.032 : 0;
+                                step();
+                                for (int j = 1; j < decode_steps && running && !stopped() &&
+                                     yield_for[i].load() != seq && now_s() < deadline; ++j)
+                                    step();
+                            }
+                            if (yield_for[i].load() == seq && !stopped()) {
+                                s.parked = true;
+                                std::printf("YIELDED %d %d\n", i, e.pos);
+                                break;
+                            }
+                        }
+                        continue;
+                    }
+                }
+                if (e.pp_on) e.pp_end();
+            }
             const int window = ncx::next_serve_prefill_chunk(e.pos, n, pre_tail, window_cap, quantum, false, 0, window_cap, /*cap_at_checkpoint=*/true);
             if (!e.ensure_kv_for(e.pos + window, i)) {
                 e.prefill_slot = 0;
