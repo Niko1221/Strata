@@ -270,7 +270,7 @@ class DraftingDefaultNote(unittest.TestCase):
     def args(self, cfg, card, gib):
         from unittest import mock
         with mock.patch.object(K, "_lead_card", return_value=card), mock.patch.object(K, "_card_gib", return_value=gib), mock.patch.object(K, "_ram_now", return_value=(0.0, 0.0)), \
-                mock.patch("builtins.print") as said:
+                mock.patch.object(K, "_has_linux_display", return_value=False), mock.patch("builtins.print") as said:   # a desktop session keeps 0.5 GiB more
             return K.engine_args(cfg), said
 
     def test_the_line(self):

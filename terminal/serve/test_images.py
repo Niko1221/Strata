@@ -726,7 +726,9 @@ class PreloadBeforeOwnerGuard(unittest.TestCase):
                 order.append("owner_guard")
                 raise RuntimeError("stop-before-engine")
 
+            # With os.name "nt", Path() makes a WindowsPath, which another system refuses: keep this system's own class.
             with mock.patch.object(server_mod.os, "name", "nt"), \
+                    mock.patch.object(server_mod, "Path", type(cfg)), \
                     mock.patch.object(server_mod.lifeline, "install_stop_handlers"), \
                     mock.patch.object(server_mod.images_api, "preload_png_deps", side_effect=lambda: order.append("preload")), \
                     mock.patch.object(server_mod.owner_guard, "start", side_effect=stop_after_guard):
