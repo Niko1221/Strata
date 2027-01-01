@@ -19728,6 +19728,7 @@ int main(int argc, char** argv) {
 #if defined(STRATA_Q4_LITE)
         bool banked_pf_borrow = false;
         int64_t banked_pf_min_keep = 128;
+        int64_t banked_pre_lend_bytes = 0;
         std::vector<std::pair<int32_t, int32_t>> banked_lent;
         if (pf_borrow && d_res != nullptr && xcache.slots() > 0 && xcache.banked() &&
             !multi_gpu && stages.empty() && !o.prefill_head_alias && !peer.valid() && !nib::any_on()) {
@@ -26457,6 +26458,13 @@ int main(int argc, char** argv) {
             if (peer.valid()) { e = "VRAM: not with --peer-device"; return false; }
             for (const PfPart& p : pf_parts)
                 if (!p.lent.empty()) { e = "VRAM: a prompt's loan is still out"; return false; }
+#if defined(STRATA_Q4_LITE)
+            if (banked_pf_borrow && !banked_lent.empty()) {
+                vram_evicted.insert(vram_evicted.end(), banked_lent.begin(), banked_lent.end());
+                banked_lent.clear();
+                banked_pre_lend_bytes = 0;
+            }
+#endif
             if (!ver.wait_commit(e) || (batch_direct_slot && !ver.commit_slot_prefixes_wait(e))) return false;
             adapt_quiesce();                         // the adaptive tier's swaps in flight land first (async too)
             if (cudaDeviceSynchronize() != cudaSuccess) {
@@ -35114,10 +35122,17 @@ int main(int argc, char** argv) {
                     }
                     if (!banked_lent.empty()) {
                         std::string gerr;
-                        const bool grew = xcache.grow(xcache.full_bytes(), gerr);
+                        const int64_t target_bytes = banked_pre_lend_bytes > 0 ? banked_pre_lend_bytes : xcache.full_bytes();
+                        const bool grew = xcache.grow(target_bytes, gerr);
                         const int64_t live = xcache.slots();
+                        std::vector<std::pair<int32_t, int32_t>> keep_out;
+                        std::vector<std::pair<int32_t, int32_t>> refilled;
                         for (const auto& [i, slot] : banked_lent) {
-                            if (slot < 0 || slot >= live) continue;
+                            if (slot < 0 || slot >= live) {
+                                keep_out.emplace_back(i, slot);
+                                continue;
+                            }
+                            if (host_res[(size_t) i] >= 0) continue;   // already promoted into another live slot
                             const int64_t ll = (int64_t) i / g.n_expert, ee = (int64_t) i % g.n_expert;
                             const uint8_t* b = srcp->blob_stable(ll, ee);
 #if defined(STRATA_HAVE_Q4S)
@@ -35130,25 +35145,28 @@ int main(int argc, char** argv) {
                                 return false;
                             if (!refill_blocking()) srcp->note_async_read(b, nullptr);
                             host_res[(size_t) i] = slot;
+                            refilled.emplace_back(i, slot);
                         }
                         if (!xcache.sync_queued(e)) return false;
 #if defined(_WIN32)
-                        for (const auto& [i, slot] : banked_lent)
+                        for (const auto& [i, slot] : refilled)
                             srcp->release(i / g.n_expert, i % g.n_expert);
 #endif
                         drive.d.cache_slot_off = xcache.device_slot_offsets();
                         res_upload();
                         ver.refresh_slot_offsets(xcache.device_slot_offsets(), xcache.full_slots());
-                        if (!grew) {
-                            std::fprintf(stderr, "strata serve: WARNING: banked prefill refill could not regrow all slabs: %s\n", gerr.c_str());
+                        banked_lent.swap(keep_out);
+                        if (banked_lent.empty()) banked_pre_lend_bytes = 0;
+                        if (!grew || !banked_lent.empty()) {
+                            std::fprintf(stderr, "strata serve: WARNING: banked prefill refill could not regrow all slabs (%zu pending retry): %s\n",
+                                         banked_lent.size(), gerr.c_str());
                         }
                         if (trace) {
-                            std::fprintf(stderr, "strata trace: banked refilled %zu slots in %.1f ms\n",
-                                         banked_lent.size(),
+                            std::fprintf(stderr, "strata trace: banked refilled %zu slots (%zu pending) in %.1f ms\n",
+                                         refilled.size(), banked_lent.size(),
                                          std::chrono::duration<double, std::milli>(Clock::now() - t_rf).count());
                             std::fflush(stderr);
                         }
-                        banked_lent.clear();
                     }
                     return true;
                 }
@@ -35235,6 +35253,7 @@ int main(int argc, char** argv) {
                             const int64_t need_free = need - (int64_t) fb;
                             const int64_t keep_b = xcache.banked_keep_bytes_for_free(need_free, banked_pf_min_keep);
                             if (keep_b < xcache.mapped_bytes()) {
+                                if (banked_pre_lend_bytes == 0) banked_pre_lend_bytes = xcache.mapped_bytes();
                                 if (!xcache.shrink(keep_b, e)) return false;
                                 const int64_t live = xcache.slots();
                                 for (int64_t l = 0; l < g.n_layers; ++l) {
