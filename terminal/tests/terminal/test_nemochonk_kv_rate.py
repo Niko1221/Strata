@@ -11,9 +11,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from strata_cli.launch import catalog as C
-from strata_control import models
 from strata_control import nemochonk_family as F
-from strata_control import nemochonk_fit as N
 
 
 class KvRate(unittest.TestCase):
@@ -22,9 +20,9 @@ class KvRate(unittest.TestCase):
         return C.Catalog.kv_gb(cat, 1_000_000, kv, "nemochonk")
 
     def test_each_format_uses_its_own_rate(self):
-        per_layer = {"bf16": 1280, "q8_0": 672, "q4_0": 416}
-        for fmt, b in per_layer.items():
-            self.assertAlmostEqual(self.rate(fmt), 8 * b * 1_000_000 / 2 ** 30 * 1.073741824, places=6, msg=fmt)
+        # Decimal GB for a million tokens, including BF16 indexer keys.
+        for fmt, gb in (("bf16", 10.24), ("q8_0", 6.4), ("q4_0", 4.352)):
+            self.assertAlmostEqual(self.rate(fmt), gb, places=6, msg=fmt)
         self.assertGreater(self.rate("bf16"), self.rate("q8_0"))
         self.assertGreater(self.rate("q8_0"), self.rate("q4_0"))
 
@@ -37,7 +35,7 @@ class KvRate(unittest.TestCase):
 
     def test_it_is_not_the_old_fp8_rate(self):
         fp8 = 8 * 640 * 1_000_000 / 2 ** 30 * 1.073741824
-        self.assertGreater(self.rate("bf16"), fp8 * 1.7)                                # bf16 is 1152 / 640 of the old figure
+        self.assertGreater(self.rate("bf16"), fp8 * 1.7)
 
 
 if __name__ == "__main__":

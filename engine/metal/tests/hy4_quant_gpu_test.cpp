@@ -663,8 +663,8 @@ void write_engram_gguf(const std::string& path, uint32_t gguf_type, uint64_t n_r
     w.u32(gguf_type);
     w.u64(0);
     w.pad32();
-    const size_t data_bytes = hy4q::row_bytes((int) gguf_type, 96) * (size_t) n_rows;
-    w.buf.resize(w.buf.size() + data_bytes, 0);
+    const size_t stride = hy4q::row_bytes((int) gguf_type, 96);
+    for (uint64_t i = 0; i < n_rows; ++i) w.buf.insert(w.buf.end(), stride, (uint8_t) (i + 1));
     w.write(path);
 }
 
@@ -797,6 +797,27 @@ void test_single_trunk_and_engram_discovery() {
         const std::string eopen_err = esup.open(m, "");
         check(eopen_err.empty() && esup.ready() && esup.n_tables() == 1 && esup.row_bytes() == 192u,
               "EngramSupply::open without --pack (pure GGUF + sibling ngram.gguf)");
+        if (eopen_err.empty() && tmap_loaded.size() == 32) {
+            // Immediately adopt each prefetch. Check both columns even if the worker starts after issue().
+            int32_t prev = 2;  // pad token
+            for (int32_t pos = 0; pos < 32; ++pos) {
+                const int32_t tok = 3 + pos % 5;
+                std::string e = esup.prefetch_next(&tok, &pos, &prev, 1, pos);
+                if (e.empty()) e = esup.issue(&tok, &pos, &prev, 1, pos);
+                const uint8_t* got = e.empty() ? esup.join(1, e) : nullptr;
+                check(got != nullptr && e.empty(), "join immediately adopted Engram prefetch");
+                if (!got) break;
+                const int bucket = ((tmap_loaded[tok] * 3) ^ (tmap_loaded[prev] * 5)) % 4;
+                for (int col = 0; col < 2; ++col) {
+                    const uint8_t* row = got + col * esup.row_bytes();
+                    const int marker = 1 + 4 * col + bucket;
+                    check(std::all_of(row, row + esup.row_bytes(), [marker](uint8_t v) { return v == marker; }),
+                          "prefetch returned the wrong Engram row");
+                }
+                prev = tok;
+            }
+            check(esup.next_chunk_prefetch_hits() == 32, "all matching Engram prefetches were adopted");
+        }
         std::printf("loader sibling ngram.gguf: type=%s row=%u B, ord0=%s/%s/%s, ord1=%s/%s/%s\n",
                     hy4q::type_name((int) m.engram_type), m.engram_row_bytes,
                     hy4q::type_name(m.experts[0].type[0]), hy4q::type_name(m.experts[0].type[1]),

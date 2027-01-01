@@ -1,6 +1,7 @@
 #include "strata/core/conversation_snapshot.hpp"
 #include "strata/core/conversation_file.hpp"
 #include "strata/kernels/kv_q4.hpp"
+#include "conversation_copy.hpp"
 #include <cuda_runtime.h>
 
 #include <array>
@@ -571,6 +572,25 @@ void full_session(int fmt, int mode, int experts) {
               "a layer split's image is refused by the whole-session form");
         ConversationKvReuse wrong{a.kv,65,65,{}};
         check(!conversation_snapshot_capture_bytes(wrong,view,ss,g,nullptr,peak,err),"a draft image's K/V is not a stage's reuse");
+        // the QsaState* overload of conversation_snapshot_sources: a later stage's sources, no draft ring
+        SavedConversation meta_s; std::vector<SessionKvSource> srcs_stage, srcs_full;
+        check(conversation_snapshot_sources(meta_s, srcs_stage, view, ss, g, nullptr, err),
+              "stage sources captured with a null draft");
+        check(srcs_stage.size() == stage.kv.size(), "a later stage's sources are its own layers only, no draft");
+        check(conversation_snapshot_sources(meta_s, srcs_full, view, ss, g, &draft.state, err),
+              "whole-session sources captured with a draft");
+        check(srcs_full.size() == srcs_stage.size() + 1, "the whole-session form adds the draft source");
+        // the per-stage limits helper reproduces the whole-session limits for stage 0, and drops the draft for a later stage
+        SessionReadLimits whole;
+        check(conversation_session_read_limits(whole, ss, g, draft.state, 100000, 8, err), "whole-session read limits");
+        SessionReadLimits::SessionStageLimits sl_full, sl_stage;
+        check(conversation_stage_read_limits(sl_full, ss, g, &draft.state, 100000, err), "stage 0 limits with a draft");
+        check(sl_full.layer_range == whole.layer_range && sl_full.max_state_bytes == whole.max_state_bytes &&
+              sl_full.max_kv_bytes == whole.max_kv_bytes, "the per-stage helper matches the whole-session limits");
+        check(conversation_stage_read_limits(sl_stage, ss, g, nullptr, 100000, err), "later-stage limits with a null draft");
+        const std::vector<std::array<uint64_t, 5>> drop_draft(whole.max_kv_bytes.begin(), whole.max_kv_bytes.end() - 1);
+        check(sl_stage.layer_range == whole.layer_range && sl_stage.max_state_bytes == whole.max_state_bytes &&
+              sl_stage.max_kv_bytes == drop_draft, "a later stage's limits drop the draft layer");
     }
     check(conversation_snapshot_restore(a,ss,g,draft.state,err)==ConversationRestore::restored,"restore A after stage images");
     check(conversation_checkpoint_restore(a.checkpoints[0],ss,g,err),"restore early running checkpoint");
@@ -692,5 +712,64 @@ int main() {
     for (int fmt : {kKvF16,kKvInt8,kKvQ4}) for (int mode : {0,1}) for (int experts : {256,512})
         full_session(fmt,mode,experts);
     for (int experts : {256,512}) full_session(3,0,experts);
+    {
+        // Multi-slot (> 2 x 8 MiB) VMM-boundary-straddling H2D/D2H, batched multi-span, and mixed-direction
+        // read-after-write ordering regression check for the HIP double-buffered bounce ring (PR #10741).
+        constexpr size_t kBig = 20u << 20;
+        constexpr size_t kUnalign = 333u << 10;
+        void* d_raw = nullptr;
+        cuda_check(cudaMalloc(&d_raw, kBig + kUnalign + (2u << 20)));
+        uint8_t* d_ptr = static_cast<uint8_t*>(d_raw) + kUnalign;
+        std::vector<uint8_t> src(kBig), dst(kBig, 0);
+        for (size_t i = 0; i < kBig; ++i) src[i] = static_cast<uint8_t>((i * 131u + (i >> 11)) & 0xffu);
+        check(conversation_detail::copy_nonblocking(d_ptr, src.data(), kBig, false) == cudaSuccess,
+              "bounce ring: 20 MiB unaligned H2D");
+        check(conversation_detail::copy_nonblocking(dst.data(), d_ptr, kBig, false) == cudaSuccess,
+              "bounce ring: 20 MiB unaligned D2H");
+        check(src == dst, "bounce ring: 20 MiB unaligned roundtrip byte-exact");
+
+        std::fill(dst.begin(), dst.end(), 0);
+        constexpr size_t kSpan = 320u << 10; // 64 spans = 20 MiB, wraps 2 x 8 MiB ring multiple times
+        constexpr size_t kCount = kBig / kSpan;
+        {
+            conversation_detail::ScopedHipCopyBatch batch;
+            for (size_t i = 0; i < kCount; ++i) {
+                const size_t phys = (i * 17u + 5u) % kCount;
+                check(conversation_detail::copy_nonblocking(
+                          d_ptr + phys * kSpan, src.data() + i * kSpan, kSpan, false) == cudaSuccess,
+                      "bounce batch: shuffled H2D span");
+            }
+            check(batch.flush() == cudaSuccess, "bounce batch: H2D flush");
+        }
+        {
+            conversation_detail::ScopedHipCopyBatch batch;
+            for (size_t i = 0; i < kCount; ++i) {
+                const size_t phys = (i * 17u + 5u) % kCount;
+                check(conversation_detail::copy_nonblocking(
+                          dst.data() + i * kSpan, d_ptr + phys * kSpan, kSpan, false) == cudaSuccess,
+                      "bounce batch: shuffled D2H span");
+            }
+            check(batch.flush() == cudaSuccess, "bounce batch: D2H flush");
+        }
+        check(src == dst, "bounce batch: shuffled 20 MiB multi-span roundtrip byte-exact");
+
+        // Mixed H2D -> D2H -> H2D inside one ScopedHipCopyBatch must preserve exact read-after-write ordering.
+        std::vector<uint8_t> mid(100000, 0), verify_out(100000, 0);
+        {
+            conversation_detail::ScopedHipCopyBatch batch;
+            check(conversation_detail::copy_nonblocking(d_ptr + 123, src.data() + 7, mid.size(), false) == cudaSuccess,
+                  "bounce batch: mixed H2D");
+            check(conversation_detail::copy_nonblocking(mid.data(), d_ptr + 123, mid.size(), false) == cudaSuccess,
+                  "bounce batch: mixed D2H");
+            check(conversation_detail::copy_nonblocking(d_ptr + 500000, mid.data(), mid.size(), false) == cudaSuccess,
+                  "bounce batch: mixed H2D follow-up");
+            check(batch.flush() == cudaSuccess, "bounce batch: mixed flush");
+        }
+        check(conversation_detail::copy_nonblocking(verify_out.data(), d_ptr + 500000, verify_out.size(), false) == cudaSuccess,
+              "bounce batch: mixed readback");
+        check(std::memcmp(verify_out.data(), src.data() + 7, verify_out.size()) == 0,
+              "bounce batch: mixed H2D->D2H->H2D byte-exact");
+        cuda_check(cudaFree(d_raw));
+    }
     std::printf("conversation_snapshot_test: %d checks passed\n",checks);
 }

@@ -37,6 +37,15 @@ inline int64_t tokens_setting(int64_t cli, const char* env, const char* arch_env
     return 0;
 }
 
+#ifdef STRATA_Q4_LITE
+/// #12598: E7 automatic 512-token prefill yield is only safe when 100% of experts fit in GPU VRAM and the prompt path
+/// does not lend expert-cache slots; otherwise slicing a multi-K prompt into 512-token sub-pieces multiplies PCIe
+/// expert streaming (~20x) and forces intervening decode rounds onto CPU workers. Explicit CLI/env overrides still win.
+inline constexpr bool default_on_for(bool all_experts_resident, bool lends_experts) noexcept {
+    return all_experts_resident && !lends_experts;
+}
+#endif
+
 /// STRATA_PREFILL_YIELD_TOKENS_EXACT=1 (any non-zero number): the exact form.
 inline bool exact_setting(const char* env) { return env != nullptr && std::atoi(env) != 0; }
 
