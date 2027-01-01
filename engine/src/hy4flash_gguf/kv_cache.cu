@@ -4,9 +4,11 @@
 
 #include "strata/hy4flash_gguf/kv_vmm_elastic.hpp"
 #include "strata/kernels/pdl.hpp"
+#include "strata/memory/kv_format.hpp"
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -1019,15 +1021,28 @@ std::size_t kv_cache_bytes_swa(int n_blocks, int n_swa_blocks, int sliding_windo
 
 bool kv_cache_parse_format(const char* name, int& out) {
     if (name == nullptr) return false;
-    const std::string f(name);
-    if (f == "q8_0" || f == "q8" || f == "Q8_0" || f == "Q8" ||
-        f == "int8" || f == "INT8" || f == "i8" || f == "I8" || f == "k8v8" || f == "K8V8") { out = (int) kKvQ8; return true; }
-    if (f == "q5_0" || f == "q5" || f == "Q5_0" || f == "Q5") { out = (int) kKvQ5; return true; }
-    if (f == "q4_0" || f == "q4" || f == "Q4_0" || f == "Q4") { out = (int) kKvQ4; return true; }
-    if (f == "nvfp4" || f == "NVFP4" || f == "fp4" || f == "FP4") { out = (int) kKvNvfp4; return true; }
-    if (f == "fp8" || f == "FP8" || f == "e4m3" || f == "E4M3") { out = (int) kKvFp8; return true; }
-    if (f == "f16" || f == "fp16" || f == "F16" || f == "FP16") { out = (int) kKvF16; return true; }
-    if (f == "f32" || f == "fp32" || f == "F32" || f == "FP32") { out = (int) kKvF32; return true; }
+    std::string f(name);
+    // Preserve the CLI's all-lower or all-upper spelling when using shared aliases.
+    bool lower = false, upper = false;
+    for (char& ch : f) {
+        const auto c = static_cast<unsigned char>(ch);
+        lower |= std::islower(c) != 0;
+        upper |= std::isupper(c) != 0;
+        ch = static_cast<char>(std::tolower(c));
+    }
+    if (lower && upper) return false;
+    if (f == "half") return false;  // preserve exact Hy4 CLI token grammar (only f16/fp16)
+    if (f == "i8") { out = (int) kKvQ8; return true; }
+    if (f == "e4m3") { out = (int) kKvFp8; return true; }
+    const auto fmt = strata::memory::kv_format_from_alias(f);
+    if (!fmt) return false;
+    using F = strata::memory::KvFormat;
+    struct Entry { F k; int v; };
+    static constexpr Entry kMap[] = {
+        {F::Q8_0, kKvQ8}, {F::Int8, kKvQ8}, {F::K8V8, kKvQ8}, {F::Q5_0, kKvQ5},
+        {F::Q4_0, kKvQ4}, {F::NvFp4, kKvNvfp4}, {F::Fp8, kKvFp8}, {F::Fp16, kKvF16}, {F::Fp32, kKvF32},
+    };
+    for (const auto& e : kMap) if (*fmt == e.k) { out = e.v; return true; }
     return false;
 }
 

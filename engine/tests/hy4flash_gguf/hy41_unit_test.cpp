@@ -198,7 +198,7 @@ int main(int argc, char** argv) {
         using namespace strata::execution;
         strata::hy4_flash::ServeState state{};
         ExecutionRequest req{};
-        req.backend = Backend::cuda;
+        req.backend = strata::hy4_flash::serve_backend();
         const auto plan = [&] { return strata::hy4_flash::serve_execution(state, req); };
         req.drafter = DrafterKind::dfly2;
         req.draft_tokens = 1;
