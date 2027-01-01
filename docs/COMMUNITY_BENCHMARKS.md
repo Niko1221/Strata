@@ -20,6 +20,11 @@ and their limits. Report what you actually measured and label estimates separate
 
 ## Community reports
 
+- [2026-12-31: NVIDIA RTX 3060 12 GB (sm_86), Intel Core i7-7700, 15.1 GiB RAM, Linux](bench-results/2026-12-31-community-rtx-3060-strata-vs-onion-gguf/README.md):
+  Terminal/Control `0.2.48` (engine `0.1.100`), existing `Qwen4-35B-A3B` GSQ-RCO IQ3_XXS shortcut at 131,072-token context with `--mtp on` and `--kv int8`;
+  synthetic prompt client (`bench_client.py`): warm short chat 45–76 tok/s decode, 3.3K prompt 666–1,752 tok/s prefill / 69–74 tok/s decode, 13.7K prompt 285–290 tok/s prefill / 70–82 tok/s decode (first pass after launch was cold page cache).
+  Compared on the same machine with Onion-gguf (`55295ec`, Qwen4-35B-A3B-Uncensored AD-IQ2_XS, 23 GB merged GGUF): 30–36 tok/s prefill and 22–28 tok/s decode. Not the standard `strata bench run`; different quantizations, and the Onion server ignored `reasoning_effort: none`.
+  The long requests' 0.1.100 engine log showed 13,749 tokens streamed to the SSD conversation cache (RAM cache budget 0) in 42.5 s; the earlier 0.1.99 report had 22.9 s long prefill.
 - [2026-12-30: AMD Radeon RX 9070 XT 16 GB (gfx1201), Windows 11, Ryzen 7 9800X3D, 32 GB DDR5-6000](bench-results/2026-12-30-community-rx-9070-xt-win-qwen4-35b-a3b-ud-iq4-xs/README.md):
   Terminal `0.2.46` (engine `0.1.98`), `Qwen4-35B-A3B` `UD-IQ4_XS` at 131,072-token context, `--kv int8`;
   `tools/strata_bench.py --long`: chat decode 104.9 tok/s, 4K / 16K / 32K prefill 2,651.9 / 2,974.9 / 2,961.7 tok/s
