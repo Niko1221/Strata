@@ -28,6 +28,9 @@ bool cuda_ok(cudaError_t e, std::string& err, const char* what) {
     return false;
 }
 
+// h_meta_: [16..23] control, [24..39] block tokens. 16 positions don't fit at 8.
+static constexpr int df2_block_pos(int B) { return B == 16 ? 40 : 8; }
+
 }  // namespace
 
 LinearDrafter::~LinearDrafter() {
@@ -400,7 +403,7 @@ void LinearDrafter::run_head(const float* hidden, int n, float* logits, cudaStre
 }
 
 void LinearDrafter::copy_meta(cudaStream_t cs) {
-    // 16-row tlwu draft metadata reaches h_meta_[39] (anchor + 15 draft rows).
+    // Copy all 64 entries: 16-row tokens end at 39 and positions at 55.
     copy_i32_from_mapped_ncx(d_meta_, m_meta_, 64, cs);
 }
 
@@ -443,7 +446,7 @@ bool LinearDrafter::record_context(const float* taps, int n, cudaStream_t cs, st
 bool LinearDrafter::record_block(cudaStream_t cs, std::string& err, bool rope) {
     try {
         const int B = block_rows_, ND = B - 1;
-        if (rope) strata::kernels::df2_rope_table_inv(d_meta_ + 8, B, rope_inv_d_, rt_blk_, cs);
+        if (rope) strata::kernels::df2_rope_table_inv(d_meta_ + df2_block_pos(B), B, rope_inv_d_, rt_blk_, cs);
         embed_target_rows(d_meta_ + 24, B, h_, cs);
         strata::kernels::df2_rms_quant(h_, f32("layers.0.input_layernorm.weight"), xn_, B, N_, eps_, xqp_, xdp_, cs);
         const int q_w = NH_ * HD_, kv_w = NKV_ * HD_, q_stride = q_w / 32;
@@ -461,13 +464,13 @@ bool LinearDrafter::record_block(cudaStream_t cs, std::string& err, bool rope) {
                 // The 8-row attention kernel is reused for each half of tlwu's
                 // 16-row causal block.  Staging the first half into the KV ring
                 // lets the second half attend to it with the same tag/epoch check.
-                strata::kernels::df2_kv_ring(k_, v_, f32(p + "self_attn.k_norm.weight"), d_meta_ + 8, rt_blk_,
+                strata::kernels::df2_kv_ring(k_, v_, f32(p + "self_attn.k_norm.weight"), d_meta_ + df2_block_pos(B), rt_blk_,
                                              kring_[l], vring_[l], kRing, 8, NKV_, eps_, cs, tag_, d_meta_ + 18);
                 strata::kernels::df2_attention(qn_, kring_[l], vring_[l], kblk_, v_, d_meta_ + 17, kRing, window_,
                                                NH_, NKV_, part_, xqp_, xdp_, cs, tag_, d_meta_ + 18, causal_);
                 strata::kernels::df2_attention(qn_ + 8 * q_w, kring_[l], vring_[l], kblk_ + 8 * kv_w, v_ + 8 * kv_w,
                                                d_meta_ + 23, kRing, window_, NH_, NKV_, part_,
-                                               xqp_ + 8 * q_stride, xdp_ + 8 * q_stride, cs, tag_, d_meta_ + 18, causal_);
+                                               xqp_ + 8 * q_w, xdp_ + 8 * q_stride, cs, tag_, d_meta_ + 18, causal_);
             } else {
                 strata::kernels::df2_attention(qn_, kring_[l], vring_[l], kblk_, v_, d_meta_ + 17, kRing, window_,
                                                NH_, NKV_, part_, xqp_, xdp_, cs, tag_, d_meta_ + 18, causal_);
@@ -534,8 +537,9 @@ bool LinearDrafter::draft_block_only(int64_t position, int32_t anchor, int32_t* 
     if (!bound_ || !drafts) { err = "ncx df2: not bound"; return false; }
     if (!cuda_ok(cudaStreamSynchronize(cs_), err, "ncx df2: pending work")) return false;
     const int B = block_rows_;
+    for (int i = 0; i < 8; ++i) h_meta_[i] = 0;
     for (int i = 0; i < B; ++i) {
-        h_meta_[i] = 0; h_meta_[8 + i] = (int32_t)(position + i);
+        h_meta_[df2_block_pos(B) + i] = (int32_t)(position + i);
         h_out_[i] = -1; ((float*)h_out_)[16 + i] = 0.0f;
     }
     h_meta_[16] = anchor;
