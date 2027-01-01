@@ -8786,7 +8786,7 @@ bool Verifier::run_tree16(int T, const strata::spec::TreePlan16& tree, int64_t p
 // Repair it on the commit stream before publishing completion.
 static bool rewind_qsa_prefix(SessionState& state, const ModelGeometry& g, int64_t first,
                               int proposed, int kept, void* stream, std::string& err) {
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_USE_SYCL)
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(__HIPCC__) && !defined(STRATA_USE_SYCL)
     using namespace strata::kernels;
     if (kept == proposed || !state.qsa_alloc || state.meta_only || g.idx_block != 4 || g.idx_key_dim != 128) return true;
     const int64_t row = qsa_rewind_row(first, proposed, kept, g.idx_block);
