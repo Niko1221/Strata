@@ -74,6 +74,26 @@ int main() {
     CHECK(resident_mirror_room("512", 2000 * mb, 800 * mb, 900 * mb, 100 * mb) == 0);
     CHECK(resident_mirror_room("512", 2000 * mb, 800 * mb, 100 * mb, 100 * mb) == 0);
 
+    ResidentSlotMirrors mirrors(6, 10);
+    mirrors.keep(2);
+    mirrors.keep(3);
+    mirrors.stage(-1, 4);
+    mirrors.stage(6, 4);
+    mirrors.stage(3, 10);
+    mirrors.stage(1, 4);   // ordinary GPU-only slot
+    mirrors.stage(5, 5);   // prefill loan slot
+    CHECK(!mirrors.deferred(4) && !mirrors.deferred(5));
+    mirrors.stage(2, 7);
+    mirrors.stage(2, 7);
+    mirrors.stage(3, 9);
+    CHECK(mirrors.deferred(7) && mirrors.deferred(9) && !mirrors.deferred(2));
+    mirrors.publish();
+    CHECK(!mirrors.deferred(7) && !mirrors.deferred(9));
+    mirrors.stage(2, 1);   // next round, same cache slot and a different victim
+    CHECK(mirrors.deferred(1) && !mirrors.deferred(7));
+    mirrors.publish();
+    mirrors.publish();
+    CHECK(!mirrors.deferred(1));
     if (failed) { std::fprintf(stderr, "resident_ram_copy_test: %d FAILED\n", failed); return 1; }
     std::printf("resident_ram_copy_test: ok\n");
     return 0;

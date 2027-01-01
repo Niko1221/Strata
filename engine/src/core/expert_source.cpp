@@ -1846,6 +1846,7 @@ void FileExpertSource::close() {
     xstage_blob_ = 0;
     override_.clear();
     staged_.clear();
+    slot_mirrors_.reset();
     exchange_storage_.clear();
     exchanges_ = 0;
     file_reads_.store(0);
@@ -4521,6 +4522,7 @@ bool FileExpertSource::pin_cache_complement(
     }
 #endif
     const bool what_fits = budget_bytes == kResidentWhatFits;   // #467: the soft mode's second try
+    std::unique_ptr<ResidentSlotMirrors> mirrors;
     int64_t budget_lent = 0, budget_lendable = 0;   // the lend region's slots kept by a budget (below), and its size
 #ifdef STRATA_Q4_LITE
     bool wddm_pin_cap_set = false;
@@ -4739,6 +4741,8 @@ bool FileExpertSource::pin_cache_complement(
                         ranked[idx] = at;
                         at += b;
                         left -= b;
+                        if (!mirrors) mirrors = std::make_unique<ResidentSlotMirrors>((size_t) n_slots, ranked.size());
+                        mirrors->keep((size_t) pair_slot[i]);
                         ++copies;
                     }
                     std::fprintf(stderr, "FileExpertSource: %zu extra RAM slot copies, %llu bytes within budget\n",
@@ -5601,6 +5605,7 @@ bool FileExpertSource::pin_cache_complement(
     complement_device_ = device;
     complement_bytes_ = bytes;
     complement_offsets_ = std::move(offsets);
+    slot_mirrors_ = std::move(mirrors);
     complement_pinned_ = (pinned_ok || partial_pin > 0) && bytes > 0;
     complement_pin_limit_ = pinned_ok ? bytes : partial_pin;
     complement_registered_ = !pinned_ok && partial_pin > 0;
@@ -5758,7 +5763,10 @@ bool FileExpertSource::stage_exchange(int64_t layer, int64_t in, int64_t out, in
 }
 
 bool FileExpertSource::soft_commit_exchanges() {
-    if (staged_.empty()) return true;
+    if (staged_.empty()) {
+        if (slot_mirrors_) slot_mirrors_->publish();
+        return true;
+    }
     if (exchange_storage_.active() || !xstage_pinned_ || xstage_ == nullptr || !complement_pinned_ || complement_device_ == nullptr)
         return false;
     if (xstage_dev_ == nullptr) {
@@ -5768,6 +5776,7 @@ bool FileExpertSource::soft_commit_exchanges() {
     }
     if (soft_in_.empty()) soft_in_.assign((size_t) blobs_, SIZE_MAX);
     for (const Exchange& x : staged_) soft_in_[x.out] = x.in;
+    if (slot_mirrors_) slot_mirrors_->publish();
     return true;
 }
 
@@ -5810,6 +5819,7 @@ int64_t FileExpertSource::commit_exchanges() {
     }
     fs_hold_staged(false);
     staged_.clear();
+    if (slot_mirrors_) slot_mirrors_->publish();
     exchanges_ += n;
     return n;
 }
@@ -6060,6 +6070,7 @@ int64_t FileExpertSource::commit_flip() {
     }
     fs_hold_staged(false);
     staged_.clear();
+    if (slot_mirrors_) slot_mirrors_->publish();
     exchanges_ += n;
     return n;
 }
@@ -6148,6 +6159,7 @@ bool FileExpertSource::pinned(int64_t layer, int64_t expert) const {
     if (!complement_ready_ || !complement_pinned_ || complement_host_ == nullptr || layer < 0 || expert < 0 ||
         layer >= n_layers_ || expert >= n_expert_) return false;
     const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
+    if (slot_mirrors_ && slot_mirrors_->deferred(index)) return false;
     if (exchange_storage_.active()) return exchange_storage_.resident(index).host != nullptr;
     // soft_commit_exchanges: a staged `out` is judged by the place it will take (`in`'s), as after the commit
     const size_t at_index = !soft_in_.empty() && soft_in_[index] != SIZE_MAX ? soft_in_[index] : index;

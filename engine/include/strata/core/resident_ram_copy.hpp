@@ -2,11 +2,13 @@
 // The resident RAM copy of the experts: how STRATA_RESIDENT_PIN is read, the mode the automatic RAM copy takes when the
 // expert arena does not fit, and the line printed when a RAM budget is cut to the available memory.  Header-only, no GPU.
 #include <algorithm>
+#include <atomic>
 #include <charconv>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <vector>
 
 namespace strata::core {
 
@@ -37,6 +39,33 @@ inline uint64_t resident_mirror_room(const char* setting, uint64_t budget, uint6
     if (room <= planned) return 0;
     return std::min({mib << 20, budget - planned, room - planned});
 }
+
+// A mirrored victim is readable on the CPU throughout a swap. Its PCIe alias must
+// follow the ordinary staging schedule, or a lagged window can change arithmetic.
+// The tier owner stages and publishes. Pool workers only read the per-expert flags.
+class ResidentSlotMirrors {
+public:
+    ResidentSlotMirrors(size_t slots, size_t experts) : slots_(slots), deferred_(experts) {
+        for (auto& flag : deferred_) flag.store(false, std::memory_order_relaxed);
+        pending_.reserve(slots);
+    }
+    void keep(size_t slot) { slots_[slot] = 1; }
+    void stage(int64_t slot, size_t expert) {
+        if (slot < 0 || size_t(slot) >= slots_.size() || !slots_[size_t(slot)] || expert >= deferred_.size()) return;
+        if (!deferred_[expert].exchange(true, std::memory_order_relaxed)) pending_.push_back(expert);
+    }
+    bool deferred(size_t expert) const {
+        return expert < deferred_.size() && deferred_[expert].load(std::memory_order_relaxed);
+    }
+    void publish() {
+        for (size_t i : pending_) deferred_[i].store(false, std::memory_order_relaxed);
+        pending_.clear();
+    }
+private:
+    std::vector<uint8_t> slots_;
+    std::vector<std::atomic<bool>> deferred_;
+    std::vector<size_t> pending_;
+};
 
 /// Where a RAM budget came from, for the line printed when it is cut to the available memory.
 enum class ResidentBudgetFrom {
