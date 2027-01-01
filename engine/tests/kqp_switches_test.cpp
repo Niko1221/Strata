@@ -5,6 +5,7 @@
 // Host unit test for strata/core/kqp_switches.hpp (no GPU required).
 #include "strata/core/kqp_switches.hpp"
 
+#include <algorithm>
 #include <cassert>
 #include <cstdio>
 #include <utility>
@@ -25,6 +26,33 @@ int main() {
     assert(kqp_spill_device_ok(true, 8ull << 30));
     assert(!kqp_spill_device_ok(false, 128ull << 30));  // UMA / integrated must refuse cleanly
     assert(!kqp_spill_device_ok(true, 0));
+
+    // Keep locality for fresh writers. Among overdue writers, distance alone
+    // can keep the same slot out of every window.
+    assert(kqp_spill_slot_key(0, 128, 1) == kqp_spill_slot_key(1, 128, 1));
+    assert(kqp_spill_slot_key(2, 128, 1) < kqp_spill_slot_key(2, 256, 1));
+    assert(kqp_spill_slot_key(3, 512, 1) < kqp_spill_slot_key(2, 128, 1));
+    {
+        constexpr int n = 25, width = 8;
+        const int buckets[n] = {6, 4, 5, 1, 8, 2, 4, 6, 8, 1, 1, 2, 5, 8, 6, 5, 7, 2, 3, 5, 7, 6, 3, 5, 4};
+        int wait[n]{}, written[n]{}, next = 0;
+        for (int step = 0; step < 200; ++step) {
+            std::vector<int> order;
+            for (int i = 0; i < n; ++i) order.push_back((next + i) % n);
+            auto pos = [&](int i) { return 128 * buckets[i] + written[i]; };
+            const int anchor = pos(next) >> 7;
+            auto key = [&](int i) { return kqp_spill_slot_key(wait[i], pos(i), anchor); };
+            std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return key(a) < key(b); });
+            next = (order[width - 1] + 1) % n;
+            for (int& age : wait) ++age;
+            for (int i = 0; i < width; ++i) {
+                ++written[order[i]];
+                wait[order[i]] = 0;
+            }
+            for (int age : wait) assert(age < 2 + (n + width - 1) / width);
+        }
+        for (int count : written) assert(count > 0);
+    }
 
     // 2. Uniform vs calibrated STRP detection (40 x 256)
     const int64_t NL = 40, NE = 256;

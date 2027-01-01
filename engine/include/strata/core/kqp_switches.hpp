@@ -80,6 +80,12 @@ inline bool kqp_spill_device_ok(bool discrete, uint64_t total_vram_bytes) noexce
     return discrete && total_vram_bytes > 0;
 }
 
+// Prefer nearby positions for the first two waits. Once overdue, the longest
+// wait wins, even if closer writers keep becoming due in every window.
+inline std::pair<int, int64_t> kqp_spill_slot_key(int waited, int64_t position, int64_t anchor_bucket) noexcept {
+    return {waited >= 2 ? -waited : 0, std::llabs((position >> 7) - anchor_bucket)};
+}
+
 /// True when `profile` is empty or matches the synthetic uniform placeholder written by setup/adopt
 /// (expert-major `(i % n_layers, i / n_layers)` or layer-major `(i / n_expert, i % n_expert)`).
 inline bool kqp_profile_is_uniform(const std::vector<std::pair<int32_t, int32_t>>& profile,
