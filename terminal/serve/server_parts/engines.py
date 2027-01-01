@@ -457,9 +457,10 @@ def parse_engine_stage_line(line: str) -> list[dict] | None:
     """Accept only the engine's final, contiguous stage plan (inclusive layer ends)."""
     prefix = "strata serve: layer split: layers "
     suffix = ", one hand-off per window"
-    if not line.startswith(prefix) or not line.rstrip("\r\n").endswith(suffix):
+    line = line.rstrip("\r\n").removesuffix(" (overlapped: STRATA_SPLIT_OVERLAP=1)")
+    if not line.startswith(prefix) or not line.endswith(suffix):
         return None
-    body = line.rstrip("\r\n")[len(prefix):-len(suffix)]
+    body = line[len(prefix):-len(suffix)]
     parts = body.split(", ")
     if not 2 <= len(parts) <= 16:
         return None

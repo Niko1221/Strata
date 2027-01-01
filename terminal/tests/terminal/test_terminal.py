@@ -283,6 +283,9 @@ class ContractTests(unittest.TestCase):
         line = ("strata serve: layer split: layers 0-11 (CUDA0), 12-23 (CUDA1), "
                 "24-35 (CUDA2), 36-47 (CUDA3), one hand-off per window")
         self.assertEqual([row["layer_start"] for row in parse_engine_stage_line(line)], [0, 12, 24, 36])
+        overlapped = line + " (overlapped: STRATA_SPLIT_OVERLAP=1)"      # the CUDA engine's line with the overlap on
+        self.assertEqual(parse_engine_stage_line(overlapped + "\n"), parse_engine_stage_line(line))
+        self.assertIsNone(parse_engine_stage_line(line + " (something else)"))
         for bad in (line.replace("12-23", "13-23"), line.replace("CUDA3", "CUDA99"),
                     line.replace("0-11", "0" * 6000 + "-11"),
                     line.replace("one hand-off per window", "unverified")):
@@ -1590,6 +1593,24 @@ class HeadlessMonitorTests(unittest.TestCase):
         stale = {"instance": {"id": "one"}, "sampled_at": time.time() - 10,
                  "rates": {"output_tokens_server_counter": 100}}
         self.assertIsNone(MonitorApp(Endpoint("http://127.0.0.1:8080"), stale).rate_previous)
+
+    def test_slot_rates_use_the_aggregate_interval(self):
+        def sample(at, counter, *slots):
+            return {"instance": {"id": "one"}, "sampled_at": at, "rates": {"output_tokens_server_counter": counter},
+                    "work": {"slots": [{"slot": i, "request_id": rid, "state": state, "generated": out, "tok_s": mean}
+                                       for i, (rid, state, out, mean) in enumerate(slots)]}}
+
+        old = sample(10.0, 1000, ("a", "decoding", 400, 20.0), ("b", "decoding", 90, 9.0),
+                     ("c", "reading", 0, None), ("gone", "decoding", 7, 7.0))
+        new = with_aggregate_rate(old, sample(12.0, 1160, ("a", "decoding", 500, 21.0), ("b", "decoding", 150, 12.0),
+                                              ("c", "reading", 0, None), ("new", "decoding", 3, 1.5)))
+        self.assertEqual([row["tok_s"] for row in new["work"]["slots"]], [50.0, 30.0, None, 1.5])
+        self.assertEqual(new["rates"]["aggregate_output_tok_s"], 80)
+        stalled = with_aggregate_rate(new, sample(14.0, 1160, ("a", "decoding", 500, 19.0)))
+        self.assertEqual(stalled["work"]["slots"][0]["tok_s"], 0)
+        restarted = sample(16.0, 1200, ("a", "decoding", 540, 18.0))
+        restarted["instance"]["id"] = "two"
+        self.assertEqual(with_aggregate_rate(stalled, restarted)["work"]["slots"][0]["tok_s"], 18.0)
 
     def test_navigation_freeze_and_quit_at_supported_sizes(self):
         async def exercise(size):

@@ -180,7 +180,10 @@ def _serving(snapshot: dict, history: MonitorHistory, *, heights: tuple[int, int
     if len(requests) > len(request_shown):
         flow.append(_txt(f"Showing {request_start + 1}-{request_start + len(request_shown)} "
                          f"of {len(requests)}; use Requests for the full list", "dim"))
-    queue = [_txt(f"PRE-ADMIT   {_meter(work.get('queued'), work.get('max_queue'), 20, glyphs)} "
+    # admission_rejected comes only from a server that also reports its queue limit: there, no max_queue means no limit
+    unlimited = work.get("max_queue") is None and work.get("admission_rejected") is not None
+    queue = [_txt(f"PRE-ADMIT   {number(work.get('queued'))}   no queue limit" if unlimited else
+                  f"PRE-ADMIT   {_meter(work.get('queued'), work.get('max_queue'), 20, glyphs)} "
                   f"{number(work.get('queued'))}/{number(work.get('max_queue'))}",
                   palette["amber"] if color else ""),
              _txt(f"Oldest wait {number(work.get('oldest_queue_s'), 's', 1)}   "

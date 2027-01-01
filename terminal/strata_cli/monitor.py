@@ -63,6 +63,15 @@ def with_aggregate_rate(previous: dict, current: dict) -> dict:
     if 0 < dt <= 30 and new >= old:
         rates["aggregate_output_tok_s"] = round((new - old) / dt, 1)
         rates["aggregate_window_s"] = round(dt, 2)
+        # The server's slot rate is the mean since the first token, stalls included. Use the aggregate's interval instead,
+        # so the slots add up to it; a request that was not in the previous sample keeps the server's mean.
+        before = {row.get("request_id"): row.get("generated")
+                  for row in (previous.get("work") or {}).get("slots") or [] if row.get("request_id")}
+        for row in (current.get("work") or {}).get("slots") or []:
+            was, now = before.get(row.get("request_id")), row.get("generated")
+            if (row.get("state") == "decoding" and all(isinstance(v, (int, float)) and not isinstance(v, bool)
+                                                       for v in (was, now)) and now >= was):
+                row["tok_s"] = round((now - was) / dt, 1)
     return current
 
 

@@ -1052,6 +1052,21 @@ class ParallelService(FakeEngineCase):
             worker.join(timeout=3)
         self.assertEqual(outcome, [])
 
+    def test_telemetry_reports_the_tokens_a_busy_slot_holds(self):
+        self.start(2)
+        self.engine.slot_held[1] = [1, 2, 3]
+        live = {"slot": 0, "request_id": "a" * 12, "state": "reading", "prompt_tokens": 900, "prompt_read": 640,
+                "generated": 0, "started": time.time(), "first_token": None}
+        self.engine.slot_live[0] = live
+        try:
+            held = lambda: [row["held_tokens"] for row in Endpoint(self.base).snapshot()["work"]["slots"]]
+            self.assertEqual(held(), [640, 3])
+            live.update(state="decoding", generated=25, first_token=time.time())
+            self.assertEqual(held(), [925, 3])
+            self.assertNotIn("held_tokens", self.engine.slots_view()[0])      # /metrics keeps its slot shape
+        finally:
+            self.engine.slot_live[0] = None
+
     def test_batch_groups_auto_follows_the_engine(self):
         """--batch-groups auto: the engine picks the groups and says so (INFO batch_groups=G); the server spreads the
         requests over those groups, and a plain number is read as before."""
