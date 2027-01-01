@@ -2,6 +2,7 @@
 // engine/src/glimmer/glimmer_engine.hpp - Cleanroom Muse-Glimmer 1.5 GGUF + DFlash-2 + C1-C64 + Hybrid CPU/GPU engine
 
 #include "glimmer_model.hpp"
+#include "glimmer_planner.hpp"
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -51,6 +52,34 @@ enum class KvMode {
     Q4_1 = 4,   // Meta QAD-native asymmetric INT4 global KV (group 32, 320 B/layer/tok)
     NvFp4 = 5   // Meta QAD-native Blackwell FP4 global KV (1x16 E2M1+E4M3, 288 B/layer/tok)
 };
+
+inline constexpr GlimmerKvFormat kv_mode_to_planner_fmt(KvMode m) noexcept {
+    switch (m) {
+        case KvMode::Fp16:  return GlimmerKvFormat::Fp16;
+        case KvMode::Q8_0:  return GlimmerKvFormat::Q8_0;
+        case KvMode::Q5_0:  return GlimmerKvFormat::Q5_0;
+        case KvMode::Q4_0:  return GlimmerKvFormat::Q4_0;
+        case KvMode::Q4_1:  return GlimmerKvFormat::Q4_1;
+        case KvMode::NvFp4: return GlimmerKvFormat::Nvfp4;
+        default:            return GlimmerKvFormat::Auto;
+    }
+}
+
+inline constexpr KvMode planner_fmt_to_kv_mode(GlimmerKvFormat f) noexcept {
+    switch (f) {
+        case GlimmerKvFormat::Fp16:  return KvMode::Fp16;
+        case GlimmerKvFormat::Q8_0:  return KvMode::Q8_0;
+        case GlimmerKvFormat::Q5_0:  return KvMode::Q5_0;
+        case GlimmerKvFormat::Q4_0:  return KvMode::Q4_0;
+        case GlimmerKvFormat::Q4_1:  return KvMode::Q4_1;
+        case GlimmerKvFormat::Nvfp4: return KvMode::NvFp4;
+        default:                     return KvMode::Fp16;
+    }
+}
+
+inline const char* kv_mode_name(KvMode m) noexcept {
+    return glimmer_kv_format_name(kv_mode_to_planner_fmt(m));
+}
 
 enum class VisionDeviceMode {
     Auto = 0,   // CPU (0 VRAM) on < 23.5 GiB discrete; lazy GPU (120s unload) on >= 23.5 GiB / UMA

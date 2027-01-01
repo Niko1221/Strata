@@ -198,30 +198,6 @@ inline bool is_float_qtype(int qt) noexcept {
     return qt == 0 || qt == 1 || qt == 30;
 }
 
-inline GlimmerKvFormat kv_mode_to_planner_fmt(KvMode m) noexcept {
-    switch (m) {
-        case KvMode::Fp16:  return GlimmerKvFormat::Fp16;
-        case KvMode::Q8_0:  return GlimmerKvFormat::Q8_0;
-        case KvMode::Q5_0:  return GlimmerKvFormat::Q5_0;
-        case KvMode::Q4_0:  return GlimmerKvFormat::Q4_0;
-        case KvMode::Q4_1:  return GlimmerKvFormat::Q4_1;
-        case KvMode::NvFp4: return GlimmerKvFormat::Nvfp4;
-        default:            return GlimmerKvFormat::Auto;
-    }
-}
-
-inline KvMode planner_fmt_to_kv_mode(GlimmerKvFormat f) noexcept {
-    switch (f) {
-        case GlimmerKvFormat::Fp16:  return KvMode::Fp16;
-        case GlimmerKvFormat::Q8_0:  return KvMode::Q8_0;
-        case GlimmerKvFormat::Q5_0:  return KvMode::Q5_0;
-        case GlimmerKvFormat::Q4_0:  return KvMode::Q4_0;
-        case GlimmerKvFormat::Q4_1:  return KvMode::Q4_1;
-        case GlimmerKvFormat::Nvfp4: return KvMode::NvFp4;
-        default:                     return KvMode::Fp16;
-    }
-}
-
 inline kernels::KvCacheFmt kv_mode_to_kernel_fmt(KvMode m) noexcept {
     switch (m) {
         case KvMode::Fp16:  return kernels::KvCacheFmt::Fp16;
@@ -231,18 +207,6 @@ inline kernels::KvCacheFmt kv_mode_to_kernel_fmt(KvMode m) noexcept {
         case KvMode::Q4_1:  return kernels::KvCacheFmt::Q4_1;
         case KvMode::NvFp4: return kernels::KvCacheFmt::NvFp4;
         default:            return kernels::KvCacheFmt::Fp16;
-    }
-}
-
-inline const char* kv_mode_name(KvMode m) noexcept {
-    switch (m) {
-        case KvMode::Fp16:  return "fp16";
-        case KvMode::Q8_0:  return "q8_0";
-        case KvMode::Q5_0:  return "q5_0";
-        case KvMode::Q4_0:  return "q4_0";
-        case KvMode::Q4_1:  return "q4_1";
-        case KvMode::NvFp4: return "nvfp4";
-        default:            return "auto";
     }
 }
 
