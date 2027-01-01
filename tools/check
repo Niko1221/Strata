@@ -433,7 +433,7 @@ def step_hip_compile(ctx):
                       env, ctx.scratch.path("hip-compile.log"))
 
 
-def step_pytest(name, targets, extra=(), need_node=False, cwd=None):
+def step_pytest(name, targets, extra=(), need_node=False, cwd=None, bytecode=False):
     def run(ctx):
         r = Result(name)
         if not have_module("pytest"):
@@ -470,7 +470,10 @@ def step_pytest(name, targets, extra=(), need_node=False, cwd=None):
         log = ctx.scratch.path(name + ".log")
         cmd = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "-o", "junit_family=xunit2",
                "--junitxml=" + junit, "--maxfail=1000000", "--durations=25", "--durations-min=2", *extra, *paths]
-        rc, secs = run_cmd(cmd, cwd or ROOT, ctx.scratch.env(), ctx.timeout(name), log)
+        env = ctx.scratch.env()
+        if bytecode:
+            env.pop("PYTHONDONTWRITEBYTECODE", None)
+        rc, secs = run_cmd(cmd, cwd or ROOT, env, ctx.timeout(name), log)
         r.seconds = secs
         ok = parse_junit(junit, r)
         if rc is None and not ok:
@@ -609,7 +612,7 @@ STEP_FUNCS = {
     "host-typecheck": step_npm("host-typecheck", "typecheck"),
     "host-test": step_npm("host-test", "test"),
     "host-build": step_npm("host-build", "build"),
-    "snapshot": step_pytest("snapshot", ["terminal/tests/snapshot"], need_node=True, cwd=TERMINAL),
+    "snapshot": step_pytest("snapshot", ["terminal/tests/snapshot"], need_node=True, cwd=TERMINAL, bytecode=True),
     "docs": step_docs,
 }
 

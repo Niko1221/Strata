@@ -33,8 +33,7 @@ inline constexpr int kKvQ4_1  = 4;
 inline constexpr int kKvNvFp4 = 5;
 
 inline bool available(int sm_major, int sm_minor) noexcept {
-    (void)sm_minor;
-    return sm_major >= 8;
+    return (sm_major > 7) || (sm_major == 7 && sm_minor >= 5);
 }
 
 inline bool supports_kv_fmt(int kv_fmt) noexcept {
@@ -42,6 +41,12 @@ inline bool supports_kv_fmt(int kv_fmt) noexcept {
 }
 
 namespace detail {
+
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
+#define GLIMMER_FATC_SM75 1
+#else
+#define GLIMMER_FATC_SM75 0
+#endif
 
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
 #define GLIMMER_FATC_SM80 1
@@ -107,18 +112,30 @@ __device__ __forceinline__ float nvfp4_e2m1_deq(uint32_t nib, float half_scale) 
     return (nib & 8u) ? -v : v;
 }
 
-#if GLIMMER_FATC_SM80
+#if GLIMMER_FATC_SM75
 
 __device__ __forceinline__ uint32_t smem_u32(const void* p) {
     return static_cast<uint32_t>(__cvta_generic_to_shared(p));
 }
 
 __device__ __forceinline__ void cp16_async(void* smem_dst, const void* glob_src) {
+#if GLIMMER_FATC_SM80
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(smem_u32(smem_dst)), "l"(glob_src) : "memory");
+#else
+    *reinterpret_cast<uint4*>(smem_dst) = __ldg(reinterpret_cast<const uint4*>(glob_src));
+#endif
 }
 
-__device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;\n" ::: "memory"); }
-__device__ __forceinline__ void cp_wait0()  { asm volatile("cp.async.wait_group 0;\n" ::: "memory"); }
+__device__ __forceinline__ void cp_commit() {
+#if GLIMMER_FATC_SM80
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
+#endif
+}
+__device__ __forceinline__ void cp_wait0()  {
+#if GLIMMER_FATC_SM80
+    asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+#endif
+}
 
 __device__ __forceinline__ void ldsm_x4(uint32_t (&r)[4], const void* smem_ptr) {
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
@@ -134,23 +151,49 @@ __device__ __forceinline__ void ldsm_x4_t(uint32_t (&r)[4], const void* smem_ptr
 
 __device__ __forceinline__ void mma_f16_f32_m16n8k16(
     float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+#if GLIMMER_FATC_SM80
     asm volatile(
         "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
         "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
         : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#else
+    asm volatile(
+        "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5}, {%6}, {%0, %1, %2, %3};\n"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+        : "r"(a[0]), "r"(a[1]), "r"(b0));
+    asm volatile(
+        "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5}, {%6}, {%0, %1, %2, %3};\n"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+        : "r"(a[2]), "r"(a[3]), "r"(b1));
+#endif
 }
 
 __device__ __forceinline__ void mma_f16_acc16_m16n8k16(
     uint32_t (&d)[2], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) {
+#if GLIMMER_FATC_SM80
     asm volatile(
         "mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 "
         "{%0, %1}, {%2, %3, %4, %5}, {%6, %7}, {%0, %1};\n"
         : "+r"(d[0]), "+r"(d[1])
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#else
+    asm volatile(
+        "mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 "
+        "{%0, %1}, {%2, %3}, {%4}, {%0, %1};\n"
+        : "+r"(d[0]), "+r"(d[1])
+        : "r"(a0), "r"(a1), "r"(b0));
+    asm volatile(
+        "mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 "
+        "{%0, %1}, {%2, %3}, {%4}, {%0, %1};\n"
+        : "+r"(d[0]), "+r"(d[1])
+        : "r"(a2), "r"(a3), "r"(b1));
+#endif
 }
 
-#endif // GLIMMER_FATC_SM80
+#endif // GLIMMER_FATC_SM75
 
 // Decode 16 elements of one KV row (piece in 0..7) from Q8_0 / Q4_1 / NvFp4 into 2 x uint4 (16 FP16).
 template <int KV_FMT>
@@ -245,7 +288,7 @@ __global__ void __launch_bounds__(128, (BN == 64 ? 2 : 3)) k_flash_prefill_gqa16
     const int* __restrict__ d_pos,
     int T, int n_head, int n_kv, int sw_win, int kv_cap, float scale,
     int hm_cap = 0) {
-#if GLIMMER_FATC_SM80
+#if GLIMMER_FATC_SM75
     constexpr int BM = 64;
     constexpr int D = kHeadDim;
     constexpr int NK8 = BN / 8;
@@ -631,7 +674,7 @@ __global__ void __launch_bounds__(256, 1) k_flash_prefill_gqa16_tc_bm128(
     int T, int n_head, int n_kv, int sw_win, int kv_cap, float scale,
     float* __restrict__ st_m, float* __restrict__ st_l, int seg_beg, int seg_end, bool seg_last,
     int hm_cap = 0) {
-#if GLIMMER_FATC_SM80
+#if GLIMMER_FATC_SM75
     constexpr int BM = 128;
     constexpr int BN = 64;
     constexpr int D = kHeadDim;
@@ -1005,7 +1048,7 @@ __device__ __forceinline__ void split_load_kv_tile(
     __half (&sk)[kSplitTile][kSplitLd], __half (&sv)[kSplitTile][kSplitLd],
     const void* cache_k, const void* cache_v,
     int n_kv, int kvh, int min_p0, int tile_lo, int sp_end, int kv_cap, int kv_mask, int tid) {
-#if GLIMMER_FATC_SM80
+#if GLIMMER_FATC_SM75
     if constexpr (KV_FMT == kKvFp16) {
         const __half* ck = static_cast<const __half*>(cache_k);
         const __half* cv = static_cast<const __half*>(cache_v);
@@ -1064,8 +1107,10 @@ __global__ void __launch_bounds__(128, 2) k_gqa16_splitk_tc(
     float* __restrict__ part_l,
     const int* __restrict__ d_pos,
     int T, int n_head, int n_kv, int sw_win, int kv_cap,
-    bool causal, float scale, int num_splits, int split_stride) {
-#if GLIMMER_FATC_SM80
+    bool causal, float scale, int num_splits, int split_stride,
+    const uint16_t* __restrict__ d_tree_mask = nullptr,
+    const int32_t* __restrict__ d_tree_depth = nullptr) {
+#if GLIMMER_FATC_SM75
     __shared__ SplitTcSmem sm;
 
     const int sp_stride = (split_stride > 0) ? split_stride : num_splits;
@@ -1083,7 +1128,7 @@ __global__ void __launch_bounds__(128, 2) k_gqa16_splitk_tc(
     const int c = lane & 3;
     const int kv_mask = sw_pow2_mask(kv_cap);
 
-    const int min_end_p = causal ? (pos0 + row0 + 1) : pos0;
+    const int min_end_p = causal ? (d_tree_mask ? (pos0 + 1) : (pos0 + row0 + 1)) : pos0;
     const int max_end_p = causal ? (pos0 + row0 + tile_r) : pos0;
     const int min_p0 = (sw_win > 0 && min_end_p > sw_win) ? (min_end_p - sw_win) : 0;
     const int n_pos_tile = max(0, max_end_p - min_p0);
@@ -1127,7 +1172,9 @@ __global__ void __launch_bounds__(128, 2) k_gqa16_splitk_tc(
     }
 
     const int end_p_r = causal ? (pos0 + row + 1) : pos0;
-    const int p0_r = (sw_win > 0 && end_p_r > sw_win) ? (end_p_r - sw_win) : 0;
+    const int logical_end_r = (causal && d_tree_depth && compute) ? (pos0 + d_tree_depth[row] + 1) : end_p_r;
+    const int p0_r = (sw_win > 0 && logical_end_r > sw_win) ? (logical_end_r - sw_win) : 0;
+    const uint16_t tree_mask_r = (d_tree_mask && compute) ? d_tree_mask[row] : 0u;
 
     float mrA = -1e30f, mrB = -1e30f;
     float lrA = 0.0f, lrB = 0.0f;
@@ -1167,7 +1214,7 @@ __global__ void __launch_bounds__(128, 2) k_gqa16_splitk_tc(
             float mxA = -1e30f, mxB = -1e30f;
             const bool tile_all_ok = (tile + kSplitTile <= sp_end) &&
                                      (min_p0 + tile >= p0_r) &&
-                                     (min_p0 + tile + kSplitTile <= end_p_r);
+                                     (min_p0 + tile + kSplitTile <= (d_tree_mask ? pos0 : end_p_r));
             if (tile_all_ok) {
 #pragma unroll
                 for (int n = 0; n < 4; ++n) {
@@ -1181,7 +1228,11 @@ __global__ void __launch_bounds__(128, 2) k_gqa16_splitk_tc(
                     for (int e = 0; e < 2; ++e) {
                         const int j = 8 * n + 2 * c + e;
                         const int abs_k = min_p0 + tile + j;
-                        const bool ok = (tile + j < sp_end) && (abs_k >= p0_r) && (abs_k < end_p_r);
+                        bool ok = (tile + j < sp_end) && (abs_k >= p0_r) && (abs_k < end_p_r);
+                        if (ok && d_tree_mask != nullptr && abs_k >= pos0) {
+                            const int rel_k = abs_k - pos0;
+                            ok = (rel_k < 16) && (((tree_mask_r >> rel_k) & 1u) != 0u);
+                        }
                         const float a = ok ? sc[n][e] : -1e30f;
                         const float b = ok ? sc[n][2 + e] : -1e30f;
                         sc[n][e] = a;
@@ -1306,7 +1357,7 @@ __global__ void __launch_bounds__(128, 2) k_dflash_gqa4_splitk_tc(
     int T, int n_head, int n_kv, int sw_win, int kv_cap,
     float scale, int num_splits, int split_stride,
     const int* __restrict__ d_min_pos = nullptr) {
-#if GLIMMER_FATC_SM80
+#if GLIMMER_FATC_SM75
     __shared__ SplitTcSmem sm;
 
     const int sp_stride = (split_stride > 0) ? split_stride : num_splits;
@@ -1578,7 +1629,7 @@ __global__ void __launch_bounds__(64, 4) k_gqa16_paged_splitk_tc(
     int page_size,
     int n_head, int n_kv, int sw_win, int swa_cap,
     float scale, int num_splits) {
-#if GLIMMER_FATC_SM80
+#if GLIMMER_FATC_SM75
     __shared__ PagedTcSmem u;
     __shared__ uint8_t s_valid[kSplitTile];
 
@@ -1917,6 +1968,7 @@ __global__ void __launch_bounds__(128) k_gqa_split_reduce_gated(
 }
 
 #undef GLIMMER_FATC_SM80
+#undef GLIMMER_FATC_SM75
 
 } // namespace detail
 
@@ -1950,8 +2002,8 @@ inline bool launch_flash_prefill_gqa16_tc(
     const float* q, const void* cache_k, const void* cache_v, float* out,
     const int* d_pos, int T, int n_head, int n_kv, int head_dim,
     int sw_win, int kv_cap, float scale, int sm_major, cudaStream_t stream,
-    int hm_cap = 0) {
-    if (sm_major < 8 || !q || !cache_k || !cache_v || !out || !d_pos) return false;
+    int hm_cap = 0, int sm_minor = 0) {
+    if (!available(sm_major, sm_minor) || !q || !cache_k || !cache_v || !out || !d_pos) return false;
     if (T <= 0 || head_dim != detail::kHeadDim || n_kv <= 0 || n_head <= 0 || (n_head % n_kv) != 0) return false;
     if (!supports_kv_fmt(kv_fmt)) return false;
     if ((reinterpret_cast<uintptr_t>(q) & 15u) != 0u || (reinterpret_cast<uintptr_t>(out) & 7u) != 0u) return false;
@@ -2046,8 +2098,11 @@ inline bool launch_gqa16_splitk_tc(
     const int* d_pos, int T, int n_head, int n_kv, int head_dim,
     int sw_win, int kv_cap, bool causal, float scale,
     int num_splits, int sm_major, cudaStream_t stream,
-    int split_stride = 0) {
-    if (sm_major < 8 || !q || !cache_k || !cache_v || !part_o || !part_m || !part_l || !d_pos) return false;
+    int split_stride = 0,
+    int sm_minor = 0,
+    const uint16_t* d_tree_mask = nullptr,
+    const int32_t* d_tree_depth = nullptr) {
+    if (!available(sm_major, sm_minor) || !q || !cache_k || !cache_v || !part_o || !part_m || !part_l || !d_pos) return false;
     if (T <= 0 || head_dim != detail::kHeadDim || n_kv <= 0 || n_head != n_kv * 16) return false;
     if (num_splits <= 0 || num_splits > 96 || !supports_kv_fmt(kv_fmt)) return false;
     if (((reinterpret_cast<uintptr_t>(q) | reinterpret_cast<uintptr_t>(part_o)) & 7u) != 0u) return false;
@@ -2059,7 +2114,7 @@ inline bool launch_gqa16_splitk_tc(
 
 #define GLIMMER_FATC_SPLIT16_LAUNCH(FMT, RT) \
     detail::k_gqa16_splitk_tc<FMT, RT><<<dim3(static_cast<unsigned>(n_kv), static_cast<unsigned>((T + (RT) - 1) / (RT)), static_cast<unsigned>(num_splits)), 128, 0, stream>>>( \
-        q, cache_k, cache_v, part_o, part_m, part_l, d_pos, T, n_head, n_kv, sw_win, kv_cap, causal, scale, num_splits, eff_stride)
+        q, cache_k, cache_v, part_o, part_m, part_l, d_pos, T, n_head, n_kv, sw_win, kv_cap, causal, scale, num_splits, eff_stride, d_tree_mask, d_tree_depth)
 
     if (T == 1) {
         switch (kv_fmt) {
@@ -2097,8 +2152,8 @@ inline bool launch_dflash_gqa4_splitk_tc(
     const int* d_kv_len, int T, int n_head, int n_kv, int head_dim,
     int sw_win, int kv_cap, float scale,
     int num_splits, int sm_major, cudaStream_t stream,
-    int split_stride = 0, const int* d_min_pos = nullptr) {
-    if (sm_major < 8 || !q || !cache_k || !cache_v || !part_o || !part_m || !part_l || !d_kv_len) return false;
+    int split_stride = 0, const int* d_min_pos = nullptr, int sm_minor = 0) {
+    if (!available(sm_major, sm_minor) || !q || !cache_k || !cache_v || !part_o || !part_m || !part_l || !d_kv_len) return false;
     if (T <= 0 || head_dim != detail::kHeadDim || n_kv <= 0 || n_head != n_kv * 4) return false;
     if (num_splits <= 0 || num_splits > 64) return false;
     if (((reinterpret_cast<uintptr_t>(q) | reinterpret_cast<uintptr_t>(part_o)) & 7u) != 0u) return false;
@@ -2147,8 +2202,8 @@ inline bool launch_gqa16_paged_splitk_tc(
     const int* d_page_tables, int max_pages_per_slot, int page_size,
     int B, int n_head, int n_kv, int head_dim,
     int sw_win, int swa_cap, float scale,
-    int sm_major, int sm_count, cudaStream_t stream) {
-    if (sm_major < 8 || !q || !cache_k || !cache_v || !out || !part_o || !part_m || !part_l) return false;
+    int sm_major, int sm_count, cudaStream_t stream, int sm_minor = 0) {
+    if (!available(sm_major, sm_minor) || !q || !cache_k || !cache_v || !out || !part_o || !part_m || !part_l) return false;
     if (!d_slot_ids || !d_slot_pos || B <= 0 || head_dim != detail::kHeadDim || n_kv <= 0 || n_head != n_kv * 16) return false;
     if (!supports_kv_fmt(kv_fmt)) return false;
     if (((reinterpret_cast<uintptr_t>(q) | reinterpret_cast<uintptr_t>(out)) & 7u) != 0u) return false;

@@ -6,15 +6,15 @@ import { readFileSync } from 'node:fs';
 
 const read = rel => readFileSync(new URL(rel, import.meta.url), 'utf8');
 
-test('the app sets dir=rtl for Hebrew only', () => {
+test('the app sets dir=rtl for Hebrew and Arabic', () => {
   const store = read('../src/lib/store.ts');
-  assert.match(store, /root\.dir = state\.language === 'he' \? 'rtl' : 'ltr'/);
+  assert.match(store, /root\.dir = \['he', 'ar'\]\.includes\(state\.language\) \? 'rtl' : 'ltr'/);
 });
 
-test('the web page sets dir=rtl for Hebrew only', () => {
+test('the web page sets dir=rtl for Hebrew and Arabic', () => {
   const js = read('../../../terminal/serve/web/i18n.js');
   assert.match(js, /RTL\.includes\(lang\) \? "rtl" : "ltr"/);
-  assert.match(js, /RTL\s*=\s*\[\s*"he"\s*\]/);
+  assert.match(js, /RTL\s*=\s*\[\s*"he"\s*,\s*"ar"\s*\]/);
 });
 
 test('the send arrow is mirrored in a right-to-left page, in the app and on the web page', () => {

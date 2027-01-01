@@ -1,7 +1,7 @@
 import { tr } from '../lib/i18n';
 import { useEffect, useState } from 'react';
 import { api } from '../lib/client';
-import { useNative } from '../lib/native';
+import { nativeAction, useNative } from '../lib/native';
 import { Btn, Dialog, ErrorNotice } from './ui';
 import { NativeProgress } from './NativeProgress';
 import { jobErrorText } from '../lib/native-job-diagnostics';
@@ -46,7 +46,7 @@ export function NativeOperations() {
  <section className="st-card"><div className="section-toolbar"><h2 className="h3">{tr('Installed engines')}</h2>
   <Btn size="sm" icon="engine" onClick={() => navigate('models', undefined, {view: 'engines'})}>{tr('Manage engines')}</Btn>
  </div><p className="small muted">{tr('Select a version or review an update in Models.')}</p></section>
- <section className="st-card"><div className="section-toolbar"><h2 className="h3">{tr("Diagnostics")}</h2><Btn size="sm" onClick={() => setShowLogs(true)}>{tr("View logs")}</Btn></div><p className="small muted">{tr("Downloads, preparation and engine failures include their original messages here.")}</p>{tr(openFailures(native?.jobs).map(j => <ErrorNotice key={j.id} message={jobErrorText(j, native?.jobs ?? [])} detail={j.details}/>))}</section>
+ <section className="st-card"><div className="section-toolbar"><h2 className="h3">{tr("Diagnostics")}</h2><Btn size="sm" onClick={() => setShowLogs(true)}>{tr("View logs")}</Btn></div><p className="small muted">{tr("Downloads, preparation and engine failures include their original messages here.")}</p>{tr(openFailures(native?.jobs).map(j => <ErrorNotice key={j.id} message={jobErrorText(j, native?.jobs ?? [])} detail={j.details} onDismiss={() => void nativeAction(`operations/${j.id}/dismiss`).catch(() => undefined)}/>))}</section>
  <Dialog open={showLogs} wide compact title={tr("Engine logs")} onClose={() => setShowLogs(false)} actions={<><Btn icon="download" disabled={saving} onClick={() => void saveLogs()}>{tr(saving ? 'Working…' : 'Save logs')}</Btn><Btn variant="primary" onClick={() => setShowLogs(false)}>{tr("Close")}</Btn></>}>
   <pre className="native-log" aria-label={tr("Engine log")}>{logs.length ? logs.map(l => `${l.at} · ${l.line}`).join(String.fromCharCode(10)) : tr('No engine messages yet.')}</pre>
   {tr(saved ? <p className="small" role="status">{tr("Saved to {0}", [saved])}</p> : null)}
