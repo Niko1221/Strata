@@ -164,7 +164,7 @@ export function isContextOverflow(error) {
   if (!error || refusedFor(error.message ?? error.failure?.message)) return false;
   if (error.code === 'CONTEXT_WINDOW_EXCEEDED') return true;
   const text = [error.message, error.cause?.message, error.failure?.message, error.failure?.code].filter(Boolean).join(' ');
-  return /request exceeds the context window|leaves no room to answer|context[_ ]length|context window|too many tokens|maximum context/i.test(text) || TOO_LARGE.test(text);
+  return /request exceeds the context window|leaves no room to answer|context[_ ]length|context window|too many tokens|maximum context|exceeds the \d+ reserved positions|context positions/i.test(text) || TOO_LARGE.test(text);
 }
 
 /**

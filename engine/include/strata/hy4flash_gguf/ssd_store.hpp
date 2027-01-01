@@ -1273,6 +1273,7 @@ public:
             auto& cl = classes_[c];
             if (cl.arena) { ssd_release_va(cl.arena, cl.arena_bytes); cl.arena = nullptr; }
             cl.slots.reset();
+            cl.chunk_starts.clear();
             cl.n_max = cl.n_alloc = cl.chunks = cl.free_hint = cl.evict_hand = 0;
             cl.arena_bytes = 0;
         }
@@ -1716,8 +1717,9 @@ public:
         std::size_t freed_chunks = 0;
         for (int c = 0; c < n_classes_; ++c) {
             auto& cl = classes_[c];
-            while (cl.chunks > 1) {
-                const std::size_t first = (cl.chunks - 1) * kChunkSlots;
+            while (cl.chunk_starts.size() > 1) {
+                const std::size_t first = cl.chunk_starts.back();
+                if (first >= cl.n_alloc || cl.n_alloc > cl.n_max) break;
                 bool busy = false;
                 for (std::size_t i = first; i < cl.n_alloc; ++i) {
                     Slot& sp = cl.slots[i];
@@ -1726,7 +1728,8 @@ public:
                 if (busy) break;
                 for (std::size_t i = first; i < cl.n_alloc; ++i) {
                     Slot& sp = cl.slots[i];
-                    if (sp.key >= 0) where_[static_cast<std::size_t>(sp.key)] = -1;
+                    if (sp.key >= 0 && static_cast<std::size_t>(sp.key) < where_.size())
+                        where_[static_cast<std::size_t>(sp.key)] = -1;
                     sp.key = -1;
                     sp.state.store(kFree, std::memory_order_release);
                     sp.base = nullptr;
@@ -1734,8 +1737,10 @@ public:
                 const std::size_t cbytes = (cl.n_alloc - first) * cl.slot_bytes;
                 ssd_decommit_va(cl.arena + first * cl.slot_bytes, cbytes);
                 cl.n_alloc = first;
-                cl.chunks--;
+                cl.chunk_starts.pop_back();
+                cl.chunks = cl.chunk_starts.size();
                 cl.free_hint = std::min(cl.free_hint, first);
+                if (cl.n_alloc == 0 || cl.evict_hand >= cl.n_alloc) cl.evict_hand = 0;
                 ++freed_chunks;
                 st_.shrunk_chunks.fetch_add(1, std::memory_order_relaxed);
                 if (ssd_available_ram_bytes() >= cfg_.shrink_floor) break;
@@ -1767,6 +1772,7 @@ private:
         std::size_t arena_bytes = 0;
         uint8_t* arena = nullptr;
         std::unique_ptr<Slot[]> slots;
+        std::vector<std::size_t> chunk_starts;
     };
 
     static void try_mark_ready(Slot& sp) noexcept {
@@ -1807,9 +1813,11 @@ private:
         if (!force_min && avail != ~uint64_t{0} && avail < bytes + cfg_.floor_bytes) return false;
         uint8_t* p = cl.arena + cl.n_alloc * cl.slot_bytes;
         if (!ssd_commit_va(p, bytes)) return false;
-        for (std::size_t i = 0; i < add; ++i) cl.slots[cl.n_alloc + i].base = p + i * cl.slot_bytes;
+        const std::size_t start = cl.n_alloc;
+        for (std::size_t i = 0; i < add; ++i) cl.slots[start + i].base = p + i * cl.slot_bytes;
+        cl.chunk_starts.push_back(start);
         cl.n_alloc += add;
-        cl.chunks++;
+        cl.chunks = cl.chunk_starts.size();
         return true;
     }
 

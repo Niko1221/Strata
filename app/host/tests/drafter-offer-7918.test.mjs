@@ -90,6 +90,92 @@ const offerOf = f => f.native.state().instances[0]?.drafterOffer ?? null;
 const load = (f, extra = {}) => finish(f.native, f.native.operation('load', { model: 'ud_q4_k_xl', ...extra }).id);
 const writeLayer = f => { mkdirSync(f.mtp, { recursive: true }); writeFileSync(join(f.mtp, 'experts.bin'), 'x'); f.state.layerWritten = true; };
 
+const prepareLoad = (f, extra) => finish(f.native, f.native.operation('prepare-load', { model: 'ud_q4_k_xl', ...extra }).id);
+
+for (const [label, after, expected] of [
+  ['installed', here(), null],
+  ['still missing', missing('dflash2'), 'dflash2'],
+  ['plan unavailable', () => null, 'dflash2'],
+  ['draft layer still needed', missing('mtp'), 'mtp'],
+]) {
+  test('explicit DFlash2 download during load: ' + label, async () => {
+    const f = fixture({ plan: (options, state) => (state.fetched ? after : missing('dflash2'))(options, state) });
+    try {
+      await f.native.refresh(true);
+      const job = await prepareLoad(f, { firstLoad: true, downloadDrafter: true, values: { drafting: 'dflash2' } });
+      assert.equal(job.state, 'done', job.error);
+      assert.equal(f.state.fetched?.length, 1);
+      const instance = f.native.state().instances[0];
+      assert.equal(instance.drafterOffer?.kind ?? null, expected);
+      assert.equal(instance.drafterMissing?.kind ?? null, expected);
+    } finally { await f.native.close(); f.cleanup(); }
+  });
+}
+
+test('a download on a repeated load updates the running instance without restarting it', async () => {
+  const f = fixture({ plan: (options, state) => (state.fetched ? here() : missing('dflash2'))(options, state) });
+  try {
+    await f.native.refresh(true);
+    const values = { drafting: 'dflash2' };
+    await load(f, { values });
+    await load(f, { values });
+    const starts = f.state.starts;
+    assert.equal(offerOf(f).kind, 'dflash2');
+    const job = await prepareLoad(f, { values, downloadDrafter: true });
+    assert.equal(job.state, 'done', job.error);
+    assert.equal(f.state.fetched?.length, 1);
+    assert.equal(f.state.starts, starts);
+    const instance = f.native.state().instances[0];
+    assert.equal(instance.drafterOffer ?? null, null);
+    assert.equal(instance.drafterMissing ?? null, null);
+    assert.equal(instance.drafterReadyKind, 'dflash2');
+    assert.equal((await load(f, { values })).state, 'done');
+    assert.equal(f.state.starts, starts + 1, 'Reload to use DFlash2 must start the engine');
+    assert.equal(f.native.state().instances[0].drafterReadyKind ?? null, null);
+    await load(f, { values });
+    assert.equal(f.state.starts, starts + 1, 'ordinary loads reuse the new engine');
+  } finally { await f.native.close(); f.cleanup(); }
+});
+
+test('a later load picks up the downloaded DFlash2 pack after a failed recheck', async () => {
+  let available = false;
+  const f = fixture({ plan: (options, state) => !state.fetched ? missing('dflash2')(options, state)
+    : available ? { ...here()(options), choice: 'dflash2', drafter: 'dflash2' } : null });
+  try {
+    await f.native.refresh(true);
+    const values = { drafting: 'dflash2' };
+    await load(f, { values });
+    await load(f, { values });
+    await prepareLoad(f, { values, downloadDrafter: true });
+    assert.equal(offerOf(f)?.kind, 'dflash2');
+    const starts = f.state.starts;
+    available = true;
+    assert.equal((await load(f, { values })).state, 'done');
+    assert.equal(f.state.starts, starts + 1);
+    assert.equal(offerOf(f), null);
+    assert.equal(f.state.fetched?.length, 1);
+  } finally { await f.native.close(); f.cleanup(); }
+});
+
+for (const available of [true, false]) {
+  test('download button rechecks an existing offer: ' + (available ? 'installed' : 'plan unavailable'), async () => {
+    let plan = missing('dflash2');
+    const f = fixture({ plan: (...args) => plan(...args) });
+    try {
+      await f.native.refresh(true);
+      await load(f);
+      assert.equal(offerOf(f).kind, 'dflash2');
+      plan = available ? here() : () => null;
+      const job = await finish(f.native, f.native.operation('drafter', { model: 'ud_q4_k_xl' }).id);
+      assert.equal(job.state, available ? 'done' : 'error');
+      assert.equal(f.state.fetched, undefined);
+      const instance = f.native.state().instances[0];
+      assert.equal(instance.drafterOffer?.kind ?? null, available ? null : 'dflash2');
+      assert.equal(instance.drafterMissing?.kind ?? null, available ? null : 'dflash2');
+    } finally { await f.native.close(); f.cleanup(); }
+  });
+}
+
 test('1. model and drafter on the disk: it loads with its drafting, no prompt, no installer, no offer', async () => {
   const f = fixture({ plan: here() });
   try {

@@ -793,11 +793,18 @@ def qwen_engine_wanted(ctx: Context, want_engine: bool = False) -> bool:
     return not shape_engine.installed_shapes(ctx.components)
 
 
-def shape_decisions(feed: feedmod.Feed, ctx: Context) -> list[dict]:
-    """What an update would do for each model-shape engine installed for this backend, from the feed alone."""
+def shape_decisions(feed: feedmod.Feed, ctx: Context, want_shapes: tuple[str, ...] | list[str] = ()) -> list[dict]:
+    """What an update would do for each model-shape engine installed for this backend (plus any explicitly requested ``want_shapes``), from the feed alone."""
     from strata_control import shape_engine
-    decisions = (shape_engine.decide_one(feed, ctx, shape) for shape in shape_engine.installed_shapes(ctx.components))
-    return [row for row in decisions if row["installed"] is not None]
+    wanted = [s for s in want_shapes if shape_engine.valid(s)]
+    seen = set(shape_engine.installed_shapes(ctx.components))
+    ordered = list(shape_engine.installed_shapes(ctx.components)) + [s for s in wanted if s not in seen]
+    out = []
+    for shape in ordered:
+        row = shape_engine.decide_one(feed, ctx, shape)
+        if row["installed"] is not None or shape in wanted:
+            out.append(row)
+    return out
 
 
 NOT_USED_NOTE = ("not installed: this PC has only the engine of a model of its own (see below); the Strata engine, which runs the Qwen models, "
@@ -1036,16 +1043,17 @@ def sweep_stale_partials(root: Path, *, now: float | None = None, max_age_s: flo
         return []
 
 
-def check(ctx: Context, want_engine: bool = False) -> dict:
+def check(ctx: Context, want_engine: bool = False, want_shapes: tuple[str, ...] | list[str] = ()) -> dict:
     """Read the signed feed and say what an update would do for the engine, Control and the app. Downloads nothing but the feed.
-    ``want_engine``: the caller is about to start a Qwen model, so the Strata engine is wanted even on an Inkling-only PC."""
+    ``want_engine``: the caller is about to start a Qwen model, so the Strata engine is wanted even on an Inkling-only PC.
+    ``want_shapes``: model shapes explicitly requested for installation/check even if not yet installed locally."""
     with update_lock(ctx.components):
         sweep_stale_partials(ctx.components, lock_held=True)
         state = State(ctx.components)
         feed = open_feed(ctx, state)
         report = {"feed": {"source": ctx.source, "sequence": feed.sequence, "channel": feed.channel, "key_id": feed.key_id,
                            "generated_at": feed.generated_at, "trusted_by": "test key file" if signing.extra_keys_in_effect(ctx.environ) else "built-in keys"},
-                  "engine": decide_engine(feed, ctx, state, want_engine), "shape_engines": shape_decisions(feed, ctx), "control": decide_control(feed, ctx, state),
+                  "engine": decide_engine(feed, ctx, state, want_engine), "shape_engines": shape_decisions(feed, ctx, want_shapes=want_shapes), "control": decide_control(feed, ctx, state),
                   "app": decide_app(feed, ctx), "serving": _serving_or_empty(ctx), "hardware": ctx.hardware}
         state.data["last_check"] = _last_check(ctx, report)
         state.save()
@@ -1060,8 +1068,9 @@ def _last_check(ctx: Context, report: dict, control_version: str | None = None) 
         "engine": report["engine"]["offered"]["version"] if report["engine"]["status"] in ("available", "install") and report["engine"]["offered"] else None,
         "app": report["app"]["offered"] if report["app"]["status"] == "available" else None,
         # the engines of model shapes (Inkling-2-Mini's): what the feed offers that is newer, with the installed version it was for (the notice is dropped when that changes)
-        "shapes": {row["shape"]: {"version": row["offered"], "installed": row["installed"], "title": row["title"],
-                                 "backend": ctx.hardware.get("backend") or "cpu", "bytes": row.get("download_bytes") or 0}
+        "shapes": {row["shape"]: {"version": row["offered"], "installed": row["installed"],
+                                  "backend": row.get("backend") or ctx.hardware.get("backend") or "cpu",
+                                  "title": row["title"], "bytes": row.get("download_bytes") or 0}
                    for row in report.get("shape_engines") or [] if row["status"] == "available" and row["offered"]},
         # the versions this result is for, so a later Control, engine or app change drops the cached notice
         "control": control_version or ec.runtime_version(), "engine_installed": ec.newest_installed_version(ctx.components)}
@@ -1243,7 +1252,12 @@ def _config_component_id(source) -> str:
         comp = ec.reference_component(exe)                       # "component:strata-q4-lite/strata-q4-lite" names the same component as the plain reference
         if comp and comp != ec.COMPONENT_ID:
             return comp
-    exe_base = exe.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    exe_norm = exe.replace("\\", "/")
+    m_shape = re.search(r"/shapes/([a-z][a-z0-9_]*)/", exe_norm.lower())
+    if m_shape:
+        from strata_control import shape_engine
+        return shape_engine.component_id(m_shape.group(1))
+    exe_base = exe_norm.rsplit("/", 1)[-1].lower()
     if exe_base.startswith("strata-hy4"):
         return "strata-hy4"
     if exe_base.startswith("strata-inkling"):
@@ -1254,8 +1268,12 @@ def _config_component_id(source) -> str:
         return "strata-nemochonk"
     if exe_base.startswith("strata-dsv41"):
         return "strata-dsv41"
+    if exe_base.startswith("strata-glimmer"):
+        return "strata-glimmer"
+    if exe_base.startswith("strata-q4-lite"):
+        return "strata-q4-lite"
     arch = str(cfg.get("arch") or "").strip().lower()
-    if arch in ("hy4flash", "hy4"):
+    if arch in ("hy4flash", "hy4", "hy4-flash"):
         return "strata-hy4"
     if arch in ("inkling2", "inkling2_loop"):
         return "strata-inkling"
@@ -1265,13 +1283,17 @@ def _config_component_id(source) -> str:
         return "strata-nemochonk"
     if arch in ("deepseek41", "deepseek4", "deepseek-v4.1-flash"):
         return "strata-dsv41"
+    if arch in ("glimmer", "muse-glimmer", "muse_glimmer", "muse"):
+        return "strata-glimmer"
     if arch == "qwen4exp_q4_lite":                       # Qwen4-35B-A3B: the shape engine of q4_lite (strata_control/qwen4_family.py COMPONENT)
         return "strata-q4-lite"
-    # #9955: older or hand-edited Qwen4 configs without arch / component:strata-q4-lite still name qwen4-35b-a3b
+    # #9955 / #12670: older or hand-edited shape-model configs without arch / component reference still name the model family
     model_name = str(cfg.get("model_name") or "").strip().lower()
     base_family = str(cfg.get("base_family") or "").strip().lower()
     if model_name.startswith("qwen4-35b-a3b") or base_family.startswith("qwen4-35b-a3b"):
         return "strata-q4-lite"
+    if model_name.startswith(("muse-glimmer", "glimmer", "muse-")) or base_family.startswith(("muse-glimmer", "glimmer", "muse-")):
+        return "strata-glimmer"
     args = cfg.get("args")
     if isinstance(args, list):
         arg_list = [str(a) for a in args]
@@ -1284,6 +1306,8 @@ def _config_component_id(source) -> str:
             return "strata-hy4"
         native = next((arg_list[i + 1] for i, a in enumerate(arg_list) if a in ("--native", "--model") and i + 1 < len(arg_list)), "")
         low = native.lower()
+        if "muse-glimmer" in low or "glimmer" in low:
+            return "strata-glimmer"
         if low.endswith(".strata"):
             return "strata-inkling" if "inkling" in low else "strata-ling32" if "ling-3.2" in low else "strata-nemochonk" if "nemochonk" in low else "strata-q4-lite" if "qwen4-35b-a3b" in low else "strata-hy4"
         if arg_set & _SHAPE_ONLY_FLAGS:                  # --vram-experts-gb and the like belong to a shape engine, never to `strata`
@@ -2807,14 +2831,20 @@ def _model_check(ctx: Context, feed: feedmod.Feed, state: State, *, engine: bool
     gate.consent(serving, "It would update the " + " and the ".join(changes) + ".")
 
 
-def _shape_steps(ctx: Context, feed: feedmod.Feed, engine: bool) -> list:
-    """One step for each model-shape engine installed here (strata_control/shape_engine.py): the explicit update brings it up to the feed's, beside the older one; the Strata engine is
-    not touched. A PC that never installed one has no such step."""
+def _shape_steps(ctx: Context, feed: feedmod.Feed, engine: bool, want_shapes: tuple[str, ...] | list[str] = ()) -> list:
+    """One step for each model-shape engine installed here (strata_control/shape_engine.py), plus any explicitly requested ``want_shapes``
+    (#12583 / #12641: installing a missing model-specific shape engine from the GUI/CLI). The Strata engine is not touched."""
     if not engine:
         return []
     from strata_control import shape_engine
-    def step(shape: str) -> dict:
-        result = shape_engine.update_one(ctx, feed, shape, install_missing=False)
+    requested = [s for s in want_shapes if shape_engine.valid(s)]
+    if requested:
+        targets = [(shape, True) for shape in dict.fromkeys(requested)]
+    else:
+        targets = [(shape, False) for shape in shape_engine.installed_shapes(ctx.components)]
+
+    def step(shape: str, install_missing: bool) -> dict:
+        result = shape_engine.update_one(ctx, feed, shape, install_missing=install_missing)
         if result.get("changed"):                          # the new engine sits beside the old one: a model that is running keeps the old one until it is started again
             try:
                 if ctx.serving():
@@ -2823,7 +2853,8 @@ def _shape_steps(ctx: Context, feed: feedmod.Feed, engine: bool) -> list:
             except Exception:                              # noqa: BLE001 - not knowing is not a reason to fail the update
                 pass
         return result
-    return [(shape_engine.component_id(shape), (lambda shape=shape: step(shape))) for shape in shape_engine.installed_shapes(ctx.components)]
+    return [(shape_engine.component_id(shape), (lambda shape=shape, install_missing=install_missing: step(shape, install_missing)))
+            for shape, install_missing in targets]
 
 
 MOVE_COMPONENT = "model-move"
@@ -2933,10 +2964,12 @@ def _move_steps(ctx: Context, engine: bool) -> list:
 
 
 def run_update(ctx: Context, *, engine: bool = True, control: bool = True, app: bool = False, want_engine: bool = False,
-               control_first_handoff: bool = False) -> dict:
+               want_shapes: tuple[str, ...] | list[str] = (), control_first_handoff: bool = False) -> dict:
     """`strata update`: the feed once, then the engine, Control and (if asked) the app installer, each reported separately.
     A component that fails does not undo one that succeeded; the exit code is the worst one.
     ``want_engine``: a Qwen launch asks for the Strata engine explicitly, so it is part of this update even on an Inkling-only PC.
+    ``want_shapes``: one or more shape names (e.g. ``("hy4",)``) to install or update explicitly (#12583 / #12641). When non-empty and
+    ``want_engine`` is False, only those shape engine(s) are touched (skipping the generic Strata engine).
     ``control_first_handoff``: when True and a newer Control is available alongside engine/app steps, update Control FIRST and return
     a ``control_handoff`` target so the CLI can immediately re-run the rest of the update under the newly installed Control in one pass."""
     require_acquisition("the update")
@@ -2974,8 +3007,10 @@ def run_update(ctx: Context, *, engine: bool = True, control: bool = True, app: 
                     failure = failure or exc
                     control_done = True
         if control_handoff is None:
-            steps = ([("engine", lambda: update_engine(ctx, feed, state))] if engine and qwen_engine_wanted(ctx, want_engine) else []) + \
-                    _shape_steps(ctx, feed, engine) + \
+            want_shapes_list = tuple(want_shapes or ())
+            run_main_engine = engine and (qwen_engine_wanted(ctx, want_engine) if not want_shapes_list else want_engine)
+            steps = ([("engine", lambda: update_engine(ctx, feed, state))] if run_main_engine else []) + \
+                    _shape_steps(ctx, feed, engine, want_shapes=want_shapes_list) + \
                     _move_steps(ctx, engine) + \
                     _epoch_refresh_steps(ctx, engine) + \
                     ([("control", lambda: update_control(ctx, feed, state))] if (control and not control_done) else []) + \

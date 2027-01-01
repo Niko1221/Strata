@@ -72,6 +72,7 @@ def add_parsers(sp, components_sp) -> list:
     update.add_argument("--app-version", default=None, help=f"the installed app's version (default: ${ENV_APP_VERSION})")
     update.add_argument("--no-engine", action="store_true")
     update.add_argument("--want-engine", action="store_true", help="the Strata engine is wanted even on a PC that has only a model shape's engine (a Qwen launch passes this)")
+    update.add_argument("--want-shape", action="append", default=None, metavar="SHAPE", help="install or update a specific model-shape engine (e.g. hy4, nemochonk, q4_lite)")
     update.add_argument("--no-control", action="store_true")
     update.add_argument("--yes", action="store_true", help="ask nothing (a script); a loaded model is not stopped by this alone, see --stop-model")
     update.add_argument("--stop-model", action="store_true", help="let the update stop a loaded model first (the script's yes to the question a terminal asks)")
@@ -84,6 +85,7 @@ def add_parsers(sp, components_sp) -> list:
     comp_update.add_argument("--app-version", default=None)
     comp_update.add_argument("--no-engine", action="store_true")
     comp_update.add_argument("--want-engine", action="store_true", help="the Strata engine is wanted even on a PC that has only a model shape's engine (a Qwen launch passes this)")
+    comp_update.add_argument("--want-shape", action="append", default=None, metavar="SHAPE", help="install or update a specific model-shape engine (e.g. hy4, nemochonk, q4_lite)")
     comp_update.add_argument("--no-control", action="store_true")
     comp_update.add_argument("--yes", action="store_true", help="ask nothing (a script); a loaded model is not stopped by this alone, see --stop-model")
     comp_update.add_argument("--stop-model", action="store_true", help="let the update stop a loaded model first (the script's yes to the question a terminal asks)")
@@ -377,6 +379,9 @@ def _handoff_argv(a, raw_argv: list[str] | None = None) -> list[str]:
     output = getattr(a, "output", "human")
     if output and output != "human":
         args += ["--output", str(output)]
+    for shape in (getattr(a, "want_shape", None) or []):
+        if shape:
+            args += ["--want-shape", str(shape)]
     for flag, attr in (("--force", "force"), ("--app", "app"), ("--no-engine", "no_engine"),
                        ("--want-engine", "want_engine"), ("--no-control", "no_control"),
                        ("--yes", "yes"), ("--stop-model", "stop_model"), ("--start-again", "start_again")):
@@ -508,8 +513,9 @@ def run(a) -> int:
             raise updater.UpdateError("A reviewed Control update needs the package's SHA-256 and cannot stop a model.", 2)
         if signing.extra_keys_in_effect() and not machine:
             print(f"note: trusting the extra keys in {os.environ.get(signing.ENV_EXTRA_KEYS)} (a test setup)", file=sys.stderr)
+        want_shapes = tuple(str(s).strip() for s in (getattr(a, "want_shape", None) or []) if str(s).strip())
         if a.check:
-            report = updater.check(ctx, want_engine=bool(getattr(a, "want_engine", False)))
+            report = updater.check(ctx, want_engine=bool(getattr(a, "want_engine", False)), want_shapes=want_shapes)
             if machine:
                 print(json.dumps({"schema_version": 1, "ok": True, **report}, ensure_ascii=False))
             else:
@@ -525,7 +531,8 @@ def run(a) -> int:
         out = engine_update.update_with_models(ctx, _gate_for(a, ctx, machine), show=None if machine else _show_results,
                                                on_control_handoff=handoff_cb,
                                                engine=not a.no_engine, control=not a.no_control, app=a.app,
-                                               want_engine=bool(getattr(a, "want_engine", False)))
+                                               want_engine=bool(getattr(a, "want_engine", False)),
+                                               want_shapes=want_shapes)
         if out.get("handed_off"):
             if not machine and out["exit_code"] == engine_update.EXIT_NOT_RESTARTED:
                 print("The update is done. A model that was stopped for it did not start again (see above); the new engine is in use.")

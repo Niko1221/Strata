@@ -43,7 +43,7 @@ public:
     ~ExpertStream();
     // On when STRATA_METAL_STREAM=1, or (unset / auto) when the GGUF's experts do not fit in the GPU working set
     // with room to spare.  =0: never (the whole GGUF wrapped).
-    static bool wanted(const gguf::File& f, const mtl::Context& cx);
+    static bool wanted(const gguf::File& f, const mtl::Context& cx, int64_t max_cells = 0);
     // The GGUF's descriptor alone (F_NOCACHE, no read-ahead), without the per-layer expert table.  `load_dense`
     // needs only the descriptor, and a model whose first block has no routed experts (hy4-flash's leading dense
     // block) cannot pass open(); open() calls this first, so the Qwen path is unchanged.
@@ -95,6 +95,10 @@ public:
     void begin_layer(int l, int T, int topk, const int32_t* ids, const float* pred, const float* pred2 = nullptr);
     void finish_layer();
     bool pending(int l, int e) const;
+#if defined(STRATA_Q4_LITE)
+    // #12066: Fills is_miss[i] = true iff expert ids[i] at layer l is not resident or in-flight (opt-in STRATA_ROUTE_TAIL_SKIP).
+    void check_misses(int l, int n, const int32_t* ids, bool* is_miss);
+#endif
     // the smap value expert e of ordinal l has, or will have once its read completes (~0 when it has no slot)
     uint32_t slot_code_of(int l, int e) const {
         const int s = where_[(size_t) (l * 512 + e)];
@@ -290,6 +294,9 @@ public:
     void hold();
     bool skip(int l) const { return (size_t) l < skip_.size() && skip_[(size_t) l] != 0; }
     bool holding() const { return held_on_; }
+#if defined(STRATA_Q4_LITE)
+    void note_window() { ++windows_; }
+#endif
     bool complete() const { return full_ && missing_ == 0 && shed_.empty(); }
     bool released() const { return released_; }
     // Between requests (STRATA_METAL_IDLE_RELEASE_MS, an arena that is not elastic): release() empties every slot,
@@ -322,7 +329,11 @@ private:
     bool wired_ = false, released_ = false;
     struct Gone { int slot, layer, e; };   // a shed slot and what it held (layer -1: was empty)
     std::vector<Gone> shed_;   // shrink()'s slots, coldest first (grow() takes them from the back)
+#if defined(STRATA_Q4_LITE)
+    struct DenseRead { uint64_t dst, len, src; bool narrow_bf16 = false; };
+#else
     struct DenseRead { uint64_t dst, len, src; };
+#endif
     std::vector<DenseRead> dense_reads_;   // load_dense's reads, for reload_dense
     uint64_t shed_bytes_ = 0;
     int min_slots_ = 64;

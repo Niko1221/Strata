@@ -487,7 +487,7 @@ function useSampleClock(next: number) {
   }, [next]);
 }
 
-export function MonitorScreen() {
+export function MonitorScreen({ popout = false }: { popout?: boolean } = {}) {
   const { failed, pending, retry } = useWatch();
   const current = useNative(),
     offline = useStore((s) => s.connection === 'offline');
@@ -836,6 +836,18 @@ export function MonitorScreen() {
             ]}
             onChange={setView}
           />
+          {!popout && (
+            <Btn
+              icon="expand"
+              onClick={() => {
+                void api.post<{ opened?: boolean }>('/api/shell/monitor-window', {})
+                  .then((r) => { if (!r?.opened) window.open('/?monitorWindow=1', 'strata-monitor', 'width=560,height=680'); })
+                  .catch(() => { window.open('/?monitorWindow=1', 'strata-monitor', 'width=560,height=680'); });
+              }}
+            >
+              {tr('Pop out')}
+            </Btn>
+          )}
           <Btn
             icon="bench"
             aria-haspopup="dialog"
@@ -895,7 +907,6 @@ export function MonitorScreen() {
             simulated={simulated}
           />
         )}
-        {detailed && !empty && <MonitorRequests key={selection} data={data} multiple={multipleScope} sectionRef={requestsRef} />}
         <section className="mon-system">
           <div className="mon-row mon-system-head">
             <h2>
@@ -1038,6 +1049,7 @@ export function MonitorScreen() {
         {detailed && (
           <>
             {!empty && <MonitorCaches data={data} />}
+            {!empty && <MonitorRequests key={selection} data={data} multiple={multipleScope} sectionRef={requestsRef} />}
             {selectedInstance && (
               <div className="mon-tools">
                 <Btn icon="sliders" size="sm" onClick={() => go('models', selectedInstance.variantId)}>

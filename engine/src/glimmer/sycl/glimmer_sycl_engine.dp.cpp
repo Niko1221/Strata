@@ -4010,7 +4010,9 @@ std::vector<int32_t> GlimmerEngine::generate(
 bool GlimmerEngine::batch_admit(int slot, const std::vector<int32_t>& prompt_ids, int max_tokens,
                                 const SampleOptions& opts, int32_t& out_first_token,
                                 bool& out_done, double& out_prompt_ms, int& out_reused_tokens,
-                                std::string& out_err) {
+                                std::string& out_err,
+                                const std::function<void(int done, int total)>& on_prefill_chunk) {
+    (void)on_prefill_chunk;
     return impl_->batch_admit_impl(slot, prompt_ids, max_tokens, opts,
                                    out_first_token, out_done, out_prompt_ms, out_reused_tokens, out_err);
 }

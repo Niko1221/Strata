@@ -25,6 +25,10 @@
 #include <future>
 #include <memory>
 #include <string>
+#ifdef STRATA_Q4_LITE
+#include <utility>
+#include <vector>
+#endif
 
 namespace strata::core { class PeerExperts; }
 namespace strata::kernels::cpu { class ExpertPool; }
@@ -53,6 +57,10 @@ struct PrefillStats {
 }  // namespace strata::prefill
 namespace strata::core { class MtpDrafter; }
 namespace strata::prefill {
+
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+struct TerminalRead;   // (src/prefill/terminal.hpp)
+#endif
 
 /// HIP: one tiny BF16 and one tiny FP16 product on a private handle, so the first prompt does not pay hipBLAS's one-time
 /// library loads (about 2.5 s on an R9700); once per device, later calls wait for the first and return.  Safe to call from a
@@ -228,8 +236,25 @@ public:
     /// True if a lent ExpertCache slot spanning `[rel_lo, rel_hi)` bytes from the borrowed base was written during
     /// prefill and must be restored from host RAM/source; false guarantees the slot is 100% untouched (zero-copy restore).
     bool borrow_slot_touched(uint64_t rel_lo, uint64_t rel_hi) const;
+#ifdef STRATA_Q4_LITE
+#if defined(STRATA_HAVE_Q4S) && defined(STRATA_XMX_SG16)
+    // Reuse the prompt stager after idle(). If handled stays false the caller
+    // issues the original slot copies. A failure can leave some slots written.
+    bool refill_q4s(core::ExpertCache& cache, int32_t first,
+                    const std::vector<std::pair<int32_t, int32_t>>& lent, bool& handled, std::string& err,
+                    bool touched_only = true, bool overlap = false,
+                    int32_t* device_map = nullptr, const int32_t* next_map = nullptr);
+    bool wait_q4s_layer(int64_t layer) const;
+    void finish_q4s_refill();
+#endif
+#endif
     /// Clear touched-slot tracking after `refill()` has finished restoring all dirty lent slots.
     void reset_borrow_tracking();
+#ifdef STRATA_Q4_LITE
+#if defined(STRATA_HAVE_Q4S) && defined(STRATA_XMX_SG16)
+    void begin_q4s_loan(int32_t first);
+#endif
+#endif
     /// Highest staging slot index + 1 written since last reset (for diagnostics/telemetry).
     int pp_stg_used_hi() const;
 
@@ -290,6 +315,12 @@ public:
     /// Positions [pos0, pos0 + n) holding `tokens`; `ss.ple_prev` must be the two tokens before pos0 (oldest
     /// first, -1 for none) and is advanced to the last two of these.
     bool run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err, bool allow_cached_images = true);
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+    /// STRATA_START_PRE: gathers the n-gram rows of the first chunk of a read that will start with `tokens` (at most `n` of them; `prev0`,
+    /// `prev1`: the two tokens before, -1 for none) on a thread, now.  run() takes them when its first chunk is a prefix of these
+    /// tokens with the same two before it, and gathers its own otherwise.  Only where the prompt path has its own buffers.
+    void prestart_ngram(const int64_t* tokens, int64_t n, int32_t prev0, int32_t prev1);
+#endif
     /// SYCL: run eligible neighboring chunks together within this request's checkpoint bounds.
     bool run_expert_window(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err,
                            int64_t next_checkpoint, int64_t checkpoint_interval, int64_t prompt_end,
@@ -360,6 +391,33 @@ public:
     void set_stage(int64_t layer_begin, int64_t layer_end, Prefill* next) {
         stage_lb_ = layer_begin; stage_le_ = layer_end; next_ = next;
     }
+
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+    /// STRATA_PP_TWIN: TWO UNITS ON ONE CARD.  The layer split's pipeline with both stages on the same device: this path
+    /// runs layers [0, k) of chunk c + 1 while `second` runs layers [k, end) of chunk c, each on a stream of its own with
+    /// work buffers of its own, on the same weights, session and expert cache.  `second` is set up like a last stage:
+    /// set_lane(1), set_stage(k, -1, nullptr), init on this path's session, cache and chunk, with another stream and no
+    /// loan.  Chosen per run: a prompt of one chunk, and any read the two cannot share (twin_off), goes through this path
+    /// alone, all layers, as without it.  A chunk is handed on device to device with everything the next layer starts
+    /// from in the single unit, so that layer's kernels read the same bytes.  `on_chunk` stays on this path and is called
+    /// for the second unit's chunks, on its thread.  false and `why`: not possible here (nothing changed).  CUDA only.
+    bool set_twin(Prefill* second, int64_t k, std::string& why);
+    /// This unit's index into the scratch buffers that exist once per device (strata/core/scratch_lane.hpp): 0 for the
+    /// first unit and every other prompt path, 1 for the second.  Before `init`.
+    void set_lane(int lane) { lane_ = lane; }
+    /// True while a run goes through both units.
+    bool twin_running() const { return next_ != nullptr && next_ == twin_; }
+    /// The unit whose buffers hold the chunk `on_chunk` reports (its scratch is the one that is idle then).
+    Prefill& last_unit() { return twin_running() ? *twin_ : *this; }
+    /// The first unit is a chunk or more ahead when `on_chunk` reports a position, so a checkpoint there takes each
+    /// unit's layers when that unit is at it.  `on_twin_begin`: a run through both units starts.  `twin_part_due(done, T)`:
+    /// the first unit has queued the chunk of T tokens that ends at `done`; true asks for its part.  `on_twin_part(done,
+    /// ready)` follows in every case then, once, on the same thread: its layers' state is at `done` and its stream idle
+    /// (`ready`), or the stream failed.
+    std::function<void()> on_twin_begin;
+    std::function<bool(int64_t done, int64_t T)> twin_part_due;
+    std::function<void(int64_t done, bool ready)> on_twin_part;
+#endif
 
 #ifdef STRATA_WITH_LOOP
     /// CYCLIC LAYER SPLIT (a looped adapter with a stage boundary inside its recurrent core): `paths[s]` is stage s's
@@ -510,6 +568,26 @@ private:
     std::string next_err_;
     std::future<bool> next_run_;
     int hand_buf_ = 0;
+
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+    // STRATA_PP_TWIN (set_twin)
+    Prefill* twin_ = nullptr;                    ///< the first unit: the second one; next_ is it while a run goes through both
+    int64_t twin_k_ = 0;                         ///< the second unit's first layer
+    int lane_ = 0;                               ///< set_lane
+    const TerminalRead* twin_bound_ = nullptr;   ///< the second unit: the first one's consumer bound (its own is per thread)
+    int twin_l39_said_ = -1;                     ///< the second unit: the last STRATA_PF_PRUNE_L39 state it logged
+    const char* twin_off_said_ = nullptr;        ///< the reason logged last for a run on one unit
+    struct TwinHand {                            ///< what the layer loop holds between two layers, handed on with the rows
+        bool on = false;
+        bool r16 = false;                        ///< the residual is in scaled FP16 (STRATA_PF_R16)
+        bool normed = false;                     ///< the next layer's norm is in grs and xn16
+        bool xn_fp8 = false;                     ///< ... in xn16 as MXFP8 (STRATA_PF_MXFP8_HCDOWN)
+        bool inj = false;                        ///< its inject projection is made
+    } twin_hand_;
+    const char* twin_off(int64_t chunk) const;   ///< why a run in chunks of `chunk` tokens stays on one unit (nullptr: both)
+    bool twin_begin(int64_t n);                  ///< links the second unit for a run of n tokens; false: one unit
+    void twin_end();
+#endif
 
 #ifdef STRATA_WITH_LOOP
     struct Cyc;                                       ///< set_cyclic: the itinerary and a run's progress (every stage's)

@@ -70,26 +70,30 @@ inline uint64_t uma_pinned_complement_budget_bytes(uint64_t kv_pinned_bytes) {
 /// host RAM floor or sizing the Linux auto cache to 0 slots. A 64/64 split (`host_total_bytes >= 40 GiB`) keeps its
 /// existing shared-RAM rule.
 constexpr bool uma_carveout_all_vram_default(bool igpu_gfx1151, bool no_prefill_borrow, bool shared_arena_requested,
-                                             uint64_t host_total_bytes, uint64_t gpu_free_bytes, uint64_t expert_bytes) {
+                                             uint64_t host_total_bytes, uint64_t gpu_free_bytes, uint64_t expert_bytes,
+                                             uint64_t gpu_pool_free_bytes = 0) {
     constexpr uint64_t GiB = 1ull << 30;
     if (!igpu_gfx1151 || !no_prefill_borrow || shared_arena_requested || expert_bytes == 0) return false;
     if (host_total_bytes == 0 || host_total_bytes >= 40 * GiB) return false;
-    if (gpu_free_bytes < 60 * GiB) return false;
+    const uint64_t pool_free = gpu_pool_free_bytes > gpu_free_bytes ? gpu_pool_free_bytes : gpu_free_bytes;
+    if (pool_free < 60 * GiB) return false;
     return expert_bytes + 16 * GiB <= gpu_free_bytes;
 }
 
-/// #9719 (A19): on a Linux 96/32 BIOS carve-out Strix Halo (`gfx1151`), the 96 GiB GPU memory is a dedicated hardware
-/// carve-out excluded from `/proc/meminfo` (`MemTotal < 40 GiB`), NOT a GTT pool competing with `MemAvailable`. When
-/// `gpu_free_bytes >= 60 GiB`, `host_total_bytes < 40 GiB`, and `expert_bytes + 16 GiB <= gpu_free_bytes`, the auto
-/// expert cache must be sized from the dedicated GPU pool rather than clamped to `MemAvailable - reserve` (which leaves
-/// 0 slots and drops UD-Q4_K_XL decode from ~90 to 64 tok/s). A 64/64 split (`host_total_bytes >= 40 GiB`) keeps the
-/// standard shared-RAM clamp.
+/// #9719 (A19) / #12545: on a Linux 96/32 BIOS carve-out Strix Halo (`gfx1151`), the 96 GiB GPU memory is a dedicated
+/// hardware carve-out excluded from `/proc/meminfo` (`MemTotal < 40 GiB`), NOT a GTT pool competing with `MemAvailable`.
+/// Identify the 96/32 carve-out from `max(gpu_pool_free_bytes, gpu_free_bytes) >= 60 GiB` (so allocating batch slot
+/// sessions beforehand does not hide the 96 GiB pool when post-slot free dips just below 60 GiB, #12545), while still
+/// verifying `expert_bytes + 16 GiB <= gpu_free_bytes` against current free VRAM. A 64/64 split (`host_total_bytes >= 40 GiB`)
+/// keeps the standard shared-RAM clamp.
 constexpr bool uma_carveout_skip_host_ram_clamp(bool igpu_gfx1151, uint64_t host_total_bytes,
-                                                uint64_t gpu_free_bytes, uint64_t expert_bytes) {
+                                                uint64_t gpu_free_bytes, uint64_t expert_bytes,
+                                                uint64_t gpu_pool_free_bytes = 0) {
     constexpr uint64_t GiB = 1ull << 30;
     if (!igpu_gfx1151 || expert_bytes == 0) return false;
     if (host_total_bytes == 0 || host_total_bytes >= 40 * GiB) return false;
-    if (gpu_free_bytes < 60 * GiB) return false;
+    const uint64_t pool_free = gpu_pool_free_bytes > gpu_free_bytes ? gpu_pool_free_bytes : gpu_free_bytes;
+    if (pool_free < 60 * GiB) return false;
     return expert_bytes + 16 * GiB <= gpu_free_bytes;
 }
 
