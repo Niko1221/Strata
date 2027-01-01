@@ -29,6 +29,11 @@ macro(strata_mgpu)
       src/mgpu/device_guard.cpp src/mgpu/probe.cpp src/mgpu/probe_kernels.cu src/mgpu/transport_rt.cpp)
     target_include_directories(strata_mgpu PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_strata_gpu_include_directories})
     target_link_libraries(strata_mgpu PUBLIC strata_mgpu_core ${_strata_gpu_runtime_target})
+    if(STRATA_ENABLE_HIP)
+      # On HIP cudaMemGetInfo is strata::hip_compat::mem_get_info (strata_core, src/core/device.cu), and strata_core
+      # refers to expert_layout() in strata_kernels_cpu: mgpu_probe_test did not link without both.
+      target_link_libraries(strata_mgpu PUBLIC strata_core strata_kernels_cpu)
+    endif()
 
     add_executable(strata-topo src/mgpu/topo_main.cpp)
     strata_utf8_manifest(strata-topo)
