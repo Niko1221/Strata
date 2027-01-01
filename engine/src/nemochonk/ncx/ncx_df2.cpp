@@ -1,6 +1,7 @@
 // ncx_df2.cpp - eager linear-only DFlash2 host path for standalone NemoChonk HIP.
 #include "ncx_df2.hpp"
 #include "ncx_df2_kernels.hpp"
+#include "ncx_df2_tlwu_kernels.hpp"
 #include "ncx_kernels.hpp"
 #include "ncx_pack.hpp"
 #include "strata/kernels/dflash2.hpp"
@@ -67,11 +68,36 @@ uint64_t LinearDrafter::estimate_bytes(const std::string& path, uint64_t target_
     std::fclose(f);
     if (size <= 0) { err = "ncx df2: empty pack"; return 0; }
     if (max_rows < 1) max_rows = 1;
-    // Supported NCX geometry is H=3072, five taps and V=262144.  The 256 MiB
-    // workspace allowance covers the block, rings and staging for that geometry.
+    // Supported NCX geometry is H=3072, five taps and V=262144; read the block
+    // size and top-k from the index so DominicVonk (8x16) and tlwu (16x32)
+    // reserve only the workspace they actually use.
+    int block = 8, top_k = 16;
+    {
+        std::FILE* idx = std::fopen(path.c_str(), "rb");
+        if (idx) {
+            uint32_t hdr[3]{};
+            if (std::fread(hdr, 4, 3, idx) == 3 && hdr[2] > 0 && hdr[2] <= (64u << 20)) {
+                std::string index(hdr[2], ' ');
+                if (std::fread(index.data(), 1, index.size(), idx) == index.size()) {
+                    std::istringstream lines(index);
+                    std::string line;
+                    while (std::getline(lines, line)) {
+                        char kind[8], key[64];
+                        int val = 0;
+                        if (std::sscanf(line.c_str(), "%7s %63s %d", kind, key, &val) == 3 && !std::strcmp(kind, "cfg")) {
+                            if (!std::strcmp(key, "block")) block = val;
+                            else if (!std::strcmp(key, "top_k")) top_k = val;
+                        }
+                    }
+                }
+            }
+            std::fclose(idx);
+        }
+    }
     const uint64_t tap_rows = (uint64_t)max_rows * 5ull * 3072ull * sizeof(float);
-    const uint64_t logits = 7ull * 262144 * sizeof(float);
-    return (uint64_t)size + target_embedding_bytes + (256ull << 20) + tap_rows + logits;
+    const uint64_t logits = (uint64_t)block * 262144ull * sizeof(float);
+    const uint64_t workspace = (block == 16 && top_k == 32) ? (512ull << 20) : (256ull << 20);
+    return (uint64_t)size + target_embedding_bytes + workspace + tap_rows + logits;
 }
 
 bool LinearDrafter::load(const std::string& path, int device, std::string& err) {
@@ -131,6 +157,7 @@ bool LinearDrafter::load(const std::string& path, int device, std::string& err) 
                 capture_final_norm_explicit = true;
             }
             else if (key == "causal") causal_ = std::atoi(value.c_str()) != 0;
+            else if (key == "arch") arch_ = value;
             else if (key == "source") pack_source_ = value;
         } else if (kind == "t") {
             Tensor t;
@@ -163,10 +190,22 @@ bool LinearDrafter::load(const std::string& path, int device, std::string& err) 
     if (tensors_.empty() || L_ < 1 || L_ > kMaxLayers || HD_ != 128 || NH_ < 4 || NH_ % 4 ||
         NKV_ < 1 || (NH_ / 4) % NKV_ != 0 || N_ < 512 || N_ > 3072 || N_ % 512 ||
         I_ <= 0 || I_ % 512 || group_ <= 0 || N_ % group_ || conv_stride() % 16 ||
-        window_ < 1 || window_ > kRing - 16 || conv_kernel != 2 || block != kRows || top_k != 16 ||
-        rank_ != 256 || vocab_ <= 0 || vocab_ > INT_MAX || mask_token_ < 0 || mask_token_ >= vocab_) {
+        window_ < 1 || window_ > kRing - 16 || conv_kernel != 2 || rank_ != 256 ||
+        vocab_ <= 0 || vocab_ > INT_MAX || mask_token_ < 0 || mask_token_ >= vocab_) {
         err = "ncx df2: unsupported DF2P geometry"; return false;
     }
+    // Two supported NCX contracts:
+    //   8x16 / non-causal / next_layer_mix: DominicVonk
+    //   16x32 / causal / readout / arch A: tlwu
+    const bool dominic = block == 8 && top_k == 16 && !causal_ &&
+                         reduction_ == "next_layer_mix" && arch_.empty();
+    const bool tlwu = block == 16 && top_k == 32 && causal_ &&
+                      reduction_ == "readout" && arch_ == "A";
+    if (!dominic && !tlwu) {
+        err = "ncx df2: unsupported NCX block/selector/tap contract"; return false;
+    }
+    block_rows_ = block;
+    top_k_ = top_k;
     try {
         auto matrix = [&](const std::string& name, int rows, int cols) {
             const Tensor& t = find(name);
@@ -259,7 +298,7 @@ bool LinearDrafter::alloc(std::string& err) {
         vram_ += n * sizeof(T);
         return true;
     };
-    const size_t B = kRows, context_width = (size_t)taps_.size() * (size_t)N_;
+    const size_t B = (size_t)block_rows_, context_width = (size_t)taps_.size() * (size_t)N_;
     const size_t block_width = std::max({(size_t)N_, (size_t)NH_ * HD_, (size_t)I_});
     const int attn_chunks = strata::kernels::df2_attn_part_chunks(NKV_);
     bool ok = dev(&d_meta_, 64) && dev(&xqp_, B * block_width + 4096) &&
@@ -272,8 +311,9 @@ bool LinearDrafter::alloc(std::string& err) {
               dev(&kblk_, B * NKV_ * HD_) && dev(&o_, B * N_) && dev(&gate_, B * I_) &&
               dev(&up_, B * I_) && dev(&mlp_, B * N_) &&
               dev(&part_, (size_t)attn_chunks * (NH_ / 4) * 32 * 130) && dev(&fn_, B * N_) &&
-              dev(&topval_, 7 * 16) && dev(&toptok_, 7 * 16) && dev(&hsel_, 7 * rank_) &&
-              dev(&topscratch_, B * strata::kernels::kDf2TopBlocks * strata::kernels::kDf2TopK * 2) &&
+              dev(&topval_, (B - 1) * (size_t)top_k_) && dev(&toptok_, (B - 1) * (size_t)top_k_) &&
+              dev(&hsel_, (B - 1) * (size_t)rank_) &&
+              dev(&topscratch_, B * tlwu::kTopBlocks * (size_t)tlwu::kTopK * 2) &&
               dev(&landing_, B * context_width);
     const size_t ring_bytes = (size_t)kRing * NKV_ * HD_ * sizeof(float);
     for (int l = 0; ok && l < L_; ++l)
@@ -318,11 +358,11 @@ bool LinearDrafter::alloc_target(std::string& err) {
     if (!cuda_ok(cudaMalloc((void**)&embedding_dev_, (size_t)target_.embedding_bytes), err, "ncx df2: embedding allocation")) return false;
     vram_ += target_.embedding_bytes;
     if (!cuda_ok(cudaMemcpy(embedding_dev_, target_.embedding_host, (size_t)target_.embedding_bytes, cudaMemcpyHostToDevice), err, "ncx df2: embedding upload")) return false;
-    if (!cuda_ok(cudaMalloc((void**)&embedding_rows_, 8 * embedding_row_bytes_), err, "ncx df2: embedding rows")) return false;
-    vram_ += 8 * embedding_row_bytes_;
-    if (!cuda_ok(cudaMalloc((void**)&head_xh_, 7 * (size_t)N_ * sizeof(float)), err, "ncx df2: head scratch")) return false;
-    if (!cuda_ok(cudaMalloc((void**)&logits_, 7 * (size_t)vocab_ * sizeof(float)), err, "ncx df2: logits")) return false;
-    vram_ += 7 * (size_t)N_ * sizeof(float) + 7 * (size_t)vocab_ * sizeof(float);
+    if (!cuda_ok(cudaMalloc((void**)&embedding_rows_, (size_t)block_rows_ * embedding_row_bytes_), err, "ncx df2: embedding rows")) return false;
+    vram_ += (size_t)block_rows_ * embedding_row_bytes_;
+    if (!cuda_ok(cudaMalloc((void**)&head_xh_, (size_t)block_rows_ * (size_t)N_ * sizeof(float)), err, "ncx df2: head scratch")) return false;
+    if (!cuda_ok(cudaMalloc((void**)&logits_, (size_t)block_rows_ * (size_t)vocab_ * sizeof(float)), err, "ncx df2: logits")) return false;
+    vram_ += (size_t)block_rows_ * ((size_t)N_ + (size_t)vocab_) * sizeof(float);
     head_q_ = target_.head_q; head_sc_ = target_.head_sc;
     head_rows_ = target_.head_rows; head_cols_ = target_.head_cols; head_fwht_ = target_.head_fwht;
     bound_ = true;
@@ -360,7 +400,8 @@ void LinearDrafter::run_head(const float* hidden, int n, float* logits, cudaStre
 }
 
 void LinearDrafter::copy_meta(cudaStream_t cs) {
-    copy_i32_from_mapped_ncx(d_meta_, m_meta_, 32, cs);
+    // 16-row tlwu draft metadata reaches h_meta_[39] (anchor + 15 draft rows).
+    copy_i32_from_mapped_ncx(d_meta_, m_meta_, 64, cs);
 }
 
 void LinearDrafter::gemm(std::initializer_list<const char*> names, std::initializer_list<float*> outs,
@@ -401,10 +442,11 @@ bool LinearDrafter::record_context(const float* taps, int n, cudaStream_t cs, st
 
 bool LinearDrafter::record_block(cudaStream_t cs, std::string& err, bool rope) {
     try {
-        const int B = kRows;
+        const int B = block_rows_, ND = B - 1;
         if (rope) strata::kernels::df2_rope_table_inv(d_meta_ + 8, B, rope_inv_d_, rt_blk_, cs);
         embed_target_rows(d_meta_ + 24, B, h_, cs);
         strata::kernels::df2_rms_quant(h_, f32("layers.0.input_layernorm.weight"), xn_, B, N_, eps_, xqp_, xdp_, cs);
+        const int q_w = NH_ * HD_, kv_w = NKV_ * HD_, q_stride = q_w / 32;
         for (int l = 0; l < L_; ++l) {
             const std::string p = "layers." + std::to_string(l) + ".";
             const float* base_a = f32(p + "attention_conv.base_kernel");
@@ -415,8 +457,21 @@ bool LinearDrafter::record_block(cudaStream_t cs, std::string& err, bool rope) {
                   (p + "self_attn.v_proj.weight").c_str()}, {q_, k_, v_}, B, cs, xqp_, xdp_);
             strata::kernels::df2_norm_rope_qk(q_, k_, f32(p + "self_attn.q_norm.weight"), f32(p + "self_attn.k_norm.weight"),
                                               rt_blk_, qn_, kblk_, B, NH_, NKV_, eps_, cs);
-            strata::kernels::df2_attention(qn_, kring_[l], vring_[l], kblk_, v_, d_meta_ + 17, kRing, window_,
-                                           NH_, NKV_, part_, xqp_, xdp_, cs, tag_, d_meta_ + 18, causal_);
+            if (B == 16) {
+                // The 8-row attention kernel is reused for each half of tlwu's
+                // 16-row causal block.  Staging the first half into the KV ring
+                // lets the second half attend to it with the same tag/epoch check.
+                strata::kernels::df2_kv_ring(k_, v_, f32(p + "self_attn.k_norm.weight"), d_meta_ + 8, rt_blk_,
+                                             kring_[l], vring_[l], kRing, 8, NKV_, eps_, cs, tag_, d_meta_ + 18);
+                strata::kernels::df2_attention(qn_, kring_[l], vring_[l], kblk_, v_, d_meta_ + 17, kRing, window_,
+                                               NH_, NKV_, part_, xqp_, xdp_, cs, tag_, d_meta_ + 18, causal_);
+                strata::kernels::df2_attention(qn_ + 8 * q_w, kring_[l], vring_[l], kblk_ + 8 * kv_w, v_ + 8 * kv_w,
+                                               d_meta_ + 23, kRing, window_, NH_, NKV_, part_,
+                                               xqp_ + 8 * q_stride, xdp_ + 8 * q_stride, cs, tag_, d_meta_ + 18, causal_);
+            } else {
+                strata::kernels::df2_attention(qn_, kring_[l], vring_[l], kblk_, v_, d_meta_ + 17, kRing, window_,
+                                               NH_, NKV_, part_, xqp_, xdp_, cs, tag_, d_meta_ + 18, causal_);
+            }
             gemm({(p + "self_attn.o_proj.weight").c_str()}, {o_}, B, cs, xqp_, xdp_);
             strata::kernels::df2_conv_rms_quant(o_, dyn_ + conv_stride() / 2, conv_stride(), base_a + 2 * N_, h_,
                                         f32(p + "post_attention_layernorm.weight"), xn_, B, N_, group_, eps_, xqp_, xdp_, cs);
@@ -432,18 +487,28 @@ bool LinearDrafter::record_block(cudaStream_t cs, std::string& err, bool rope) {
         // The target head and the selector both consume the final normalized
         // rows as BF16 values widened to FP32.  Keep the drafter core FP32, but
         // apply the same boundary rounding before either consumer.
-        launch_bf16_round_f32_inplace(fn_ + N_, (int64_t)7 * N_, cs);
-        strata::kernels::df2_quant_rows(fn_ + N_, N_, 7, xqp_, xdp_, cs);
-        run_head(fn_ + N_, 7, logits_, cs);
-        strata::kernels::df2_topk(logits_, (int)vocab_, nullptr, 7, topscratch_, topval_, toptok_, cs);
-        gemm({"candidate_selector.hidden_projection.weight"}, {hsel_}, 7, cs, xqp_, xdp_);
+        launch_bf16_round_f32_inplace(fn_ + N_, (int64_t)ND * N_, cs);
+        strata::kernels::df2_quant_rows(fn_ + N_, N_, ND, xqp_, xdp_, cs);
+        run_head(fn_ + N_, ND, logits_, cs);
         const auto& pred = find("candidate_selector.predecessor_codebook");
         const auto& succ = find("candidate_selector.successor_codebook");
-        strata::kernels::df2_select(hsel_, topval_, toptok_,
-                            reinterpret_cast<const uint16_t*>(blob_ + pred.off),
-                            reinterpret_cast<const uint16_t*>(blob_ + succ.off), rank_, 7,
-                            d_meta_ + 16, out_tok_, out_prob_, cs, pred.dtype == "q4_0",
-                            reinterpret_cast<float*>(topscratch_));
+        if (B == 16) {
+            tlwu::launch_topk32(logits_, (int)vocab_, topscratch_, topval_, toptok_, ND, cs);
+            gemm({"candidate_selector.hidden_projection.weight"}, {hsel_}, ND, cs, xqp_, xdp_);
+            tlwu::launch_select32(hsel_, topval_, toptok_,
+                                  reinterpret_cast<const uint16_t*>(blob_ + pred.off),
+                                  reinterpret_cast<const uint16_t*>(blob_ + succ.off), rank_, ND,
+                                  d_meta_ + 16, out_tok_, out_prob_, reinterpret_cast<float*>(topscratch_),
+                                  pred.dtype == "q4_0", cs);
+        } else {
+            strata::kernels::df2_topk(logits_, (int)vocab_, nullptr, ND, topscratch_, topval_, toptok_, cs);
+            gemm({"candidate_selector.hidden_projection.weight"}, {hsel_}, ND, cs, xqp_, xdp_);
+            strata::kernels::df2_select(hsel_, topval_, toptok_,
+                                reinterpret_cast<const uint16_t*>(blob_ + pred.off),
+                                reinterpret_cast<const uint16_t*>(blob_ + succ.off), rank_, ND,
+                                d_meta_ + 16, out_tok_, out_prob_, cs, pred.dtype == "q4_0",
+                                reinterpret_cast<float*>(topscratch_));
+        }
     } catch (const std::exception& e) { err = e.what(); return false; }
     return true;
 }
@@ -468,20 +533,22 @@ bool LinearDrafter::context(const float* taps, int n, int64_t pos0, std::string&
 bool LinearDrafter::draft_block_only(int64_t position, int32_t anchor, int32_t* drafts, float* probs, std::string& err) {
     if (!bound_ || !drafts) { err = "ncx df2: not bound"; return false; }
     if (!cuda_ok(cudaStreamSynchronize(cs_), err, "ncx df2: pending work")) return false;
-    for (int i = 0; i < kRows; ++i) {
+    const int B = block_rows_;
+    for (int i = 0; i < B; ++i) {
         h_meta_[i] = 0; h_meta_[8 + i] = (int32_t)(position + i);
         h_out_[i] = -1; ((float*)h_out_)[16 + i] = 0.0f;
     }
     h_meta_[16] = anchor;
     h_meta_[17] = (int32_t)(have_ctx_ > 0 ? std::min<int64_t>(position, have_ctx_) : position);
+    if (B == 16) h_meta_[23] = (int32_t)(position + 8);
     h_meta_[18] = epoch_; h_meta_[20] = h_meta_[21] = 0;
     h_meta_[24] = anchor;
-    for (int i = 1; i < kRows; ++i) h_meta_[24 + i] = mask_token_;
+    for (int i = 1; i < B; ++i) h_meta_[24 + i] = mask_token_;
     std::atomic_thread_fence(std::memory_order_seq_cst);
     copy_meta(cs_);
     if (!record_block(cs_, err, true)) return false;
     if (!cuda_ok(cudaStreamSynchronize(cs_), err, "ncx df2: draft sync")) return false;
-    for (int i = 0; i < 7; ++i) {
+    for (int i = 0; i < B - 1; ++i) {
         drafts[i] = h_out_[i];
         if (probs) probs[i] = ((float*)h_out_)[16 + i];
     }

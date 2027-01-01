@@ -107,7 +107,7 @@ set_source_files_properties(${_ncx_cu} PROPERTIES LANGUAGE HIP)
 
 # Reusable DF2 kernels plus the small NCX-only capture-safe adapters.  Keep this
 # separate from the monolithic generic Dflash2Drafter host object.
-set(_ncx_df2_kernels ${_engine_root}/src/kernels/cuda/dflash2.cu ${_nc_dir}/ncx/ncx_df2_kernels.cu)
+set(_ncx_df2_kernels ${_engine_root}/src/kernels/cuda/dflash2.cu ${_nc_dir}/ncx/ncx_df2_kernels.cu ${_nc_dir}/ncx/ncx_df2_tlwu_kernels.cu)
 set_source_files_properties(${_ncx_df2_kernels} PROPERTIES LANGUAGE HIP)
 add_library(ncx_df2_kernels STATIC ${_ncx_df2_kernels})
 target_include_directories(ncx_df2_kernels BEFORE PUBLIC "${_hc}")

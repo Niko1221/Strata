@@ -250,6 +250,16 @@ struct Spec2 {
         cfg.mtp_gate = e.acfg.spec_gate;  // per-class policy (ncx_arch.hpp); the env overrides below win
         cfg.rho0 = e.acfg.spec_rho0;
         cfg.max_t = e.acfg.spec_max_t;
+        if (e.df2) {
+            cfg.max_t = std::max(cfg.max_t, e.df2->max_drafts() + 1);
+            // The 16-row tlwu draft can propose 15 tokens, but wide verify
+            // windows (>8 rows) are net-slower on this RDNA3 target.  Keep the
+            // full depth available via NCX_SPEC_MAXT=16 while defaulting to a
+            // profitable 8-row window on gfx1100.
+            if (!std::getenv("NCX_SPEC_MAXT") && e.arch.cls == ncx::ArchClass::RDNA3 &&
+                e.df2->max_drafts() > 7)
+                cfg.max_t = 8;
+        }
         // DGX Spark GB10 (sm_121a): T=16 wide verify diverges from T=1/T=8 parity and is net-slower (T16=118ms vs T8=61ms).
         // Clamp default wide_max_t to cfg.max_t (8) on GB10 while preserving T=32 on desktop sm_120 (RTX 5090).
         cfg.wide_max_t = (e.arch.cls == ncx::ArchClass::GB10) ? cfg.max_t : std::min(MAX_T, HIST_SLOTS);
@@ -601,9 +611,9 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
                              (!have_mtp || (c_look.match_len >= 6 && (int)c_look.toks.size() >= 3 && c_look.rate >= plain_rate * 1.45)
                                         || (c_look.match_len >= 8 && (int)c_look.toks.size() >= 4));
     if (df2_mode && can_draft) {
-        const int max_k = std::min({7, budget - 1, S.cfg.max_t - 1});
-        int32_t drafts[7] = {};
-        float probs[7] = {0, 0, 0, 0, 0, 0, 0};
+        const int max_k = std::min({e.df2->max_drafts(), budget - 1, S.cfg.max_t - 1});
+        int32_t drafts[15] = {};
+        float probs[15] = {};
         std::string err;
         if (max_k > 0 && !e.df2->draft_block_only(e.pos, y_cur, drafts, probs, err)) {
             std::fprintf(stderr, "ncx df2: draft failed: %s\n", err.c_str());

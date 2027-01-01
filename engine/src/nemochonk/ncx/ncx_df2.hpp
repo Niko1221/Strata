@@ -49,6 +49,10 @@ public:
     cudaStream_t stream() const { return cs_; }
     int n_taps() const { return (int)taps_.size(); }
     int hidden() const { return N_; }
+    int block_rows() const { return block_rows_; }
+    int max_drafts() const { return block_rows_ - 1; }
+    int top_k() const { return top_k_; }
+    const std::string& arch() const { return arch_; }
     int layers() const { return L_; }
     int target_layers() const { return target_layers_; }
     int ring_slots() const { return kRing; }
@@ -100,6 +104,8 @@ private:
     bool q4_ = false, causal_ = false;
     int N_ = 0, L_ = 0, NH_ = 0, NKV_ = 0, HD_ = 0, I_ = 0;
     int window_ = 2048, group_ = 16, rank_ = 256, mask_token_ = 0;
+    int block_rows_ = 8, top_k_ = 16;
+    std::string arch_;
     int target_layers_ = 0;
     float theta_ = 10000.0f, eps_ = 1e-6f;
     std::vector<int> taps_;

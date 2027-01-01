@@ -97,8 +97,8 @@ static bool ncx_df2_init(Engine& e, const std::string& path, std::string& err) {
         e.lm_head.code != ncx::C_S8_K || !e.lm_head.q || !e.lm_head.sc) {
         err = "ncx df2: this adapter requires S8_K target embedding and LM-head tensors"; return false;
     }
-    if (d->reduction() != "next_layer_mix") {
-        err = "ncx df2: requires next_layer_mix taps"; return false;
+    if (d->reduction() != "next_layer_mix" && d->reduction() != "readout") {
+        err = "ncx df2: requires next_layer_mix or readout taps"; return false;
     }
     if (d->target_layers() <= 0 || !d->capture_final_norm() || d->tap_layers().back() != d->target_layers()) {
         err = "ncx df2: missing final-norm target contract"; return false;

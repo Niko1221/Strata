@@ -184,10 +184,19 @@ def pack(st_path, cfg_path, out_path, say=print, q4=False, q4_selector=False, ma
     # (next_layer_mix) plus a final-norm row; other families may use completed layer outputs instead.
     if "num_target_layers" in dc:
         meta["target_layers"] = dc["num_target_layers"]
+    elif "num_target_layers" in cfg:
+        meta["target_layers"] = cfg["num_target_layers"]
     if "target_hidden_reduction" in dc:
         meta["reduction"] = dc["target_hidden_reduction"]
+    elif "tap_mode" in dc:
+        meta["reduction"] = dc["tap_mode"]
     if "capture_final_norm" in dc:
         meta["capture_final_norm"] = int(bool(dc["capture_final_norm"]))
+    elif dc.get("tap_mode") == "readout" and ("num_target_layers" in dc or "num_target_layers" in cfg):
+        # readout's final target id is the normalized final readout feeding the LM head.
+        meta["capture_final_norm"] = 1
+    if "arch" in dc:
+        meta["arch"] = dc["arch"]
     if cfg.get("is_causal"):   # block causal inside the drafted rows (RadixArk Qwen4-35B-A3B-Dflash2); absent: non-causal (Flash-Next)
         meta["causal"] = 1
     # offsets: relative to the end of the (padded) index; 256-byte aligned

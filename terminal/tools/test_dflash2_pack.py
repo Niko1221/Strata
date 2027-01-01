@@ -142,6 +142,21 @@ class PackWithoutTorch(unittest.TestCase):
         self.assertIn("cfg reduction next_layer_mix", index)
         self.assertIn("cfg capture_final_norm 1", index)
 
+    def test_tlwu_readout_arch_and_16x32_contract_is_preserved(self):
+        cfg = dict(CFG)
+        cfg["is_causal"] = True
+        cfg["dflash_config"] = dict(CFG["dflash_config"], block_size=16, selector_top_k=32,
+                                    tap_mode="readout", arch="A", num_target_layers=72)
+        cfg_path = self.dir / "tlwu-config.json"
+        cfg_path.write_text(json.dumps(cfg))
+        out = self.dir / "tlwu-metadata.pack"
+        new.pack(str(self.dir / "model.safetensors"), str(cfg_path), str(out), say=lambda *_: None)
+        index_len = struct.unpack("<I", out.read_bytes()[8:12])[0]
+        index = out.read_bytes()[12:12 + index_len].decode().splitlines()
+        for line in ("cfg block 16", "cfg top_k 32", "cfg reduction readout",
+                     "cfg capture_final_norm 1", "cfg arch A", "cfg causal 1", "cfg target_layers 72"):
+            self.assertIn(line, index)
+
     def test_a_matrix_is_ggml_q8_0_of_the_widened_values(self):
         out = self.dir / "q8.pack"
         self.pack(out)
