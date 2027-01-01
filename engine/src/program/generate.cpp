@@ -28907,14 +28907,10 @@ int main(int argc, char** argv) {
                     }
                     if ((int) act.size() > win_cap) {
                         const int64_t anchor_bucket = bs[(size_t) act[0]].p >> 7;
-                        std::stable_sort(act.begin(), act.end(), [&](int a, int b) {
-                            const bool a_due = kqp_wait[(size_t) a] >= 2;
-                            const bool b_due = kqp_wait[(size_t) b] >= 2;
-                            if (a_due != b_due) return a_due;
-                            const int64_t da = std::llabs((bs[(size_t) a].p >> 7) - anchor_bucket);
-                            const int64_t db = std::llabs((bs[(size_t) b].p >> 7) - anchor_bucket);
-                            return da < db;
-                        });
+                        auto key = [&](int b) {
+                            return strata::core::kqp_spill_slot_key(kqp_wait[(size_t) b], bs[(size_t) b].p, anchor_bucket);
+                        };
+                        std::stable_sort(act.begin(), act.end(), [&](int a, int b) { return key(a) < key(b); });
                         slot_order = std::move(act);
                     }
                 }
