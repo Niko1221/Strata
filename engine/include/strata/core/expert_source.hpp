@@ -1324,7 +1324,11 @@ private:
     std::vector<std::thread> io_workers_;
     std::mutex io_mu_;
     std::condition_variable io_cv_;
-    std::deque<std::pair<int32_t, int32_t>> io_q_;   ///< (layer, expert) to read ahead
+    struct IoAheadItem { int32_t layer, expert; uint32_t gen; };
+    std::deque<std::pair<int32_t, int32_t>> io_demand_q_; ///< (layer, expert) demand reads (always preempt speculative)
+    std::deque<IoAheadItem> io_q_;                        ///< speculative lookahead (layer, expert, gen) to read ahead
+    uint32_t io_gen_ = 0;                                 ///< (under stage_mu_) window generation incremented on layer wrap
+    std::atomic<uint64_t> io_cursor_{0};                  ///< (io_gen_ << 32) | (uint32_t)cur_layer, updated in begin_layer
     bool io_quit_ = false;
     // ---- 149-prefetch: the scheduled read-ahead (STRATA_IO_PF_SCHED=1)
     struct IoJob { int32_t layer, expert; float conf; uint64_t deadline; uint64_t bytes; };
@@ -1360,7 +1364,6 @@ private:
     uint64_t cached_bytes(int64_t layer, int64_t expert, uint64_t& total, bool exact = true) const;
     void io_worker();
     void io_enqueue(int64_t layer, int64_t expert, bool ahead = false);   ///< ahead: a prediction (warm), not a layer's demand
-    static constexpr int32_t kIoAhead = 1 << 30;      ///< io_q_: the expert field's flag for a prediction
     void io_stop();
     const uint8_t* io_blob(int64_t layer, int64_t expert);
     const uint8_t* base_ = nullptr;

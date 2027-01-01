@@ -1449,6 +1449,7 @@ void FileExpertSource::io_stop() {
     {
         std::lock_guard<std::mutex> lk(io_mu_);
         io_quit_ = true;
+        io_demand_q_.clear();
         io_q_.clear();
         io_jobs_.clear();
         io_q_bytes_ = 0;
@@ -1468,27 +1469,38 @@ void FileExpertSource::io_stop() {
 void FileExpertSource::io_enqueue(int64_t layer, int64_t expert, bool ahead) {
     {
         std::lock_guard<std::mutex> lk(io_mu_);
-        if (io_q_.size() >= 512) {   // the predictions run ahead of the reads: the oldest are the stalest
-            io_q_.pop_front();
-            io_pf_dropped_.fetch_add(1, std::memory_order_relaxed);
+        if (!ahead) {
+            io_demand_q_.emplace_back((int32_t) layer, (int32_t) expert);
+        } else {
+            if (io_q_.size() >= 512) {   // the predictions run ahead of the reads: the oldest are the stalest
+                io_q_.pop_front();
+                io_pf_dropped_.fetch_add(1, std::memory_order_relaxed);
+            }
+            const uint32_t gen = (uint32_t) (io_cursor_.load(std::memory_order_acquire) >> 32);
+            io_q_.push_back({(int32_t) layer, (int32_t) expert, gen});
         }
-        io_q_.emplace_back((int32_t) layer, (int32_t) expert | (ahead ? kIoAhead : 0));
     }
     io_cv_.notify_one();
 }
 
-// A read-ahead worker: takes a predicted (layer, expert), skips it when its pages are cached or it is already
+// A read-ahead worker: takes a demand or predicted (layer, expert), skips it when its pages are cached or it is already
 // staged, and otherwise reads the whole blob into a staging buffer (copy_from_files preads what is not cached).
 void FileExpertSource::io_worker() {
     strata::platform::name_this_thread("strata-io");
     for (;;) {
-        int32_t layer, expert;
+        int32_t layer = 0, expert = 0;
         bool ahead = true;   // a prediction (marked for the used / unused count), not a layer's own demand read
         {
             std::unique_lock<std::mutex> lk(io_mu_);
-            io_cv_.wait(lk, [&] { return io_quit_ || !io_q_.empty() || !io_jobs_.empty(); });
+            io_cv_.wait(lk, [&] { return io_quit_ || !io_demand_q_.empty() || !io_q_.empty() || !io_jobs_.empty(); });
             if (io_quit_) return;
-            if (io_sched_ && io_q_.empty() && !io_jobs_.empty()) {   // (the layers' own reads in io_q_ go first)
+            if (!io_demand_q_.empty()) {
+                // Demand reads for the active layer always preempt speculative lookahead reads.
+                layer = io_demand_q_.front().first;
+                expert = io_demand_q_.front().second;
+                ahead = false;
+                io_demand_q_.pop_front();
+            } else if (io_sched_ && !io_jobs_.empty()) {
                 // 149-prefetch: drop the jobs whose layer the decode has reached (its demand read covers them); then the
                 // earliest deadline, the surest guess first among equals
                 const uint64_t now = io_epoch_.load(std::memory_order_relaxed);
@@ -1515,11 +1527,24 @@ void FileExpertSource::io_worker() {
                 io_jobs_[best] = io_jobs_.back();
                 io_jobs_.pop_back();
             } else {
-                if (io_q_.empty()) continue;
-                layer = io_q_.back().first;   // the newest prediction first: it is the layer that comes next
-                expert = io_q_.back().second & ~kIoAhead;
-                ahead = (io_q_.back().second & kIoAhead) != 0;
-                io_q_.pop_back();
+                const uint64_t cur = io_cursor_.load(std::memory_order_acquire);
+                const uint32_t cur_gen = (uint32_t) (cur >> 32);
+                const int32_t cur_layer = (int32_t) (uint32_t) cur;
+                bool picked = false;
+                while (!io_q_.empty()) {
+                    const IoAheadItem it = io_q_.back();   // newest prediction first: it is the layer that comes next
+                    io_q_.pop_back();
+                    if (cur_gen != 0 && (it.gen < cur_gen || (it.gen == cur_gen && it.layer <= cur_layer))) {
+                        io_pf_late_.fetch_add(1, std::memory_order_relaxed);
+                        continue;
+                    }
+                    layer = it.layer;
+                    expert = it.expert;
+                    ahead = true;
+                    picked = true;
+                    break;
+                }
+                if (!picked) continue;
             }
         }
         io_pf_jobs_.fetch_add(1, std::memory_order_relaxed);
@@ -4255,6 +4280,8 @@ void FileExpertSource::begin_layer(int64_t layer, const int32_t* ids, int64_t k)
             new_window = layer < last_layer_;
             last_layer_ = layer;
             io_epoch_.store(epoch_, std::memory_order_relaxed);   // 149-prefetch: the workers' deadline clock
+            if (new_window || io_gen_ == 0) ++io_gen_;
+            io_cursor_.store(((uint64_t) io_gen_ << 32) | (uint32_t) layer, std::memory_order_release);
         }
     }
     if (new_window && io_sched_) io_window_tick();
