@@ -440,7 +440,7 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
                 print(f"[strata] {NO_MTP_NOTE}", flush=True)
         else:
             gguf = qwen4_family.is_gguf_build(build)
-            if gguf or main_conv or "--spec" in args:                   # the plain start has --spec 2 (a native pack needs >= 2); with the drafter replace it cleanly without duplicating --spec
+            if (gguf or main_conv or "--spec" in args) and not metal:   # the plain start has --spec 2 (a native pack needs >= 2); with the drafter replace it cleanly without duplicating --spec (Mac .strata keeps its --spec 2)
                 args = _without(args, ("--spec", "--spec-long-ctx", "--spec-min-p"))
             spec_k = cfg.get(qwen4_family.MTP_SPEC_CONFIG_KEY)                      # the K the launcher / setup chose for this card (default 3 for GGUF, 2 for main-route tiers)
             if main_conv and spec_k == 2:
@@ -596,6 +596,10 @@ def _with_a2_prefill_default(cfg: dict, args: list, *, exe: str | None = None, e
     * < 12 GB, Arc, Mac, .strata tiers, multi-chat (`--batch`/`--parallel` > 1), older engines (< 0.1.94), or user-typed ``--prefill`` -> unchanged.
     """
     if not is_qwen4(cfg) or is_strata_build(cfg):
+        return args
+    # #12447: hand-maintained configs without `args_written` cannot be distinguished from explicit user choices;
+    # leave their `--prefill 4096` untouched instead of silently rewriting it to `auto`.
+    if "args_written" not in cfg or not isinstance(cfg.get("args_written"), list):
         return args
     from strata_control import user_args
     if "--prefill" in user_args.capture(cfg):
@@ -1014,7 +1018,8 @@ def with_batch_slot_env(cfg: dict, args: list, env: dict, *, announce: bool = Tr
 
 
 def drop_multi_chat_kv_resident(cfg: dict, args: list, *, vram_gib: float | None = None, mine=None) -> list:
-    """S4-serve: drop `--kv-resident N` on >= 2 chats and >= 24 GB VRAM unless explicitly set by the user in user_args."""
+    """S4-serve: drop `--kv-resident N` on >= 2 chats and >= 24 GB per-card VRAM unless explicitly set by the user in user_args.
+    #12406: never drop `--kv-resident` on multi-GPU setups with smaller individual cards (e.g. 2x16 GB)."""
     if not is_qwen4(cfg):
         return args
     out = [str(a) for a in (args or ())]
@@ -1026,6 +1031,8 @@ def drop_multi_chat_kv_resident(cfg: dict, args: list, *, vram_gib: float | None
     if mine and "--kv-resident" in [str(a) for a in mine]:
         return out
     if vram_gib is None:
+        if not _is_single_gpu_cfg(cfg, out):
+            return out
         vram_gib = windows_card_gib(cfg)
     if vram_gib is None or float(vram_gib) < 24.0:
         return out
@@ -1143,9 +1150,11 @@ def conversation_spill_args(cfg: dict, args: list, *, takes_flag=None) -> list:
                 if spill_root is None:
                     spill_root = pack_p.parent / "conversation-spill"
                 out = [*out, "--conversation-spill-dir", str(spill_root)]
+    # #12619: --conversation-spill-persist stays opt-in (matching docs/DETAILS.md "Default off") so idle sessions
+    # do not trigger unsolicited 14-21 GB NVMe writes every 20s unless the user explicitly enabled persistence.
     if (
         "--conversation-spill-persist" not in out
-        and (cfg or {}).get("conversation_spill_persist") is not False
+        and (cfg or {}).get("conversation_spill_persist") is True
         and takes_flag("--conversation-spill-persist") is True
     ):
         out = [*out, "--conversation-spill-persist"]

@@ -15,6 +15,9 @@
 #pragma once
 
 #include "strata/kernels/window_limits.hpp"
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+#include <cuda_runtime_api.h>   // cudaEvent_t for gdn_norm_waits_for
+#endif
 
 #include <cstdint>
 
@@ -170,6 +173,20 @@ struct L2PrefetchSet {
     }
 };
 void l2_prefetch_ranges(const L2PrefetchSet& set, void* stream);
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+/// STRATA_L2_LOADER: `blocks` x 128 threads that stay for a whole window and ask for what it reads next.  Phase p (from 1 on) starts when *counter
+/// has risen by p since the kernel began; it hints list[start[p], start[p + 1]) (address | (bytes / 16) << 48, at most 16 KiB each).
+/// The number of blocks is the pace, 0.18 TB/s each on an RTX 5090: a card drops hints that come faster than its memory delivers.  Reads and writes
+/// nothing else, and ends by itself when the counter stands still for about 4 ms.
+void l2_loader(const unsigned long long* list, const int32_t* start, int phases, const int* counter, int blocks, void* stream);
+/// The next MoE combine this thread launches raises *counter by one when the layer's experts are done (nullptr: none; native_moe.cu).
+void native_moe_mark(int* counter);
+/// How many combines of this thread have taken a counter so far.
+int native_moe_marks();
+/// STRATA_LATE_Z: the next gdn_step_norm_multi of this thread waits for `event` (the gate product z) in front of its output norm instead of its
+/// recurrence, where the two are separate kernels; elsewhere at its start.
+void gdn_norm_waits_for(cudaEvent_t event);
+#endif
 /// wait_flag_ge and copy_i32_from_mapped in ONE launch (143-amdk): thread 0 spins on *flag >= value, the block then
 /// copies dst[0, n) = src[0, n) (mapped host memory, volatile reads).  One kernel node fewer per layer: a dependent
 /// kernel costs ~2.4 us on a gfx1201 graph whatever it does.  n <= 128 * k for any k (a strided loop).

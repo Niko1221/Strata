@@ -1,11 +1,11 @@
 # Set up Strata for a user
 
-Use this guide when a user asks an AI agent to install Strata (version 0.2.47). There are two release routes. Pick
+Use this guide when a user asks an AI agent to install Strata (version 0.2.49). There are two release routes. Pick
 one; do not start from a source checkout.
 
 - **The Terminal and `strata launch`** (below). This is the route for an agent that has a shell.
-- **The desktop app.** One installer per system: `Strata-0.2.47-windows-x64-setup.exe`,
-  `Strata-0.2.47-linux-x86_64.AppImage`, `Strata-0.2.47-macos-arm64.dmg`, from the
+- **The desktop app.** One installer per system: `Strata-0.2.49-windows-x64-setup.exe`,
+  `Strata-0.2.49-linux-x86_64.AppImage`, `Strata-0.2.49-macos-arm64.dmg`, from the
   [latest release](https://github.com/Niko1221/Strata/releases/latest). The Windows and Linux installers carry no
   engine: on first start the app shows the engine for the user's graphics card and downloads it, or installs a file the
   user already has ("I already have the file"). Details: [INSTALL.md](INSTALL.md).
@@ -54,11 +54,18 @@ can differ. Gyro is a memory-saving fallback, currently slower, not a general sp
 
 | Choice | Explicit launch selection |
 | --- | --- |
-| ISTA-DASLab Flash-Next | `--family qwen --model q2_0` (or a compatible IQ2_XS / IQ3_XXS / IQ3_S pack) |
+| Qwen4-35B-A3B (Strata / GSQ-RCO / Unsloth v3.5) | `--family qwen4-35b-a3b --model Compact` (or `GSQ-RCO-Q3_K` / `GSQ-RCO-Q4_K_S` / `UD-Q4_K_XL`) |
+| Mistral 5 NemoChonk Nano (GSQ-RCO / Strata) | `--family nemochonk --model GSQ-RCO-IQ3_S` (or `Ultra` / `Compact`) |
+| ISTA-DASLab Qwen3.8-Flash-Next | `--family qwen --model q2_0` (or `IQ2_XS` / `IQ3_XXS` / `IQ3_S`) |
 | ISTA-DASLab Coder | `--family coder --model IQ1_M` |
-| Unsloth Flash-Next | `--family unsloth --model UD-Q4_K_XL` (check the pack's backend limits) |
-| Gyro Flash-Next | `--family gyro --model Gyro-S` |
-| Unsloth Qwen3.6 | `--family qwen36 --model UD-Q4_K_XL` |
+| Unsloth Qwen3.8-Flash-Next | `--family unsloth --model UD-Q4_K_XL` (check the pack's backend limits) |
+| Gyro Qwen3.8-Flash-Next | `--family gyro --model Gyro-S` |
+| Tencent Hy4.1-Flash (GSQ-RCO / AngelSlim / Xylolabs) | `--family hy4-flash --model GSQ-RCO-IQ2_S` (or `IQ2_CH` / `IQ4_XS`) |
+| DeepSeek-V4.1-Flash-1214 (GSQ-RCO) | `--family deepseek41 --model GSQ-RCO-IQ1_S` (or `IQ1_M` / `IQ2_XXS`) |
+| Meta Muse-Glimmer 1.5 30B (GSQ-RCO / Unsloth / Meta) | `--family glimmer --model GSQ-RCO-IQ3_S` (or `UD-Q4_K_XL` / `NVFP4`) |
+| Ling 3.2 Air | `--family ling-3.2-air --model SQ-96` |
+| Inkling 2 Mini | `--family inkling-2-mini --model SQ-20` (or `SQ-15` / `SQ-10` / `GSQ-RCO-IQ3_S`) |
+| Unsloth Qwen3.6 (secondary catalog) | `--family qwen36 --model UD-Q4_K_XL` |
 
 These are choices, not an instruction to install every row. The full list and memory estimates are in
 [MODELS.md](MODELS.md). For example, inspect the ISTA-DASLab Q2_0 plan:
@@ -89,9 +96,10 @@ Useful options:
 | --- | --- |
 | `--model-path PATH` | Use existing supported model files; a matching filename alone does not prove compatibility |
 | `--data-dir PATH` | Folder for new downloads; existing files stay put unless `--move-data` is also given |
-| `--vision on\|off\|gpu\|cpu` | Picture reading, subject to model and packaged-reader support |
-| `--gpu 0,1` | Selected GPUs; do not use source setup's `--gpus` spelling here |
-| `--parallel N` | Requested concurrent slots, 1–8; check what actually fits and starts |
+| `--vision on\|off\|gpu\|cpu` | Picture reading (defaults to dynamic elastic GPU vision across all VRAM sizes on supported families; explicit `cpu` or `off` always wins) |
+| `--gpu 0,1` | Selected GPUs (matched dual NVIDIA cards auto-enable `TP=2` on Qwen4 and NemoChonk); do not use source setup's `--gpus` spelling here |
+| `--parallel N` | Requested concurrent slots (1–4 on single-GPU CUDA NemoChonk, 1–8 on Qwen4/Flash-Next); check what actually fits and starts |
+| `--api-key-env NAME` | Read the API key from environment variable `NAME` (fail-closed; avoids persisting plaintext secrets in `launch/*.json`) |
 | `--save-preset NAME` | Keep these launch choices for later |
 | `--open` | Open the server's browser page after it starts |
 | `--restart` | Replace an already running launch with different settings; interrupts active answers |
@@ -153,9 +161,10 @@ strata launch --preset NAME
 strata launch --status
 strata launch --stop
 strata update --check
+strata update --want-shape q4_lite   # install or update a specific model-shape engine
 ```
 
-Stop active models before `strata update`. Very old Terminals require rerunning the installer; see
+Stop active models before `strata update`. Set `STRATA_DELTA_UPDATE=1` if you want opt-in byte-range delta updates for pinned GGUF files. Very old Terminals require rerunning the installer; see
 [updating](INSTALL.md#updating). Show credentials only to the intended user; redact them from shared logs and reports.
 
 ## 8. Source-only and unsupported setups

@@ -737,6 +737,17 @@ class FamilyData(unittest.TestCase):
         self.assertEqual(M.family_of_manifest({"strata_family": "bailing_moe_v3", "config": {"model_type": "bailing_moe_v3_vl"}}), "ling-3.2-air")
         self.assertEqual(M.family_of_manifest({"arch": "ling32"}), "ling-3.2-air")
 
+    def test_family_only_launch_keeps_ling_and_selects_sq96(self):
+        from tests.terminal.launch_support import HW_24, Home, catalog
+        parser = argparse.ArgumentParser()
+        C.add_parsers(parser.add_subparsers(dest="cmd"))
+        with Home():
+            cat = catalog(HW_24)
+            args = parser.parse_args(["launch", "--family", "ling-3.2-air", "--plan"])
+            s, _ = C.settings_from_args(args, cat)
+            s, _ = C.apply_defaults(s, cat)
+            self.assertEqual((s.family, s.model), ("ling-3.2-air", ling32_family.BUILD))
+
 
 if __name__ == "__main__":
     unittest.main()

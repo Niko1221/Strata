@@ -27,6 +27,8 @@ public:
         size_t bytes_per_token = 0;
         size_t reserved = 0;
         size_t mapped = 0;
+        size_t zeroed = 0;
+        size_t unmapped_hi = 0;
         struct Chunk { Handle h; size_t off, size; };
         std::vector<Chunk> chunks;
     };
@@ -43,7 +45,12 @@ public:
         prop_.location.type = hipMemLocationTypeDevice;
         prop_.location.id = dev;
         size_t min_gran = 0;
-        if (hipMemGetAllocationGranularity(&min_gran, &prop_, hipMemAllocationGranularityMinimum) != hipSuccess || min_gran == 0) return false;
+        const hipError_t ge = hipMemGetAllocationGranularity(&min_gran, &prop_, hipMemAllocationGranularityMinimum);
+        if (ge != hipSuccess) {
+            clear_recoverable_vmm_err(ge);
+            return false;
+        }
+        if (min_gran == 0) return false;
         const size_t wanted = ElasticBuf::chunk_size();
         gran_ = std::max(min_gran, ((wanted + min_gran - 1) / min_gran) * min_gran);
         return gran_ != 0;
@@ -56,7 +63,11 @@ public:
         r.bytes_per_token = bytes_per_token;
         r.reserved = round_up(max_tokens_ * bytes_per_token);
         void* p = nullptr;
-        if (hipMemAddressReserve(&p, r.reserved, gran_, nullptr, 0) != hipSuccess || !p) return nullptr;
+        const hipError_t re = hipMemAddressReserve(&p, r.reserved, gran_, nullptr, 0);
+        if (re != hipSuccess || !p) {
+            if (re != hipSuccess) clear_recoverable_vmm_err(re);
+            return nullptr;
+        }
         r.va = static_cast<uint8_t*>(p);
         regions_.push_back(r);
         return (void*)r.va;
@@ -67,6 +78,7 @@ public:
         for (auto& r : regions_) {
             const size_t need = round_up(tokens * r.bytes_per_token);
             if (need <= r.mapped) continue;
+            const size_t prev_mapped = r.mapped;
             const size_t step = r.mapped == 0 ? gran_ : std::max<size_t>(gran_, (size_t)4 << 20);
             size_t target = std::min(r.reserved, std::max<size_t>(need, r.mapped + step));
             target = round_up(target);
@@ -86,14 +98,17 @@ public:
                     add = std::min(add, gran_);
                     hipError_t ce = hipMemCreate(&h, add, &prop_, 0);
                     if (ce != hipSuccess) {
+                        clear_recoverable_vmm_err(ce);
                         std::fprintf(stderr, "[kv] hipMemCreate(%.1f MiB) failed: %s\n", add / 1048576.0, hipGetErrorString(ce));
+                        if (r.mapped > prev_mapped && prev_mapped < r.unmapped_hi) flush_pending_ = true;
                         return false;
                     }
                 }
                 hipError_t me = hipMemMap(r.va + r.mapped, add, 0, h, 0);
                 if (me != hipSuccess) {
                     std::fprintf(stderr, "[kv] hipMemMap(%.1f MiB) failed: %s\n", add / 1048576.0, hipGetErrorString(me));
-                    hipMemRelease(h);
+                    if (hipMemRelease(h) == hipSuccess) clear_recoverable_vmm_err(me);
+                    if (r.mapped > prev_mapped && prev_mapped < r.unmapped_hi) flush_pending_ = true;
                     return false;
                 }
                 hipMemAccessDesc d{};
@@ -102,21 +117,45 @@ public:
                 hipError_t ae = hipMemSetAccess(r.va + r.mapped, add, &d, 1);
                 if (ae != hipSuccess) {
                     std::fprintf(stderr, "[kv] hipMemSetAccess(%.1f MiB) failed: %s\n", add / 1048576.0, hipGetErrorString(ae));
-                    hipMemUnmap(r.va + r.mapped, add);
-                    hipMemRelease(h);
-                    return false;
-                }
-                hipError_t se = hipMemset(r.va + r.mapped, 0, add);
-                if (se == hipSuccess) se = hipStreamSynchronize(nullptr);
-                if (se != hipSuccess) {
-                    std::fprintf(stderr, "[kv] hipMemset/sync(%.1f MiB) failed: %s\n", add / 1048576.0, hipGetErrorString(se));
-                    hipMemUnmap(r.va + r.mapped, add);
-                    hipMemRelease(h);
+                    const hipError_t ue = hipMemUnmap(r.va + r.mapped, add);
+                    const hipError_t re = hipMemRelease(h);
+                    if (ue == hipSuccess && re == hipSuccess) clear_recoverable_vmm_err(ae);
+                    if (r.mapped + add > r.unmapped_hi) r.unmapped_hi = r.mapped + add;
+                    if (r.mapped > prev_mapped && prev_mapped < r.unmapped_hi) flush_pending_ = true;
                     return false;
                 }
                 r.chunks.push_back({h, r.mapped, add});
                 r.mapped += add;
             }
+            if (r.mapped > prev_mapped && prev_mapped < r.unmapped_hi) flush_pending_ = true;
+        }
+        // Linux AMDKFD (#9409): flush GPU UTCL2 before hipMemset/kernel access whenever newly-mapped chunks
+        // reuse VAs previously unmapped by a partial shrink (trim_kv_for).
+        if (flush_pending_) {
+            if (!ElasticBuf::flush_tlb()) return false;
+            flush_pending_ = false;
+            for (auto& r : regions_) {
+                if (r.mapped >= r.unmapped_hi) r.unmapped_hi = 0;
+            }
+        }
+        bool did_memset = false;
+        for (auto& r : regions_) {
+            if (r.zeroed >= r.mapped) continue;
+            const size_t zlen = r.mapped - r.zeroed;
+            const hipError_t se = hipMemset(r.va + r.zeroed, 0, zlen);
+            if (se != hipSuccess) {
+                std::fprintf(stderr, "[kv] hipMemset(%.1f MiB) failed: %s\n", zlen / 1048576.0, hipGetErrorString(se));
+                return false;
+            }
+            did_memset = true;
+        }
+        if (did_memset) {
+            const hipError_t sy = hipStreamSynchronize(nullptr);
+            if (sy != hipSuccess) {
+                std::fprintf(stderr, "[kv] hipStreamSynchronize after memset failed: %s\n", hipGetErrorString(sy));
+                return false;
+            }
+            for (auto& r : regions_) r.zeroed = r.mapped;
         }
         return true;
     }
@@ -129,6 +168,9 @@ public:
     void shrink_with(size_t tokens, GiveFn&& give_chunk) {
         for (auto& r : regions_) {
             const size_t keep = round_up(tokens * r.bytes_per_token);
+            if (!r.chunks.empty() && r.chunks.back().off >= keep && r.mapped > r.unmapped_hi) {
+                r.unmapped_hi = r.mapped;
+            }
             while (!r.chunks.empty() && r.chunks.back().off >= keep) {
                 const auto c = r.chunks.back();
                 r.chunks.pop_back();
@@ -139,8 +181,10 @@ public:
                     hipMemRelease(c.h);
                 }
                 r.mapped = c.off;
+                if (r.zeroed > r.mapped) r.zeroed = r.mapped;
             }
         }
+        if (mapped_bytes() == 0) flush_pending_ = false;
     }
 
     void shrink(size_t tokens) {
@@ -155,6 +199,7 @@ public:
         regions_.clear();
         gran_ = 0;
         borrowed_chunks_ = returned_chunks_ = 0;
+        flush_pending_ = false;
     }
 
     // ROCm AMDKFD workaround: re-mapping a fresh physical BO onto a previously-used VA can leave stale
@@ -166,25 +211,33 @@ public:
             if (r.mapped != 0 || !r.chunks.empty()) return false;
         }
         std::vector<uint8_t*> fresh(regions_.size(), nullptr);
+        hipError_t fail_err = hipSuccess;
         bool ok = true;
         for (size_t i = 0; i < regions_.size(); ++i) {
             void* p = nullptr;
-            if (hipMemAddressReserve(&p, regions_[i].reserved, gran_, nullptr, 0) != hipSuccess || !p) {
+            const hipError_t re = hipMemAddressReserve(&p, regions_[i].reserved, gran_, nullptr, 0);
+            if (re != hipSuccess || !p) {
+                fail_err = re;
                 ok = false;
                 break;
             }
             fresh[i] = static_cast<uint8_t*>(p);
         }
         if (!ok) {
+            bool cleanup_ok = true;
             for (size_t i = 0; i < regions_.size(); ++i) {
-                if (fresh[i]) hipMemAddressFree(fresh[i], regions_[i].reserved);
+                if (fresh[i] && hipMemAddressFree(fresh[i], regions_[i].reserved) != hipSuccess) cleanup_ok = false;
             }
+            if (cleanup_ok && fail_err != hipSuccess) clear_recoverable_vmm_err(fail_err);
             return false;
         }
         for (size_t i = 0; i < regions_.size(); ++i) {
             if (regions_[i].va) hipMemAddressFree(regions_[i].va, regions_[i].reserved);
             regions_[i].va = fresh[i];
+            regions_[i].zeroed = 0;
+            regions_[i].unmapped_hi = 0;
         }
+        flush_pending_ = false;
         return true;
     }
     void* region_va(size_t idx) const { return idx < regions_.size() ? (void*)regions_[idx].va : nullptr; }
@@ -216,6 +269,16 @@ public:
         }
         return total;
     }
+    size_t bytes_reclaimable(size_t tokens) const {
+        size_t total = 0;
+        for (const auto& r : regions_) {
+            const size_t keep = round_up(tokens * r.bytes_per_token);
+            for (size_t i = r.chunks.size(); i > 0 && r.chunks[i - 1].off >= keep; --i) {
+                total += r.chunks[i - 1].size;
+            }
+        }
+        return total;
+    }
     size_t tokens_max() const { return max_tokens_; }
     size_t borrowed_chunks() const { return borrowed_chunks_; }
     size_t returned_chunks() const { return returned_chunks_; }
@@ -226,6 +289,7 @@ private:
     hipMemAllocationProp prop_{};
     size_t max_tokens_ = 0, gran_ = 0;
     size_t borrowed_chunks_ = 0, returned_chunks_ = 0;
+    bool flush_pending_ = false;
     std::vector<Region> regions_;
 };
 
@@ -243,7 +307,12 @@ public:
         prop_.location.type = hipMemLocationTypeDevice;
         prop_.location.id = dev;
         size_t min_gran = 0;
-        if (hipMemGetAllocationGranularity(&min_gran, &prop_, hipMemAllocationGranularityMinimum) != hipSuccess || min_gran == 0) return false;
+        const hipError_t ge = hipMemGetAllocationGranularity(&min_gran, &prop_, hipMemAllocationGranularityMinimum);
+        if (ge != hipSuccess) {
+            clear_recoverable_vmm_err(ge);
+            return false;
+        }
+        if (min_gran == 0) return false;
         const size_t wanted = ElasticBuf::chunk_size();
         gran_ = std::max(min_gran, ((wanted + min_gran - 1) / min_gran) * min_gran);
         chunk_ = round_up(std::max(gran_, chunk_hint));
@@ -261,6 +330,7 @@ public:
             void* p = nullptr;
             hipError_t re = hipMemAddressReserve(&p, reserved_, chunk_, nullptr, 0);
             if (re != hipSuccess || !p) {
+                if (re != hipSuccess) clear_recoverable_vmm_err(re);
                 std::fprintf(stderr, "[ncx] hip PoolArena reserve(%.2f GiB) failed: %s\n", reserved_ / 1073741824.0, hipGetErrorString(re));
                 va_ = nullptr;
                 reserved_ = 0;
@@ -284,13 +354,34 @@ public:
     size_t reserved_bytes() const { return reserved_; }
     size_t granule() const { return gran_; }
     size_t chunk_size() const { return chunk_; }
+    // Largest keep_bytes boundary such that trim_to(keep) frees >= want_free bytes (0 if entire pool must be trimmed).
+    size_t keep_limit_for_free(size_t want_free) const {
+        if (want_free == 0) return mapped_;
+        size_t freed = 0;
+        for (size_t i = chunks_.size(); i > 0; --i) {
+            freed += chunks_[i - 1].size;
+            if (freed >= want_free) return chunks_[i - 1].off;
+        }
+        return 0;
+    }
     bool can_take_chunk(size_t floor_bytes) const {
         return va_ != nullptr && !chunks_.empty() && chunks_.back().size == gran_ && chunks_.back().off >= round_up(floor_bytes);
+    }
+
+    // what trim_to(keep_bytes) would free: only whole chunks past keep_bytes
+    size_t trimmable(size_t keep_bytes) const {
+        const size_t keep = round_up(keep_bytes);
+        size_t n = 0;
+        for (const Chunk& c : chunks_) if (c.off >= keep) n += c.size;
+        return n;
     }
 
     size_t trim_to(size_t keep_bytes) {
         if (!va_) return 0;
         const size_t keep = round_up(keep_bytes);
+        if (!chunks_.empty() && chunks_.back().off >= keep && mapped_ > unmapped_hi_) {
+            unmapped_hi_ = mapped_;
+        }
         size_t freed = 0;
         while (!chunks_.empty() && chunks_.back().off >= keep) {
             const Chunk c = chunks_.back();
@@ -300,11 +391,13 @@ public:
             mapped_ = c.off;
             freed += c.size;
         }
+        if (mapped_ == 0) flush_pending_ = false;
         return freed;
     }
 
     size_t grow_to(size_t target_bytes) {
         if (!va_) return 0;
+        const size_t prev_mapped = mapped_;
         const size_t target = std::min(reserved_, round_up(target_bytes));
         while (mapped_ < target) {
             const bool in_fine = (mapped_ >= coarse_limit_);
@@ -313,37 +406,57 @@ public:
             if (add == 0) add = std::min(gran_, target - mapped_);
             Handle h = nullptr;
             hipError_t e = hipMemCreate(&h, add, &prop_, 0);
-            if (e != hipSuccess) { last_err_ = e; break; }
+            if (e != hipSuccess) { last_err_ = e; clear_recoverable_vmm_err(e); break; }
             e = hipMemMap(va_ + mapped_, add, 0, h, 0);
-            if (e != hipSuccess) { last_err_ = e; hipMemRelease(h); break; }
+            if (e != hipSuccess) {
+                last_err_ = e;
+                if (hipMemRelease(h) == hipSuccess) clear_recoverable_vmm_err(e);
+                break;
+            }
             hipMemAccessDesc d{};
             d.location = prop_.location;
             d.flags = hipMemAccessFlagsProtReadWrite;
             e = hipMemSetAccess(va_ + mapped_, add, &d, 1);
             if (e != hipSuccess) {
                 last_err_ = e;
-                hipMemUnmap(va_ + mapped_, add);
-                hipMemRelease(h);
+                const hipError_t ue = hipMemUnmap(va_ + mapped_, add);
+                const hipError_t re = hipMemRelease(h);
+                if (ue == hipSuccess && re == hipSuccess) clear_recoverable_vmm_err(e);
+                if (mapped_ + add > unmapped_hi_) unmapped_hi_ = mapped_ + add;
                 break;
             }
             chunks_.push_back({h, mapped_, add});
             mapped_ += add;
+        }
+        if (mapped_ > prev_mapped && prev_mapped < unmapped_hi_) flush_pending_ = true;
+        if (flush_pending_ && ElasticBuf::flush_tlb()) {
+            flush_pending_ = false;
+            if (mapped_ >= unmapped_hi_) unmapped_hi_ = 0;
         }
         return mapped_;
     }
 
     bool give_chunk(Handle h) {
         if (!va_ || h == nullptr || chunk_ != gran_ || mapped_ + gran_ > reserved_) return false;
-        if (hipMemMap(va_ + mapped_, gran_, 0, h, 0) != hipSuccess) return false;
+        const size_t prev_mapped = mapped_;
+        const hipError_t me = hipMemMap(va_ + mapped_, gran_, 0, h, 0);
+        if (me != hipSuccess) { clear_recoverable_vmm_err(me); return false; }
         hipMemAccessDesc d{};
         d.location = prop_.location;
         d.flags = hipMemAccessFlagsProtReadWrite;
-        if (hipMemSetAccess(va_ + mapped_, gran_, &d, 1) != hipSuccess) {
-            hipMemUnmap(va_ + mapped_, gran_);
+        const hipError_t ae = hipMemSetAccess(va_ + mapped_, gran_, &d, 1);
+        if (ae != hipSuccess) {
+            if (hipMemUnmap(va_ + mapped_, gran_) == hipSuccess) clear_recoverable_vmm_err(ae);
+            if (mapped_ + gran_ > unmapped_hi_) unmapped_hi_ = mapped_ + gran_;
             return false;
         }
         chunks_.push_back({h, mapped_, gran_});
         mapped_ += gran_;
+        if (prev_mapped < unmapped_hi_) flush_pending_ = true;
+        if (flush_pending_ && ElasticBuf::flush_tlb()) {
+            flush_pending_ = false;
+            if (mapped_ >= unmapped_hi_) unmapped_hi_ = 0;
+        }
         return true;
     }
 
@@ -351,9 +464,11 @@ public:
         if (!va_ || chunks_.empty()) return nullptr;
         const Chunk c = chunks_.back();
         if (c.size != gran_ || c.off < round_up(floor_bytes)) return nullptr;
+        if (mapped_ > unmapped_hi_) unmapped_hi_ = mapped_;
         chunks_.pop_back();
         hipMemUnmap(va_ + c.off, c.size);
         mapped_ = c.off;
+        if (mapped_ == 0) flush_pending_ = false;
         return c.h;
     }
 
@@ -365,6 +480,8 @@ public:
         reserved_ = 0;
         mapped_ = 0;
         coarse_limit_ = 0;
+        unmapped_hi_ = 0;
+        flush_pending_ = false;
     }
 
 private:
@@ -374,6 +491,8 @@ private:
     hipMemAllocationProp prop_{};
     uint8_t* va_ = nullptr;
     size_t gran_ = 0, chunk_ = 0, reserved_ = 0, mapped_ = 0, coarse_limit_ = 0;
+    size_t unmapped_hi_ = 0;
+    bool flush_pending_ = false;
     hipError_t last_err_ = hipSuccess;
     std::vector<Chunk> chunks_;
 };
@@ -539,6 +658,16 @@ public:
         }
         return total;
     }
+    size_t bytes_reclaimable(size_t tokens) const {
+        size_t total = 0;
+        for (const auto& r : regions_) {
+            const size_t keep = round_up(tokens * r.bytes_per_token);
+            for (size_t i = r.chunks.size(); i > 0 && r.chunks[i - 1].off >= keep; --i) {
+                total += r.chunks[i - 1].size;
+            }
+        }
+        return total;
+    }
     size_t tokens_max() const { return max_tokens_; }
     size_t borrowed_chunks() const { return borrowed_chunks_; }
     size_t returned_chunks() const { return returned_chunks_; }
@@ -579,8 +708,26 @@ public:
     size_t reserved_bytes() const { return reserved_; }
     size_t granule() const { return gran_; }
     size_t chunk_size() const { return chunk_; }
+    // Largest keep_bytes boundary such that trim_to(keep) frees >= want_free bytes (0 if entire pool must be trimmed).
+    size_t keep_limit_for_free(size_t want_free) const {
+        if (want_free == 0) return mapped_;
+        size_t freed = 0;
+        for (size_t i = chunks_.size(); i > 0; --i) {
+            freed += chunks_[i - 1].size;
+            if (freed >= want_free) return chunks_[i - 1].off;
+        }
+        return 0;
+    }
     bool can_take_chunk(size_t floor_bytes) const {
         return va_ != 0 && !chunks_.empty() && chunks_.back().size == gran_ && chunks_.back().off >= round_up(floor_bytes);
+    }
+
+    // what trim_to(keep_bytes) would free: only whole chunks past keep_bytes
+    size_t trimmable(size_t keep_bytes) const {
+        const size_t keep = round_up(keep_bytes);
+        size_t n = 0;
+        for (const Chunk& c : chunks_) if (c.off >= keep) n += c.size;
+        return n;
     }
 
     size_t trim_to(size_t keep_bytes) {

@@ -228,7 +228,19 @@ int main() {
     {
         unset("STRATA_SM89_PERF");
         const auto t = nv_default_env(8, 9, false);
-        CHECK(t.size() == 29 + q4n && find(t, "STRATA_HC_UPMIX") && *find(t, "STRATA_HC_UPMIX") == "1");
+#ifdef STRATA_Q4_LITE
+        const size_t ada_base = 33;   // 28 (T17 / #12457: W8A8 opt-in on q4_lite Ada) + 5 unconditional v0.2.48 Ada speed switches
+        CHECK(!find(t, "STRATA_PF_GEMM_W8A8"));
+        CHECK(find(t, "STRATA_DF2_SM89_GEMM") && *find(t, "STRATA_DF2_SM89_GEMM") == "1");
+        CHECK(find(t, "STRATA_PF_FUSED_TILE") && *find(t, "STRATA_PF_FUSED_TILE") == "32");
+        CHECK(find(t, "STRATA_PLE_BATCH_FUSED") && *find(t, "STRATA_PLE_BATCH_FUSED") == "1");
+        CHECK(find(t, "STRATA_IQ4NL_GATHER_VECTOR") && *find(t, "STRATA_IQ4NL_GATHER_VECTOR") == "1");
+        CHECK(find(t, "STRATA_GDN_AB_KBURST") && *find(t, "STRATA_GDN_AB_KBURST") == "1");
+#else
+        const size_t ada_base = 29;
+        CHECK(find(t, "STRATA_PF_GEMM_W8A8") && *find(t, "STRATA_PF_GEMM_W8A8") == "1");
+#endif
+        CHECK(t.size() == ada_base + q4n && find(t, "STRATA_HC_UPMIX") && *find(t, "STRATA_HC_UPMIX") == "1");
         CHECK(find(t, "STRATA_ADAPT_LAG") && *find(t, "STRATA_ADAPT_LAG") == "2");
         CHECK(find(t, "STRATA_ATTN_DAILY") && *find(t, "STRATA_ATTN_DAILY") == "1");
         CHECK(find(t, "STRATA_PREFILL_CPU_SHARE_MAX") && *find(t, "STRATA_PREFILL_CPU_SHARE_MAX") == "6144");
@@ -241,15 +253,15 @@ int main() {
         CHECK(!find(t, "STRATA_HC_Q8"));
         CHECK(!find(t, "STRATA_VERIFY_DEVICE_HITS"));
         const auto t12 = nv_default_env(8, 9, false, 12ull << 30);
-        CHECK(t12.size() == 30 + q4n && find(t12, "STRATA_ADAPT_FETCH") && *find(t12, "STRATA_ADAPT_FETCH") == "2");
+        CHECK(t12.size() == ada_base + 1 + q4n && find(t12, "STRATA_ADAPT_FETCH") && *find(t12, "STRATA_ADAPT_FETCH") == "2");
         CHECK(!find(t12, "STRATA_VERIFY_DEVICE_HITS") && !find(t12, "STRATA_VHEAD_BITPLANE"));
         const auto t24 = nv_default_env(8, 9, false, 24ull << 30);
 #ifdef STRATA_Q4_LITE
-        CHECK(t24.size() == 32 + q4n && find(t24, "STRATA_VERIFY_DEVICE_HITS") && find(t24, "STRATA_VHEAD_BITPLANE") &&
+        CHECK(t24.size() == ada_base + 3 + q4n && find(t24, "STRATA_VERIFY_DEVICE_HITS") && find(t24, "STRATA_VHEAD_BITPLANE") &&
               find(t24, "STRATA_DF2_TREE16_CAL") && *find(t24, "STRATA_DF2_TREE16_CAL") == "1");
         CHECK(!find(t12, "STRATA_DF2_TREE16_CAL"));
 #else
-        CHECK(t24.size() == 31 + q4n && find(t24, "STRATA_VERIFY_DEVICE_HITS") && find(t24, "STRATA_VHEAD_BITPLANE"));
+        CHECK(t24.size() == ada_base + 2 + q4n && find(t24, "STRATA_VERIFY_DEVICE_HITS") && find(t24, "STRATA_VHEAD_BITPLANE"));
 #endif
         CHECK(!find(t24, "STRATA_ADAPT_FETCH"));
         CHECK(nv_default_env(8, 9, true).empty());

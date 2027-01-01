@@ -571,9 +571,17 @@ pub fn run(opts: &Options) -> i32 {
             c.env("STRATA_START_MINIMIZED", "1");
         }
         if force_cpu {
-            c.env("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
-        } else if crate::renderer_choice::dmabuf_env_override_here(user_dmabuf_env.is_some(), prefs.window_drawing, sys_path) == Some(true) {
-            c.env("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
+            c.env("WEBKIT_DISABLE_DMABUF_RENDERER", "1")
+                .env_remove("WEBKIT_FORCE_DMABUF_RENDERER")
+                .env_remove("WEBKIT_DMABUF_RENDERER_FORCE_SHM");
+        } else {
+            for (k, v) in crate::renderer_choice::webkit_env_vars_here(
+                user_dmabuf_env.is_some(),
+                prefs.window_drawing,
+                sys_path,
+            ) {
+                c.env(k, v);
+            }
         }
         spawn_logged(&mut c, "window", &window_ring, &log)
     };

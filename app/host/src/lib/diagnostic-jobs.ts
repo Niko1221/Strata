@@ -13,7 +13,10 @@ export function openFailures(jobs: readonly NativeJob[] | undefined, max = 3): N
   const ordered = [...(jobs ?? [])].sort((a, b) => String(a.startedAt).localeCompare(String(b.startedAt)));
   let open: NativeJob[] = [];
   for (const job of ordered) {
-    if (job.state === 'error') { open.push(job); continue; }
+    if (job.state === 'error') {
+      if (!job.resolvedAt && !job.dismissed) open.push(job);
+      continue;
+    }
     if (job.state !== 'done') continue;
     if (ENGINE_CHANGES.has(job.kind)) open = [];
     else if (job.model) open = open.filter(f => f.model !== job.model);

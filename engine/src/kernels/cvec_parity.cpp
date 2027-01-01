@@ -5,6 +5,9 @@
 //      (fused_gr_read with apply), which is what keeps a loaded-but-off vector identical to the stock engine.
 //   4. a layer without a direction is untouched.
 
+#ifdef STRATA_Q4_LITE
+#include "strata/core/geometry.hpp"
+#endif
 #include "strata/kernels/cvec.hpp"
 #include "strata/kernels/fused_gr.hpp"
 
@@ -54,7 +57,12 @@ void check(bool ok, const char* what) {
 }  // namespace
 
 int main() {
+#ifdef STRATA_Q4_LITE
+    constexpr auto g = strata::core::kCompiledGeometry;
+    constexpr int64_t L = g.n_layers, N = g.n_embd, HC = g.hc, LR = g.hc_lr, T = 5, D = HC * N;
+#else
     constexpr int64_t L = 48, N = 2560, HC = 4, LR = 320, T = 5, D = HC * N;
+#endif
     constexpr int64_t kLayer = 7, kOff = 3;   // steered / not steered
     std::mt19937 rng(1234);
     std::normal_distribution<float> nd(0.0f, 1.0f);
@@ -70,8 +78,8 @@ int main() {
         s[(size_t) kLayer] = 2.0f;
     }
     std::string err;
-    if (!k::cvec_upload(dir, s, /*project*/ 0, 4, 44, N, HC, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 2; }
-    check(k::cvec().covers(kLayer) && !k::cvec().covers(kOff) && !k::cvec().covers(45), "covers(): steered layers only");
+    if (!k::cvec_upload(dir, s, /*project*/ 0, 4, L - 4, N, HC, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 2; }
+    check(k::cvec().covers(kLayer) && !k::cvec().covers(kOff) && !k::cvec().covers(L - 3), "covers(): steered layers only");
 
     std::vector<float> R((size_t) (T * D)), bo((size_t) (T * N)), inj((size_t) (T * HC));
     for (auto& x : R) x = nd(rng) * 3.0f;
@@ -113,7 +121,7 @@ int main() {
     }
     // s = 1 removes it
     s[(size_t) kLayer] = 1.0f;
-    if (!k::cvec_upload(dir, s, 0, 4, 44, N, HC, err)) return 2;
+    if (!k::cvec_upload(dir, s, 0, 4, L - 4, N, HC, err)) return 2;
     up(dR, R);
     k::cvec_apply(dR, kLayer, T, D, nullptr, 0, nullptr, 0, false, nullptr);
     ck(cudaDeviceSynchronize(), "project s=1");
@@ -202,7 +210,7 @@ int main() {
     std::printf("add\n");
     for (int64_t j = 0; j < N; ++j) dir[(size_t) (kLayer * N + j)] *= 0.1f;   // d = 0.1 v, s = 1
     s[(size_t) kLayer] = 1.0f;
-    if (!k::cvec_upload(dir, s, /*add*/ 1, 4, 44, N, HC, err)) return 2;
+    if (!k::cvec_upload(dir, s, /*add*/ 1, 4, L - 4, N, HC, err)) return 2;
     up(dR, R);
     k::cvec_apply(dR, kLayer, T, D, nullptr, 0, nullptr, 0, false, nullptr);
     ck(cudaDeviceSynchronize(), "add");

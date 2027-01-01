@@ -4,6 +4,9 @@
 // - Otherwise (e.g. `flash_next`): keeps the untouched Wave-2 `strata/cuda/sm120/qwen4_sm120.cuh` path.
 // Compiled exclusively for 120a-real / 121a-real on CUDA >= 12.8.
 #include "strata/kernels/qwen4_sm120_ops.hpp"
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+#include "strata/kernels/draft_fuse.hpp"   // draft_link_scope
+#endif
 
 #ifdef STRATA_Q4_LITE
 #include "strata/cuda/sm120_v3/act_quant_sm120.cuh"
@@ -65,6 +68,36 @@ __global__ void unpack_gguf_q81_v3_kernel(const GgufQ81Block* __restrict__ src,
     dst_meta[b].sum = qsum;
 }
 
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+// STRATA_DRAFT_FUSE (draft_link_scope): the same for a linked chain; the trigger never comes before the wait
+__global__ void unpack_gguf_q81_v3_linked_kernel(const GgufQ81Block* src, int8_t* dst_q, Q81Meta* dst_meta, int n_blocks, int early) {
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+    if (early) { __threadfence(); asm volatile("griddepcontrol.launch_dependents;"); }
+    const int b = blockIdx.x * blockDim.x + threadIdx.x;
+    if (b < n_blocks) {
+        const uint32_t* p = reinterpret_cast<const uint32_t*>(src + b);
+        uint32_t w[8];
+        int32_t qsum = 0;
+        const uint32_t ds = p[0];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            w[i] = p[1 + i];
+            qsum = dp4a_ss(w[i], 0x01010101u, qsum);
+        }
+        uint4* out4 = reinterpret_cast<uint4*>(dst_q + static_cast<size_t>(b) * 32);
+        out4[0] = make_uint4(w[0], w[1], w[2], w[3]);
+        out4[1] = make_uint4(w[4], w[5], w[6], w[7]);
+        dst_meta[b].scale = __half2float(__ushort_as_half(static_cast<unsigned short>(ds & 0xffffu)));
+        dst_meta[b].sum = qsum;
+    }
+    if (!early) { __threadfence(); asm volatile("griddepcontrol.launch_dependents;"); }
+}
+int link_early() {
+    static const int early = [] { const char* v = std::getenv("STRATA_DRAFT_TRIGGER_EARLY"); return v != nullptr && std::atoi(v) != 0 ? 1 : 0; }();
+    return early;
+}
+#endif
+
 struct Telemetry {
     std::atomic<uint64_t> q8_0{0};
     std::atomic<uint64_t> q4_k{0};
@@ -114,7 +147,7 @@ void print_telem_summary() {
 
 struct DevStateV3 {
     static constexpr int kScratchSlots = 8;
-    static constexpr size_t kScratchBlocks = 16384;  // covers up to M=64, K=8192 or M=32, K=16384 (5 MiB total for 8 streams)
+    static constexpr size_t kScratchBlocks = 2048;  // covers up to M=32, K=2048 or M=8, K=8192 (0.625 MiB total for 8 streams)
 
     std::once_flag once;
     bool ok = false;
@@ -139,6 +172,18 @@ struct DevStateV3 {
                 return;
             }
             if (is_gb10(card)) return;
+            // #12833: laptop sm_120 cards (e.g. RTX 5060 Laptop, 26 SMs) have no measured Wave-3 table (kNoRows);
+            // skip Wave-3 by default on laptops so they use proven standard kernels unless explicitly forced.
+            if (card.is_laptop) {
+                const char* v = std::getenv("STRATA_SM120_QWEN4_OPS");
+                if (!(v != nullptr && v[0] == '1')) {
+                    std::fprintf(stderr,
+                                 "strata sm120_v3: laptop sm_120 (%s, %d SMs) has no measured Wave-3 table; "
+                                 "using standard kernels (#12833; STRATA_SM120_QWEN4_OPS=1 forces Wave-3)\n",
+                                 p.name, card.sm_count);
+                    return;
+                }
+            }
             // Pre-allocate static per-stream scratch pool ONCE before any CUDA graph capture and NEVER free/reallocate
             // (prevents dangling graph pointers and eliminates cs_/side_ concurrent unpack data races).
             const size_t total_blocks = static_cast<size_t>(kScratchSlots) * kScratchBlocks;
@@ -163,7 +208,7 @@ struct DevStateV3 {
             }
             const chain::State st = chain::state(card, chain::Model::kQwen4, 1);
             std::fprintf(stderr,
-                         "strata sm120_v3: Wave-3 Qwen4 active (card=%s, sm=%d, vram=%dGB, laptop=%d, "
+                         "strata sm120_v3: Wave-3 Qwen4 wide-head active (N>=100000 M>=2, card=%s, sm=%d, vram=%dGB, laptop=%d, "
                          "table=%s, ver=%s; STRATA_SM120_QWEN4_OPS=0 disables)\n",
                          p.name, card.sm_count, card.vram_gb, card.is_laptop ? 1 : 0,
                          chain::text(st), chain::kPresent[0]);
@@ -223,7 +268,7 @@ cudaError_t launch_q8_0_v3(const Card& card, const GroupedGemv<ActQ81>& g, cudaS
     if (g.M == 2 || g.M == 3 || g.M == 4 || g.M == 8) {
         used_dm = true;
         dense_m::Config c = dense_m::default_config<ActQ81>(card, dense::Fmt::Q8_0, g.M, g.N, g.K);
-        chain::settle(card, {chain::Model::kQwen4, g.M, "matrix/dense", 8u, g.N, g.K}, &c);
+        chain::settle(card, {chain::Model::kQwen4, g.M, "matrix/dense_m", 8u, g.N, g.K}, &c);
         if (g.M == 2) return dense_m::launch_as<dense::Fmt::Q8_0, 2>(g, c, s, pdl);
         if (g.M == 3) return dense_m::launch_as<dense::Fmt::Q8_0, 3>(g, c, s, pdl);
         if (g.M == 4) return dense_m::launch_as<dense::Fmt::Q8_0, 4>(g, c, s, pdl);
@@ -274,6 +319,9 @@ cudaError_t launch_q6_k_v3(const Card& card, const GroupedGemv<ActQ81>& g, cudaS
     if (g.M == 1 || g.M == 4 || g.M == 8) {
         dense::Config c = dense::default_config<ActQ81>(card, dense::Fmt::Q6_K, g.M, g.N, g.K);
         chain::settle(card, {chain::Model::kQwen4, g.M, "matrix/dense", 14u, g.N, g.K}, &c);
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+        if (pdl) { c.order = dense::Order::kFirstReader; c.late_trigger = link_early() == 0; }   // (the draft head; both leave the sums as they are)
+#endif
         return dense::launch_as<dense::Fmt::Q6_K>(g, c, s, pdl);
     }
     return cudaErrorNotSupported;
@@ -332,6 +380,11 @@ bool unpack_and_prepare(DevStateV3& st, const void* x_q8_1, int n_in, int ncols,
     if (!st.acquire_scratch(n_blocks, s, out_q, out_meta)) return false;
     const int threads = 256;
     const int grid = static_cast<int>((n_blocks + threads - 1) / threads);
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+    if (draft_link_scope())
+        return strata::cuda::sm120_v3::launch(unpack_gguf_q81_v3_linked_kernel, dim3(grid), dim3(threads), 0, s, true, static_cast<const GgufQ81Block*>(x_q8_1), out_q, out_meta,
+                                static_cast<int>(n_blocks), link_early()) == cudaSuccess;
+#endif
     unpack_gguf_q81_v3_kernel<<<grid, threads, 0, s>>>(
         static_cast<const GgufQ81Block*>(x_q8_1), out_q, out_meta, static_cast<int>(n_blocks));
     return true;
@@ -339,21 +392,30 @@ bool unpack_and_prepare(DevStateV3& st, const void* x_q8_1, int n_in, int ncols,
 
 bool try_quant_v3(int ggml_type, const void* weights, const void* x_q8_1, float* y,
                   int n_in, int n_out, int ncols, void* stream) noexcept {
-    if (n_out < 2048 || n_in < 2048 || !aligned16(weights) || !aligned16(y) || (n_in & 255) != 0)
+    // Silicon-verified E2E dispatch table (#12614, RTX 5090 BW_BIG + RTX 5080 / 5060 Ti BW_SMALL):
+    // Scope ActQ81 unpack + sm120_v3 strictly to wide-batch LM-head projections (n_out >= 100000, ncols >= 2):
+    // - Small-N dense projections (n_out < 100000) and M=1 stay on Strata's zero-unpack, 0-ULP
+    //   native_mmvq / native_mmvq_il / q6_packed / q8_soa_sm120 paths. Launching unpack_gguf_q81_v3_kernel
+    //   60-111x/step on small-N Q8_0/Q5_K/Q4_K/Q6_K/IQ4_XS regressed end-to-end decode (-1.4% plain / -3.9%..-21%
+    //   speculative on RTX 5080 UD-Q2_K_XL / UD3.5 #12614; -5.5% on RTX 5090 Compact), added +106 ms cold TTFT,
+    //   and broke T=1 vs T=2..8 0-ULP parity on dmin-bearing K-quants (triggering 1.8x-4x suffix draft windows
+    //   under STRATA_SPEC_COST=1).
+    // - Wide-batch LM head (n_out >= 100000, ncols >= 2) amortizes the single unpack over 248,320 output rows
+    //   for verified Blackwell speedups: Q8_0 M in {2,3,4,8} (1.05x-1.54x), Q6_K M in {4,8} (1.65x-2.46x when
+    //   unpacked), Q5_K/IQ4_XS M in {4,8}, Q4_K M == 8.
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+    // Preserve Lane 1 #12614 for all ordinary dense/LM-head calls while allowing Lane 14 STRATA_DRAFT_FUSE=1
+    // PDL-linked Q6_K MTP draft head (M=1, n_out >= 32768).
+    const bool draft_q6k = draft_link_scope() && ggml_type == 14 && ncols == 1 && n_out >= 32768;
+#else
+    const bool draft_q6k = false;
+#endif
+    if ((!draft_q6k && n_out < 100000) || n_in < 2048 || !aligned16(weights) || !aligned16(y) || (n_in & 255) != 0)
         return false;
-    // Silicon-verified E2E dispatch table (RTX 5090 BW_BIG + RTX 5060 Ti 16GB BW_SMALL):
-    // - Q8_0: lm_head only (n_out >= 100000, M in {1,2,3,4,8}: +5.5% at M=1, +20% at M=4, +46% at M=8).
-    //         Small-N Q8_0 (N < 100000) stays on Strata's zero-unpack native_mmvq/q8_soa_sm120 because
-    //         launching unpack_gguf_q81 111x/step cost -5.5% Plain / -2.9% MTP / -1.6% DFlash-2 on 5090
-    //         and -4.0% on 5060 Ti when measured end-to-end on Compact.gguf.
-    // - Q4_K: M in {1,8} (+10..+20%); M=4 left to native_mmvq (mma16 pads M=4 to 16).
-    // - Q5_K: M in {1,4,8} (+13..+60%).
-    // - Q6_K: M in {1,4,8} (+5..+124% / 2.24x on lm_head M=8).
-    // - IQ4_XS: M in {4,8} (+20..+43%); M=1 left to native_mmvq (unpack overhead made 2048x4096 0.80x).
-    const bool m_ok = (ggml_type == 8)  ? (n_out >= 100000 && (ncols == 1 || ncols == 2 || ncols == 3 || ncols == 4 || ncols == 8))
-                    : (ggml_type == 12) ? (ncols == 1 || ncols == 8)
-                    : (ggml_type == 23) ? (ncols == 4 || ncols == 8)
-                                        : (ncols == 1 || ncols == 4 || ncols == 8);
+    const bool m_ok = draft_q6k
+                    || ((ggml_type == 8)  ? (ncols == 2 || ncols == 3 || ncols == 4 || ncols == 8)
+                      : (ggml_type == 12) ? (ncols == 8)
+                                          : (ncols == 4 || ncols == 8));
     if (!m_ok) return false;
     const int d = cur_device();
     if (d < 0) return false;
@@ -379,7 +441,11 @@ bool try_quant_v3(int ggml_type, const void* weights, const void* x_q8_1, float*
         case 8:  e = launch_q8_0_v3(st.card, g, s, false, used_dm); break;
         case 12: e = launch_q4_k_v3(st.card, g, s, false, used_mma); break;
         case 13: e = launch_q5_k_v3(st.card, g, s, false, used_mma); break;
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+        case 14: e = launch_q6_k_v3(st.card, g, s, draft_link_scope(), used_dm); break;
+#else
         case 14: e = launch_q6_k_v3(st.card, g, s, false, used_dm); break;
+#endif
         case 23: e = launch_iq4_xs_v3(st, g, s, false, used_iqd, used_mma); break;
         default: return false;
     }

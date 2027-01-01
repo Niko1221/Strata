@@ -11,6 +11,8 @@
 #include "glimmer_vision_kernels.hpp"
 #if defined(STRATA_VISION_CUDA)
 #include "glimmer_vision_cuda.hpp"
+#elif defined(STRATA_GLIMMER_METAL)
+#include "metal/glimmer_vision_metal.h"
 #endif
 
 #define STB_IMAGE_IMPLEMENTATION
@@ -906,8 +908,25 @@ void linear_batch(LinearContext& ctx, const RawTensor& w, const float* bias,
     (void)x_staged;
 #if defined(STRATA_VISION_CUDA)
     if (use_gpu && !accum_init && vision_cuda_env_allowed() && w.data != nullptr) {
-        const uint16_t* rows = vision_cuda::has_cached_weight(w.data) ? nullptr : host_bf16_rows(ctx, w);
-        const bool gpu_ok = vision_cuda::linear_bf16(w.data, rows, K, N, x, y, T, x_staged);
+        bool gpu_ok = false;
+        if (vision_cuda::has_cached_weight(w.data)) {
+#if defined(STRATA_GLIMMER_HIP)
+            if (w.qtype == 8 && (K & 31) == 0) {
+                gpu_ok = vision_cuda::linear_q8_0(w.data, nullptr, K, N, x, y, T, x_staged);
+            } else {
+                gpu_ok = vision_cuda::linear_bf16(w.data, nullptr, K, N, x, y, T, x_staged);
+            }
+#else
+            gpu_ok = vision_cuda::linear_bf16(w.data, nullptr, K, N, x, y, T, x_staged);
+#endif
+#if defined(STRATA_GLIMMER_HIP)
+        } else if (w.qtype == 8 && (K & 31) == 0) {
+            gpu_ok = vision_cuda::linear_q8_0(w.data, w.data, K, N, x, y, T, x_staged);
+#endif
+        } else {
+            const uint16_t* rows = host_bf16_rows(ctx, w);
+            gpu_ok = vision_cuda::linear_bf16(w.data, rows, K, N, x, y, T, x_staged);
+        }
         if (gpu_ok) {
             ++ctx.gpu_ops;
             if (bias) {
@@ -1266,6 +1285,32 @@ struct GlimmerVision::Impl {
         return r;
     }
 
+    // #11568: The patch convolution is evaluated as a dense [H, 3*P*P] matrix.
+    // Keep the original F32/F16 storage; CPU packing widens F16 to F32 cleanly.
+    RawTensor get_patch_tensor(const std::string& name, bool required = true) {
+        RawTensor r = get_tensor(name, required);
+        if (!r.data) return r;
+        if (r.qtype != 0 && r.qtype != 1) {
+            throw std::runtime_error("mmproj expected F32 or F16 patch tensor for " + name +
+                                     " (got qtype " + std::to_string(r.qtype) + ")");
+        }
+        const uint64_t patch_area = static_cast<uint64_t>(patch_size) * static_cast<uint64_t>(patch_size);
+        if (patch_size <= 0 || n_embd <= 0 ||
+            patch_area > static_cast<uint64_t>(std::numeric_limits<int>::max()) / 3u) {
+            throw std::runtime_error("mmproj invalid patch dimensions: " + name);
+        }
+        r.n_in = static_cast<int>(3u * patch_area);
+        r.n_out = n_embd;
+        r.row_bytes = qtype_row_bytes(r.qtype, r.n_in);
+        const auto* ti = reader.find_tensor(name);
+        if (r.row_bytes == 0 ||
+            r.row_bytes > std::numeric_limits<uint64_t>::max() / static_cast<uint64_t>(r.n_out) ||
+            tensor_payload_bytes(r.qtype, ti->dims) != static_cast<uint64_t>(r.row_bytes) * r.n_out) {
+            throw std::runtime_error("mmproj invalid patch tensor shape: " + name);
+        }
+        return r;
+    }
+
     static const float* as_f32(const RawTensor& t, const std::string& label) {
         if (!t.data || t.qtype != 0) {
             throw std::runtime_error("mmproj expected F32 tensor for " + label +
@@ -1304,6 +1349,19 @@ void GlimmerVision::set_gpu_options(bool enabled, bool resident) {
     }
 }
 
+size_t GlimmerVision::estimated_resident_bytes() const noexcept {
+    if (!loaded_ || !impl_) return 0u;
+    const size_t H = static_cast<size_t>(impl_->n_embd);
+    const size_t I = static_cast<size_t>(impl_->n_ff);
+    const size_t L = static_cast<size_t>(impl_->n_layers);
+    const size_t layer_elems = 4u * H * H + 2u * I * H;
+    const size_t mm_elems = static_cast<size_t>(impl_->mm0.n_in) * static_cast<size_t>(impl_->mm0.n_out) +
+                            static_cast<size_t>(impl_->mm1.n_in) * static_cast<size_t>(impl_->mm1.n_out) +
+                            static_cast<size_t>(impl_->mm2.n_in) * static_cast<size_t>(impl_->mm2.n_out);
+    return (L * layer_elems + mm_elems) * sizeof(uint16_t) +
+           (L * (9u * H + I) + 4u * H) * sizeof(float);
+}
+
 void GlimmerVision::release_gpu_cache() {
     if (impl_) {
         std::lock_guard<std::mutex> lk(impl_->gpu_mu);
@@ -1335,8 +1393,8 @@ bool GlimmerVision::load(const std::string& mmproj_gguf, std::string& err) {
         const auto std_arr = impl_->reader.get_f32_array("clip.vision.image_std");
         if (std_arr.size() == 3) std::memcpy(impl_->std_v, std_arr.data(), 12);
 
-        impl_->patch_w0 = impl_->get_tensor("v.patch_embd.weight");
-        impl_->patch_w1 = impl_->get_tensor("v.patch_embd.weight.1", false);
+        impl_->patch_w0 = impl_->get_patch_tensor("v.patch_embd.weight");
+        impl_->patch_w1 = impl_->get_patch_tensor("v.patch_embd.weight.1", false);
         impl_->pos_embd = impl_->get_tensor("v.position_embd.weight");
         impl_->pre_ln_w = impl_->get_tensor("v.pre_ln.weight");
         impl_->pre_ln_b = impl_->get_tensor("v.pre_ln.bias");
@@ -1430,11 +1488,21 @@ bool GlimmerVision::encode_image_bytes_traced(const uint8_t* bytes, size_t n_byt
 
     const auto t_start = std::chrono::steady_clock::now();
     VisionGpuMode mode = gpu_mode_;
+    bool auto_fast_attempt = false;
     if (!gpu_opt_explicit_) {
-        if (env_flag_enabled("GLIMMER_VISION_GPU_FAST")) {
+        const char* fast_env = std::getenv("GLIMMER_VISION_GPU_FAST");
+        const bool fast_explicit_off = (fast_env != nullptr && parse_env_bool(fast_env, true) == false);
+        if (fast_env != nullptr && parse_env_bool(fast_env, false)) {
             mode = env_flag_enabled("GLIMMER_VISION_GPU_RESIDENT")
                        ? VisionGpuMode::Resident
                        : VisionGpuMode::Stream2Slot;
+        } else if (use_gpu_ && !fast_explicit_off && vision_detail::cuda_vision_available()) {
+            // Default-ON zero-env Universal ALL-GPU Dynamic Elastic Vision (sm_80+ Stream2Slot BF16 TC,
+            // 0 MiB idle VRAM; auto Warm-Keep Resident only when engine confirms >= ViT + 1 GiB spare).
+            mode = (env_flag_enabled("GLIMMER_VISION_GPU_RESIDENT") || auto_resident_)
+                       ? VisionGpuMode::Resident
+                       : VisionGpuMode::Stream2Slot;
+            auto_fast_attempt = true;
         } else {
             mode = VisionGpuMode::Off;
         }
@@ -1542,7 +1610,8 @@ bool GlimmerVision::encode_image_bytes_traced(const uint8_t* bytes, size_t n_byt
     const int grid_h = out_h / P;
     const int max_grid = std::max(grid_w, grid_h);
     const int n_patches = grid_w * grid_h;
-    int n_threads = std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
+    const int hw_threads = std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
+    int n_threads = hw_threads;
     if (const char* lim = std::getenv("NCXV_THREADS")) {
         char* end = nullptr;
         const long v = std::strtol(lim, &end, 10);
@@ -1552,6 +1621,8 @@ bool GlimmerVision::encode_image_bytes_traced(const uint8_t* bytes, size_t n_byt
         }
         const long max_i = static_cast<long>(std::numeric_limits<int>::max());
         n_threads = std::min(n_threads, static_cast<int>(std::min(v, max_i)));
+    } else if (!use_gpu_ && cpu_thread_cap_pct_ > 0 && cpu_thread_cap_pct_ < 100) {
+        n_threads = std::max(1, (hw_threads * cpu_thread_cap_pct_) / 100);
     }
 
     const SimdLevel simd_lvl = active_simd_level();
@@ -1686,8 +1757,6 @@ bool GlimmerVision::encode_image_bytes_traced(const uint8_t* bytes, size_t n_byt
 
     // 2. Patch embedding: extract [n_patches, patch_k] in parallel, then tiled GEMM with patch_w0 (+ patch_w1).
     const int patch_k = 3 * P * P;
-    const float* pw0 = Impl::as_f32(impl_->patch_w0, "patch_w0");
-    const float* pw1 = impl_->patch_w1.data ? Impl::as_f32(impl_->patch_w1, "patch_w1") : nullptr;
     std::vector<float> patches(static_cast<size_t>(n_patches) * patch_k);
     pool.parallel_for(grid_h, [&](int /*wid*/, int py) {
         for (int px = 0; px < grid_w; ++px) {
@@ -1705,19 +1774,9 @@ bool GlimmerVision::encode_image_bytes_traced(const uint8_t* bytes, size_t n_byt
     pix.shrink_to_fit();
 
     std::vector<float> x(static_cast<size_t>(n_patches) * H, 0.0f);
-    {
-        RawTensor w0_mat;
-        w0_mat.data = reinterpret_cast<const uint8_t*>(pw0);
-        w0_mat.qtype = 0;
-        w0_mat.n_in = patch_k;
-        w0_mat.n_out = H;
-        w0_mat.row_bytes = static_cast<size_t>(patch_k) * sizeof(float);
-        linear_batch_cpu(ctx, w0_mat, nullptr, patches.data(), x.data(), n_patches, /*accum_init=*/false);
-        if (pw1) {
-            RawTensor w1_mat = w0_mat;
-            w1_mat.data = reinterpret_cast<const uint8_t*>(pw1);
-            linear_batch_cpu(ctx, w1_mat, nullptr, patches.data(), x.data(), n_patches, /*accum_init=*/true);
-        }
+    linear_batch_cpu(ctx, impl_->patch_w0, nullptr, patches.data(), x.data(), n_patches, /*accum_init=*/false);
+    if (impl_->patch_w1.data) {
+        linear_batch_cpu(ctx, impl_->patch_w1, nullptr, patches.data(), x.data(), n_patches, /*accum_init=*/true);
     }
     patches.clear();
     patches.shrink_to_fit();
@@ -1823,39 +1882,55 @@ bool GlimmerVision::encode_image_bytes_traced(const uint8_t* bytes, size_t n_byt
         mv.layers = lviews.data();
 
         vision_detail::GpuResult gres;
+        std::string fast_err;
+        bool fast_ok = false;
         {
             std::lock_guard<std::mutex> lk(impl_->gpu_mu);
-            if (!vision_detail::cuda_vision_encode(mv, x.data(), grid_w, grid_h, mode,
-                                                   trace != nullptr, impl_->gpu_state, gres, err)) {
-                return false;
+            fast_ok = vision_detail::cuda_vision_encode(mv, x.data(), grid_w, grid_h, mode,
+                                                        trace != nullptr, impl_->gpu_state, gres, fast_err,
+                                                        gpu_device_, should_cancel ? &should_cancel : nullptr);
+            if (!fast_ok && mode == VisionGpuMode::Resident && fast_err != "cancelled") {
+                // Retry once in low-VRAM Stream2Slot mode if Resident ran out of VRAM.
+                impl_->gpu_state.reset();
+                fast_err.clear();
+                fast_ok = vision_detail::cuda_vision_encode(mv, x.data(), grid_w, grid_h, VisionGpuMode::Stream2Slot,
+                                                            trace != nullptr, impl_->gpu_state, gres, fast_err,
+                                                            gpu_device_, should_cancel ? &should_cancel : nullptr);
             }
         }
-        const int nx = grid_w / M;
-        const int ny = grid_h / M;
-        out.n_tokens = nx * ny;
-        out.nx = nx;
-        out.ny = ny;
-        out.proj_dim = impl_->mm2.n_out;
-        out.emb = std::move(gres.proj_out);
-        if (trace) {
-            trace->grid = max_grid;
-            trace->grid_w = grid_w;
-            trace->grid_h = grid_h;
-            trace->n_patches = n_patches;
-            trace->n_embd = H;
-            trace->n_layers = impl_->n_layers;
-            trace->mid_layer = impl_->n_layers / 2;
-            trace->final_layer = impl_->n_layers - 1;
-            trace->patch_out.resize(static_cast<size_t>(n_patches) * H);
-            layer_norm_batch_mt(pool, x.data(), mv.pre_ln_w, mv.pre_ln_b,
-                                trace->patch_out.data(), n_patches, H, impl_->eps);
-            trace->layer0_out = std::move(gres.layer0_out);
-            trace->mid_out = std::move(gres.mid_out);
-            trace->final_out = std::move(gres.final_out);
-            trace->merged_out = std::move(gres.merged_out);
-            trace->proj_out = out.emb;
+        if (fast_ok) {
+            const int nx = grid_w / M;
+            const int ny = grid_h / M;
+            out.n_tokens = nx * ny;
+            out.nx = nx;
+            out.ny = ny;
+            out.proj_dim = impl_->mm2.n_out;
+            out.emb = std::move(gres.proj_out);
+            if (trace) {
+                trace->grid = max_grid;
+                trace->grid_w = grid_w;
+                trace->grid_h = grid_h;
+                trace->n_patches = n_patches;
+                trace->n_embd = H;
+                trace->n_layers = impl_->n_layers;
+                trace->mid_layer = impl_->n_layers / 2;
+                trace->final_layer = impl_->n_layers - 1;
+                trace->patch_out.resize(static_cast<size_t>(n_patches) * H);
+                layer_norm_batch_mt(pool, x.data(), mv.pre_ln_w, mv.pre_ln_b,
+                                    trace->patch_out.data(), n_patches, H, impl_->eps);
+                trace->layer0_out = std::move(gres.layer0_out);
+                trace->mid_out = std::move(gres.mid_out);
+                trace->final_out = std::move(gres.final_out);
+                trace->merged_out = std::move(gres.merged_out);
+                trace->proj_out = out.emb;
+            }
+            return true;
         }
-        return true;
+        if (fast_err == "cancelled" || !auto_fast_attempt) {
+            err = fast_err;
+            return false;
+        }
+        std::fprintf(stderr, "[glimmer] vision_gpu (stream-2slot) fallback to tower/CPU: %s\n", fast_err.c_str());
     }
 
     // #11287: 32x32 patch window attention grouping (every layer except every 4th and the last uses 32x32 windows).
@@ -1944,7 +2019,7 @@ bool GlimmerVision::encode_image_bytes_traced(const uint8_t* bytes, size_t n_byt
         const vision_cuda::TowerView tower{
             grid_w, grid_h, H, I, n_head, impl_->n_layers, M, impl_->eps, rope_cos.data(), rope_sin.data(),
             Impl::as_f32(impl_->post_ln_w, "post_ln_w"), Impl::as_f32(impl_->post_ln_b, "post_ln_b"), layers.data(),
-            {mat(impl_->mm0, nullptr), mat(impl_->mm1, nullptr), mat(impl_->mm2, nullptr)}};
+            {mat(impl_->mm0, nullptr), mat(impl_->mm1, nullptr), mat(impl_->mm2, nullptr)}, gpu_device_};
         out.nx = grid_w / M;
         out.ny = grid_h / M;
         out.n_tokens = out.nx * out.ny;
@@ -1953,6 +2028,40 @@ bool GlimmerVision::encode_image_bytes_traced(const uint8_t* bytes, size_t n_byt
         if (vision_cuda::encode_tower(tower, x.data(), out.emb.data(),
                                       [&](const vision_cuda::TowerMatrix& m) { return host_bf16_rows(ctx, *tensors.at(m.key)); },
                                       [&] { return ctx.check_cancel(); })) {
+            ctx.gpu_ops = ctx.total_ops = 7 * impl_->n_layers + 3;
+            log_done();
+            return true;
+        }
+        if (ctx.check_cancel()) { err = "cancelled"; return false; }
+    }
+#elif defined(STRATA_GLIMMER_METAL)
+    // Universal ALL-GPU Dynamic Elastic Metal Vision (MPS FP16 GEMM + Metal shaders + GL-05 32x32 windows).
+    // Layer-streamed (~64 MiB transient UMA peak) and immediately released via ARC @autoreleasepool (0 idle UMA).
+    if (use_gpu_ && !trace) {
+        const auto mat = [&](const RawTensor& w, const float* bias) {
+            return vision_metal::TowerMatrix{w.data, w.qtype, w.n_in, w.n_out, w.row_bytes, bias};
+        };
+        std::vector<vision_metal::TowerLayer> layers;
+        layers.reserve(impl_->layers.size());
+        for (const auto& lw : impl_->layers) {
+            layers.push_back({Impl::as_f32(lw.ln1_w, "ln1_w"), Impl::as_f32(lw.ln1_b, "ln1_b"),
+                              Impl::as_f32(lw.ln2_w, "ln2_w"), Impl::as_f32(lw.ln2_b, "ln2_b"),
+                              mat(lw.q_w, Impl::as_f32(lw.q_b, "q_b")), mat(lw.k_w, Impl::as_f32(lw.k_b, "k_b")),
+                              mat(lw.v_w, Impl::as_f32(lw.v_b, "v_b")), mat(lw.out_w, Impl::as_f32(lw.out_b, "out_b")),
+                              mat(lw.ffn_up_w, Impl::as_f32(lw.ffn_up_b, "ffn_up_b")),
+                              mat(lw.ffn_down_w, Impl::as_f32(lw.ffn_down_b, "ffn_down_b"))});
+        }
+        const vision_metal::TowerView tower{
+            grid_w, grid_h, H, I, n_head, impl_->n_layers, M, impl_->eps, rope_cos.data(), rope_sin.data(),
+            Impl::as_f32(impl_->post_ln_w, "post_ln_w"), Impl::as_f32(impl_->post_ln_b, "post_ln_b"), layers.data(),
+            {mat(impl_->mm0, nullptr), mat(impl_->mm1, nullptr), mat(impl_->mm2, nullptr)}};
+        out.nx = grid_w / M;
+        out.ny = grid_h / M;
+        out.n_tokens = out.nx * out.ny;
+        out.proj_dim = impl_->mm2.n_out;
+        out.emb.resize(static_cast<size_t>(out.n_tokens) * static_cast<size_t>(out.proj_dim));
+        if (vision_metal::encode_tower(tower, x.data(), out.emb.data(),
+                                       [&] { return ctx.check_cancel(); })) {
             ctx.gpu_ops = ctx.total_ops = 7 * impl_->n_layers + 3;
             log_done();
             return true;
@@ -2069,11 +2178,28 @@ bool GlimmerVision::encode_image_bytes_traced(const uint8_t* bytes, size_t n_byt
         layer_norm_batch_mt(pool, x.data(), Impl::as_f32(lw.ln2_w, "ln2_w"),
                             Impl::as_f32(lw.ln2_b, "ln2_b"),
                             norm.data(), n_patches, H, impl_->eps);
-        linear_batch(ctx, lw.ffn_up_w, Impl::as_f32(lw.ffn_up_b, "ffn_up_b"), norm.data(), ffn.data(), n_patches, gpu_on);
-        if (ctx.check_cancel()) { err = "cancelled"; return false; }
-        gelu_batch_mt(pool, simd_ops, ffn.data(), ffn.size());
-        linear_batch(ctx, lw.ffn_down_w, Impl::as_f32(lw.ffn_down_b, "ffn_down_b"), ffn.data(), branch.data(), n_patches, gpu_on);
-        if (ctx.check_cancel()) { err = "cancelled"; return false; }
+        bool ffn_fused = false;
+#if defined(STRATA_VISION_CUDA) && defined(STRATA_GLIMMER_HIP)
+        if (gpu_on && vision_cuda_env_allowed() && lw.ffn_up_w.data != nullptr &&
+            lw.ffn_up_w.qtype == 8 && (lw.ffn_up_w.n_in & 31) == 0 &&
+            lw.ffn_down_w.qtype == 8 && (lw.ffn_down_w.n_in & 31) == 0) {
+            ffn_fused = vision_cuda::linear_q8_0_gelu_stage(
+                lw.ffn_up_w.data, lw.ffn_up_w.data, Impl::as_f32(lw.ffn_up_b, "ffn_up_b"),
+                lw.ffn_up_w.n_in, lw.ffn_up_w.n_out, norm.data(), n_patches);
+            if (ffn_fused) { ++ctx.total_ops; ++ctx.gpu_ops; }
+        }
+#endif
+        if (ffn_fused) {
+            if (ctx.check_cancel()) { err = "cancelled"; return false; }
+            linear_batch(ctx, lw.ffn_down_w, Impl::as_f32(lw.ffn_down_b, "ffn_down_b"), nullptr, branch.data(), n_patches, gpu_on, true);
+            if (ctx.check_cancel()) { err = "cancelled"; return false; }
+        } else {
+            linear_batch(ctx, lw.ffn_up_w, Impl::as_f32(lw.ffn_up_b, "ffn_up_b"), norm.data(), ffn.data(), n_patches, gpu_on);
+            if (ctx.check_cancel()) { err = "cancelled"; return false; }
+            gelu_batch_mt(pool, simd_ops, ffn.data(), ffn.size());
+            linear_batch(ctx, lw.ffn_down_w, Impl::as_f32(lw.ffn_down_b, "ffn_down_b"), ffn.data(), branch.data(), n_patches, gpu_on);
+            if (ctx.check_cancel()) { err = "cancelled"; return false; }
+        }
         add_inplace_mt(pool, x.data(), branch.data(), x.size());
 
         if (trace) {
@@ -2167,7 +2293,8 @@ bool cuda_vision_available() noexcept {
 }
 
 bool cuda_vision_encode(const ModelView&, const float*, int, int, VisionGpuMode, bool,
-                        CudaVisionStatePtr&, GpuResult&, std::string& err) {
+                        CudaVisionStatePtr&, GpuResult&, std::string& err,
+                        int, const std::function<bool()>*) {
     err = "GLIMMER_VISION_GPU_FAST requested but CUDA BF16 vision backend is not compiled in this build";
     return false;
 }

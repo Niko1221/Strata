@@ -10,4 +10,4 @@ export async function uploadChatFile(file: File, sessionId: string, fetchFn: typ
 }
 
 /** Types the Linux file dialog needs next to the extensions (WebKitGTK reads only the type part of `accept`). */
-export const FILE_ACCEPT = 'image/*,application/pdf,text/*,application/json,application/xml,.pdf,.txt,.md,.mdx,.markdown,.csv,.tsv,.ts,.tsx,.mts,.cts,.js,.jsx,.mjs,.cjs,.py,.pyi,.json,.jsonc,.jsonl,.css,.scss,.less,.rs,.go,.sh,.bash,.zsh,.ps1,.bat,.cmd,.html,.htm,.yaml,.yml,.toml,.xml,.log,.sql,.c,.h,.cc,.cpp,.cxx,.hh,.hpp,.hxx,.cu,.cuh,.inl,.cs,.java,.kt,.swift,.rb,.php,.cmake,.metal,.hlsl,.glsl,.wgsl,.proto,.zig,.lua,.vue,.svelte,.graphql,.ini,.cfg,.conf,.mk';
+export const FILE_ACCEPT = 'image/*,application/pdf,text/*,application/json,application/xml,.pdf,.txt,.md,.mdx,.markdown,.csv,.tsv,.ts,.tsx,.mts,.cts,.js,.jsx,.mjs,.cjs,.py,.pyi,.rpy,.json,.jsonc,.jsonl,.css,.scss,.less,.rs,.go,.sh,.bash,.zsh,.ps1,.bat,.cmd,.html,.htm,.yaml,.yml,.toml,.xml,.log,.sql,.c,.h,.cc,.cpp,.cxx,.hh,.hpp,.hxx,.cu,.cuh,.inl,.cs,.java,.kt,.swift,.rb,.php,.cmake,.metal,.hlsl,.glsl,.wgsl,.proto,.zig,.lua,.vue,.svelte,.graphql,.ini,.cfg,.conf,.mk';
