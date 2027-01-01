@@ -2937,7 +2937,7 @@ struct Engine {
         p.budget = budget;
         const double fixed = p.ctx_gib + p.trunk + p.state + p.scratch + vision_gib_plan + mtp_gib_plan;
         const double avail = budget - fixed - acfg.reserve_gib;
-        if (e_total / GIB + 0.0625 <= avail) { p.full = true; p.experts = e_total / GIB; }
+        if (e_total / GIB + 0.0625 <= avail && !pack.mx_squeezed) { p.full = true; p.experts = e_total / GIB; }
         else {
             p.full = false;
             uint32_t mx = 0;
@@ -3231,6 +3231,18 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
         // Unified HIP VMM now routes through kv_arena / pool_arena (--kv-grow); legacy ekv stays off.
         elastic_kv = false;
 #endif
+        if (const char* sqe = std::getenv("NCX_MXSQ"); sqe && std::atoi(sqe) != 0 && !pack.is_gguf) {
+            const char* ci8 = std::getenv("NCX_CPU_INT8");
+            const int m = std::atoi(sqe);
+            const int mode = (m == 3 || m == 4 || m == 5) ? m : 1;  // 1 scale squeeze, 3 + dead neurons dropped, 4 squeeze v3, 5 v3 + dead
+            if (arch.cls != ncx::ArchClass::VOLTA || acfg.grouped_dp4a || acfg.bw_experts || __builtin_cpu_supports("avx512f") ||
+                (ci8 && std::atoi(ci8) != 0)) {
+                std::fprintf(stderr, "[ncx] NCX_MXSQ ignored: needs a Volta GPU on the FP16 grouped path and float AVX2 CPU experts\n");
+            } else if (!pack.squeeze_mx(8, mode, err)) {
+                std::fprintf(stderr, "[ncx] NCX_MXSQ: %s\n", err.c_str());
+                return false;
+            }
+        }
         const double plan_base_gib = std::min((double)tb0, (double)fb0 + 0.78 * 1073741824.0) / 1073741824.0;
         Plan p = plan(plan_base_gib, vram_cap_gib);
 #if defined(STRATA_USE_HIP)
@@ -4081,8 +4093,8 @@ void Engine::setup_experts() {
         // checkpoint experts (stage3_qat_summary.mxfp4_slabs_bit_exact_untouched) and the pack's Python reference
         // never applies FWHT to them: only the S*_K / S2_E8P sides are rotated.
         uint16_t fl = x.flags;
-        if (x.c1 == ncx::C_MXFP4) fl &= (uint16_t)~1u;
-        if (x.c2 == ncx::C_MXFP4) fl &= (uint16_t)~2u;
+        if (x.c1 >= ncx::C_MXFP4 && x.c1 <= ncx::C_MXFP4_SQD3) fl &= (uint16_t)~1u;
+        if (x.c2 >= ncx::C_MXFP4 && x.c2 <= ncx::C_MXFP4_SQD3) fl &= (uint16_t)~2u;
         return fl;
     };
     if (h_tab_meta.size() != total_experts) {
@@ -4190,7 +4202,7 @@ void Engine::setup_experts() {
     uint32_t max_slab = 0;
     for (auto& x : pack.experts) max_slab = std::max(max_slab, x.bytes);
     tier.slot_bytes = max_slab;
-    tier.full = !peer && !tp_on() && !force_pool_for_elastic_kv && (n4 + (64ull << 20) <= avail);
+    tier.full = !peer && !tp_on() && !force_pool_for_elastic_kv && !pack.mx_squeezed && (n4 + (64ull << 20) <= avail);
     // the table of every slab (copied from pre-populated h_tab_meta)
     std::vector<ncx::ExpDesc> tab = h_tab_meta;
     if (tier.full) {
@@ -5963,6 +5975,12 @@ void Engine::setup_experts() {
         }
     }
 #endif
+    if (pack.mx_squeezed)
+        for (size_t g = 0; g < total_experts; ++g)
+            if (!tier.is_pinned((int)g) && (tier.pageable_off.empty() || tier.pageable_off[g] < 0)) {
+                std::fprintf(stderr, "[ncx] NCX_MXSQ needs every expert in pinned or pageable RAM (expert %zu would be read from the pack)\n", g);
+                std::exit(8);
+            }
     std::fprintf(stderr, "[ncx] experts: POOL %d exact-size hot slots + %d scratch x %.2f MiB (%.2f GiB VRAM%s), pinned RAM %.2f GiB, pageable RAM %.2f GiB, seeded %d hot experts in %.1fs\n", tier.nhot, tier.nscratch,
                  tier.slot_bytes / 1048576.0, pool_bytes / 1073741824.0, pool_elastic ? ", elastic VMM" : "", tier.pin_bytes / 1073741824.0, tier.pageable_bytes / 1073741824.0, std::min(hot_slots, (int)order.size()),
                  now_s() - t0);
