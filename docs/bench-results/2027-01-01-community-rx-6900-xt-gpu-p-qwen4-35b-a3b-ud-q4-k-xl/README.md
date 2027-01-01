@@ -45,7 +45,7 @@ Medians (min–max over the requests of the suite run). `n` counts requests that
 | agent conversation-cache hit % (n=3) | 69.49 | 69.50 |
 | agent earlier-turn tokens re-read per session (n=3) | 564 (562–564) | 562 (562–562) |
 
-Prompt sizes: chat 54–62 tokens; 4K tests 4,020 tokens each, 0 reused; 16K tests 16,058 tokens each, 0 reused; agent sessions end at 15,950–15,962 prompt tokens with about 15,174 new file tokens read once. DFlash2 draft acceptance on short chat ran about 42–83% between questions.
+Prompt sizes: chat 54–62 tokens; 4K tests 4,020 tokens each, 0 reused; 16K tests 16,058 tokens each, 0 reused; agent sessions end at 15,950–15,962 prompt tokens with about 15,174 new file tokens read once. DFlash2 draft acceptance on short chat (`drafts_accepted`/`drafts_offered`, per request): 38.4–85.7% across the 18 chat requests of the two runs (min 43/112 and max 78/91, both in run 1); per question the medians are 79.7% / 47.3% / 44.6% (six requests each across both runs), and per run 50.5% (run 1) / 48.0% (run 2) — the spread follows the question, not the run.
 
 ### Agent session detail (run 1, turn by turn)
 
