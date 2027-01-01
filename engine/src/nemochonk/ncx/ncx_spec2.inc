@@ -787,7 +787,9 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
     if (K > 0 && e.nxt) e.split_commit(commit_rows, pos0 + commit_rows);
     if (K > 0 && e.tp_peer) e.tp_commit(commit_rows, pos0 + commit_rows);
     e.pos = pos0 + commit_rows;  // roll back rejected rows and the unfed bonus
-    if (K > 0 && df2_mode) {
+    if (df2_mode) {
+        // Calibration/plain cycles (K == 0) still commit y_cur to the target,
+        // so the drafter's tap ring must advance by commit_rows too.
         std::string df2_err;
         if (!ncx_df2_ingest_forward(e, pos0, commit_rows, df2_err)) {
             std::fprintf(stderr, "ncx df2: committed-row ingestion failed: %s\n", df2_err.c_str());
