@@ -1,5 +1,6 @@
 #include "strata/execution/plan.hpp"
 #include "strata/execution/execution_capabilities.hpp"
+#include "strata/program/serve_execution.hpp"
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
@@ -87,8 +88,209 @@ static void execution_capabilities() {
     CHECK(plan());
 }
 
+static void mx1_verify_row_budget() {
+    // MX-1a (hy4flash counterexample): solo sequence with draft_tokens = 3 needs
+    // 1 + 3 = 4 verification rows, so available_rows = 1 must be rejected.
+    ExecutionCapabilities hy4{};
+    hy4.backend = Backend::hip;
+    hy4.max_sequences = 1;
+    hy4.max_decode_rows = 1;
+    hy4.draft = {DrafterKind::mtp, 3, false, false};
+
+    ExecutionRequest hy4_req{};
+    hy4_req.backend = Backend::hip;
+    hy4_req.sequences = 1;
+    hy4_req.min_decode_rows = 1;
+    hy4_req.drafter = DrafterKind::mtp;
+    hy4_req.draft_tokens = 3;
+
+    CHECK(!resolve_execution(hy4, hy4_req, 1));
+    CHECK(!resolve_execution(hy4, hy4_req, 3));
+    const auto hy4_ok = resolve_execution(hy4, hy4_req, 4);
+    CHECK(hy4_ok && hy4_ok.decode_rows == 1 && !hy4_ok.split());
+
+    // MX-1b (qwen35 counterexample): 8 resident sessions + batch-mtp (1 draft token
+    // per writer -> 2 rows/writer = 16 verify rows) inside kVerify = 8 without
+    // window splitting must be rejected.
+    ExecutionCapabilities q35{};
+    q35.backend = Backend::cuda;
+    q35.max_sequences = 8;
+    q35.max_decode_rows = 8;
+    q35.split_windows = false;
+    q35.features.private_state = true;
+    q35.draft = {DrafterKind::mtp, 1, true, false};
+
+    ExecutionRequest q35_req{};
+    q35_req.backend = Backend::cuda;
+    q35_req.sequences = 8;
+    q35_req.min_decode_rows = 1;
+    q35_req.drafter = DrafterKind::mtp;
+    q35_req.draft_tokens = 1;
+
+    CHECK(!resolve_execution(q35, q35_req, 8));
+
+    // Enabling window splitting allows 4 writers * (1 + 1) = 8 verify rows per window.
+    q35.split_windows = true;
+    const auto q35_split = resolve_execution(q35, q35_req, 8);
+    CHECK(q35_split && q35_split.split() && q35_split.sequences == 8 && q35_split.decode_rows == 4);
+
+    // Increasing verification row budget to 16 runs all 8 writers unsplit.
+    q35.split_windows = false;
+    const auto q35_full = resolve_execution(q35, q35_req, 16);
+    CHECK(q35_full && !q35_full.split() && q35_full.sequences == 8 && q35_full.decode_rows == 8);
+    CHECK(q35_full.verify_rows == 16 && q35_full.required_verify_rows() == 16);
+
+    // Independent max_verify_rows cap narrows available_rows even when caller passes more.
+    q35.max_verify_rows = 8;
+    CHECK(!resolve_execution(q35, q35_req, 16));
+    q35.split_windows = true;
+    const auto q35_capped = resolve_execution(q35, q35_req, 16);
+    CHECK(q35_capped && q35_capped.decode_rows == 4 && q35_capped.verify_rows == 8);
+    CHECK(q35_capped.required_verify_rows() == 8);
+
+    // Negative max_verify_rows is rejected.
+    q35.max_verify_rows = -1;
+    CHECK(!resolve_execution(q35, q35_req, 16));
+
+    // Opportunistic spare-row reservation (Qwen3.6 batch MTP counterexample):
+    // 2..8 active sessions reserve 1 anchor each; proposals fill spare rows (8 - active),
+    // pausing cleanly to 0 proposals at active=8 while rejecting active=9.
+    ExecutionCapabilities q36_opp{};
+    q36_opp.backend = Backend::cuda;
+    q36_opp.max_sequences = 8;
+    q36_opp.max_decode_rows = 8;
+    q36_opp.max_verify_rows = 8;
+    q36_opp.split_windows = false;
+    q36_opp.features.private_state = true;
+    q36_opp.draft = {DrafterKind::mtp, 1, true, false};
+    q36_opp.draft_reservation = SpeculationReservation::opportunistic_spare_rows;
+    ExecutionRequest q36_req{};
+    q36_req.backend = Backend::cuda;
+    q36_req.drafter = DrafterKind::mtp;
+    q36_req.draft_tokens = 1;
+    for (int active = 2; active <= 8; ++active) {
+        q36_req.sequences = active;
+        const auto s = resolve_execution(q36_opp, q36_req, 8);
+        CHECK(s && !s.split() && s.decode_rows == active && s.verify_rows == 8);
+        CHECK(s.required_verify_rows() == active);
+        CHECK(!s.requires_mandatory_draft_rows());
+        CHECK(s.max_step_proposals(active) == (std::min)(active, 8 - active));
+    }
+    // Benchmark-matrix occupancy trace: 4 -> 5 -> 8 -> 7 yields max proposals 4 -> 3 -> 0 -> 1.
+    q36_req.sequences = 8;
+    const auto q36_8 = resolve_execution(q36_opp, q36_req, 8);
+    CHECK(q36_8.max_step_proposals(4) == 4);
+    CHECK(q36_8.max_step_proposals(5) == 3);
+    CHECK(q36_8.max_step_proposals(8) == 0);
+    CHECK(q36_8.max_step_proposals(7) == 1);
+    q36_req.sequences = 9;
+    CHECK(!resolve_execution(q36_opp, q36_req, 8));
+
+    // Solo-only-in-batch reservation (Glimmer --draft + --parallel > 1):
+    // reserves max(decode_rows, 1 + draft_k), emits draft_k proposals solo and 0 in batch.
+    ExecutionCapabilities glim{};
+    glim.backend = Backend::cuda;
+    glim.max_sequences = 64;
+    glim.max_decode_rows = 64;
+    glim.max_verify_rows = 64;
+    glim.features.private_state = true;
+    glim.draft = {DrafterKind::dfly2, 15, false, true};
+    glim.draft_reservation = SpeculationReservation::solo_only_in_batch;
+    ExecutionRequest glim_req{};
+    glim_req.backend = Backend::cuda;
+    glim_req.sequences = 4;
+    glim_req.drafter = DrafterKind::dfly2;
+    glim_req.draft_tokens = 15;
+    const auto glim_4 = resolve_execution(glim, glim_req, 16);
+    CHECK(glim_4 && glim_4.decode_rows == 4 && glim_4.verify_rows == 16);
+    CHECK(glim_4.required_verify_rows() == 16);
+    CHECK(glim_4.max_step_proposals(1) == 15);
+    CHECK(glim_4.max_step_proposals(2) == 0);
+    CHECK(glim_4.max_step_proposals(4) == 0);
+    // Insufficient verify rows for solo drafting (< 1 + 15) still fails closed.
+    CHECK(!resolve_execution(glim, glim_req, 15));
+
+    // Direct ExecutionCapabilities min_decode_rows and min_expert_pool_slots enforcement.
+    ExecutionCapabilities ncx_caps{};
+    ncx_caps.backend = Backend::cuda;
+    ncx_caps.max_sequences = 8;
+    ncx_caps.max_decode_rows = 4;
+    ncx_caps.max_verify_rows = 16;
+    ncx_caps.min_decode_rows = 3;
+    ncx_caps.split_windows = true;
+    ncx_caps.features.prefill_sequences = 2;
+    ncx_caps.features.yield_prefill = true;
+    ncx_caps.features.private_state = true;
+    ncx_caps.features.cancel = true;
+    ncx_caps.features.grow_kv = true;
+    ncx_caps.kv = strata::memory::KvFormat::CompressedLatentFp4;
+    ncx_caps.draft = {DrafterKind::dmtp, 3, true, false};
+    ncx_caps.quality = Quality::bitwise;
+    ncx_caps.min_expert_pool_slots = 1024;
+
+    ExecutionRequest min_win_req{};
+    min_win_req.backend = Backend::cuda;
+    min_win_req.sequences = 2;
+    min_win_req.required.private_state = true;
+    CHECK(!resolve_execution(ncx_caps, min_win_req, 16));
+
+    ExecutionRequest ncx_req{};
+    ncx_req.backend = Backend::cuda;
+    ncx_req.sequences = 8;
+    ncx_req.required.prefill_sequences = 2;
+    ncx_req.required.yield_prefill = true;
+    ncx_req.required.private_state = true;
+    ncx_req.required.cancel = true;
+    ncx_req.required.grow_kv = true;
+    ncx_req.kv = strata::memory::KvFormat::CompressedLatentFp4;
+    ncx_req.drafter = DrafterKind::dmtp;
+    ncx_req.draft_tokens = 3;
+    ncx_req.quality = Quality::bitwise;
+    const auto ncx_sched = resolve_execution(ncx_caps, ncx_req, 32);
+    CHECK(ncx_sched && ncx_sched.split() && ncx_sched.decode_rows == 4 && ncx_sched.verify_rows == 16);
+    CHECK(ncx_sched.required_verify_rows() == 16);
+    CHECK(ncx_sched.min_expert_pool_slots == 1024);
+
+    // Concrete KvFormat round-trip, alias normalization, and validity checks.
+    using strata::memory::KvFormat;
+    for (const auto f : {KvFormat::Int8, KvFormat::Fp16, KvFormat::Bf16, KvFormat::Fp32,
+                         KvFormat::Fp8, KvFormat::K8V8, KvFormat::K8V4, KvFormat::Q5_0,
+                         KvFormat::Q4_0, KvFormat::Q4_1, KvFormat::NvFp4,
+                         KvFormat::CompressedLatentFp4, KvFormat::MlaLatent,
+                         KvFormat::Q8_0, KvFormat::F16X2}) {
+        CHECK(strata::memory::valid_format(f));
+        const auto name = strata::memory::kv_format_name(f);
+        CHECK(!name.empty() && name != "unknown");
+        const auto parsed = strata::memory::kv_format(name);
+        CHECK(parsed && *parsed == f);
+        CHECK(strata::memory::snapshot_tag(f) == (f == KvFormat::Bf16 ? 64 : 0));
+    }
+    CHECK(strata::memory::kv_format_from_alias("f32") == KvFormat::Fp32);
+    CHECK(strata::memory::kv_format_from_alias("half") == KvFormat::Fp16);
+    CHECK(strata::memory::kv_format_from_alias("q8") == KvFormat::Q8_0);
+    CHECK(strata::memory::kv_format_from_alias("q4") == KvFormat::Q4_0);
+    CHECK(strata::memory::kv_format_from_alias("f16x2") == KvFormat::F16X2);
+    CHECK(!strata::memory::valid_format(static_cast<KvFormat>(99)));
+    CHECK(!strata::memory::kv_format("bogus").has_value());
+
+    // Shared serve_execution() adapter checks (KV exact match, split windows, DF2 shrink floor).
+    BuiltExecutionPlan sp{};
+    sp.backend = Backend::cuda;
+    sp.verification = {Kernel::slot_rows, 8};
+    sp.runtime_policy.memory.kv = KvFormat::Fp16;
+    sp.runtime_policy.prepared.kv = KvFormat::Fp16;
+    CHECK(strata::program::serve_batch_groups_allowed(true, true, 2, 8, true));
+    CHECK(!strata::program::serve_batch_groups_allowed(true, true, 2, 8, false));
+    CHECK(strata::program::serve_df2_shrink_allowed(true, 4, 2, 4));
+    CHECK(!strata::program::serve_df2_shrink_allowed(true, 3, 2, 4));
+    CHECK(!strata::program::serve_execution(sp, 4, 4, 8, false, "fp16", "int8"));
+    const auto se_ok = strata::program::serve_execution(sp, 4, 4, 8, false, "fp16", "fp16");
+    CHECK(se_ok && se_ok.decode_rows == 4 && sp.effective_window_rows == 4);
+}
+
 int main() {
     execution_capabilities();
+    mx1_verify_row_budget();
     BackendCapabilities caps{Backend::cuda, 32, 64, true, true, alignof(float)};
     ExecutionBudget memory{16, 4096};
     const Verification batch{32, 32, true, Precision::fp32, Acceptance::greedy};

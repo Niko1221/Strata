@@ -134,7 +134,7 @@ int main() {
     {
         auto cfg = make_valid_scheduler(Backend::cpu, true);
         cfg.drafter.kind = DrafterPolicy::Kind::mtp;
-        cfg.drafter.max_draft_tokens = 4;
+        cfg.drafter.max_draft_tokens = 3;
         cfg.drafter.spec.proposers = "record,verbatim";
 
         operations::MoEBlockDesc moe{};
@@ -428,6 +428,243 @@ int main() {
             {"apple-m4", 10, 32000000000ull, 24000000000ull, 0, 32768, 1024, true, true, true});
         CHECK(!EngineBuilder::validate_nvfp4_against_provider(metal_m4, nv_w4a4));
         CHECK(!metal_m4.supports_nvfp4_routed_decode());
+    }
+
+    // Checkpoints II (post-allocation reconciliation) and III (runtime step boundary guard).
+    {
+        auto c = make_bitwise_contract(Backend::cuda, true);
+        c.acceptance.max_slots = 4;
+        c.acceptance.max_verify_rows = 16;
+        c.features.emplace().grow_kv = true;
+        c.features->vision = VisionMode::exclusive;
+        c.features->private_state = true;
+
+        auto s = make_valid_scheduler(Backend::cuda, true);
+        s.budget.verifier_rows = 16;
+        s.drafter.kind = DrafterKind::mtp;
+        s.drafter.max_draft_tokens = 1;
+
+        ExecutionCapabilities caps{};
+        caps.backend = Backend::cuda;
+        caps.max_sequences = 4;
+        caps.max_decode_rows = 4;
+        caps.max_verify_rows = 16;
+        caps.split_windows = true;
+        caps.features.private_state = true;
+        caps.features.grow_kv = true;
+        caps.features.vision = VisionMode::exclusive;
+        caps.kv = memory::KvFormat::Fp16;
+        caps.draft = {DrafterKind::mtp, 1, true, false};
+        caps.quality = Quality::bitwise;
+        caps.min_expert_pool_slots = 1024;
+
+        const auto built = EngineBuilder{}
+                               .with_capabilities(caps)
+                               .with_contract(c)
+                               .with_scheduler(s)
+                               .build();
+        CHECK(built.ok());
+        CHECK(built.plan.execution.sequences == 4);
+        CHECK(built.plan.execution.decode_rows == 4);
+        CHECK(built.plan.execution.verify_rows == 16);
+        CHECK(built.plan.effective_window_rows == 4);
+        CHECK(built.plan.min_expert_pool_slots == 1024);
+
+        AllocationSnapshot good_alloc{};
+        good_alloc.allocated_sequences = 4;
+        good_alloc.allocated_decode_writers = 4;
+        good_alloc.allocated_verify_rows = 16;
+        good_alloc.allocated_kv = memory::KvFormat::Fp16;
+        good_alloc.kv_growing = true;
+        good_alloc.drafter_loaded = DrafterKind::mtp;
+        good_alloc.drafter_max_tokens = 1;
+        good_alloc.vision_mode = VisionMode::exclusive;
+        good_alloc.all_resident_actual = true;
+        good_alloc.expert_pool_slots = 2048;
+        CHECK(reconcile_allocation(built.plan, good_alloc).ok());
+
+        auto bad = good_alloc;
+        bad.silent_fallback_occurred = true;
+        CHECK(reconcile_allocation(built.plan, bad).error == ReconcileError::silent_fallback);
+        bad = good_alloc; bad.allocated_sequences = 3;
+        CHECK(reconcile_allocation(built.plan, bad).error == ReconcileError::sequence_deficit);
+        bad = good_alloc; bad.allocated_decode_writers = 2;
+        CHECK(reconcile_allocation(built.plan, bad).error == ReconcileError::writer_deficit);
+        bad = good_alloc; bad.allocated_verify_rows = 15;
+        CHECK(reconcile_allocation(built.plan, bad).error == ReconcileError::verify_row_deficit);
+        const BuiltExecutionPlan empty_plan{};
+        CHECK(reconcile_allocation(empty_plan, good_alloc).error == ReconcileError::invalid_plan);
+        bad = good_alloc; bad.allocated_kv = std::nullopt;
+        CHECK(reconcile_allocation(built.plan, bad).error == ReconcileError::kv_format_mismatch);
+        bad = good_alloc; bad.all_resident_actual = false;
+        CHECK(reconcile_allocation(built.plan, bad).error == ReconcileError::residency_downgrade);
+        bad = good_alloc; bad.allocated_kv = memory::KvFormat::Int8;
+        CHECK(reconcile_allocation(built.plan, bad).error == ReconcileError::kv_format_mismatch);
+        bad = good_alloc; bad.kv_growing = false;
+        CHECK(reconcile_allocation(built.plan, bad).error == ReconcileError::feature_downgrade);
+        bad = good_alloc; bad.drafter_loaded = DrafterKind::none;
+        CHECK(reconcile_allocation(built.plan, bad).error == ReconcileError::drafter_downgrade);
+        bad = good_alloc; bad.vision_mode = VisionMode::disabled;
+        CHECK(reconcile_allocation(built.plan, bad).error == ReconcileError::vision_downgrade);
+        bad = good_alloc; bad.expert_pool_slots = 512;
+        CHECK(reconcile_allocation(built.plan, bad).error == ReconcileError::expert_pool_below_floor);
+
+        RuntimeStepState good_step{4, 4, 8, 1, 2048, false, -1};
+        CHECK(check_runtime_step(built.plan, good_step).ok());
+        CHECK(check_runtime_step(empty_plan, good_step).violation == RuntimeViolation::invalid_plan);
+        auto bad_step = good_step; bad_step.active_sequences = 5;
+        CHECK(check_runtime_step(built.plan, bad_step).violation == RuntimeViolation::sequence_limit_exceeded);
+        bad_step = good_step; bad_step.staged_writers = 5;
+        CHECK(check_runtime_step(built.plan, bad_step).violation == RuntimeViolation::writer_limit_exceeded);
+        bad_step = good_step; bad_step.active_sequences = 2; bad_step.staged_writers = 3;
+        CHECK(check_runtime_step(built.plan, bad_step).violation == RuntimeViolation::writer_limit_exceeded);
+        bad_step = good_step; bad_step.draft_tokens_per_writer = 2;
+        CHECK(check_runtime_step(built.plan, bad_step).violation == RuntimeViolation::drafter_budget_exceeded);
+        bad_step = good_step; bad_step.step_verify_rows = 4;
+        CHECK(check_runtime_step(built.plan, bad_step).violation == RuntimeViolation::verify_row_limit_exceeded);
+        bad_step = good_step; bad_step.step_verify_rows = 17;
+        CHECK(check_runtime_step(built.plan, bad_step).violation == RuntimeViolation::verify_row_limit_exceeded);
+        bad_step = good_step; bad_step.current_expert_pool_slots = 512;
+        CHECK(check_runtime_step(built.plan, bad_step).violation == RuntimeViolation::expert_pool_below_floor);
+
+        auto unsplit_caps = caps;
+        unsplit_caps.split_windows = false;
+        const auto unsplit_built = EngineBuilder{}.with_capabilities(unsplit_caps).with_contract(c).with_scheduler(s).build();
+        CHECK(unsplit_built.ok());
+        bad_step = good_step; bad_step.split_window_used = true;
+        CHECK(check_runtime_step(unsplit_built.plan, bad_step).violation == RuntimeViolation::unplanned_window_split);
+
+        // Legacy verify-row conservation & forged-plan rejection across Checkpoints I and II.
+        auto c2_contract = make_bitwise_contract(Backend::cuda, true);
+        c2_contract.acceptance.max_slots = 4;
+        c2_contract.acceptance.max_verify_rows = 4;
+        auto c2_sched = make_valid_scheduler(Backend::cuda, true);
+        c2_sched.budget.verifier_rows = 4;
+        c2_sched.drafter.kind = DrafterKind::mtp;
+        c2_sched.drafter.max_draft_tokens = 3;
+        const auto c2_res = EngineBuilder{}.with_contract(c2_contract).with_scheduler(c2_sched).build();
+        CHECK(!c2_res && c2_res.error == BuildError::invalid_window_budget);
+
+        BuiltExecutionPlan forged = built.plan;
+        forged.execution = ExecutionSchedule{};
+        forged.verification.rows = 4;
+        forged.effective_window_rows = 4;
+        forged.planned_decode_writers = 4;
+        forged.planned_drafter = DrafterKind::mtp;
+        forged.planned_draft_tokens = 3;
+        auto forged_alloc = good_alloc;
+        forged_alloc.allocated_verify_rows = 4;
+        forged_alloc.drafter_max_tokens = 3;
+        CHECK(reconcile_allocation(forged, forged_alloc).error == ReconcileError::verify_row_deficit);
+
+        // Opportunistic spare-row reservation across Checkpoints I, II, and III.
+        ExecutionCapabilities nospare_caps{};
+        nospare_caps.backend = Backend::cuda;
+        nospare_caps.max_sequences = 8;
+        nospare_caps.max_decode_rows = 8;
+        nospare_caps.max_verify_rows = 8;
+        nospare_caps.features.private_state = true;
+        nospare_caps.features.cancel = true;
+        nospare_caps.features.sampling = true;
+        nospare_caps.kv = memory::KvFormat::Fp16;
+        nospare_caps.draft = {DrafterKind::mtp, 1, true, false};
+        nospare_caps.draft_reservation = SpeculationReservation::opportunistic_spare_rows;
+        nospare_caps.quality = Quality::bitwise;
+        auto nospare_c = make_bitwise_contract(Backend::cuda, true);
+        nospare_c.acceptance.max_slots = 8;
+        nospare_c.acceptance.max_verify_rows = 8;
+        auto nospare_s = make_valid_scheduler(Backend::cuda, true);
+        nospare_s.budget.verifier_rows = 8;
+        nospare_s.drafter.kind = DrafterKind::mtp;
+        nospare_s.drafter.max_draft_tokens = 1;
+        const auto nospare_built = EngineBuilder{}.with_capabilities(nospare_caps).with_contract(nospare_c).with_scheduler(nospare_s).build();
+        CHECK(nospare_built.ok() && nospare_built.plan.execution.required_verify_rows() == 8);
+        AllocationSnapshot nospare_alloc{};
+        nospare_alloc.allocated_sequences = 8;
+        nospare_alloc.allocated_decode_writers = 8;
+        nospare_alloc.allocated_verify_rows = 8;
+        nospare_alloc.allocated_kv = memory::KvFormat::Fp16;
+        nospare_alloc.drafter_loaded = DrafterKind::mtp;
+        nospare_alloc.drafter_max_tokens = 1;
+        nospare_alloc.all_resident_actual = true;
+        CHECK(reconcile_allocation(nospare_built.plan, nospare_alloc).ok());
+        CHECK(check_runtime_step(nospare_built.plan, {5, 5, 8, 0, 0, false, 3}).ok());
+        CHECK(check_runtime_step(nospare_built.plan.execution, {5, 5, 9, 0, 0, false, 4}).violation == RuntimeViolation::drafter_budget_exceeded);
+        CHECK(check_runtime_step(nospare_built.plan, {8, 8, 8, 0, 0, false, 0}).ok());
+        CHECK(check_runtime_step(nospare_built.plan, {8, 8, 9, 0, 0, false, 1}).violation == RuntimeViolation::drafter_budget_exceeded);
+
+        // Solo-only-in-batch reservation across Checkpoints I, II, and III.
+        ExecutionCapabilities solo_batch_caps{};
+        solo_batch_caps.backend = Backend::cuda;
+        solo_batch_caps.max_sequences = 4;
+        solo_batch_caps.max_decode_rows = 4;
+        solo_batch_caps.max_verify_rows = 16;
+        solo_batch_caps.features.private_state = true;
+        solo_batch_caps.kv = memory::KvFormat::Fp16;
+        solo_batch_caps.draft = {DrafterKind::dfly2, 15, false, true};
+        solo_batch_caps.draft_reservation = SpeculationReservation::solo_only_in_batch;
+        ExecutionRequest sb_req{};
+        sb_req.backend = Backend::cuda;
+        sb_req.sequences = 4;
+        sb_req.drafter = DrafterKind::dfly2;
+        sb_req.draft_tokens = 15;
+        const auto sb_sched = EngineBuilder{}.with_capabilities(solo_batch_caps).build_schedule(sb_req, 16);
+        CHECK(sb_sched && sb_sched.decode_rows == 4 && sb_sched.verify_rows == 16);
+        CHECK(check_runtime_step(sb_sched, {1, 1, 16, 15, 0, false, 15}).ok());
+        CHECK(check_runtime_step(sb_sched, {4, 4, 4, 0, 0, false, 0}).ok());
+        CHECK(check_runtime_step(sb_sched, {4, 4, 8, 1, 0, false, 4}).violation == RuntimeViolation::drafter_budget_exceeded);
+    }
+
+    // Five distinct numerical guarantees: bitwise vs zero_ulp vs
+    // greedy_token_parity vs speculative_parity vs bounded_drift (zero conflation).
+    {
+        CHECK(quality_satisfies(Quality::bitwise, Quality::bitwise));
+        CHECK(quality_satisfies(Quality::bitwise, Quality::zero_ulp));
+        CHECK(!quality_satisfies(Quality::zero_ulp, Quality::bitwise));
+        CHECK(quality_satisfies(Quality::zero_ulp, Quality::zero_ulp));
+        CHECK(quality_satisfies(Quality::greedy_token_parity, Quality::greedy_token_parity));
+        CHECK(!quality_satisfies(Quality::greedy_token_parity, Quality::bitwise));
+        CHECK(!quality_satisfies(Quality::greedy_token_parity, Quality::zero_ulp));
+        CHECK(!quality_satisfies(Quality::greedy_token_parity, Quality::speculative_parity));
+        CHECK(!quality_satisfies(Quality::greedy_token_parity, Quality::bounded_drift));
+        CHECK(!quality_satisfies(Quality::bitwise, Quality::speculative_parity));
+        CHECK(quality_satisfies(Quality::speculative_parity, Quality::speculative_parity));
+        CHECK(quality_satisfies(Quality::speculative_parity, Quality::greedy_token_parity));
+        CHECK(!quality_satisfies(Quality::speculative_parity, Quality::zero_ulp));
+
+        ExecutionContract c = make_bitwise_contract(Backend::cuda, true);
+        c.evidence_required = EvidenceKind::zero_ulp_parity;
+        CHECK(!c.accepts(Backend::cuda, true));
+        c.numerical.quality = Quality::zero_ulp;
+        CHECK(c.accepts(Backend::cuda, true));
+        c.evidence_required = EvidenceKind::greedy_token_parity;
+        CHECK(!c.accepts(Backend::cuda, true));
+        c.numerical.quality = Quality::greedy_token_parity;
+        CHECK(c.accepts(Backend::cuda, true));
+        c.numerical.quality = Quality::speculative_parity;
+        CHECK(!c.accepts(Backend::cuda, true));
+        c.evidence_required = EvidenceKind::speculative_lossless_parity;
+        CHECK(c.accepts(Backend::cuda, true));
+
+        backends::OperationSupport sup{backends::OperationKind::moe, true,
+                                       backends::OptimizationTier::device, Quality::zero_ulp, true};
+        CHECK(sup.accepts(backends::OptimizationTier::device, Quality::zero_ulp, true));
+        CHECK(!sup.accepts(backends::OptimizationTier::device, Quality::bitwise, true));
+        CHECK(!sup.accepts(backends::OptimizationTier::device, Quality::speculative_parity, true));
+
+        ExecutionCapabilities qcaps{};
+        qcaps.backend = Backend::cuda;
+        qcaps.max_sequences = 1;
+        qcaps.max_decode_rows = 1;
+        qcaps.max_verify_rows = 4;
+        qcaps.quality = Quality::zero_ulp;
+        ExecutionRequest qreq{};
+        qreq.backend = Backend::cuda;
+        qreq.sequences = 1;
+        qreq.quality = Quality::bitwise;
+        CHECK(!resolve_execution(qcaps, qreq, 4));
+        qreq.quality = Quality::zero_ulp;
+        CHECK(bool(resolve_execution(qcaps, qreq, 4)));
     }
 
     std::printf("engine_builder_test passed\n");
