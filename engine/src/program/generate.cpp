@@ -26148,23 +26148,32 @@ int main(int argc, char** argv) {
                 std::snprintf(buf, sizeof buf, "%.2f GiB", gib(bytes));
                 return std::string(buf);
             };
+            std::string ram_comparison = "unavailable";
+            if (mem && need) {
+                ram_comparison = mem->available < *need ? "short by " + amount(*need - mem->available)
+                                                        : "within snapshot budget";
+            }
             struct rlimit limit {};
             const bool have_limit = getrlimit(RLIMIT_MEMLOCK, &limit) == 0;
-            const auto hard = have_limit ? (limit.rlim_max == RLIM_INFINITY ? "unlimited" : amount(limit.rlim_max)) : "unknown";
-            const bool hard_below_table = have_limit && limit.rlim_max != RLIM_INFINITY && limit.rlim_max < table;
+            const auto describe_limit = [&](rlim_t bytes) -> std::string {
+                if (!have_limit) return "unknown";
+                if (bytes == RLIM_INFINITY) return "unlimited";
+                return amount(bytes) + (table > bytes ? " (below table size)" : "");
+            };
+            const auto soft_limit = describe_limit(limit.rlim_cur);
+            const auto hard_limit = describe_limit(limit.rlim_max);
             std::fprintf(stderr, "strata trace: PLE post-placement, using direct reads: RAM expert copy %s "
                                  "(%lld prefilling loan slots kept); effective available RAM %s (%s); "
                                  "table %.2f GiB, cache budget %.2f GiB (%.2f GiB resident), headroom %.2f GiB; "
-                                 "additional RAM estimate %s; RLIMIT_MEMLOCK hard limit %s%s. "
-                                 "RAM comparison: %s (snapshot only)\n",
+                                 "additional RAM estimate %s; RAM comparison: %s; "
+                                 "RLIMIT_MEMLOCK soft limit %s, hard limit %s (snapshot only)\n",
                          ram_copy ? amount(src.resident_bytes()).c_str() : "unavailable",
                          (long long) (ram_copy ? src.resident_lent_slots() : 0),
                          mem ? amount(mem->available).c_str() : "unknown",
                          mem ? strata::core::memory_source_name(mem->source) : "no reading",
                          gib(table), gib(cache_budget), gib(cache_resident), gib(floor),
-                         need ? amount(*need).c_str() : "unavailable", hard.c_str(),
-                         hard_below_table ? " (below table size)" : "",
-                         mem && need ? (mem->available < *need ? "short" : "within snapshot budget") : "unavailable");
+                         need ? amount(*need).c_str() : "unavailable", ram_comparison.c_str(),
+                         soft_limit.c_str(), hard_limit.c_str());
         }
 #endif
         std::printf("READY %lld stop hold holdb\n", (long long) o.max_context);   // "stop": this engine honours STOP; "hold": GEN hold=N:ID; "holdb": the --batch slots end at the hold too (BDONE hold)
