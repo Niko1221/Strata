@@ -278,6 +278,7 @@ constexpr int H = 3072, R = 3, VOCAB = 262144, LAT = 768, IDIM = 4096, NEXP = 51
 constexpr int HIST_SLOTS = 32;  // E9: lossless speculative verify windows of up to 32 rows
 constexpr int GDP_HEADS = 24, GDP_QK = 128, GDP_V = 64, GDP_HH = 3;
 constexpr int DQ = GDP_HEADS * GDP_QK, DK = GDP_HEADS * GDP_HH * GDP_QK, DV = GDP_HEADS * GDP_HH * GDP_V, DG = GDP_HEADS * GDP_V;
+static bool ncx_idx_r2() { static const bool on = std::getenv("NCX_IDX_R2") && std::atoi(std::getenv("NCX_IDX_R2")) != 0; return on; }  // opt-in: RDNA2 one-wave prompt indexer scores
 constexpr int DD = GDP_HEADS, DB = GDP_HEADS * GDP_HH;
 constexpr int GDP_FUSED = DQ + DK + DV + DG + DD + DB;  // 18528
 constexpr int ATT_HEADS = 16, ATT_HD = 256, IDX_HEADS = 4, IDX_HD = 128, DSA_TOPK = 2048, IDX_TILE = 32;
@@ -1208,6 +1209,7 @@ struct Engine {
             return e ? std::atoi(e) : 0;
         }();
         if (ov > 0) return ov;
+        if (ncx_idx_r2()) return 64;  // the one-wave scorer keeps 32 keys in registers for a run of 64 queries (score rows: 4 B x context each)
         if (max_ctx >= 524288) return 8;
         if (max_ctx >= 262144) return 16;
         return IDX_TILE;
@@ -9319,9 +9321,14 @@ void Engine::attend(Dsa& d, DsaCache& cache, int p0, int T, int row) {
                     }
                     // Never issue cp.async.cg.shared.global (k_dsa_indexer_scores_fast, tc >= 32) against host-mapped sysmem;
                     // T <= 8 uses k_dsa_indexer_scores_window with plain coalesced loads (safe on host memory).
-                    const bool did_fast_idx = det_topk && idx_fast && !(eff_ikc_is_host && tc > 8) &&
+                    // NCX_IDX_R2=1 (opt-in, RDNA2): the one-wave scores kernel first; it reads the key cache with plain loads but was only measured on device memory, so a
+                    // host-mapped cache keeps the path below
+                    const bool did_r2_idx = det_topk && idx_fast && !eff_ikc_is_host && ncx_idx_r2() &&
+                        ncx::launch_dsa_indexer_scores_r2(idx_q + (size_t)t0 * IDX_HEADS * IDX_HD, idx_w + (size_t)t0 * IDX_HEADS, eff_ikc, d_idx_scores,
+                                                          p0 + t0, tc, IDX_HEADS, IDX_HD, st);
+                    const bool did_fast_idx = did_r2_idx || (det_topk && idx_fast && !(eff_ikc_is_host && tc > 8) &&
                         ncx::launch_dsa_indexer_scores_fast(idx_q + (size_t)t0 * IDX_HEADS * IDX_HD, idx_w + (size_t)t0 * IDX_HEADS,
-                                                            eff_ikc, d_idx_scores, p0 + t0, tc, IDX_HEADS, IDX_HD, smv, st);
+                                                            eff_ikc, d_idx_scores, p0 + t0, tc, IDX_HEADS, IDX_HD, smv, st));
                     if (!did_fast_idx) {
                         nc_dsa_indexer_topk(idx_q + (size_t)t0 * IDX_HEADS * IDX_HD, idx_w + (size_t)t0 * IDX_HEADS, eff_ikc, d_idx_scores,
                                             d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, IDX_HEADS, IDX_HD, DSA_TOPK, st, d_idx_topk_scratch,
@@ -10757,6 +10764,8 @@ static int ncx_vmmtest() {
 
 #include "ncx_pptest.inc"
 
+#include "ncx_idxtest.inc"
+
 static int ncx_main_impl(int argc, char** argv) {
     if (argc < 2) { std::fprintf(stderr, "usage: ncx s5check|run|golden|dumptaps --model PACK ...\n"); return 1; }
     {   // host wake-up policy of the per-layer router sync (NCX_SCHED=auto|spin|yield|block; spin measured no faster on the 3090 box)
@@ -11038,6 +11047,7 @@ static int ncx_main_impl(int argc, char** argv) {
         spec_arg = 0;
         if (conv_cache_mib_arg < 0) conv_cache_mib_arg = 0;
     }
+    if (cmd == "idxtest") return ncx_idxtest(argc, argv);  // the prompt indexer scores, RDNA2 one-wave kernel against the portable one (no model)
     if (cmd == "s5check") return cmd_s5check(model);
     if (cmd == "info") return cmd_info(model, info_kv);
     if (cmd == "plan") {
