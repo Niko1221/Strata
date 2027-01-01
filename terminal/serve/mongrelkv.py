@@ -728,9 +728,14 @@ def _validate_mkkv_summary(
     resolve_decoded = getattr(mk, "resolve_max_decoded_bytes", None)
     max_decoded = int(resolve_decoded()) if callable(resolve_decoded) else int(mk.MAX_DECODED_BYTES)
     if total_len > max_blob:
+        hard_max = int(getattr(mk, "_MAX_CONFIGURABLE_BYTE_LIMIT", 1 << 40))
+        hint = (
+            f"exceeds hard maximum {hard_max} bytes"
+            if total_len > hard_max
+            else f"set MONGRELKV_MAX_BLOB_BYTES to at least {total_len} to override"
+        )
         raise ValueError(
-            f"MKKV blob length {total_len} exceeds {max_blob} bytes "
-            f"(set MONGRELKV_MAX_BLOB_BYTES to override)"
+            f"MKKV blob length {total_len} exceeds {max_blob} bytes ({hint})"
         )
     if total_len < mk.MKKV_HEADER_BYTES:
         raise ValueError(f"MKKV blob truncated: {total_len} < {mk.MKKV_HEADER_BYTES}-byte header")
@@ -830,6 +835,7 @@ def _validate_mkkv_summary(
     pos = mk.MKKV_HEADER_BYTES
     total_decoded_bytes = 0
     observed_lids: list[int] = []
+    tensor_slices: list[tuple[int, int, int, int, int, Any]] = []
     prev_lid = -1
     for idx in range(n_layers):
         if pos + desc_size > total_len:
@@ -902,23 +908,29 @@ def _validate_mkkv_summary(
         if pos + need > total_len:
             raise ValueError(f"MKKV layer {lid} truncated payload: need {need} bytes at offset {pos}")
         total_decoded_bytes += n_el * 8
-        if total_decoded_bytes > max_decoded:
-            raise ValueError(
-                f"MKKV decoded FP32 size {total_decoded_bytes} exceeds {max_decoded} bytes "
-                f"(set MONGRELKV_MAX_DECODED_BYTES to override)"
-            )
 
         k_start = pos
         v_start = k_start + k_len
         ks_start = v_start + v_len
         vs_start = ks_start + ks_len
         pos = vs_start + vs_len
-
-        _check_tensor_view(mv[k_start:v_start], mv[ks_start:vs_start], lq)
-        _check_tensor_view(mv[v_start:ks_start], mv[vs_start:pos], lq)
+        tensor_slices.append((k_start, v_start, ks_start, vs_start, pos, lq))
 
     if pos != total_len:
         raise ValueError(f"MKKV trailing bytes after payload: {total_len - pos} unexpected byte(s)")
+    if total_decoded_bytes > max_decoded:
+        hard_max = int(getattr(mk, "_MAX_CONFIGURABLE_BYTE_LIMIT", 1 << 40))
+        hint = (
+            f"exceeds hard maximum {hard_max} bytes"
+            if total_decoded_bytes > hard_max
+            else f"set MONGRELKV_MAX_DECODED_BYTES to at least {total_decoded_bytes} to override"
+        )
+        raise ValueError(
+            f"MKKV decoded FP32 size {total_decoded_bytes} exceeds {max_decoded} bytes ({hint})"
+        )
+    for k_start, v_start, ks_start, vs_start, end_pos, lq in tensor_slices:
+        _check_tensor_view(mv[k_start:v_start], mv[ks_start:vs_start], lq)
+        _check_tensor_view(mv[v_start:ks_start], mv[vs_start:end_pos], lq)
 
     return _ValidatedPageSummary(
         page_format="mkkv",
