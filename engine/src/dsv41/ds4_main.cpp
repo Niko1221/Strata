@@ -1398,6 +1398,16 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         if (!P.imgs.empty()) m.set_images(P.imgs);
         m.set_cancel(stop_now);
         bool stopped = false;
+        // a prompt longer than one slice is read a slice at a time (STRATA_DS4_READ_SLICE, 131072; 0: one read, as
+        // before).  each finished slice is a checkpoint the next attempt continues; a stop during a slice goes back to
+        // the latest of those, so a long read that outlives the client's window is finished by the retry, not begun again
+        static const size_t read_slice = [] {
+            const char* v = std::getenv("STRATA_DS4_READ_SLICE");
+            return v ? (size_t) std::max(0, std::atoi(v)) : (size_t) 131072;
+        }();
+        bool sliced = false;
+        bool slice_base_set = false;   // (the conversation's own pictures, before this prompt's: kept, the slice's added)
+        std::vector<Pic> slice_base;
 
         while (ok && done < total) {
             if (stop_now()) {
@@ -1427,6 +1437,13 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                     for (size_t j = next_cut; j < cuts.size(); ++j) inner.push_back({cuts[j].pos, cuts[j].shared});
             }
             if (!inner.empty()) n = rest;
+            // (a long prompt: a slice at a time - capped here, the inner restore points dropped, so a slice is a plain
+            //  read that ends at a slice's end and is a checkpoint there)
+            if (!yield_fn && read_slice > 0 && n > read_slice && done + read_slice < total) {
+                n = read_slice;
+                inner.clear();
+                sliced = true;
+            }
             // (the prompt's end: the last token in the same run, the checkpoint before it kept on the way)
             const bool fin = done + n == total;
             const double f0 = tail_at >= 0 ? now_ms() : 0.0;   // (TailCost: the run's wall time)
@@ -1468,6 +1485,21 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 }
             }
             done += took;
+            if (sliced && ok && took == n && done < total) {
+                // a finished slice: a checkpoint the next attempt continues, and the conversation set aside with the
+                // pictures the state now holds (the conversation's own and the prompt's fully inside this slice)
+                m.checkpoint(0);
+                if (!slice_base_set) { slice_base = held; slice_base_set = true; }
+                held = slice_base;
+                for (const Pic& q : pics) {
+                    if (q.len == 0 || (size_t) q.start + q.len > done) continue;
+                    Pic h = q;
+                    h.rgb.clear();
+                    held.push_back(std::move(h));
+                }
+                slot_put(" at a read slice");
+                std::fflush(stderr);
+            }
             if (ok && next_cut < cuts.size() && done == (size_t) cuts[next_cut].pos) {
                 const bool sh = cuts[next_cut++].shared;
                 m.mark(sh);
@@ -1496,15 +1528,26 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         if (inject_fatal_now()) die_gpu_fatal("injected (DS4_INJECT_FATAL): an illegal memory access was encountered");
         if (!ok && gpu_fatal_text(err)) die_gpu_fatal(err);
         if (stopped || (!ok && m.cancelled())) {
-            const bool back = from > 0 && m.restore((int64_t) from) && (size_t) m.pos() == from;
+            // the slices already read stay: go back to the latest checkpoint at the position the read had reached (the
+            // last slice, or the conversation this prompt continued).  nothing read yet: back to that conversation, or a
+            // fresh state.  (held already holds the pictures the restored state has - kept up to date after each slice,
+            // or the conversation's own when the read goes back to before this prompt)
+            const int64_t at = m.pos();
+            bool back = at > 0 && m.restore(at) && m.pos() > 0;
+            if (!back && from > 0) back = m.restore((int64_t) from) && (size_t) m.pos() == from;
+            size_t kept = 0;
             if (!back) {
                 m.reset();
                 held.clear();
+            } else {
+                kept = (size_t) m.pos();
+                slot_put(" after a stopped read");
             }
-            std::fprintf(stderr, "ds4 serve: stopped while reading the prompt of %zu tokens, after %.0f ms%s\n",
-                         total, now_ms() - t0, back ? "; the conversation before it is kept" : "");
-            std::printf("DONE%s 0 %zu %.1f 0.0 cancel 0 0 %zu 0 0\n", tag.c_str(), r.ids.size(), now_ms() - t0,
-                        back ? from : (size_t) 0);
+            std::fprintf(stderr, "ds4 serve: stopped while reading the prompt of %zu tokens, after %.0f ms%s\n", total,
+                         now_ms() - t0,
+                         back ? (std::string("; ") + std::to_string(kept) + " tokens of it are kept").c_str() : "");
+            std::fflush(stderr);
+            std::printf("DONE%s 0 %zu %.1f 0.0 cancel 0 0 %zu 0 0\n", tag.c_str(), r.ids.size(), now_ms() - t0, kept);
             std::fflush(stdout);
             return false;
         }

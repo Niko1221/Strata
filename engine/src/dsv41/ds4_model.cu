@@ -15070,6 +15070,7 @@ struct Model::Impl {
             toks.push_back(tk[t]);
             ctoks.push_back(ctok(pos + t, tk[t]));
         }
+        slot_held = false;   // (the state grows now: a slot of it from before this run is not the conversation)
         warm_end();   // (the last prompt's warm-up: this one streams what it needs)
         if (!borrow_begin(borrow_C, err)) return false;
         struct Lent {   // (every way out: the room handed back once the devices are done with it)
