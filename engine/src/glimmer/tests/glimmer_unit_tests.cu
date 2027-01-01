@@ -5950,6 +5950,15 @@ static void test_sm86_tiled_kernels(const cudaDeviceProp& prop) {
                 for (int k = 2; k < K && ok; ++k) ok = row[k] == 0;
             }
             CHECK_TRUE(ok, "q6k i8 rounding case (row0=" + std::to_string(row0) + ") expected [127, 65]");
+            // dst is tile-relative (row r of the launch lands at row r); rows past a short tail must stay untouched.
+            bool tail_ok = true;
+            float poison_s;
+            std::memset(&poison_s, 0x55, sizeof poison_s);
+            for (int r = tn; r < 16; ++r) {
+                std::memcmp(&h_s[r], &poison_s, sizeof poison_s) == 0 || (tail_ok = false);
+                for (int k = 0; k < K && tail_ok; ++k) tail_ok = static_cast<uint8_t>(h_q[static_cast<size_t>(r) * K + k]) == 0x55;
+            }
+            CHECK_TRUE(tail_ok, "q6k i8 tail (row0=" + std::to_string(row0) + ") wrote past its rows");
         }
     }
     std::printf("[PASS] test_sm86_tiled_kernels (Q4_K/Q6_K/Q3_K/Q2_K/IQ4_XS + all 7 IQ*->R4Tiled + Hetero Pair/FFN + FP16/BF16/INT8)\n");

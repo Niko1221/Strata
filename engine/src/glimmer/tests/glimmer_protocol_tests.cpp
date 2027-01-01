@@ -744,19 +744,24 @@ BgenCommand lane_job(int n_ids, int max_new) {
     return b;
 }
 
-// Runs fn with stdout sent to a temp file and returns what was written.
-template <class Fn> std::string capture_stdout(Fn&& fn) {
+// Runs fn with stdout (and stderr too with both=true) sent to a temp file and returns what was written.
+template <class Fn> std::string capture_stdout(Fn&& fn, bool both = false) {
     std::fflush(stdout);
+    std::fflush(stderr);
     char path[] = "/tmp/glimmer_lanes_XXXXXX";
     const int fd = mkstemp(path);
     const int saved = fd >= 0 ? dup(1) : -1;
-    if (fd < 0 || saved < 0 || dup2(fd, 1) < 0) {
+    const int saved2 = both && fd >= 0 ? dup(2) : -1;
+    if (fd < 0 || saved < 0 || dup2(fd, 1) < 0 || (both && (saved2 < 0 || dup2(fd, 2) < 0))) {
+        if (saved >= 0) { dup2(saved, 1); close(saved); }
+        if (saved2 >= 0) { dup2(saved2, 2); close(saved2); }
         if (fd >= 0) { close(fd); unlink(path); }
-        if (saved >= 0) close(saved);
         return "SKIP";
     }
     fn();
     std::fflush(stdout);
+    std::fflush(stderr);
+    if (saved2 >= 0) { dup2(saved2, 2); close(saved2); }
     dup2(saved, 1);
     close(saved);
     std::string out;
@@ -795,8 +800,11 @@ void test_lane_same_slot_reuse() {
             pool.on_release = [&](int) { if (released++ == 0) { eng.after_first = nullptr; pool.submit(lane_job(41, 1)); } };
             pool.submit(lane_job(7, 8));
             for (int i = 0; i < 400 && (released < 2 || pool.busy(0)); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(5));
-        });
+        }, true);
+        if (out == "SKIP") { std::printf("[SKIP] test_lane_same_slot_reuse case 2 (no temp file)\n"); return; }
         CHECK(out.find("BDONE 0 1 cancel") != std::string::npos, "lanes: BDONE says cancel after a same-slot submit");
+        // The finished request's log line is written after the slot is freed: it must still report its own prompt.
+        CHECK(out.find("lane 0: prompt 7 ") != std::string::npos, "lanes: a cancelled request keeps its prompt after a same-slot submit");
         CHECK(out.find("DONE 1 41 ") != std::string::npos, "lanes: the next request on the slot still runs");
     }
     // 3. Sequence tracking from main: a BSTOP read by Lines ends the running request (BDONE ... cancel), and the next

@@ -64,7 +64,8 @@ public:
         }
         ln.cv.notify_all();
     }
-    std::function<void(int)> on_release;   // tests only: runs right after a slot is freed, before its last line
+    // Tests only: runs right after a slot is freed, before its last line. Not synchronised: set it before the first submit.
+    std::function<void(int)> on_release;
     void stop(int slot) {
         if (slot >= 0 && slot < size()) lanes_[static_cast<size_t>(slot)]->cancel = true;
     }

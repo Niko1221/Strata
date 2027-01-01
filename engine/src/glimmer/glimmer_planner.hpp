@@ -318,8 +318,6 @@ inline uint64_t glimmer_effective_vram_reserve(uint64_t vram_bytes, bool is_uma,
     return is_floor ? std::max(base, override_bytes) : override_bytes;
 }
 
-// --layer-split A,B,...: one positive count per card, summing to kGlimmerLayers. Fills out[l] = card of layer l.
-// Returns an empty string on success, else the reason (checked before anything is allocated).
 // Parses "A,B,..." for --layer-split: every field must be a plain non-negative decimal number, consumed completely
 // (rejects "18x", "16.5", "+3", empty fields and a trailing comma). Range and sum are checked by glimmer_layer_split_from_counts.
 inline std::string glimmer_parse_layer_counts(const std::string& text, std::vector<int>& out) {
@@ -341,6 +339,8 @@ inline std::string glimmer_parse_layer_counts(const std::string& text, std::vect
     }
 }
 
+// --layer-split A,B,...: one positive count per card, summing to kGlimmerLayers. Fills out[l] = card of layer l.
+// Returns an empty string on success, else the reason (checked before anything is allocated).
 inline std::string glimmer_layer_split_from_counts(const std::vector<int>& counts, int n_gpus, std::vector<int>& out) {
     out.clear();
     if (static_cast<int>(counts.size()) != n_gpus)
