@@ -499,6 +499,21 @@ void dot_rows_wide(const uint8_t* w, size_t row_bytes, int n, const void* const*
 
 template <int TY>
 void dot_rows_x_nt(int nt, const uint8_t* w, size_t row_bytes, int n, const void* const* act, float* const* out, int r0, int r1) {
+    if constexpr (TY == 23) {
+        // IQ4_XS signed weights reach -127: dot_rows_wide's (q8+128)*w8 overflows int16 in VPMADDUBSW; tile in <=6 via dot_rows_x.
+        for (int t0 = 0; t0 < nt; t0 += 6) {
+            const int k = nt - t0 < 6 ? nt - t0 : 6;
+            switch (k) {
+                case 1: dot_rows_x<23, 1>(w, row_bytes, n, act + t0, out + t0, r0, r1); break;
+                case 2: dot_rows_x<23, 2>(w, row_bytes, n, act + t0, out + t0, r0, r1); break;
+                case 3: dot_rows_x<23, 3>(w, row_bytes, n, act + t0, out + t0, r0, r1); break;
+                case 4: dot_rows_x<23, 4>(w, row_bytes, n, act + t0, out + t0, r0, r1); break;
+                case 5: dot_rows_x<23, 5>(w, row_bytes, n, act + t0, out + t0, r0, r1); break;
+                default: dot_rows_x<23, 6>(w, row_bytes, n, act + t0, out + t0, r0, r1); break;
+            }
+        }
+        return;
+    }
     switch (nt) {
         case 1: dot_rows_x<TY, 1>(w, row_bytes, n, act, out, r0, r1); break;
         case 2: dot_rows_x<TY, 2>(w, row_bytes, n, act, out, r0, r1); break;
@@ -677,7 +692,7 @@ static bool has_vpopcnt() {
 bool iq512_gather_on() noexcept { return gather; }
 
 bool iq512x_supported(int type) noexcept {
-    return has_vpopcnt() && (type == 16 || type == 17 || type == 18 || type == 21 || type == 22 || type == 29);
+    return has_vpopcnt() && (type == 16 || type == 17 || type == 18 || type == 21 || type == 22 || type == 23 || type == 29);
 }
 
 void iq512x_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
