@@ -61,7 +61,7 @@ class Connect(unittest.TestCase):
             self.assertIn("also reachable at http://192.168.1.5:8080/v1", t)
             self.assertIn("key sk-strata-", t)
             self.assertNotIn("abcdefghijklmnop", t)                      # masked until k
-            for name in ("OpenCode", "Codex CLI", "Claude Code", "Cline", "oh-my-pi", "pi (pi.dev)", "Hermes Agent", "OpenClaw", "DeepSeek Harness"):
+            for name in ("OpenCode", "Codex CLI", "Claude Code", "Cline", "oh-my-pi", "pi (pi.dev)", "Hermes Agent", "OpenClaw", "Qoder", "DeepSeek Harness"):
                 self.assertIn(name, t)
             self.assertIn("Vendor tested", t)
             self.assertIn("This server", t)
@@ -114,8 +114,12 @@ class Connect(unittest.TestCase):
             self.assertIn("Node 24.16", flat(app))
             await pilot.press("down")
             await pilot.pause(0.2)
+            self.assertIn("Qoder setup", flat(app))
+            self.assertIn("not loaded by Qoder", flat(app))
+            await pilot.press("down")
+            await pilot.pause(0.2)
             self.assertIn("built into the Strata app", flat(app))
-            await pilot.press("up", "up", "up", "up", "up", "up", "up", "up")
+            await pilot.press("up", "up", "up", "up", "up", "up", "up", "up", "up")
             await pilot.pause(0.2)
             self.assertIn("OpenCode setup", flat(app))
         self.run_app(case)

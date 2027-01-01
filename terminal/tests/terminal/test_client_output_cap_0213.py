@@ -39,6 +39,8 @@ class OutputCap(unittest.TestCase):
         self.assertIn('"maxTokens": 16384', render("pi", 131072)["files"][0]["text"])
         self.assertIn('"maxTokens": 16384', render("openclaw", 131072)["files"][0]["text"])
         self.assertIn('"maxTokens": 16384', render("cline", 131072)["files"][0]["text"])
+        self.assertIn('"maxOutputTokens": 4096', render("qoder", 32768)["files"][0]["text"])
+        self.assertIn('"maxOutputTokens": 16384', render("qoder", 131072)["files"][0]["text"])
         self.assertIn("CLAUDE_CODE_MAX_OUTPUT_TOKENS=4096", " ".join(render("claude-code", 32768)["limits"]))
 
     def test_the_opencode_block_keeps_the_fields_the_tested_clients_read(self):
