@@ -192,6 +192,16 @@ Mount the folder with the model's `.gguf`, `.strata`, or Hugging Face `.safetens
   and does not follow links).
 - Without `MODEL_PATH`, files you put into the volume by hand (`/data/Strata-data/models/<model folder>/`) are found as well, if they have the
   published names.
+- **Docker Desktop on Windows: copy the files into a Docker volume first.** In a folder mounted from a Windows drive, opening a file again
+  drops its pages from RAM, even locked ones, and the engine then reads the n-gram table from the drive during the answer. Qwen4-35B-A3B
+  IQ4_XS on an RTX 5090 Laptop (0.2.48, MTP and DFlash2 off) wrote prose at 112 tok/s from such a folder and at 178 tok/s from a volume. Copy the
+  files once:
+
+  ```powershell
+  docker run --rm --entrypoint cp -v C:\gguf\IQ4_XS:/from:ro -v strata-models:/to ghcr.io/niko1221/strata:0.2.48-cuda13 -r /from/. /to/
+  ```
+
+  Then mount the volume where the folder was: `-v strata-models:/models:ro`.
 
 ## The API key
 
