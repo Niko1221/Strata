@@ -105,6 +105,93 @@ int main() {
         CHECK(!r.hold && std::strcmp(r.reason, "exceeds_cap") == 0);
     }
 
+    // 7. #12875: cvec mismatch (0 -> 1 and 1 -> 0) stays eligible in both q4_lite and legacy builds.
+    {
+        auto base = [](bool q4_lite) {
+            EligibilityInput e{};
+            e.enabled = true;
+            e.single_stage = true;
+            e.prompt_cache = 4;
+            e.live_ok = true;
+            e.live_tokens = 5887;
+            e.prompt_tokens = 36;
+            e.max_new = 64;
+            e.q4_lite = q4_lite;
+            return e;
+        };
+        for (const bool q4 : {true, false}) {
+            for (const bool from_cvec : {false, true}) {
+                for (const bool to_cvec : {false, true}) {
+                    EligibilityInput e = base(q4);
+                    e.cvec_cached = from_cvec;
+                    e.want_cvec = to_cvec;
+                    CHECK(can_side_hold(e));
+                }
+            }
+            // Loop key mismatch stays blocked.
+            { EligibilityInput e = base(q4); e.cvec_cached = false; e.want_cvec = true; e.loop_match = false; CHECK(!can_side_hold(e)); }
+            // Shared safety invariants stay blocked even with cvec match or mismatch.
+            { EligibilityInput e = base(q4); e.enabled = false; CHECK(!can_side_hold(e)); }
+            { EligibilityInput e = base(q4); e.single_stage = false; CHECK(!can_side_hold(e)); }
+            { EligibilityInput e = base(q4); e.tp2_active = true; CHECK(!can_side_hold(e)); }
+            { EligibilityInput e = base(q4); e.batch = 1; CHECK(!can_side_hold(e)); }
+            { EligibilityInput e = base(q4); e.prompt_cache = 0; CHECK(!can_side_hold(e)); }
+            { EligibilityInput e = base(q4); e.has_req_imgs = true; CHECK(!can_side_hold(e)); }
+            { EligibilityInput e = base(q4); e.has_live_imgs = true; CHECK(!can_side_hold(e)); }
+            { EligibilityInput e = base(q4); e.live_ok = false; CHECK(!can_side_hold(e)); }
+            { EligibilityInput e = base(q4); e.live_tokens = kDefaultMinPrefix - 1; CHECK(!can_side_hold(e)); }
+            { EligibilityInput e = base(q4); e.from_live = true; CHECK(!can_side_hold(e)); }
+            { EligibilityInput e = base(q4); e.resume = 1; CHECK(!can_side_hold(e)); }
+            { EligibilityInput e = base(q4); e.slot_source = 0; CHECK(!can_side_hold(e)); }
+            { EligibilityInput e = base(q4); e.shared_kv = true; CHECK(!can_side_hold(e)); }
+        }
+        // q4_lite-specific guards.
+        { EligibilityInput e = base(true); e.swapped_parked = true; CHECK(!can_side_hold(e)); }
+        { EligibilityInput e = base(true); e.max_new = 0; CHECK(!can_side_hold(e)); }
+        { EligibilityInput e = base(true); e.has_incoming = true; e.cvec_cached = false; e.want_cvec = true; CHECK(can_side_hold(e)); }
+        { EligibilityInput e = base(true); e.borrow = true; e.cvec_cached = false; e.want_cvec = true; CHECK(can_side_hold(e)); }
+        // Legacy (#else) guards.
+        { EligibilityInput e = base(false); e.has_incoming = true; CHECK(!can_side_hold(e)); }
+        { EligibilityInput e = base(false); e.borrow = true; CHECK(!can_side_hold(e)); }
+        { EligibilityInput e = base(false); e.prompt_tokens = kDefaultMinPrefix; CHECK(!can_side_hold(e)); }
+        // Non-q4_lite mixed-cvec must fit inside the fixed 4064-token hold (prompt_tokens + max_new <= 4064).
+        for (const bool from_cvec : {false, true}) {
+            const bool to_cvec = !from_cvec;
+            // Reviewer case: 60K live chat, 36-tok side prompt, max_new=8192.
+            {
+                EligibilityInput e = base(false);
+                e.live_tokens = 60000; e.prompt_tokens = 36; e.max_new = 8192;
+                e.cvec_cached = from_cvec; e.want_cvec = to_cvec;
+                CHECK(!can_side_hold(e));
+                e.q4_lite = true;
+                CHECK(can_side_hold(e));
+            }
+            // Exact boundary: 36 + 4028 == 4064 allowed; 36 + 4029 == 4065 blocked.
+            { EligibilityInput e = base(false); e.prompt_tokens = 36; e.max_new = 4028; e.cvec_cached = from_cvec; e.want_cvec = to_cvec; CHECK(can_side_hold(e)); }
+            { EligibilityInput e = base(false); e.prompt_tokens = 36; e.max_new = 4029; e.cvec_cached = from_cvec; e.want_cvec = to_cvec; CHECK(!can_side_hold(e)); }
+            // Prompt past 4064, unbounded max_new, and overflow blocked.
+            { EligibilityInput e = base(false); e.prompt_tokens = 4070; e.max_new = 1; e.cvec_cached = from_cvec; e.want_cvec = to_cvec; CHECK(!can_side_hold(e)); }
+            { EligibilityInput e = base(false); e.prompt_tokens = 36; e.max_new = 0; e.cvec_cached = from_cvec; e.want_cvec = to_cvec; CHECK(!can_side_hold(e)); }
+            { EligibilityInput e = base(false); e.prompt_tokens = 36; e.max_new = -1; e.cvec_cached = from_cvec; e.want_cvec = to_cvec; CHECK(!can_side_hold(e)); }
+            { EligibilityInput e = base(false); e.prompt_tokens = 36; e.max_new = INT64_MAX; e.cvec_cached = from_cvec; e.want_cvec = to_cvec; CHECK(!can_side_hold(e)); }
+        }
+        // Q4 planner still sizes the same 60K/36/8192 request to 8320 tokens.
+        {
+            PlanInput in{};
+            in.live_tokens = 60000; in.side_prompt_tokens = 36; in.side_max_new = 8192;
+            in.max_cells = 131072; in.avail_ram = 16 * GiB;
+            const auto r = plan_side_hold(in);
+            CHECK(r.hold && r.save_upto == 8320);
+        }
+        // Same-mode non-q4_lite keeps existing behavior unchanged.
+        for (const bool same : {false, true}) {
+            EligibilityInput e = base(false);
+            e.live_tokens = 60000; e.prompt_tokens = 36; e.max_new = 8192;
+            e.cvec_cached = same; e.want_cvec = same;
+            CHECK(can_side_hold(e));
+        }
+    }
+
     std::printf("side_hold_cap_test: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }
