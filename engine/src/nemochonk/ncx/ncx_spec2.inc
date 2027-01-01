@@ -782,7 +782,12 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
     int am[Spec2::MAX_T];
     int n_acc = 0;
     if (K == 0) {
+        // Same deferral as the K > 0 window: the explicit committed-row ingest below covers this
+        // cycle, so every spec2 forward runs with ingestion deferred (and the same fast paths).
+        const bool saved_ing = e.df2_ingest_forward;
+        e.df2_ingest_forward = false;
         e.forward(vt.data(), 1);
+        e.df2_ingest_forward = saved_ing;
         if (sampler) {
             e.logits(0, 1);
             if (prepare_sampler) prepare_sampler(1);

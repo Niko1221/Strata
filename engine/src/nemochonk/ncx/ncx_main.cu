@@ -9474,7 +9474,9 @@ void Engine::forward(const int* ids, int T) {
     static const int dbgp = std::getenv("NCX_DBG_SKIP") ? std::atoi(std::getenv("NCX_DBG_SKIP")) : 0;  // timing probes: 4 = no GDP layers, 8 = no shared experts, 16 = no router/down/up of the routed branch
     static const int wstep_env = std::getenv("NCX_WIDE_STEP") ? std::atoi(std::getenv("NCX_WIDE_STEP")) : -1;
     const bool wstep_on = (wstep_env >= 0) ? (wstep_env != 0) : !pack.is_gguf;
-    const bool use_wstep = !tp_on() && wstep_on && T <= 8 && R == 3 && (H & 3) == 0 && taps_dir.empty() && !tap_cb && !sub_cb && !fuse_decode_ok(T) && dbgp == 0 && !spec_on && !df2_capture;
+    // wstep fuses the mixer-output write with the next FFN read downstream of the df2 tap copy, and
+    // defer_pool only restages expert-pool reads: both are safe for the deferred-ingest verify windows.
+    const bool use_wstep = !tp_on() && wstep_on && T <= 8 && R == 3 && (H & 3) == 0 && taps_dir.empty() && !tap_cb && !sub_cb && !fuse_decode_ok(T) && dbgp == 0 && !spec_on && (!df2_capture || !df2_ingest_forward);
     struct PendingWrite {
         const bf16* u0 = nullptr;
         const bf16* u1 = nullptr;
@@ -9586,7 +9588,7 @@ void Engine::forward(const int* ids, int T) {
         // nc-fastmtp: the routed experts read the PRE-mixer residual (ShortcutMoE), so a decode window runs the mixer on a second stream
         // beside the router / host id round trip / experts / up projection (BW-big entry of the arch table; NCX_OVERLAP=0 turns it off)
         const bool ov = l.ffn == 2 && l.mixer && acfg.shortcut_overlap && st2 && T <= 8 && !prof && !sub_cb && !peer && !df2_capture && ((!tier.full && !direct_pin_ok && !sm120_overlap_ok) || overlap_in_graphs);
-        const bool defer_pool = l.ffn == 2 && !tier.full && !direct_pin_ok && !sm120_overlap_ok && pool_overlap && !ov && (T <= 8 || (!record_hist && pp_defer && pp_cls_ok("NCX_PP_DEFER") && (std::getenv("NCX_PP_DEFER") || (double)arch.vram_bytes >= 7.5 * 1073741824.0))) && taps_dir.empty() && !sub_cb && !peer && !df2_capture;
+        const bool defer_pool = l.ffn == 2 && !tier.full && !direct_pin_ok && !sm120_overlap_ok && pool_overlap && !ov && (T <= 8 || (!record_hist && pp_defer && pp_cls_ok("NCX_PP_DEFER") && (std::getenv("NCX_PP_DEFER") || (double)arch.vram_bytes >= 7.5 * 1073741824.0))) && taps_dir.empty() && !sub_cb && !peer && (!df2_capture || !df2_ingest_forward);
         const bool near_res_p16 = !tier.full && !direct_pin_ok && !sm120_overlap_ok && tier.nhot_active > 0 && !pack.experts.empty() &&
                                   ((double)tier.nhot_active / (double)pack.experts.size() >= 0.98);
         const bool spec_active = spec_env_set ? spec_on : near_res_p16;
