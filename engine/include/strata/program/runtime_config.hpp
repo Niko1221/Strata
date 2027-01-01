@@ -1,10 +1,20 @@
 #pragma once
+
+#pragma push_macro("min")
+#undef min
+#pragma push_macro("max")
+#undef max
+
 #include "strata/execution/runtime_policy.hpp"
 #include "strata/spec/window_rule.hpp"
 #include "strata/prefill/routed_stream.hpp"
 #include "strata/kernels/e12_decode_contract.hpp"
 #include <atomic>
+#include <cstdint>
 #include <map>
+#include <initializer_list>
+#include <string>
+#include <utility>
 #include <mutex>
 #include <cstdio>
 #include <cstdlib>
@@ -18,34 +28,43 @@
 #endif
 namespace strata::program {
 class RuntimeConfig {
-    mutable std::mutex mu_;
-    mutable std::map<std::string,std::string,std::less<>> values_;
-    inline static std::atomic<const RuntimeConfig*> bound_{nullptr};
+    using Settings = std::map<std::string, std::string, std::less<>>;
+    Settings values_;
+
+    // Late defaults are visible only to legacy readers. Keep returned strings
+    // alive for the lifetime of their owner, including across lease teardown.
+    mutable Settings legacy_defaults_;
+    inline static std::mutex binding_mutex_;
+    inline static const RuntimeConfig* bound_ = nullptr;
+    // Monotonic epoch bumped on every Lease enter/exit and set_default() write
+    // so hot-loop readers (such as batch_window_planner) can cache lock-free.
+    inline static std::atomic<std::uint64_t> lease_epoch_{1};
     static bool tracked(std::string_view k){
-        return k.starts_with("STRATA_") || k=="CUDA_LAUNCH_BLOCKING" ||
+        return (k.size() >= 7 && k.substr(0, 7) == "STRATA_") || k=="CUDA_LAUNCH_BLOCKING" ||
+               k=="HIP_VISIBLE_DEVICES" || k=="ROCR_VISIBLE_DEVICES" || k=="CUDA_VISIBLE_DEVICES" ||
                k=="DEBUG_HIP_DYNAMIC_QUEUES" || k=="GPU_MAX_HW_QUEUES" ||
                k=="GPU_PINNED_MIN_XFER_SIZE";
     }
     const char* lookup(const char* name) const {
         if(!name || !*name)return nullptr;
-        std::lock_guard<std::mutex> lock(mu_);
         auto it=values_.find(name);
         return it==values_.end()?nullptr:it->second.c_str();
     }
-    void insert_default(const char* key,const char* val) const {
-        if(!key || !*key || !val || !tracked(key))return;
-        std::lock_guard<std::mutex> lock(mu_);
-        values_.emplace(key,val);
-    }
 public:
-    explicit RuntimeConfig(char* const* settings) {
+    using Defaults = std::initializer_list<std::pair<std::string_view, std::string_view>>;
+    explicit RuntimeConfig(char* const* settings, Defaults defaults = {}) {
         for(auto e=settings;e && *e;++e){
             std::string_view full(*e);
             const auto pos=full.find('=');
             if(pos!=full.npos && tracked(full.substr(0,pos)))
                 values_.emplace(std::string(full.substr(0,pos)),std::string(full.substr(pos+1)));
         }
+        for (const auto& [key, value] : defaults)
+            if (tracked(key)) values_.emplace(key, value);
     }
+    RuntimeConfig(const RuntimeConfig&) = delete;
+    RuntimeConfig& operator=(const RuntimeConfig&) = delete;
+
     std::optional<execution::RuntimePolicy> resolve(int width,const memory::Placement& facts,
               execution::ProjectionQualification qualification,int64_t block,int64_t fixed_chunk=0,
               std::optional<operations::PreparedPrefill> prepared={}) const {
@@ -132,7 +151,7 @@ public:
         if(malformed || !p.valid(quality,width,facts,fixed_chunk))return {};
         return p;
     }
-    static RuntimeConfig snapshot() {
+    static RuntimeConfig snapshot(Defaults defaults = {}) {
 #if defined(__APPLE__)
         auto env=*_NSGetEnviron();
 #elif defined(_WIN32)
@@ -140,29 +159,54 @@ public:
 #else
         auto env=::environ;
 #endif
-        return RuntimeConfig(env);
+        return RuntimeConfig(env, defaults);
     }
     class Lease {
-        bool installed=false;
+        bool installed = false;
     public:
         explicit Lease(const RuntimeConfig& cfg) {
-            const RuntimeConfig* none=nullptr;
-            installed=bound_.compare_exchange_strong(none,&cfg);
+            std::lock_guard<std::mutex> lock(binding_mutex_);
+            if (!bound_) {
+                bound_ = &cfg;
+                installed = true;
+                lease_epoch_.fetch_add(1, std::memory_order_release);
+            }
         }
         Lease(const RuntimeConfig&&)=delete;
         Lease(const Lease&)=delete;
         Lease& operator=(const Lease&)=delete;
-        ~Lease(){if(installed)bound_.store(nullptr);}
+        ~Lease() {
+            if (installed) {
+                std::lock_guard<std::mutex> lock(binding_mutex_);
+                bound_ = nullptr;
+                lease_epoch_.fetch_add(1, std::memory_order_release);
+            }
+        }
         explicit operator bool() const noexcept {return installed;}
     };
     const char* get(const char* name) const { return lookup(name); }
+    static std::uint64_t epoch() noexcept {
+        return lease_epoch_.load(std::memory_order_acquire);
+    }
     static const char* value(const char* name) {
-        auto cfg=bound_.load();
-        return cfg?cfg->lookup(name):std::getenv(name);
+        if (!name || !*name) return nullptr;
+        std::lock_guard<std::mutex> lock(binding_mutex_);
+        if (!bound_) return std::getenv(name);
+        if (const char* explicit_value = bound_->lookup(name)) return explicit_value;
+        const auto it = bound_->legacy_defaults_.find(name);
+        return it == bound_->legacy_defaults_.end() ? nullptr : it->second.c_str();
     }
     static void set_default(const char* key,const char* val) {
-        if(!key || !*key || !val)return;
-        if(auto cfg=bound_.load())cfg->insert_default(key,val);
+        if (!key || !val || !tracked(key)) return;
+        std::lock_guard<std::mutex> lock(binding_mutex_);
+        if (bound_ && !bound_->lookup(key)) {
+            if (bound_->legacy_defaults_.emplace(key, val).second) {
+                lease_epoch_.fetch_add(1, std::memory_order_release);
+            }
+        }
     }
 };
-}
+} // namespace strata::program
+
+#pragma pop_macro("max")
+#pragma pop_macro("min")
