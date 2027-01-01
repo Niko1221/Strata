@@ -1976,6 +1976,10 @@ function SentQuotes({ quotes, numbered, sources, exists }: { quotes: string[]; n
 function ToolCard({ tool: t, sessionId }: { tool: ToolCall; sessionId?: string | null }) {
     const [cancelling, setCancelling] = useState(false);
     const running = t.state === 'running' || !!t.background || t.mcpTask?.status === 'working' || t.mcpTask?.status === 'input_required';
+    const autoOpen = !!(running && (t.progress || t.mcpTask));
+    const [open, setOpen] = useState(false);
+    // Keep closed results searchable without matching long tool output against translation templates.
+    const result = !autoOpen && !open && t.result != null ? t.result : tr(t.result ?? t.effect);
     const pct = typeof t.progress?.pct === 'number' && Number.isFinite(t.progress.pct) ? Math.max(0, Math.min(100, t.progress.pct)) : null;
     const taskActive = !!t.mcpTask && (t.mcpTask.status === 'working' || t.mcpTask.status === 'input_required');
     const taskLabel = t.mcpTask?.status === 'input_required' ? 'Waiting for input'
@@ -1990,7 +1994,8 @@ function ToolCard({ tool: t, sessionId }: { tool: ToolCall; sessionId?: string |
           .catch(e => pushToast('error', tr('Could not cancel task'), plainError(e)))
           .finally(() => setCancelling(false));
     };
-    return <details className="disclosure tool-summary" data-running={running || undefined} open={!!(running && (t.progress || t.mcpTask)) || undefined}>
+    return <details className="disclosure tool-summary" data-running={running || undefined} open={autoOpen || undefined}
+      onToggle={event => setOpen(event.currentTarget.open)}>
       <summary>
         <Icon name="chevron" size={14}/>{tr(t.verb ?? t.name)}
         {t.target ? <><span>·</span><span className="tool-summary__target" title={t.target}>{t.target}</span></> : null}
@@ -2013,7 +2018,7 @@ function ToolCard({ tool: t, sessionId }: { tool: ToolCall; sessionId?: string |
           {taskActive && t.mcpTask.cancellable && sessionId && <Btn size="sm" variant="ghost" disabled={cancelling} onClick={onCancelTask}>{tr(cancelling ? 'Cancelling…' : 'Cancel task')}</Btn>}
         </div>}
         <code>{t.preview}</code>
-        <p className="small muted">{tr(t.result ?? t.effect)}</p>
+        <p className="small muted">{result}</p>
       </div>
     </details>;
 }
