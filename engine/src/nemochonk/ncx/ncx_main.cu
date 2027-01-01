@@ -19,6 +19,8 @@
 #include "strata/core/serve_stop_bound.hpp"
 #include "ncx_arch.hpp"
 #include "ncx_prefill_clamp.hpp"
+#include "ncx_batch_plan.hpp"
+#include "ncx_plan_json.hpp"
 #include "ncx_ram_policy.hpp"
 #include "ncx_cpu_expert.hpp"
 #include "ncx_kernels.hpp"
@@ -390,7 +392,11 @@ struct QLin {
     bool is_iq() const { return ncx::code_is_gguf_iq(code); }
 };
 
-constexpr int NCX_MAX_SLOTS = 4;
+constexpr int NCX_MAX_SLOTS = ncx::max_request_slots;
+constexpr auto& ncx_family = strata::models::nemochonk::kDescriptor;
+static_assert(ncx_family.moe.hidden_dim == H && ncx_family.moe.latent_dim == LAT && ncx_family.moe.intermediate_dim == IDIM &&
+              ncx_family.moe.num_experts == NEXP && ncx_family.moe.top_k == TOPK && ncx_family.num_residual_streams == R &&
+              ncx_family.vocab_size == VOCAB, "NCX dimensions must match the NemoChonk family descriptor");
 struct GdpState {
     bf16 *q_conv = nullptr, *k_conv = nullptr, *v_conv = nullptr;
     float* ssm = nullptr;
@@ -713,7 +719,7 @@ struct Engine {
 #else
         if (prefill_lt) (void)cublasLtDestroy(prefill_lt);
 #endif
-        if (arch_ready) (void)cudaDeviceSynchronize();
+        if (arch_kernels_configured) (void)cudaDeviceSynchronize();
         // Issue #11745 / #12882: explicitly unregister pinned host vectors and release pinned host allocations before destruction.
         if (h_lat_pin) { (void)cudaFreeHost(h_lat_pin); h_lat_pin = nullptr; h_lat_n = 0; }
         if (h_ycpu_pin) { (void)cudaFreeHost(h_ycpu_pin); h_ycpu_pin = nullptr; h_ycpu_n = 0; }
@@ -738,6 +744,14 @@ struct Engine {
     // Admission reads a sequence in prefill_slot. During a decode tick each row
     // belongs to a different sequence, even if its neighbours have just finished.
     int batch_slots = 1, prefill_slot = 0;
+    bool use_engine_builder = false;
+    bool arch_kernels_configured = false;
+    ncx::LoadFailureKind load_failure = ncx::LoadFailureKind::none;
+    ncx::Rejection last_builder_rejection{};
+    strata::execution::BuiltExecutionPlan planned_build{};
+    int planned_decode_rows = 1;
+    ncx::KvStorageMode planned_kv_storage = ncx::KvStorageMode::fixed_vram;
+    uint64_t planned_kv_growth_bytes = 0;
     std::function<bool(int)> reclaim_idle;  // installed only during continuous serving
     bool batch_decode = false;
     int row_slot[NCX_MAX_SLOTS]{}, row_pos[NCX_MAX_SLOTS]{};
@@ -2842,10 +2856,183 @@ struct Engine {
                 if (ids[t] == 10 && img_next < img_count) { CK(cudaMemcpyAsync(d_emb + (size_t)t * H, img_emb.data() + img_next * H, (size_t)H * 2, cudaMemcpyHostToDevice, st)); ++img_next; }
     }
 
+    static constexpr ncx::KvFormatId to_plan_kv(NcKvType t) noexcept {
+        switch (t) {
+            case NcKvType::Q8_0: return ncx::KvFormatId::q8_0;
+            case NcKvType::Q4_0: return ncx::KvFormatId::q4_0;
+            case NcKvType::FP8:  return ncx::KvFormatId::fp8;
+            case NcKvType::BF16:
+            default:             return ncx::KvFormatId::bf16;
+        }
+    }
+
     // Metadata-only plan of the start VRAM (no GPU needed): trunk + state + scratch + expert tier + CUDA context.
     // Calibrated against the measured READY footprint on the PRO 6000 (see logs-nc-cuda/plan_vs_ready.txt).
-    struct Plan { double ctx_gib = 0, trunk = 0, state = 0, kv_max = 0, scratch = 0, experts = 0, total = 0; bool full = true, elastic_kv = false; int nslots = 0; double budget = 0; };
-    static constexpr int MIN_POOL_SLOTS = 8;
+    struct Plan {
+        double ctx_gib = 0, trunk = 0, state = 0, kv_max = 0, scratch = 0, experts = 0, total = 0;
+        bool full = true, elastic_kv = false;
+        int nslots = 0, slots_at_context = 0, scratch_slots = 0, logit_rows_plan = 8;
+        double budget = 0, reserve_gib = 0, state_per_slot_gib = 0;
+        double kv_vmm_rounding_gib = 0, sm120_idx_gib = 0, kv_headroom_gib = 0, peak_kv_growth_gib = 0;
+        uint32_t max_slab_bytes = 0;
+    };
+    static constexpr int MIN_POOL_SLOTS = ncx::min_expert_pool_slots;
+    bool apply_text_plan(const Plan& p,
+                         ncx::KvStorageMode actual_storage,
+                         ncx::Rejection* rej_out = nullptr,
+                         bool log_success = true) {
+        if (!use_engine_builder) return true;
+        constexpr double gib = 1073741824.0;
+        if (!(p.budget > 0 && p.budget < static_cast<double>(SIZE_MAX) / gib && p.total >= 0 && p.total < static_cast<double>(SIZE_MAX) / gib)) {
+            const ncx::Rejection rej{"out_of_vram_budget", "invalid engine memory estimate", "memory"};
+            load_failure = ncx::LoadFailureKind::builder_rejected;
+            last_builder_rejection = rej;
+            if (rej_out) *rej_out = rej;
+            std::fprintf(stderr, "ncx: invalid engine memory estimate\n");
+            return false;
+        }
+        const bool expected_stream = (actual_storage == ncx::KvStorageMode::host_stream);
+        const bool expected_elastic = (actual_storage == ncx::KvStorageMode::elastic_vmm);
+        if ((kv_resident_arg > 0 && !expected_stream) || kv_stream_on != expected_stream || p.elastic_kv != expected_elastic) {
+            const ncx::Rejection rej{"kv_growth_required", "cannot allocate the requested KV storage mode", "kv"};
+            load_failure = ncx::LoadFailureKind::builder_rejected;
+            last_builder_rejection = rej;
+            if (rej_out) *rej_out = rej;
+            std::fprintf(stderr, "ncx: cannot allocate the requested KV storage mode\n");
+            return false;
+        }
+        const strata::execution::ExecutionBudget budget{Tmax, size_t(p.budget * gib), size_t(p.total * gib)};
+        const auto experts = static_cast<std::int64_t>(pack.experts.size());
+        const ncx::ExpertPlacement ep{experts, p.full, p.full ? 0 : p.slots_at_context, p.full ? 0 : p.scratch_slots};
+        const auto outcome = ncx::build_plan(batch_slots, budget, ep, to_plan_kv(kv_type), actual_storage);
+        if (!outcome) {
+            load_failure = ncx::LoadFailureKind::builder_rejected;
+            last_builder_rejection = outcome.rejection;
+            if (rej_out) *rej_out = outcome.rejection;
+            std::fprintf(stderr, "ncx: EngineBuilder rejected the plan (%s: %s)\n",
+                         outcome.rejection.code ? outcome.rejection.code : "rejected",
+                         outcome.rejection.message ? outcome.rejection.message : outcome.build.reason);
+            return false;
+        }
+        // Bind resident sequence count, decode width, KV growth budget, and placement before weight upload.
+        load_failure = ncx::LoadFailureKind::none;
+        last_builder_rejection = {};
+        planned_build = outcome.build.plan;
+        batch_slots = outcome.build.plan.execution.sequences;
+        planned_decode_rows = outcome.decode_rows;
+        planned_kv_storage = actual_storage;
+        planned_kv_growth_bytes = expected_elastic ? static_cast<uint64_t>(p.peak_kv_growth_gib * gib) : 0ull;
+        force_pool_for_elastic_kv = !outcome.build.plan.all_resident;
+        if (log_success) {
+            std::fprintf(stderr, "[ncx] EngineBuilder: %s, decode width %d, %s %s KV, %s experts\n",
+                         outcome.build.plan.verification.kernel == strata::execution::Kernel::gen ? "GEN" : "indexed",
+                         planned_decode_rows, ncx::kv_storage_name(actual_storage), nc_kv_type_name(kv_type),
+                         outcome.build.plan.all_resident ? "resident" : "pooled");
+        }
+        return true;
+    }
+
+    // Single authoritative pre-load feasibility gate shared by both `plan` and `serve`
+    // under --engine-builder. Uses pack metadata + declared/discovered hardware limits
+    // strictly BEFORE Section 1 reads or model/KV/VMM allocations.
+    struct BuilderPreloadResult {
+        bool ok = false;
+        ncx::LoadFailureKind failure = ncx::LoadFailureKind::none;
+        std::string io_err;
+        Plan plan{};
+        ncx::KvStorageMode storage = ncx::KvStorageMode::fixed_vram;
+        ncx::Rejection rejection{};
+    };
+
+    BuilderPreloadResult evaluate_builder_preload(const std::string& path,
+                                                  int ctx,
+                                                  int tmax_val,
+                                                  int req_slots,
+                                                  double input_total_gib,
+                                                  double cap_gib,
+                                                  bool have_arch_props,
+                                                  const ncx::ArchInfo& probed_arch,
+                                                  bool use_live_arch_rules,
+                                                  int kv_grow_resolved,
+                                                  int kv_resident_resolved,
+                                                  bool kv_arg_set,
+                                                  NcKvType kv_arg_val,
+                                                  bool golden,
+                                                  bool hist,
+                                                  double mtp_gib,
+                                                  bool log_success) {
+        BuilderPreloadResult out{};
+        const bool already_open = (!pack.path.empty() && pack.path == path && !pack.tensors.empty());
+        if (!already_open) {
+            std::string err;
+            if (!pack.open(path, err)) {
+                out.failure = ncx::LoadFailureKind::io_or_pack_error;
+                out.io_err = err.empty() ? ("open " + path + ": failed") : ("open " + path + ": " + err);
+                load_failure = out.failure;
+                return out;
+            }
+            if (pack.is_gguf && pack.gguf_kind != ncx::Pack::GGUF_MODEL) {
+                out.failure = ncx::LoadFailureKind::io_or_pack_error;
+                out.io_err = path + " is a companion file (" +
+                             (pack.gguf_kind == ncx::Pack::GGUF_MTP ? "MTP draft layer" : "vision projector") +
+                             "), not a model: give it with " +
+                             (pack.gguf_kind == ncx::Pack::GGUF_MTP ? "--dmtp5" : "--vision");
+                load_failure = out.failure;
+                return out;
+            }
+            if (!pack.have_e8p && !pack.is_gguf) {
+                out.failure = ncx::LoadFailureKind::io_or_pack_error;
+                out.io_err = "pack has no sq.e8p_tables";
+                load_failure = out.failure;
+                return out;
+            }
+        }
+        max_ctx = ctx;
+        Tmax = tmax_val;
+        batch_slots = req_slots;
+        vram_cap_gib = cap_gib;
+        want_golden = golden;
+        want_hist = hist;
+        mtp_gib_plan = mtp_gib;
+        kv_grow_arg = kv_grow_resolved;
+        kv_grow_checked = false;
+        kv_resident_arg = kv_resident_resolved;
+        if (kv_arg_set) {
+            kv_type = kv_arg_val;
+            kv_pinned = true;
+            kv_source = "from --kv";
+        }
+        if (use_engine_builder) {
+            if (use_live_arch_rules && have_arch_props) {
+                arch = probed_arch;
+                arch_ready = true;
+                acfg = ncx::arch_table(probed_arch.cls);
+                ncx::arch_vram_rules(acfg, probed_arch, cap_gib);
+            } else {
+                acfg = ncx::ArchConfig{};
+                arch_ready = false;
+            }
+            ncx::arch_apply_env(acfg);
+            acfg.reserve_gib = ncx::reserve_gib(acfg.reserve_gib, g_vram_reserve_mib, cap_gib);
+            const char* idx120 = std::getenv("NCX_SM120_IDX");
+            const char* kv120 = std::getenv("NCX_SM120_KV");
+            kv_stream_on = (kv_resident_resolved > 0);
+            kv_resident_cells = kv_stream_on
+                ? std::min(ctx, std::max(ncx::kKvResidentMinCells, (kv_resident_resolved + 255) & ~255))
+                : 0;
+            sm120_idx_on = !kv_stream_on && (idx120 && std::atoi(idx120) != 0);
+            sm120_kv_planar = !kv_stream_on &&
+                (kv_type == NcKvType::FP8 || (kv_type == NcKvType::Q8_0 && kv120 && std::atoi(kv120) != 0));
+        }
+        out.plan = plan(input_total_gib, cap_gib);
+        out.storage = kv_stream_on
+            ? ncx::KvStorageMode::host_stream
+            : (out.plan.elastic_kv ? ncx::KvStorageMode::elastic_vmm : ncx::KvStorageMode::fixed_vram);
+        out.ok = apply_text_plan(out.plan, out.storage, &out.rejection, log_success);
+        out.failure = out.ok ? ncx::LoadFailureKind::none : ncx::LoadFailureKind::builder_rejected;
+        return out;
+    }
+
     Plan plan(double total_gib, double cap_gib) const {
         Plan p;
         constexpr double GIB = 1073741824.0;
@@ -2882,15 +3069,29 @@ struct Engine {
             else if (pack.find(pre + "attention.wq.weight")) ++ndsa;
         }
         if (want_hist) state += (double)gdp_history_bytes((size_t)ngdp);  // zero-history compact ver_fused for single-launch gdp_commit_kernel
-        state += batch_slots * ngdp * ((double)(DQ + DK + DV) * 3 * 2 + (double)GDP_HEADS * GDP_V * GDP_QK * 4);
+        const double gdp_per_slot = ngdp * ((double)(DQ + DK + DV) * 3 * 2 + (double)GDP_HEADS * GDP_V * GDP_QK * 4);
+        state += batch_slots * gdp_per_slot;
+        p.state_per_slot_gib = gdp_per_slot / GIB;
         const size_t kv_rb = nc_kv_row_bytes(ATT_HD, kv_type);
         const size_t kv_scale_extra = (kv_type == NcKvType::FP8) ? (2u * sizeof(float)) : 0u;
         const size_t idx_f16_extra = sm120_idx_on ? ((size_t)IDX_HD * 2u) : 0u;
         const double kv_full_bytes = batch_slots * ndsa * (double)max_ctx * (double)(2 * kv_rb + kv_scale_extra + (size_t)IDX_HD * 2 + idx_f16_extra);
-        const bool elastic_plan = batch_slots > 1 || kv_elastic || (!kv_grow_checked && kv_grow_arg > 0) ||
-                                  (kv_grow_arg != 0 && !kv_stream_on && want_elastic_kv_budget(budget, max_ctx, arch_ready && arch.integrated));
+        const bool elastic_plan = !kv_stream_on && (batch_slots > 1 || kv_elastic || (!kv_grow_checked && kv_grow_arg > 0) ||
+                                  (kv_grow_arg != 0 && want_elastic_kv_budget(budget, max_ctx, arch_ready && arch.integrated)));
         p.elastic_kv = elastic_plan;
         p.kv_max = kv_full_bytes / GIB;
+        const ncx::KvStorageMode plan_storage = kv_stream_on
+            ? ncx::KvStorageMode::host_stream
+            : (elastic_plan ? ncx::KvStorageMode::elastic_vmm : ncx::KvStorageMode::fixed_vram);
+        const ncx::KvLayoutId plan_layout = (sm120_kv_planar || kv_type == NcKvType::FP8)
+            ? ncx::KvLayoutId::sm120_planar : ncx::KvLayoutId::interleaved;
+        const ncx::KvMemoryEstimate kv_est = ncx::estimate_kv_memory(
+            batch_slots, max_ctx, to_plan_kv(kv_type), plan_layout, plan_storage, sm120_idx_on,
+            kv_resident_cells, ncx::KvStreamLayer::idx_vram_on(), ncx::kv_vmm_granule_cuda, ndsa);
+        p.kv_vmm_rounding_gib = (double)kv_est.vmm_rounding_bytes / GIB;
+        p.sm120_idx_gib = (double)kv_est.sm120_idx_bytes / GIB;
+        p.kv_headroom_gib = (double)kv_est.headroom_bytes / GIB;
+        p.peak_kv_growth_gib = (double)kv_est.peak_growth_bytes / GIB;
         if (kv_stream_on) {
             // Only the compact VRAM resident cells + tiny one-layer staging pool (if kv_host_dma) live in VRAM!
             const double res_kv_bytes = (double)ndsa * ((double)kv_resident_cells * 2.0 * (double)kv_rb +
@@ -2915,7 +3116,10 @@ struct Engine {
         sc += (double)std::min(Tmax, idx_tile()) * max_ctx * 4 + (2052.0 + max_ctx) * 4;
         sc += T * NEXP * 4 + T * TOPK * 8 + T * LAT * 2 * 3 + T * LAT * 4 * 2 + T * TOPK * IDIM * 4 + T * TOPK * LAT * 4 + T * TOPK * (8192 + 32 * 4);
         sc += T * H * 2;                              // final_h
-        sc += (double)(want_golden ? std::min(Tmax, 128) : 8) * VOCAB * 4;
+        const double eff_vram = ncx::effective_vram_gib(arch_ready ? (double)arch.vram_bytes / GIB : total_gib, cap_gib);
+        const bool large_card = eff_vram >= 20.0;
+        p.logit_rows_plan = ncx::logits_rows(Tmax, want_golden, use_engine_builder && large_card);
+        sc += (double)p.logit_rows_plan * VOCAB * 4;
         sc += 8.0 * 12288 * 4 + (double)NEXP * 24 + (double)Tmax * TOPK * 4;
 #if !defined(STRATA_USE_HIP)
         const bool will_dp4a = Tmax >= 32 && pp_dp4a_requested(arch_ready && acfg.pp_dp4a);
@@ -2935,17 +3139,23 @@ struct Engine {
         p.state = state / GIB;
         p.scratch = sc / GIB;
         p.budget = budget;
+        p.reserve_gib = acfg.reserve_gib;
+        uint32_t mx = 0;
+        for (auto& x : pack.experts) mx = std::max(mx, x.bytes);
+        p.max_slab_bytes = mx;
         const double fixed = p.ctx_gib + p.trunk + p.state + p.scratch + vision_gib_plan + mtp_gib_plan;
-        const double avail = budget - fixed - acfg.reserve_gib;
-        if (e_total / GIB + 0.0625 <= avail) { p.full = true; p.experts = e_total / GIB; }
-        else {
-            p.full = false;
-            uint32_t mx = 0;
-            for (auto& x : pack.experts) mx = std::max(mx, x.bytes);
-            p.nslots = (int)std::min<double>((double)pack.experts.size(), std::max(0.0, avail) * GIB / (double)mx);
-            p.experts = std::max(0.0, avail);  // exact-size slots: the whole budget is pool (see setup_experts)
-        }
-        p.total = fixed + p.experts;
+        // Fixed KV is already in state. A FULL load cannot lend memory to growing contexts.
+        // Under --engine-builder, elastic KV growth includes exact VMM granule rounding + KV_HEADROOM.
+        const double growth = use_engine_builder && elastic_plan ? p.peak_kv_growth_gib : 0.0;
+        const ncx::PreloadPlacement pl = ncx::compute_preload_placement(
+            budget, fixed, acfg.reserve_gib, e_total / GIB, mx, static_cast<int>(pack.experts.size()),
+            growth, use_engine_builder, acfg.scratch_div, acfg.scratch_min, acfg.scratch_max);
+        p.full = pl.full;
+        p.nslots = pl.startup_slots;
+        p.scratch_slots = pl.scratch_slots;
+        p.slots_at_context = pl.slots_at_context;
+        p.experts = pl.experts_gib;
+        p.total = pl.total_gib;
         return p;
     }
 
@@ -3060,6 +3270,16 @@ struct Engine {
 bool Engine::load(const std::string& path, int ctx, int tmax) {
     max_ctx = ctx;
     Tmax = tmax;
+    load_failure = ncx::LoadFailureKind::io_or_pack_error;
+    last_builder_rejection = {};
+    // Reset preload-only host-stream, grow-checked, and sm120 feature flags so live runtime probes own allocation cleanly.
+    kv_grow_checked = false;
+    kv_stream_on = false;
+    kv_ssd_spill_on = false;
+    kv_resident_cells = 0;
+    kv_ram_cells = 0;
+    sm120_idx_on = false;
+    sm120_kv_planar = false;
     double t0 = now_s();
     std::string err;
     CK(cudaSetDevice(dev));
@@ -3098,6 +3318,11 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
             if (const char* kg = std::getenv("NCX_KV_GROW")) kv_grow_arg = std::atoi(kg) != 0 ? 1 : 0;
         }
         if (kv_type == NcKvType::FP8 && !sm120_ready) {
+            if (use_engine_builder) {
+                load_failure = ncx::LoadFailureKind::builder_rejected;
+                std::fprintf(stderr, "ncx: --kv fp8 requires Blackwell sm_120a (silent Q8_0 fallback forbidden under --engine-builder)\n");
+                return false;
+            }
             std::fprintf(stderr, "[ncx] --kv fp8 requires Blackwell sm_120a; falling back to Q8_0 KV\n");
             kv_type = NcKvType::Q8_0;
         }
@@ -3109,6 +3334,11 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
                                                               kv_resident_arg, kv_grow_arg);
         if (ksd.enabled) {
             if (kv_type == NcKvType::FP8) {
+                if (use_engine_builder) {
+                    load_failure = ncx::LoadFailureKind::builder_rejected;
+                    std::fprintf(stderr, "ncx: --kv fp8 cannot combine with --kv-resident host streaming under --engine-builder\n");
+                    return false;
+                }
                 std::fprintf(stderr, "[ncx] --kv fp8 is not combined with --kv-resident host streaming; falling back to Q8_0 KV\n");
                 kv_type = NcKvType::Q8_0;
             }
@@ -3144,6 +3374,7 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
             kv_grow_checked = true;
             for (int i = 1; i < batch_slots; ++i) {
                 if (!kv_elastic || !slot_kv(i).init(dev, (size_t)ctx)) {
+                    if (use_engine_builder) load_failure = ncx::LoadFailureKind::builder_rejected;
                     std::fprintf(stderr, "ncx: parallel requests require CUDA virtual memory support\n");
                     return false;
                 }
@@ -3177,20 +3408,36 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
             sm120_idx_on = !kv_stream_on && (idx120 && std::atoi(idx120) != 0);
             sm120_iq_single_on = (sg120 && std::atoi(sg120) != 0);
             sm120_prefill_on = (pf120 && std::atoi(pf120) != 0);
+        } else if (use_engine_builder) {
+            const char* kv120 = std::getenv("NCX_SM120_KV");
+            const char* idx120 = std::getenv("NCX_SM120_IDX");
+            if (idx120 && std::atoi(idx120) != 0) {
+                load_failure = ncx::LoadFailureKind::builder_rejected;
+                std::fprintf(stderr, "ncx: NCX_SM120_IDX requires Blackwell sm_120a (silent fallback forbidden under --engine-builder)\n");
+                return false;
+            }
+            if (kv_type == NcKvType::Q8_0 && kv120 && std::atoi(kv120) != 0) {
+                load_failure = ncx::LoadFailureKind::builder_rejected;
+                std::fprintf(stderr, "ncx: NCX_SM120_KV=1 requires Blackwell sm_120a (silent fallback forbidden under --engine-builder)\n");
+                return false;
+            }
         }
     }
-    if (!pack.open(path, err)) {
-        std::fprintf(stderr, "open %s: %s\n", path.c_str(), err.c_str());
-        return false;
-    }
-    if (pack.is_gguf && pack.gguf_kind != ncx::Pack::GGUF_MODEL) {
-        std::fprintf(stderr, "%s is a companion file (%s), not a model: give it with %s\n", path.c_str(),
-                     pack.gguf_kind == ncx::Pack::GGUF_MTP ? "MTP draft layer" : "vision projector", pack.gguf_kind == ncx::Pack::GGUF_MTP ? "--dmtp5" : "--vision");
-        return false;
-    }
-    if (!pack.have_e8p && !pack.is_gguf) {
-        std::fprintf(stderr, "pack has no sq.e8p_tables\n");
-        return false;
+    const bool pack_already_open = (!pack.path.empty() && pack.path == path && !pack.tensors.empty());
+    if (!pack_already_open) {
+        if (!pack.open(path, err)) {
+            std::fprintf(stderr, "open %s: %s\n", path.c_str(), err.c_str());
+            return false;
+        }
+        if (pack.is_gguf && pack.gguf_kind != ncx::Pack::GGUF_MODEL) {
+            std::fprintf(stderr, "%s is a companion file (%s), not a model: give it with %s\n", path.c_str(),
+                         pack.gguf_kind == ncx::Pack::GGUF_MTP ? "MTP draft layer" : "vision projector", pack.gguf_kind == ncx::Pack::GGUF_MTP ? "--dmtp5" : "--vision");
+            return false;
+        }
+        if (!pack.have_e8p && !pack.is_gguf) {
+            std::fprintf(stderr, "pack has no sq.e8p_tables\n");
+            return false;
+        }
     }
     {
         const double ts = now_s();
@@ -3210,7 +3457,9 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
         size_t fb0 = 0, tb0 = 0;
         ncx_mem_info(&fb0, &tb0);
         if (split_on()) used_base = tb0 - fb0;
-        if (!arch_ready) { ncx::detect_arch(dev, arch); acfg = ncx::arch_table(arch.cls); ncx::arch_vram_rules(acfg, arch, vram_cap_gib); ncx::arch_apply_env(acfg); if (g_vram_reserve_mib >= 0 && vram_cap_gib <= 0) acfg.reserve_gib = g_vram_reserve_mib / 1024.0;  /* with --vram-gib the host has already taken the person's reserve out of the cap (card less reserve): counting it again cut the pool 61% on a 5070 (0 slots with vision + 128K) */ ncx::set_expert_shapes(acfg.w1_rows_per_warp, acfg.w2_passes, acfg.expert_int8 ? 1 : 0); ncx::g_expert_i8 = acfg.expert_i8; ncx::g_trunk_dp = acfg.trunk_dp ? 1 : 0;
+        if (!arch_kernels_configured) {
+            if (!arch_ready) { ncx::detect_arch(dev, arch); acfg = ncx::arch_table(arch.cls); ncx::arch_vram_rules(acfg, arch, vram_cap_gib); ncx::arch_apply_env(acfg); acfg.reserve_gib = ncx::reserve_gib(acfg.reserve_gib, g_vram_reserve_mib, vram_cap_gib); arch_ready = true; }  /* with --vram-gib the host has already taken the person's reserve out of the cap (card less reserve): counting it again cut the pool 61% on a 5070 (0 slots with vision + 128K) */
+            ncx::set_expert_shapes(acfg.w1_rows_per_warp, acfg.w2_passes, acfg.expert_int8 ? 1 : 0); ncx::g_expert_i8 = acfg.expert_i8; ncx::g_trunk_dp = acfg.trunk_dp ? 1 : 0;
 #if defined(STRATA_USE_HIP)
             ncx::set_gemm_wmma(acfg.wmma_gemm);
             ncx::set_hip_lds_tb(acfg.hip_lds_tb ? 1 : 0);
@@ -3224,9 +3473,11 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
 #if !defined(STRATA_USE_HIP)
             ncx::set_expert_f16(acfg.expert_f16 && arch.cls == ncx::ArchClass::PASCAL_SM60);
 #endif
-            ncx::set_grouped_f16(acfg.grouped_f16); ncx::set_grouped_i8(acfg.grouped_i8); ncx::arch_print(arch, acfg); arch_ready = true;
+            ncx::set_grouped_f16(acfg.grouped_f16); ncx::set_grouped_i8(acfg.grouped_i8); ncx::arch_print(arch, acfg);
             overlap_in_graphs = std::getenv("NCX_OVERLAP_GRAPH") ? std::atoi(std::getenv("NCX_OVERLAP_GRAPH")) != 0 : acfg.shortcut_overlap;
-            ncpdl::g_on = (arch.sm >= 90 && !(std::getenv("NCX_PDL") && std::atoi(std::getenv("NCX_PDL")) == 0)) ? 1 : 0; }
+            ncpdl::g_on = (arch.sm >= 90 && !(std::getenv("NCX_PDL") && std::atoi(std::getenv("NCX_PDL")) == 0)) ? 1 : 0;
+            arch_kernels_configured = true;
+        }
 #if defined(STRATA_USE_HIP)
         // Unified HIP VMM now routes through kv_arena / pool_arena (--kv-grow); legacy ekv stays off.
         elastic_kv = false;
@@ -3251,7 +3502,7 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
         auto plan_tight = [&](const Plan& q) {
             return !q.full && (q.nslots < MIN_POOL_SLOTS || q.experts < 0.35);
         };
-        if (plan_tight(p) && !split_on() && !tp_on()) {  // the plan counts the whole model, not one stage/rank's share
+        if (!use_engine_builder && plan_tight(p) && !split_on() && !tp_on()) {  // the plan counts the whole model, not one stage/rank's share
             if (!kv_pinned && kv_type == NcKvType::BF16) {
                 kv_type = NcKvType::Q8_0;
                 std::fprintf(stderr, "[ncx] context %dK: auto-selected Q8_0 KV cache to preserve expert pool headroom\n", max_ctx / 1024);
@@ -3276,7 +3527,7 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
         // Guard FULL mode + elastic long-context KV: non-shrinkable FULL expert allocation cannot shed VRAM to KvArena,
         // so when FULL + DMTP + full max_ctx KV exceeds budget (e.g., IQ2_XXS @ 512K on 32 GB RTX 5090), auto-engage
         // streamed --kv-resident (preserving FULL VRAM experts & short-chat speed) or fall back to shrinkable VMM POOL.
-        if (p.full && kv_elastic && !kv_stream_on && !arch.integrated && peer_dev < 0 &&
+        if (!use_engine_builder && p.full && kv_elastic && !kv_stream_on && !arch.integrated && peer_dev < 0 &&
             (p.total + p.kv_max + acfg.reserve_gib > p.budget)) {
             bool switched_to_stream = false;
             if (kv_resident_arg < 0 && kv_grow_arg <= 0) {
@@ -3333,6 +3584,10 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
                              sm120_prefill_on ? "ON" : "off");
             }
         }
+        const ncx::KvStorageMode actual_kv_mode = kv_stream_on
+            ? ncx::KvStorageMode::host_stream
+            : (kv_elastic ? ncx::KvStorageMode::elastic_vmm : ncx::KvStorageMode::fixed_vram);
+        if (!apply_text_plan(p, actual_kv_mode)) return false;
         plan_total_gib = p.total;
         std::fprintf(stderr, "[ncx] PLAN: context %.2f + trunk %.2f + state %.2f (kv_max %.2f%s) + scratch %.2f + experts %.2f (%s%s) = %.2f GiB of budget %.2f GiB\n", p.ctx_gib, p.trunk,
                      p.state, p.kv_max, p.elastic_kv ? " elastic" : "", p.scratch, p.experts, p.full ? "full" : "pool ", p.full ? "" : std::to_string(p.nslots).c_str(), p.total, p.budget);
@@ -3362,6 +3617,7 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
     if (const char* no_split = std::getenv("NCX_PREFILL_NO_SPLIT_K"); no_split && std::atoi(no_split)) {
 #if !defined(STRATA_USE_HIP)
         if (arch.sm < 80 || cublasLtCreate(&prefill_lt) != CUBLAS_STATUS_SUCCESS) {
+            if (use_engine_builder && arch.sm < 80) load_failure = ncx::LoadFailureKind::builder_rejected;
             std::fprintf(stderr, "[ncx] NCX_PREFILL_NO_SPLIT_K needs cuBLASLt on sm_80 or newer\n");
             return false;
         }
@@ -3518,6 +3774,12 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
                 if (kv_stream_on) {
                     if (!d.kv_stream.init(max_ctx, kv_resident_cells, kv_rb, &bytes_state, &kv_stream_host_bytes,
                                           kv_ssd_spill_on ? kv_ram_cells : -1)) {
+                        if (use_engine_builder) {
+                            load_failure = ncx::LoadFailureKind::builder_rejected;
+                            std::fprintf(stderr, "ncx: streamed host KV allocation failed (silent VRAM fallback forbidden under --engine-builder)\n");
+                            for (auto& prev_l : L) if (prev_l.mixer == 2) prev_l.dsa.kv_stream.release();
+                            return false;
+                        }
                         // Graceful non-fatal fallback if host pinning or SSD spill init fails mid-load
                         std::fprintf(stderr, "[ncx] streamed DSA KV: host/SSD allocation failed; falling back to VRAM KV\n");
                         for (auto& prev_l : L) if (prev_l.mixer == 2) prev_l.dsa.kv_stream.release();
@@ -3720,7 +3982,10 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
     d_idx_scores = dalloc<float>(idx_scores_elems);
     idx_topk_scratch_words = std::max<size_t>((size_t)2052 + (size_t)max_ctx, (size_t)8 * (2048 + 8 + 2 * 256));
     d_idx_topk_scratch = dalloc<uint32_t>(idx_topk_scratch_words);
-    logit_rows = want_golden ? std::min(Tmax, 128) : ((arch.vram_bytes >= (20ull << 30) && Tmax >= 16) ? 16 : 8);
+    const double eff_vram_load = use_engine_builder
+        ? ncx::effective_vram_gib((double)arch.vram_bytes / 1073741824.0, vram_cap_gib)
+        : (double)arch.vram_bytes / 1073741824.0;
+    logit_rows = ncx::logits_rows(Tmax, want_golden, eff_vram_load >= 20.0);
     d_logits = dalloc<float>((size_t)logit_rows * VOCAB);
 #if !defined(STRATA_USE_HIP)
     if (!head_loras.load<NcGgufDir>(head_lora_paths, "nemochonk", H, VOCAB, logit_rows, true)) {
@@ -3791,10 +4056,43 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
     }
 #endif
     if (defer_setup_experts) {
+        load_failure = ncx::LoadFailureKind::none;
         reset();
         return true;
     }
     setup_experts();
+    const bool planned_full = !force_pool_for_elastic_kv;
+    if (use_engine_builder) {
+        size_t fb_post = 0, tb_post = 0;
+        ncx_mem_info(&fb_post, &tb_post);
+        uint64_t kv_peak_actual = 0;
+        if (kv_elastic) {
+            for (int i = 0; i < batch_slots; ++i) kv_peak_actual += slot_kv(i).reserved_bytes();
+            kv_peak_actual += ncx::kv_headroom_bytes_cuda;
+        }
+        ncx::PostAllocFacts facts{};
+        facts.planned_full = planned_full;
+        facts.actual_full = tier.full;
+        facts.kv_storage = planned_kv_storage;
+        facts.pool_elastic = pool_elastic;
+        facts.actual_pool_bytes = pool_elastic ? pool_arena.mapped_bytes() : bytes_experts;
+        facts.actual_nslots = tier.nslots;
+        facts.actual_nscratch = tier.nscratch;
+        facts.slot_bytes = static_cast<uint32_t>(tier.slot_bytes);
+        facts.free_bytes_after_experts = fb_post;
+        facts.kv_peak_growth_bytes = kv_peak_actual;
+        const auto post_chk = ncx::verify_post_alloc(
+            planned_build, facts, batch_slots, batch_slots, to_plan_kv(kv_type), kv_elastic);
+        if (!post_chk.ok) {
+            load_failure = ncx::LoadFailureKind::builder_rejected;
+            last_builder_rejection = post_chk.rejection;
+            std::fprintf(stderr, "ncx: post-allocation verification rejected builder plan (%s: %s)\n",
+                         post_chk.rejection.code ? post_chk.rejection.code : "schedule_mismatch",
+                         post_chk.rejection.message ? post_chk.rejection.message : "post-allocation mismatch");
+            return false;
+        }
+    }
+    load_failure = ncx::LoadFailureKind::none;
     reset();
     size_t fb = 0, tb = 0;
     ncx_mem_info(&fb, &tb);
@@ -4190,7 +4488,9 @@ void Engine::setup_experts() {
     uint32_t max_slab = 0;
     for (auto& x : pack.experts) max_slab = std::max(max_slab, x.bytes);
     tier.slot_bytes = max_slab;
-    tier.full = !peer && !tp_on() && !force_pool_for_elastic_kv && (n4 + (64ull << 20) <= avail);
+    const uint64_t full_growth_need = (use_engine_builder && kv_elastic) ? planned_kv_growth_bytes : 0ull;
+    tier.full = !peer && !tp_on() && !force_pool_for_elastic_kv &&
+                (n4 + (64ull << 20) <= avail) && (n4 + full_growth_need <= avail);
     // the table of every slab (copied from pre-populated h_tab_meta)
     std::vector<ncx::ExpDesc> tab = h_tab_meta;
     if (tier.full) {
@@ -4883,8 +5183,13 @@ void Engine::setup_experts() {
             const size_t min_bytes = (size_t)MIN_POOL_SLOTS * tier.slot_bytes;
             if (static_bytes > kv_hold + min_bytes) {
                 static_bytes = (static_bytes - kv_hold) & ~(size_t)16383;
-            } else if (static_bytes > min_bytes) {
+            } else if (!use_engine_builder && static_bytes > min_bytes) {
                 static_bytes = min_bytes & ~(size_t)16383;
+            } else if (use_engine_builder) {
+                std::fprintf(stderr, "ncx: static pool fallback cannot reserve full-context elastic KV headroom under --engine-builder\n");
+                tier.nslots = 0;
+                tier.nscratch = 0;
+                return;
             }
         }
         uint8_t* p = nullptr;
@@ -10758,7 +11063,7 @@ static int ncx_vmmtest() {
 #include "ncx_pptest.inc"
 
 static int ncx_main_impl(int argc, char** argv) {
-    if (argc < 2) { std::fprintf(stderr, "usage: ncx s5check|run|golden|dumptaps --model PACK ...\n"); return 1; }
+    if (argc < 2) { std::fprintf(stderr, "usage: ncx s5check|run|golden|dumptaps --model PACK ...\n       ncx serve|plan --model PACK [--parallel 1..4 --kv bf16 --engine-builder] [--kv-grow|--no-kv-grow (serial only)]\n"); return 1; }
     {   // host wake-up policy of the per-layer router sync (NCX_SCHED=auto|spin|yield|block; spin measured no faster on the 3090 box)
         const char* sv = std::getenv("NCX_SCHED");
         const std::string sm = sv ? sv : "auto";
@@ -10803,7 +11108,9 @@ static int ncx_main_impl(int argc, char** argv) {
     std::string model, ids_s, prompts, out, taps, teacher_dir, dmtp_path, vision_pack, vision_mode = "auto", image_path, ids_file, gpu_ids_arg;
     bool info_kv = false;
     bool vision_gpu = false;
-    bool kv_arg_set = false;
+    bool kv_arg_set = false, kv_arg_bad = false, use_engine_builder = false, plan_json_cli = false;
+    bool parallel_bad = false, vram_cap_bad = false, plan_total_bad = false, reserve_mib_bad = false;
+    int parallel_raw = 1;
     NcKvType kv_arg = NcKvType::BF16;
     int gpus_arg = -1, slots = 1;
     int gen = 0, max_prompts = 1 << 30, ctx = 8192, tmax = -1, first = 0;
@@ -10815,9 +11122,11 @@ static int ncx_main_impl(int argc, char** argv) {
     const char* pool_env = std::getenv("NCX_PEER_POOL");
     bool peer_pool_arg = pool_env && std::strcmp(pool_env, "1") == 0;
     int split_k = 0, split_dev = 1;
+    bool split_dev_explicit = false;
     double split_vram_gib = 0;
     int tp_arg = -1;  // -1 = auto (enabled on matched 2-GPU CUDA), 1 = force 1-GPU / disable TP, 2 = force TP=2
     int tp_dev = 1;
+    bool tp_dev_explicit = false;
     bool tp_staged_arg = false;
     bool tp_explicit = false;
     for (int i = arg_start; i < argc; ++i) {
@@ -10830,17 +11139,25 @@ static int ncx_main_impl(int argc, char** argv) {
                 kv_arg = parsed;
                 kv_arg_set = true;
                 ++i;
+            } else if (i + 1 < argc && argv[i + 1][0] != '-') {
+                kv_arg_bad = true;
+                ++i;
             } else {
                 info_kv = true;
             }
         }
+        else if (a == "--engine-builder") use_engine_builder = true;
+        else if (a == "--json") plan_json_cli = true;
         else if (a == "--parallel" || a == "--batch") {
             const auto n = nx();
-            if (n.size() != 1 || n[0] < '1' || n[0] > '0' + NCX_MAX_SLOTS) {
-                std::fprintf(stderr, "ncx: --parallel expects 1 to %d requests\n", NCX_MAX_SLOTS);
-                return 2;
+            bool digits = !n.empty();
+            for (char c : n) if (c < '0' || c > '9') digits = false;
+            parallel_raw = digits ? std::atoi(n.c_str()) : 0;
+            if (!digits || parallel_raw < 1 || parallel_raw > NCX_MAX_SLOTS) {
+                parallel_bad = true;
+            } else {
+                slots = parallel_raw;
             }
-            slots = n[0] - '0';
         }
         else if (a == "--gpus") gpus_arg = std::atoi(nx().c_str());
         else if (a == "--gpu-ids") gpu_ids_arg = nx();
@@ -10880,11 +11197,51 @@ static int ncx_main_impl(int argc, char** argv) {
         else if (a == "--kv-grow") kv_grow_cli = 1;
         else if (a == "--no-kv-grow") kv_grow_cli = 0;
         else if (a == "--tmax") { tmax = std::atoi(nx().c_str()); tmax_arg_set = true; }
-        else if (a == "--vram-gib") vram_cap = std::atof(nx().c_str());
-        else if (a == "--gpu-total-gib") plan_total = std::atof(nx().c_str());
+        else if (a == "--vram-gib") {
+            const std::string vs = nx();
+            char* end = nullptr;
+            const double v = std::strtod(vs.c_str(), &end);
+            if (vs.empty() || end == vs.c_str() || *end != '\0' || !std::isfinite(v) || v <= 0.0) {
+                vram_cap_bad = true;
+                vram_cap = std::atof(vs.c_str());
+            } else {
+                vram_cap = v;
+            }
+        }
+        else if (a == "--gpu-total-gib") {
+            const std::string ps = nx();
+            char* end = nullptr;
+            const double v = std::strtod(ps.c_str(), &end);
+            if (ps.empty() || end == ps.c_str() || *end != '\0' || !std::isfinite(v) || v <= 0.0) {
+                plan_total_bad = true;
+                plan_total = std::atof(ps.c_str());
+            } else {
+                plan_total = v;
+            }
+        }
         else if (a == "--ram-gib") ram_gib_arg = std::atof(nx().c_str());
-        else if (a == "--vram-reserve-mib") g_vram_reserve_mib = std::atof(nx().c_str());
-        else if (a == "--vram-reserve") g_vram_reserve_mib = std::atof(nx().c_str()) * 1024.0;
+        else if (a == "--vram-reserve-mib") {
+            const std::string rs = nx();
+            char* end = nullptr;
+            const double v = std::strtod(rs.c_str(), &end);
+            if (rs.empty() || end == rs.c_str() || *end != '\0' || !std::isfinite(v) || v < 0.0) {
+                reserve_mib_bad = true;
+                g_vram_reserve_mib = std::atof(rs.c_str());
+            } else {
+                g_vram_reserve_mib = v;
+            }
+        }
+        else if (a == "--vram-reserve") {
+            const std::string rs = nx();
+            char* end = nullptr;
+            const double v = std::strtod(rs.c_str(), &end);
+            if (rs.empty() || end == rs.c_str() || *end != '\0' || !std::isfinite(v) || v < 0.0) {
+                reserve_mib_bad = true;
+                g_vram_reserve_mib = std::atof(rs.c_str()) * 1024.0;
+            } else {
+                g_vram_reserve_mib = v * 1024.0;
+            }
+        }
         else if (a == "--predict") predict_arg = nx();
         else if (a == "--spec") spec_arg = std::atoi(nx().c_str());
         else if (a == "--no-mtp") no_mtp_arg = true;
@@ -10897,7 +11254,7 @@ static int ncx_main_impl(int argc, char** argv) {
         else if (a == "--peer-share0") peer_share0_arg = std::atof(nx().c_str());
         else if (a == "--vram-gib1") vram_cap1 = std::atof(nx().c_str());
         else if (a == "--layer-split") { split_k = std::atoi(nx().c_str()); if (split_k < 1) { std::fprintf(stderr, "--layer-split takes the number of blocks on the first GPU\n"); return 2; } }
-        else if (a == "--split-device") split_dev = std::atoi(nx().c_str());
+        else if (a == "--split-device") { split_dev = std::atoi(nx().c_str()); split_dev_explicit = true; }
         else if (a == "--split-vram-gib") split_vram_gib = std::atof(nx().c_str());
         else if (a == "--tp") {
             std::string tv = nx();
@@ -10907,8 +11264,60 @@ static int ncx_main_impl(int argc, char** argv) {
             else if (tv == "2") tp_arg = 2;
             else { std::fprintf(stderr, "--tp expects auto|1|2 (got '%s')\n", tv.c_str()); return 2; }
         }
-        else if (a == "--tp-device") tp_dev = std::atoi(nx().c_str());
+        else if (a == "--tp-device") { tp_dev = std::atoi(nx().c_str()); tp_dev_explicit = true; }
         else if (a == "--tp-staged") tp_staged_arg = true;
+    }
+    const int kv_grow_raw = kv_grow_cli;
+    const bool emit_probe_json = (cmd == "plan" && use_engine_builder && plan_json_cli);
+    auto make_base_probe = [&]() -> ncx::EngineProbeV1Input {
+        ncx::EngineProbeV1Input pr{};
+#if defined(STRATA_USE_HIP)
+        pr.backend = "hip";
+#else
+        pr.backend = "cuda";
+#endif
+        pr.engine_version = NCX_VERSION;
+        pr.model_pack = model;
+        pr.context_tokens = std::max(1, ctx);
+        pr.requested_sequences = std::max(1, parallel_bad ? parallel_raw : slots);
+        pr.kv_format = Engine::to_plan_kv(kv_arg_set ? kv_arg : parse_kv_type());
+        if (kv_grow_raw >= 0) { pr.has_kv_grow = true; pr.kv_grow = (kv_grow_raw > 0); }
+        if (tmax > 0) { pr.has_prefill_chunk = true; pr.prefill_chunk = tmax; }
+        pr.vision_mode = ncx::normalize_vision_mode(vision_mode, !vision_pack.empty());
+        if (!dmtp_path.empty()) { pr.drafter = "dmtp5"; pr.drafter_selected = "mtp"; }
+        else if (!predict_arg.empty()) { pr.drafter = "predict"; pr.drafter_selected = "none"; }
+        else if (spec_arg > 0) { pr.drafter = "spec"; pr.drafter_selected = "none"; }
+        else { pr.drafter = "none"; pr.drafter_selected = "none"; }
+        if (!vram_cap_bad && std::isfinite(vram_cap) && vram_cap > 0.0) { pr.has_vram_budget_gib = true; pr.vram_budget_gib = vram_cap; }
+        if (!plan_total_bad && std::isfinite(plan_total) && plan_total > 0.0) { pr.has_gpu_total_gib = true; pr.gpu_total_gib = plan_total; }
+        if (!reserve_mib_bad && std::isfinite(g_vram_reserve_mib) && g_vram_reserve_mib >= 0.0 && g_vram_reserve_mib <= 1e9) {
+            pr.has_vram_reserve_mib = true;
+            pr.vram_reserve_mib = (int)std::llround(g_vram_reserve_mib);
+        }
+        pr.vision_resolved_mode = vision_pack.empty() ? "off" : "rejected";
+        pr.vision_supported_in_builder = false;
+        pr.quality_mode = (pr.kv_format == ncx::KvFormatId::q4_0 || pr.kv_format == ncx::KvFormatId::fp8) ? "approx" : "bounded";
+        return pr;
+    };
+    auto reject_probe_json = [&](const ncx::Rejection& rej) -> int {
+        auto pr = make_base_probe();
+        pr.feasible = false;
+        pr.rejection = rej;
+        pr.kv_placement_known = false;
+        pr.limiting_factor = ncx::infer_limiting_factor(false, rej, false, false);
+        if (!vision_pack.empty() && std::strcmp(ncx::normalize_rejection_code(rej.code), "vision_unsupported_in_engine_builder") == 0)
+            pr.vision_rejection_reason = rej.message ? rej.message : "";
+        if (std::strcmp(ncx::normalize_rejection_code(rej.code), "drafter_unsupported_in_engine_builder") == 0)
+            pr.drafter_rejection_reason = rej.message ? rej.message : "";
+        std::printf("%s\n", ncx::format_engine_probe_v1_json(pr).c_str());
+        return 2;
+    };
+    if (parallel_bad) {
+        if (emit_probe_json) {
+            return reject_probe_json({"parallel_exceeds_max_sequences", "NCX --parallel expects 1 to 4 requests", "schedule"});
+        }
+        std::fprintf(stderr, "ncx: --parallel expects 1 to %d requests\n", NCX_MAX_SLOTS);
+        return 2;
     }
     if (split_k > 0) {
         const char* no = (cmd != "serve" && cmd != "bench" && cmd != "spec2" && cmd != "run") ? "another command than serve/bench/spec2/run" : peer_dev_arg != -1 ? "--peer-device" : !vision_pack.empty() ? "--vision"
@@ -10916,20 +11325,30 @@ static int ncx_main_impl(int argc, char** argv) {
 #if defined(STRATA_USE_HIP)
         no = "the HIP build";
 #endif
-        if (no) { std::fprintf(stderr, "--layer-split does not support %s\n", no); return 2; }
+        if (no) {
+            if (emit_probe_json) {
+                return reject_probe_json({"backend_unsupported", "NCX --engine-builder requires a single GPU without multi-GPU routing", "topology"});
+            }
+            std::fprintf(stderr, "--layer-split does not support %s\n", no);
+            return 2;
+        }
     }
+    int req_gpu_count = 0;
     if (!gpu_ids_arg.empty() || gpus_arg > 0) {
         std::vector<int> req_ids = gpu_ids_arg.empty() ? std::vector<int>{} : parse_ids(gpu_ids_arg);
-        const int req_n = std::max(gpus_arg, (int)req_ids.size());
-        if (req_n > 2) {
+        req_gpu_count = std::max(gpus_arg, (int)req_ids.size());
+        if (req_gpu_count > 2) {
+            if (emit_probe_json) {
+                return reject_probe_json({"backend_unsupported", "NCX --engine-builder requires a single GPU without multi-GPU routing", "backend"});
+            }
             std::fprintf(stderr,
                          "[ncx] error: --gpus %d / --gpu-ids '%s' requests %d GPUs, but the ncx runtime supports 1-2 GPUs "
                          "(--peer-auto / --peer-device / --peer-pool). Select 1-2 GPUs via CUDA_VISIBLE_DEVICES and --peer-auto.\n",
-                         gpus_arg, gpu_ids_arg.c_str(), req_n);
+                         gpus_arg, gpu_ids_arg.c_str(), req_gpu_count);
             return 2;
         }
-        if (req_n == 1 && !tp_explicit) tp_arg = 1;  // --gpus 1 pins single-GPU execution
-        if (req_n == 2 && peer_dev_arg == -1 && split_k == 0) {  // --layer-split picks the second card itself
+        if (req_gpu_count == 1 && !tp_explicit) tp_arg = 1;  // --gpus 1 pins single-GPU execution
+        if (req_gpu_count == 2 && peer_dev_arg == -1 && split_k == 0) {  // --layer-split picks the second card itself
             if (req_ids.size() == 2 && req_ids[0] == 0) tp_dev = req_ids[1];
             if (tp_arg == 1 || !vision_pack.empty()) {
                 if (req_ids.size() == 2 && req_ids[0] == 0) peer_dev_arg = req_ids[1];
@@ -10937,9 +11356,17 @@ static int ncx_main_impl(int argc, char** argv) {
             }
         }
     }
-    // Reject a requested peer/split/tp before auto discovery can collapse it to a single device.
-    if (slots > 1 && (peer_dev_arg != -1 || peer_pool_arg || split_k > 0 || tp_arg == 2)) {
-        std::fprintf(stderr, "ncx: --parallel requires a single GPU without peer routing\n");
+    const ncx::MultiGpuRequestFlags mgpu_flags{
+        req_gpu_count, gpus_arg, peer_dev_arg, peer_pool_arg, peer_staged_arg,
+        peer_share0_arg, vram_cap1, split_k, split_dev_explicit, split_vram_gib,
+        tp_arg, tp_dev_explicit, tp_staged_arg};
+    // Reject a requested peer/split/tp/multi-GPU before auto discovery can collapse it to a single device.
+    if ((slots > 1 || use_engine_builder) &&
+        (peer_dev_arg != -1 || peer_pool_arg || split_k > 0 || tp_arg == 2 || req_gpu_count > 1)) {
+        if (emit_probe_json) {
+            return reject_probe_json({"backend_unsupported", "NCX parallel and EngineBuilder modes require a single GPU without multi-GPU routing", "backend"});
+        }
+        std::fprintf(stderr, "ncx: parallel and EngineBuilder modes require a single GPU without multi-GPU routing\n");
         return 2;
     }
     // E13 TP=2 auto-selection on matched 2-GPU CUDA (0 user env vars), with automatic fallback to peer on asymmetric GPUs
@@ -10950,7 +11377,7 @@ static int ncx_main_impl(int argc, char** argv) {
         const bool env_tp_off = std::getenv("NCX_TP_AUTO") && std::atoi(std::getenv("NCX_TP_AUTO")) == 0;
         const bool user_wants_multi = (tp_arg == 2) || (tp_explicit && tp_arg == -1) || (gpus_arg == 2);
         const bool peer_or_split_explicit = (peer_dev_arg >= 0) || peer_pool_arg || (split_k > 0);
-        if (cmd_tp_ok && slots <= 1 && !peer_or_split_explicit && vision_pack.empty() && tp_arg != 1 && (!env_tp_off || user_wants_multi)) {
+        if (cmd_tp_ok && slots <= 1 && !use_engine_builder && !peer_or_split_explicit && vision_pack.empty() && tp_arg != 1 && (!env_tp_off || user_wants_multi)) {
             int nd = 0;
             if (cudaGetDeviceCount(&nd) == cudaSuccess && nd >= 2 && tp_dev >= 0 && tp_dev < nd && tp_dev != 0) {
                 ncx::ArchInfo a0, a1;
@@ -10979,7 +11406,7 @@ static int ncx_main_impl(int argc, char** argv) {
         // e.g. 2x Quadro P6000 48 GB or 2x/3x RTX 3090) and single-GPU was not pinned (--gpus 1 / --tp 1),
         // TP=2 is skipped for vision, so auto-enable --peer-device (which auto-switches EP-2 -> PEER-POOL
         // if full experts do not fit) instead of leaving helper GPUs completely empty.
-        if (cmd_tp_ok && slots <= 1 && !peer_or_split_explicit && !vision_pack.empty() && tp_arg != 1 && gpus_arg != 1 && !use_tp2 && peer_dev_arg == -1) {
+        if (cmd_tp_ok && slots <= 1 && !use_engine_builder && !peer_or_split_explicit && !vision_pack.empty() && tp_arg != 1 && gpus_arg != 1 && !use_tp2 && peer_dev_arg == -1) {
             int nd = 0;
             if (cudaGetDeviceCount(&nd) == cudaSuccess && nd >= 2 && tp_dev >= 0 && tp_dev < nd && tp_dev != 0) {
                 ncx::ArchInfo a0, a1;
@@ -11005,13 +11432,126 @@ static int ncx_main_impl(int argc, char** argv) {
     if (tmax <= 0) {
         ncx::ArchInfo ai0;
         tmax = 512;
-        if (cudaSetDevice(0) == cudaSuccess && ncx::detect_arch(0, ai0)) { ncx::ArchConfig ac0 = ncx::arch_table(ai0.cls); ncx::arch_vram_rules(ac0, ai0, vram_cap); ncx::arch_apply_env(ac0); tmax = ac0.default_tmax; const double eff_v = vram_cap > 0 ? std::min((double)ai0.vram_bytes / 1073741824.0, vram_cap) : (double)ai0.vram_bytes / 1073741824.0; if (!std::getenv("NCX_TMAX") && eff_v < 10.0) tmax = std::min(tmax, 512); }  // a big prefill chunk costs scratch VRAM: cards under 10 GiB keep 512 at most (nc-vast: 5080 15.5 GiB prefill 402 -> 430 tok/s at 1024, decode unchanged)
+        const bool offline_declared_plan = (use_engine_builder && cmd == "plan" && plan_total > 0.0);
+        const bool ok_arch0 = offline_declared_plan ? false
+            : (use_engine_builder ? ncx::detect_arch(0, ai0)
+                                  : (cudaSetDevice(0) == cudaSuccess && ncx::detect_arch(0, ai0)));
+        if (ok_arch0) { ncx::ArchConfig ac0 = ncx::arch_table(ai0.cls); ncx::arch_vram_rules(ac0, ai0, vram_cap); ncx::arch_apply_env(ac0); tmax = ac0.default_tmax; const double eff_v = vram_cap > 0 ? std::min((double)ai0.vram_bytes / 1073741824.0, vram_cap) : (double)ai0.vram_bytes / 1073741824.0; if (!std::getenv("NCX_TMAX") && eff_v < 10.0) tmax = std::min(tmax, 512); }  // a big prefill chunk costs scratch VRAM: cards under 10 GiB keep 512 at most (nc-vast: 5080 15.5 GiB prefill 402 -> 430 tok/s at 1024, decode unchanged)
     }
     if (kv_resident_cli < 0) {
         if (const char* kr = std::getenv("NCX_KV_RESIDENT")) kv_resident_cli = std::atoi(kr);
     }
     if (kv_grow_cli < 0) {
         if (const char* kg = std::getenv("NCX_KV_GROW")) kv_grow_cli = std::atoi(kg) != 0 ? 1 : 0;
+        else if (const char* ek = std::getenv("NCX_ELASTIC_KV")) kv_grow_cli = std::atoi(ek) != 0 ? 1 : 0;
+    }
+    const int kv_grow_cli_raw = kv_grow_cli;
+    const int kv_resident_cli_raw = kv_resident_cli;
+    ncx::ArchInfo ai_probe{};
+    bool have_device_props = false;
+    bool have_live_gpu = false;
+    size_t live_fb_probe = 0, live_tb_probe = 0;
+    ncx::PreloadHardwareLimits hw_lim{};
+    hw_lim.declared_gpu_total_gib = plan_total;
+    hw_lim.requested_vram_cap_gib = vram_cap;
+#if !defined(STRATA_USE_HIP)
+    if (use_engine_builder && (cmd == "serve" || plan_total <= 0.0)) {
+        // Stage 1 device discovery uses cudaGetDeviceProperties only (zero primary CUDA context).
+        if (ncx::detect_arch(0, ai_probe) && ai_probe.vram_bytes > 0) {
+            have_device_props = true;
+            hw_lim.has_device_props = true;
+            hw_lim.device_total_gib = (double)ai_probe.vram_bytes / 1073741824.0;
+        }
+    }
+#endif
+    auto probe_live_free_vram = [&]() {
+#if !defined(STRATA_USE_HIP)
+        if (have_live_gpu) return;
+        if (cudaSetDevice(0) == cudaSuccess && (have_device_props || ncx::detect_arch(0, ai_probe))) {
+            if (!have_device_props && ai_probe.vram_bytes > 0) {
+                have_device_props = true;
+                hw_lim.has_device_props = true;
+                hw_lim.device_total_gib = (double)ai_probe.vram_bytes / 1073741824.0;
+            }
+            ncx_mem_info(&live_fb_probe, &live_tb_probe);
+            if (live_tb_probe > 0) {
+                have_live_gpu = true;
+                const double tot_g = (double)live_tb_probe / 1073741824.0;
+                const double free_plus_ctx = (double)live_fb_probe / 1073741824.0 + 0.78;
+                hw_lim.has_live_free_probe = true;
+                hw_lim.live_free_plus_ctx_gib = std::min(tot_g, free_plus_ctx);
+            }
+        }
+#endif
+    };
+    auto validate_builder_cli = [&](bool use_live_free, int& grow_out, int& res_out) -> ncx::CliValidationResult {
+        ncx::CliPlanRequest cli_req{};
+#if defined(STRATA_USE_HIP)
+        cli_req.backend = strata::execution::Backend::hip;
+#else
+        cli_req.backend = strata::execution::Backend::cuda;
+#endif
+        cli_req.is_plan_cmd = (cmd == "plan");
+        cli_req.is_serve_cmd = (cmd == "serve");
+        cli_req.slots = slots;
+        cli_req.ctx = ctx;
+        cli_req.tmax = tmax;
+        cli_req.plan_total_gib = plan_total;
+        cli_req.budget_gib = ncx::resolve_effective_budget_gib(hw_lim, use_live_free);
+        cli_req.vram_cap_invalid = vram_cap_bad;
+        cli_req.plan_total_invalid = plan_total_bad;
+        cli_req.reserve_mib_invalid = reserve_mib_bad;
+        cli_req.integrated = have_device_props && ai_probe.integrated;
+        cli_req.kv_arg_set = kv_arg_set;
+        cli_req.kv_arg_invalid = kv_arg_bad || info_kv;
+        cli_req.kv_format = Engine::to_plan_kv(kv_arg_set ? kv_arg : parse_kv_type());
+        const char* kv120 = std::getenv("NCX_SM120_KV");
+        const char* idx120 = std::getenv("NCX_SM120_IDX");
+        const char* nosk = std::getenv("NCX_PREFILL_NO_SPLIT_K");
+        cli_req.kv_layout = (cli_req.kv_format == ncx::KvFormatId::fp8 ||
+                             (cli_req.kv_format == ncx::KvFormatId::q8_0 && kv120 && std::atoi(kv120) != 0))
+            ? ncx::KvLayoutId::sm120_planar : ncx::KvLayoutId::interleaved;
+        cli_req.sm120_idx_on = (idx120 && std::atoi(idx120) != 0);
+        cli_req.no_split_k = (nosk && std::atoi(nosk) != 0);
+        if (have_device_props) {
+            cli_req.sm_version = ai_probe.sm;
+            cli_req.sm120_ready = ncx::is_sm120a_capable(ai_probe.sm);
+        }
+        cli_req.kv_grow_cli = kv_grow_cli_raw;
+        cli_req.kv_resident_cli = kv_resident_cli_raw;
+        cli_req.has_vision = !vision_pack.empty();
+        cli_req.has_dmtp5 = !dmtp_path.empty();
+        cli_req.has_predict = !predict_arg.empty();
+        cli_req.spec_arg = spec_arg;
+        cli_req.has_peer = ncx::has_multi_gpu_request(mgpu_flags);
+#if !defined(STRATA_USE_HIP)
+        cli_req.has_head_lora = !head_files.paths.empty();
+#endif
+        const auto res = ncx::validate_cli_request(cli_req);
+        grow_out = kv_grow_cli_raw;
+        res_out = kv_resident_cli_raw;
+        if (res.ok) {
+            if (res.storage == ncx::KvStorageMode::elastic_vmm) {
+                grow_out = 1;
+                res_out = 0;
+            } else if (res.storage == ncx::KvStorageMode::fixed_vram) {
+                grow_out = 0;
+                res_out = 0;
+            } else if (res.storage == ncx::KvStorageMode::host_stream) {
+                grow_out = 0;
+            }
+        }
+        return res;
+    };
+    if (use_engine_builder) {
+        const auto cli_res = validate_builder_cli(/*use_live_free=*/false, kv_grow_cli, kv_resident_cli);
+        if (!cli_res.ok) {
+            if (emit_probe_json) return reject_probe_json(cli_res.rejection);
+            std::fprintf(stderr, "ncx: --engine-builder rejected request (%s: %s)\n",
+                         cli_res.rejection.code, cli_res.rejection.message);
+            return 2;
+        }
+        spec_arg = 0;
     }
     // Text batches can borrow larger scratch. Exclusive image GEN cannot,
     // so keep its original chunk boundaries for vision-enabled launches.
@@ -11040,33 +11580,197 @@ static int ncx_main_impl(int argc, char** argv) {
     }
     if (cmd == "s5check") return cmd_s5check(model);
     if (cmd == "info") return cmd_info(model, info_kv);
+
+    // Unified two-stage pre-load feasibility gate shared by BOTH `plan` and `serve`.
+    // Stage 1: metadata + declared/discovered device total (zero CUDA context, zero Section 1 read).
+    // Stage 2: ONLY if Stage 1 passes and live free VRAM must be verified, probe live free VRAM
+    //          and re-evaluate before any sm120/VMM/Section 1/weight allocation.
+    auto run_builder_preload_gate = [&](Engine& target, bool log_final_success) -> Engine::BuilderPreloadResult {
+        target.use_engine_builder = use_engine_builder;
+        const bool is_serve = (cmd == "serve");
+        const bool use_live_arch = (have_device_props && plan_total <= 0.0);
+        const bool golden = (cmd == "golden" || taps == "golden");
+        const bool hist = (cmd == "serve" && spec_arg != 0) || (cmd == "plan" && (spec_arg > 0 || !dmtp_path.empty()));
+        const double stage1_total = use_engine_builder
+            ? ncx::resolve_preload_total_gib(hw_lim, /*use_live_free=*/false)
+            : (plan_total > 0.0 ? plan_total : 94.97);
+        double mtp_gib = 0.0;
+        if (!dmtp_path.empty()) {
+            const double p_bud = vram_cap > 0.0 ? std::min(stage1_total, vram_cap) : stage1_total;
+            mtp_gib = mtp_plan_gib(p_bud, dmtp_path);
+        }
+        const bool will_probe_live = use_engine_builder && ncx::needs_live_free_probe(is_serve, hw_lim);
+        auto res = target.evaluate_builder_preload(
+            model, ctx, tmax, slots, stage1_total, vram_cap,
+            have_device_props, ai_probe, use_live_arch,
+            kv_grow_cli, kv_resident_cli, kv_arg_set, kv_arg,
+            golden, hist, mtp_gib,
+            /*log_success=*/log_final_success && !will_probe_live);
+        if (!res.ok || !will_probe_live) return res;
+
+        // Stage 1 succeeded against total VRAM upper bound; now verify live free VRAM before model load.
+        probe_live_free_vram();
+        int live_grow = kv_grow_cli, live_res = kv_resident_cli;
+        const auto live_cli = validate_builder_cli(/*use_live_free=*/true, live_grow, live_res);
+        if (!live_cli.ok) {
+            Engine::BuilderPreloadResult rej_out{};
+            rej_out.ok = false;
+            rej_out.failure = ncx::LoadFailureKind::builder_rejected;
+            rej_out.rejection = live_cli.rejection;
+            target.load_failure = rej_out.failure;
+            target.last_builder_rejection = live_cli.rejection;
+            std::fprintf(stderr, "ncx: --engine-builder rejected request (%s: %s)\n",
+                         live_cli.rejection.code, live_cli.rejection.message);
+            return rej_out;
+        }
+        kv_grow_cli = live_grow;
+        kv_resident_cli = live_res;
+        const double stage2_total = ncx::resolve_preload_total_gib(hw_lim, /*use_live_free=*/true);
+        return target.evaluate_builder_preload(
+            model, ctx, tmax, slots, stage2_total, vram_cap,
+            have_device_props, ai_probe, /*use_live_arch_rules=*/(have_device_props && plan_total <= 0.0),
+            kv_grow_cli, kv_resident_cli, kv_arg_set, kv_arg,
+            golden, hist, mtp_gib,
+            /*log_success=*/log_final_success);
+    };
+
     if (cmd == "plan") {
         Engine pe;
-        std::string err;
-        if (!pe.pack.open(model, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
-        pe.max_ctx = ctx;
-        pe.batch_slots = slots;
-        pe.kv_grow_arg = kv_grow_cli;
-        if (kv_arg_set) pe.kv_type = kv_arg;
-        pe.Tmax = tmax;
-        pe.want_golden = (taps == "golden");
-        pe.want_hist = spec_arg > 0 || !dmtp_path.empty();  // DMTP loads history even with --spec 0; a plain dry-run stays unchanged
-        if (!dmtp_path.empty()) {
-            const double p_bud = vram_cap > 0 ? std::min(plan_total > 0 ? plan_total : 94.97, vram_cap) : (plan_total > 0 ? plan_total : 94.97);
-            pe.mtp_gib_plan = mtp_plan_gib(p_bud, dmtp_path);  // excludes GDP rollback history (counted in want_hist)
+        const auto pre = run_builder_preload_gate(pe, /*log_final_success=*/true);
+        if (pre.failure == ncx::LoadFailureKind::io_or_pack_error) {
+            if (emit_probe_json) {
+                return reject_probe_json({"pack_open_failed", pre.io_err.empty() ? "failed to open model pack" : pre.io_err.c_str(), "pack"});
+            }
+            std::fprintf(stderr, "%s\n", pre.io_err.c_str());
+            return 1;
         }
-        Engine::Plan p = pe.plan(plan_total > 0 ? plan_total : 94.97, vram_cap);
+        const Engine::Plan& p = pre.plan;
+        const ncx::KvStorageMode plan_mode = pre.storage;
+        const ncx::Rejection& plan_rej = pre.rejection;
+        const bool ok_plan = pre.ok;
+        if (emit_probe_json) {
+            if (!ok_plan && p.budget <= 0.0) return reject_probe_json(plan_rej);
+            constexpr double MIB_PER_GIB = 1024.0;
+            constexpr double GIB = 1073741824.0;
+            auto pr = make_base_probe();
+            pr.feasible = ok_plan;
+            if (!ok_plan) pr.rejection = plan_rej;
+            pr.kv_storage = plan_mode;
+            pr.kv_placement_known = true;
+            pr.ssd_spill = pe.kv_ssd_spill_on;
+            pr.has_kv_mib = true;
+            const double kv_total_mib = (plan_mode == ncx::KvStorageMode::elastic_vmm ? p.peak_kv_growth_gib : p.kv_max) * MIB_PER_GIB;
+            pr.total_mib_at_ctx = kv_total_mib;
+            pr.per_slot_mib_at_ctx = kv_total_mib / (double)std::max(1, slots);
+            pr.kv_growth_safe = ok_plan;
+            pr.resident_conversations = ok_plan ? pe.batch_slots : 0;
+            pr.max_resident_safe = ok_plan ? pe.batch_slots : 0;
+            pr.effective_decode_width = ok_plan ? pe.planned_decode_rows : 0;
+            pr.min_decode_rows = ok_plan ? 1 : 0;
+            pr.verification_rows = ok_plan ? pe.planned_decode_rows : 0;
+            pr.split_windows = false;
+            pr.private_state_isolated = (slots > 1) || ok_plan;
+            pr.cancel_supported = true;
+            pr.has_expert_metrics = true;
+            pr.full_vram = p.full;
+            pr.total_experts = static_cast<int>(pe.pack.experts.size());
+            pr.vram_slots_at_idle = p.full ? pr.total_experts : p.nslots;
+            pr.vram_slots_at_full_ctx = p.full ? pr.total_experts : p.slots_at_context;
+            pr.unshrinkable_scratch_slots = p.full ? 0 : p.scratch_slots;
+            pr.floor_slots_required = p.full ? 0 : (p.scratch_slots + ncx::min_expert_pool_slots);
+            pr.vram_resident_pct = pr.total_experts > 0
+                ? (100.0 * (double)pr.vram_slots_at_full_ctx / (double)pr.total_experts) : 0.0;
+            pr.experts_vram_mib = p.experts * MIB_PER_GIB;
+            const double total_exp_mib = ((double)pe.pack.sec_len[4] / GIB) * MIB_PER_GIB;
+            pr.experts_ram_mib = std::max(0.0, total_exp_mib - pr.experts_vram_mib);
+            pr.experts_ssd_mib = 0.0;
+            pr.has_prefill_metrics = true;
+            pr.chunk_tokens = tmax;
+            pr.effective_window_tokens = tmax;
+            pr.scratch_vram_mib = p.scratch * MIB_PER_GIB;
+            pr.logits_rows = p.logit_rows_plan;
+            if (slots > 1 && !tmax_arg_set && tmax == ncx::BATCH_PREFILL_ROWS)
+                pr.chunk_cap_reason = "batch_prefill_rows_cap";
+            pr.has_vram_metrics = true;
+            pr.usable_budget_mib = p.budget * MIB_PER_GIB;
+            if (plan_total <= 0.0 && have_live_gpu && live_tb_probe > 0) {
+                pr.has_free_vram_probe = true;
+                pr.free_vram_at_probe_mib = (double)live_fb_probe / 1048576.0;
+                pr.external_vram_used_mib = (double)(live_tb_probe > live_fb_probe ? (live_tb_probe - live_fb_probe) : 0) / 1048576.0;
+            }
+            pr.safety_reserve_mib = p.reserve_gib * MIB_PER_GIB;
+            pr.context_overhead_mib = p.ctx_gib * MIB_PER_GIB;
+            pr.trunk_mib = p.trunk * MIB_PER_GIB;
+            pr.state_mib = p.state * MIB_PER_GIB;
+            pr.state_per_slot_mib = p.state_per_slot_gib * MIB_PER_GIB;
+            pr.sm120_idx_cache_mib = p.sm120_idx_gib * MIB_PER_GIB;
+            pr.vmm_granule_rounding_mib = p.kv_vmm_rounding_gib * MIB_PER_GIB;
+            pr.has_cuda_graph_pool = (slots > 1);
+            pr.cuda_graph_pool_mib = 0.0;
+            pr.init_peak_mib = p.total * MIB_PER_GIB;
+            pr.steady_idle_mib = p.total * MIB_PER_GIB;
+            const ncx::KvLayoutId pr_layout = (pe.sm120_kv_planar || pe.kv_type == NcKvType::FP8)
+                ? ncx::KvLayoutId::sm120_planar : ncx::KvLayoutId::interleaved;
+            const ncx::KvMemoryEstimate pr_kv_est = ncx::estimate_kv_memory(
+                slots, ctx, Engine::to_plan_kv(pe.kv_type), pr_layout, plan_mode, pe.sm120_idx_on,
+                pe.kv_resident_cells, ncx::KvStreamLayer::idx_vram_on());
+            pr.kv_at_0pct_mib = p.elastic_kv ? 0.0 : ((double)pr_kv_est.static_vram_bytes / 1048576.0);
+            pr.kv_at_50pct_mib = p.elastic_kv ? (0.5 * kv_total_mib) : pr.kv_at_0pct_mib;
+            pr.kv_at_100pct_mib = p.elastic_kv ? kv_total_mib : pr.kv_at_0pct_mib;
+            if (plan_mode == ncx::KvStorageMode::host_stream) {
+                pr.has_host_ram_pinned = true;
+                pr.host_ram_pinned_mib = (double)pr_kv_est.host_pinned_bytes / 1048576.0;
+            }
+            pr.prefill_scratch_peak_mib = p.scratch * MIB_PER_GIB;
+            pr.vision_encode_peak_mib = 0.0;
+            const double exp_at_peak_mib = p.full
+                ? pr.experts_vram_mib
+                : ((double)pr.vram_slots_at_full_ctx * (double)p.max_slab_bytes / 1048576.0);
+            const double fixed_mib = (p.ctx_gib + p.trunk + p.state + p.scratch) * MIB_PER_GIB;
+            pr.worst_case_total_peak_mib = fixed_mib + (p.elastic_kv ? kv_total_mib : 0.0) + exp_at_peak_mib;
+            pr.headroom_at_peak_mib = pr.usable_budget_mib - pr.safety_reserve_mib - pr.worst_case_total_peak_mib;
+            pr.has_max_safe_tokens = true;
+            pr.max_safe_tokens = ok_plan ? ctx : 0;
+            pr.limiting_factor = ncx::infer_limiting_factor(ok_plan, plan_rej, true, p.full);
+            pr.legacy.present = true;
+            pr.legacy.context_gib = p.ctx_gib;
+            pr.legacy.trunk_gib = p.trunk;
+            pr.legacy.state_gib = p.state;
+            pr.legacy.kv_max_gib = p.kv_max;
+            pr.legacy.kv_elastic = p.elastic_kv;
+            pr.legacy.scratch_gib = p.scratch;
+            pr.legacy.experts_gib = p.experts;
+            pr.legacy.full = p.full;
+            pr.legacy.pool_slots = p.nslots;
+            pr.legacy.slots_at_context = p.slots_at_context;
+            pr.legacy.scratch_slots = p.scratch_slots;
+            pr.legacy.planned_start_vram_gib = p.total;
+            pr.legacy.budget_gib = p.budget;
+            std::printf("%s\n", ncx::format_engine_probe_v1_json(pr).c_str());
+            return ok_plan ? 0 : 2;
+        }
+        if (!ok_plan) return 2;
         std::printf("{\"context_gib\":%.3f,\"trunk_gib\":%.3f,\"state_gib\":%.3f,\"kv_max_gib\":%.3f,\"kv_elastic\":%s,\"scratch_gib\":%.3f,\"experts_gib\":%.3f,\"expert_mode\":\"%s\",\"pool_slots\":%d,\"planned_start_vram_gib\":%.3f,\"budget_gib\":%.2f}\n",
                     p.ctx_gib, p.trunk, p.state, p.kv_max, p.elastic_kv ? "true" : "false", p.scratch, p.experts, p.full ? "full" : "pool", p.nslots, p.total, p.budget);
         return 0;
     }
     Engine e;
+    if (cmd == "serve" && use_engine_builder) {
+        const auto pre = run_builder_preload_gate(e, /*log_final_success=*/false);
+        if (!pre.ok) {
+            if (pre.failure == ncx::LoadFailureKind::io_or_pack_error) {
+                std::fprintf(stderr, "%s\n", pre.io_err.c_str());
+            }
+            return ncx::load_failure_exit_code(pre.failure);
+        }
+    }
     e.kv_resident_arg = kv_resident_cli;
 #if !defined(STRATA_USE_HIP)
     e.head_lora_paths = std::move(head_files.paths);
 #endif
     e.kv_grow_arg = kv_grow_cli;
     e.batch_slots = slots;
+    e.use_engine_builder = use_engine_builder;
     // A replay captured for one slot would retain its recurrence pointers.
     if (slots > 1) e.use_graph = false;
     if (kv_arg_set) {
@@ -11164,7 +11868,7 @@ static int ncx_main_impl(int argc, char** argv) {
         e.keep_full_lm_head = !dmtp_path.empty() || (cmd == "tkbench");
     }
 #endif
-    if (!e.load(model, ctx, tmax)) return 1;
+    if (!e.load(model, ctx, tmax)) return ncx::load_failure_exit_code(e.load_failure);
     if (e.Tmax < slots) { std::fprintf(stderr, "ncx: insufficient scratch for --parallel\n"); return 2; }
     tmax = e.Tmax;  // propagate any tight-VRAM long-context Tmax clamp (e.g., 512 -> 256 at 128K, #11238)
 #if !defined(STRATA_USE_HIP)
@@ -11286,9 +11990,17 @@ static int ncx_main_impl(int argc, char** argv) {
     if (!vision_pack.empty() && vision_enc.is_ondemand_gpu() && (cmd == "serve" || cmd == "image")) {
         size_t fb_v = 0, tb_v = 0;
         const size_t eff_fb_v = e.budget_free_vram(&fb_v, &tb_v);
-        const size_t warm_thresh = vision_enc.estimated_weight_bytes() + (1ull << 30);
-        // Auto Warm-Keep ONLY when 100% of experts already fit in VRAM AND >= ViT + 1 GiB remains free inside budget.
-        if (e.tier.full && eff_fb_v >= warm_thresh) {
+        uint64_t unmapped_kv_bytes = 0;
+        if (e.kv_elastic) {
+            for (int i = 0; i < e.batch_slots; ++i) {
+                const size_t res = e.slot_kv(i).reserved_bytes();
+                const size_t map = e.slot_kv(i).mapped_bytes();
+                if (res > map) unmapped_kv_bytes += (res - map);
+            }
+            unmapped_kv_bytes += ncx::kv_headroom_bytes_cuda;
+        }
+        // Auto Warm-Keep ONLY when 100% of experts already fit in VRAM AND >= ViT + 1 GiB + unmapped growing KV remains free inside budget.
+        if (ncx::warm_keep_vision_safe(e.tier.full, eff_fb_v, vision_enc.estimated_weight_bytes(), unmapped_kv_bytes)) {
             std::string verr;
             const double tl = now_s();
             if (vision_enc.ensure_gpu_loaded(verr)) {
