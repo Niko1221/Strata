@@ -905,7 +905,7 @@ class RuntimeTests(unittest.TestCase):
         result = runtime.start("local", wait=60, shutdown_timeout=2)
         self.assertFalse(result["ok"])
         self.assertEqual(result["state"], "failed")
-        self.assertEqual(result["error"], "probe_http_400")
+        self.assertTrue(str(result["error"]).startswith("probe_http_400"), result["error"])
 
     def test_zero_token_completion_does_not_count_as_generation_ready(self):
         (self.root / "empty-generation").write_text("empty")
@@ -920,7 +920,7 @@ class RuntimeTests(unittest.TestCase):
         flag.write_text("fail")
         code, checked = self._cli("verify", "--profile", "local", "--wait", "60")
         self.assertEqual(code, 6)
-        self.assertEqual(checked["error"], "probe_http_400")
+        self.assertTrue(str(checked["error"]).startswith("probe_http_400"), checked["error"])
         self.assertEqual(journal.load("local", checked["operation_id"])["state"], "failed")
         self.assertEqual(runtime.status("local")["instance_id"], first["instance_id"])
         flag.unlink()

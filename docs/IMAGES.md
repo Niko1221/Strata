@@ -96,7 +96,7 @@ and the other way round. The config's `images.gpu_policy` decides what the text 
 | --- | --- |
 | `auto` (default) | `keep` when the image job fits next to it (an APU always), else `shrink` when the engine was started with `--vram-elastic`, else `unload`. |
 | `keep` | Stays loaded and idle. |
-| `shrink` | Gives VRAM from its expert cache (as `POST /v1/vram`) and takes it back afterwards. The conversation stays. |
+| `shrink` | Gives VRAM from its expert cache (as `POST /v1/vram`) and takes it back afterwards. The conversation stays. When that still leaves less than the image job needs, it does what `unload` does. |
 | `unload` | Its conversation is saved to a file and the engine is stopped. The next start restores the conversation. `"reload": "eager"` starts it again right after the image; the default `lazy` starts it with the next chat request. |
 
 Each image runs its own `sd-cli` process, so no image memory stays on the GPU between images. Loading the three files

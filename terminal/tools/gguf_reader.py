@@ -94,19 +94,35 @@ _META_FMT = {"u8": "B", "i8": "b", "u16": "H", "i16": "h", "u32": "I", "i32": "i
 
 
 class GGUFFile:
-    def __init__(self, path: pathlib.Path):
-        self.path = pathlib.Path(path)
+    def __init__(self, path: pathlib.Path | None = None, *, reader=None, size: int | None = None,
+                 label: str = "source"):
+        """Opens a GGUF from a path, or from a `reader` that supplies `read(n)` over the file's bytes without being
+        a file on disk (a ranged HTTP read of a live URL parses the same header).  The parse is sequential, so the
+        reader never has to seek; `size` is what the counts are checked against, so it must be the whole file's length."""
+        self.path = None if path is None else pathlib.Path(path)
         self.metadata: dict[str, Any] = {}
         self.tensors: list[TensorInfo] = []
         self.version = 0
         self.alignment = 32
+        name = self.path.name if self.path is not None else label
+        if reader is not None:
+            if size is None:
+                raise ValueError("a reader needs the source's size: the header is checked against it")
+            self._size = int(size)
+            self._pos = 0
+            try:
+                self._parse(reader)
+            except ValueError as e:
+                raise ValueError(f"{name}: {e}") from None
+            self.data_start = self._data_start
+            return
         with self.path.open("rb") as fh:
             self._size = os.fstat(fh.fileno()).st_size
             self._pos = 0
             try:
                 self._parse(fh)
             except ValueError as e:
-                raise ValueError(f"{self.path.name}: {e}") from None
+                raise ValueError(f"{name}: {e}") from None
         self.data_start = self._data_start
 
     # ------------------------------------------------------------------ internals

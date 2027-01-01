@@ -1,0 +1,41 @@
+{
+  "arch": "qwen4exp_q4_lite",
+  "args": [
+    "--pack",
+    "<project-root>/strata/models/qwen4-main-engine-c3.24-packed/pack",
+    "--native",
+    "<project-root>/strata/models/qwen4-main-engine-c3.24-packed/trunk40.gguf",
+    "--native-dense-gguf",
+    "<project-root>/strata/models/qwen4-main-engine-c3.24-packed/trunk40.gguf",
+    "--ple-gguf",
+    "<project-root>/strata/models/qwen4-main-engine-src/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf",
+    "--expert-profile",
+    "<project-root>/strata/models/qwen4-main-engine-c3.24-packed/expert-profile.bin",
+    "--expert-cache",
+    "auto",
+    "--prefill",
+    "4096",
+    "--vram-reserve-mib",
+    "512",
+    "--spec",
+    "3",
+    "--kv",
+    "int8",
+    "--kv-resident",
+    "32768",
+    "--max-context",
+    "524288"
+  ],
+  "drafting": "off",
+  "exe": "<project-root>/strata/engine-q4lite-0.1.94-cuda13/strata",
+  "model_name": "qwen4-35b-a3b-ud-iq4-xs",
+  "tokenizer": "<project-root>/strata/reports/C3.27-OFFICIAL-BENCHMARK-EXECUTION/launch/tokenizer",
+  "log": "<project-root>/evidence/g16-benchmark/engine-d-bench.log",
+  "qwen4_mtp": "<project-root>/g7-mtp-experiment/mtp-rt-blk40",
+  "qwen4_mtp_spec": 3,
+  "qwen4_mtp_min_p": 0.5,
+  "env": {
+    "STRATA_SPEC_DEPTH": "1"
+  },
+  "_sanitization_note": "Absolute paths replaced with <project-root> placeholders; engine-relevant flags, env, and model identity unchanged. Full unsanitized config: project evidence g16-benchmark/run-config-d-bench.json (sha256 153f1baa...); production fingerprint 82c903a0... (evidence/g10-candidate-d-512k-promotion/qwen4-p7750-ctx512k-mtp-run-config.json)."
+}

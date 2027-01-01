@@ -9,7 +9,7 @@ use std::sync::{
 use std::time::{Duration, Instant};
 use tauri::{
     menu::{Menu, MenuItem},
-    tray::TrayIconBuilder,
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     AppHandle, Manager,
 };
 
@@ -362,6 +362,19 @@ fn install_fallback(app: &AppHandle) {
 pub fn setup(app: &AppHandle, port: u16) {
     // Register once for both menus, even if constructing the tray fails.
     app.on_menu_event(move |app, event| menu_event(app, event.id().as_ref(), port));
+    // A left click on the icon raises the window (the common tray convention);
+    // the menu stays on right click. macOS keeps its native click-means-menu.
+    #[cfg(not(target_os = "macos"))]
+    app.on_tray_icon_event(|app, event| {
+        if let TrayIconEvent::Click {
+            button: MouseButton::Left,
+            button_state: MouseButtonState::Up,
+            ..
+        } = event
+        {
+            show_main(app);
+        }
+    });
     if let Err(e) = setup_tray(app) {
         log(&format!("Tray setup failed: {e}"));
     }
@@ -397,7 +410,10 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     let builder = TrayIconBuilder::with_id(ID)
         .tooltip(tip)
         .menu(&menu)
-        .show_menu_on_left_click(true);
+        // Windows/Linux: a left click is a click (setup raises the window on
+        // it), not a menu open; the menu stays on right click. macOS keeps
+        // its native behaviour of opening the menu on any click.
+        .show_menu_on_left_click(!cfg!(target_os = "macos"));
     #[cfg(target_os = "macos")]
     let builder = {
         // The app icon has an opaque background. Extract its light glyph

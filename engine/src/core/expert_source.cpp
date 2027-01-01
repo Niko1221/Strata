@@ -57,6 +57,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <new>
 #include <mutex>
 #include <thread>
 #include <utility>
@@ -1107,6 +1108,73 @@ bool file_tier_unbuffered(const std::vector<std::string>& paths, uint64_t arena_
 
 // ================================ THE FILE-BACKED SOURCE ================================
 
+#if defined(STRATA_Q4_LITE)
+// STRATA_FILE_CACHE_MIB: the file tier's fixed RAM cache (opt-in; unset or 0 = off, and then nothing here exists
+// at runtime and the default path is byte-identical).  One contiguous pageable allocation of n_slots whole-blob
+// slots, direct-mapped by (layer * n_expert + expert), overwritten on repopulation - no LRU list, no growth.
+struct FileExpertSource::FileBlobCache {
+    struct Slot {
+        mutable std::mutex mu;
+        mutable int64_t idx = -1;        // the (layer * n_expert + expert) index this slot holds; -1 = empty
+    };
+
+    bool open(uint64_t slot_bytes, uint64_t n_slots, std::string& err) {
+        close();
+        if (slot_bytes == 0 || n_slots == 0) { err = "FileBlobCache: empty cache"; return false; }
+        data_ = new (std::nothrow) uint8_t[(size_t) slot_bytes * (size_t) n_slots];
+        if (data_ == nullptr) { err = "FileBlobCache: the cache allocation failed"; return false; }
+        slots_.reset(new (std::nothrow) Slot[(size_t) n_slots]);
+        if (!slots_) { delete[] data_; data_ = nullptr; err = "FileBlobCache: the slot allocation failed"; return false; }
+        slot_bytes_ = slot_bytes;
+        n_ = n_slots;
+        return true;
+    }
+    void close() {
+        delete[] data_;
+        data_ = nullptr;
+        slots_.reset();
+        slot_bytes_ = 0;
+        n_ = 0;
+    }
+    bool get(uint64_t index, uint64_t bytes, uint8_t* dst) const {
+        if (n_ == 0 || dst == nullptr || bytes > slot_bytes_) return false;
+        const size_t slot = (size_t) (index % n_);
+        Slot& s = slots_[slot];
+        std::lock_guard<std::mutex> lk(s.mu);
+        if (s.idx != (int64_t) index) return false;
+        std::memcpy(dst, data_ + slot * slot_bytes_, (size_t) bytes);
+        hits_.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+    bool hit(uint64_t index, uint64_t bytes) const {
+        if (n_ == 0 || bytes > slot_bytes_) return false;
+        Slot& s = slots_[(size_t) (index % n_)];
+        std::lock_guard<std::mutex> lk(s.mu);
+        return s.idx == (int64_t) index;
+    }
+    void put(uint64_t index, uint64_t bytes, const uint8_t* src) const {
+        if (n_ == 0 || src == nullptr || bytes > slot_bytes_) return;
+        const size_t slot = (size_t) (index % n_);
+        Slot& s = slots_[slot];
+        std::lock_guard<std::mutex> lk(s.mu);
+        if (s.idx == (int64_t) index) return;
+        std::memcpy(data_ + slot * slot_bytes_, src, (size_t) bytes);
+        s.idx = (int64_t) index;
+        puts_.fetch_add(1, std::memory_order_relaxed);
+    }
+    uint64_t hits() const { return hits_.load(std::memory_order_relaxed); }
+    uint64_t puts() const { return puts_.load(std::memory_order_relaxed); }
+
+private:
+    std::unique_ptr<Slot[]> slots_;
+    uint8_t* data_ = nullptr;
+    uint64_t slot_bytes_ = 0;
+    uint64_t n_ = 0;
+    mutable std::atomic<uint64_t> hits_{0};
+    mutable std::atomic<uint64_t> puts_{0};
+};
+#endif
+
 FileExpertSource::~FileExpertSource() {
 #if defined(_WIN32)
     // The per-thread verify handles close with their threads; nothing to close here on purpose
@@ -1513,9 +1581,16 @@ void FileExpertSource::io_worker() {
             stage_pf_[v] = 1;
             dst = stage_buf_[v].get();
         }
+#if defined(STRATA_Q4_LITE)
+        const bool hit = fcache_hit(layer, expert);
+        const bool ok = copy_from_files(layer, expert, dst);
+        io_pf_blobs_.fetch_add(1, std::memory_order_relaxed);
+        if (ok && !hit) file_read_bytes_.fetch_add(layer_blob_bytes_[(size_t) layer], std::memory_order_relaxed);
+#else
         const bool ok = copy_from_files(layer, expert, dst);
         io_pf_blobs_.fetch_add(1, std::memory_order_relaxed);
         if (ok) file_read_bytes_.fetch_add(layer_blob_bytes_[(size_t) layer], std::memory_order_relaxed);
+#endif
         if (ok) note_rate(layer_blob_bytes_[(size_t) layer]);
         {
             std::lock_guard<std::mutex> lk(stage_mu_);
@@ -1642,6 +1717,9 @@ bool FileExpertSource::open(const std::string& pack_dir, int64_t n_layers, int64
         layer_blob_bytes_ = std::move(layer_blob_bytes);
         if (!open_gguf(err)) { close(); return false; }
         record_inputs(path, gguf_, layout, true);
+#if defined(STRATA_Q4_LITE)
+        setup_file_cache();
+#endif
         return true;
     }
 
@@ -1731,6 +1809,9 @@ bool FileExpertSource::open(const std::string& pack_dir, int64_t n_layers, int64
     layer_offsets_ = std::move(layer_offsets);
     layer_blob_bytes_ = std::move(layer_blob_bytes);
     record_inputs(path, gguf_, layout, false);
+#if defined(STRATA_Q4_LITE)
+    setup_file_cache();
+#endif
     return true;
 }
 
@@ -1738,6 +1819,9 @@ void FileExpertSource::close() {
     prefetch_end();
     ram_stop();
     io_stop();
+#if defined(STRATA_Q4_LITE)
+    if (fcache_ != nullptr) { fcache_->close(); delete fcache_; fcache_ = nullptr; }
+#endif
     inputs_.clear();
     if (complement_arena_ != nullptr) {
         if (complement_pinned_ && !complement_registered_) (void) cudaFreeHost(complement_arena_);
@@ -1959,7 +2043,26 @@ bool FileExpertSource::open_gguf(std::string& err) {
     return true;
 }
 
+#if defined(STRATA_Q4_LITE)
 bool FileExpertSource::copy_from_files(int64_t layer, int64_t expert, uint8_t* dst) const {
+    if (dst == nullptr || layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return false;
+    const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
+    if (fcache_ != nullptr && fcache_->get(index, layer_blob_bytes_[(size_t) layer], dst)) return true;
+    if (!copy_from_files_uncached(layer, expert, dst)) return false;
+    if (fcache_ != nullptr) fcache_->put(index, layer_blob_bytes_[(size_t) layer], dst);
+    return true;
+}
+
+bool FileExpertSource::fcache_hit(int64_t layer, int64_t expert) const {
+    if (fcache_ == nullptr || layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return false;
+    const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
+    return fcache_->hit(index, layer_blob_bytes_[(size_t) layer]);
+}
+
+bool FileExpertSource::copy_from_files_uncached(int64_t layer, int64_t expert, uint8_t* dst) const {
+#else
+bool FileExpertSource::copy_from_files(int64_t layer, int64_t expert, uint8_t* dst) const {
+#endif
     if (dst == nullptr || layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return false;
     if (!direct_.empty()) {   // #286: from the drive; a failed read falls back to the mapping below
         const Fill f{0, layer, expert, dst};
@@ -2014,6 +2117,51 @@ bool FileExpertSource::copy_from_files(int64_t layer, int64_t expert, uint8_t* d
     std::memcpy(dst, b, (size_t) layer_blob_bytes_[(size_t) layer]);
     return true;
 }
+
+#if defined(STRATA_Q4_LITE)
+std::pair<uint64_t, uint64_t> FileExpertSource::file_cache_counters() const {
+    if (fcache_ == nullptr) return {0, 0};
+    return {fcache_->hits(), fcache_->puts()};
+}
+
+void FileExpertSource::setup_file_cache() {
+    const char* v = std::getenv("STRATA_FILE_CACHE_MIB");
+    if (v == nullptr || v[0] == '\0' || std::strcmp(v, "0") == 0) return;
+    char* end = nullptr;
+    const unsigned long long mib = std::strtoull(v, &end, 10);
+    if (end == nullptr || *end != '\0' || mib == 0 || mib > (1ull << 20)) {
+        std::fprintf(stderr, "FileExpertSource: STRATA_FILE_CACHE_MIB=\"%s\" is not a MiB amount in 1..1048576; "
+                             "the file-tier cache stays off\n", v);
+        std::fflush(stderr);
+        return;
+    }
+    uint64_t slot = 0;
+    for (uint64_t b : layer_blob_bytes_) slot = std::max(slot, b);
+    if (slot == 0) {
+        std::fprintf(stderr, "FileExpertSource: no layer blob sizes to size the file cache; it stays off\n");
+        return;
+    }
+    const uint64_t n_slots = (mib * (1ull << 20)) / slot;
+    if (n_slots == 0) {
+        std::fprintf(stderr, "FileExpertSource: STRATA_FILE_CACHE_MIB=%llu MiB is smaller than one blob (%llu "
+                             "bytes); the file-tier cache stays off\n",
+                     mib, (unsigned long long) slot);
+        std::fflush(stderr);
+        return;
+    }
+    if (fcache_ == nullptr) fcache_ = new FileBlobCache();
+    std::string err;
+    if (!fcache_->open(slot, n_slots, err)) {
+        std::fprintf(stderr, "FileExpertSource: %s; the file-tier cache stays off\n", err.c_str());
+        std::fflush(stderr);
+        return;
+    }
+    std::fprintf(stderr, "FileExpertSource: file-tier cache ON (STRATA_FILE_CACHE_MIB=%llu MiB: %llu slots x "
+                         "%llu bytes, direct-mapped, pageable)\n",
+                 mib, (unsigned long long) n_slots, (unsigned long long) slot);
+    std::fflush(stderr);
+}
+#endif
 
 // NAN879-LAB diagnostic (see expert_source.hpp).  Plain buffered reads of the very byte ranges
 // read_direct just delivered - an independent channel through the file cache.  The offsets are
@@ -2437,18 +2585,38 @@ void FileExpertSource::gate_capacity() {
 
 // Fills buffer `v` (reserved by claim_stage) outside the lock, then publishes it.
 bool FileExpertSource::fill_stage(size_t v, int64_t layer, int64_t expert, uint8_t* dst) {
+#if defined(STRATA_Q4_LITE)
+    const bool hit = fcache_hit(layer, expert);
+    const auto t0 = std::chrono::steady_clock::now();
+    const bool ok = copy_from_files(layer, expert, dst);
+    const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+    publish_stage(v, layer, ok, us, hit);
+    return ok;
+#else
     const auto t0 = std::chrono::steady_clock::now();
     const bool ok = copy_from_files(layer, expert, dst);
     publish_stage(v, layer, ok, std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count());
     return ok;
+#endif
 }
 
+#if defined(STRATA_Q4_LITE)
+void FileExpertSource::publish_stage(size_t v, int64_t layer, bool ok, double us, bool hit) {
+    if (!hit) {
+        file_us_.fetch_add((uint64_t) us, std::memory_order_relaxed);
+        if (ok) {
+            file_read_bytes_.fetch_add(layer_blob_bytes_[(size_t) layer], std::memory_order_relaxed);
+            file_blob_bytes_.fetch_add(layer_blob_bytes_[(size_t) layer], std::memory_order_relaxed);
+        }
+    }
+#else
 void FileExpertSource::publish_stage(size_t v, int64_t layer, bool ok, double us) {
     file_us_.fetch_add((uint64_t) us, std::memory_order_relaxed);
     if (ok) {
         file_read_bytes_.fetch_add(layer_blob_bytes_[(size_t) layer], std::memory_order_relaxed);
         file_blob_bytes_.fetch_add(layer_blob_bytes_[(size_t) layer], std::memory_order_relaxed);
     }
+#endif
     {
         std::lock_guard<std::mutex> lk(stage_mu_);
         stage_busy_[v] = 0;
@@ -3551,6 +3719,9 @@ bool FileExpertSource::read_direct(const Fill* fills, size_t n) const {
         OVERLAPPED& o = sc.ov[q];
         o.Offset = (DWORD) r.a0;
         o.OffsetHigh = (DWORD) (r.a0 >> 32);
+#if defined(STRATA_Q4_LITE)
+        ResetEvent(sc.ev[q]);
+#endif
         o.hEvent = sc.ev[q];
         if (!ReadFile(r.h, sc.buf + r.pos, (DWORD) r.size, nullptr, &o) && GetLastError() != ERROR_IO_PENDING) {
             ok = false;
@@ -4146,11 +4317,22 @@ bool FileExpertSource::copy_blob(int64_t layer, int64_t expert, uint8_t* dst) {
             return true;
         }
     }
+#if defined(STRATA_Q4_LITE)
+    const bool hit = fcache_hit(layer, expert);
+    const auto t0 = std::chrono::steady_clock::now();
+    if (!copy_from_files(layer, expert, dst)) return false;
+    if (!hit) {
+        file_us_.fetch_add((uint64_t) std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count(),
+                           std::memory_order_relaxed);
+        file_read_bytes_.fetch_add(bytes, std::memory_order_relaxed);
+    }
+#else
     const auto t0 = std::chrono::steady_clock::now();
     if (!copy_from_files(layer, expert, dst)) return false;
     file_us_.fetch_add((uint64_t) std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count(),
                        std::memory_order_relaxed);
     file_read_bytes_.fetch_add(bytes, std::memory_order_relaxed);
+#endif
     return true;
 }
 
@@ -4163,6 +4345,9 @@ bool FileExpertSource::copy_blobs(const int32_t* layers, const int32_t* experts,
     thread_local std::vector<Fill> fills;
     fills.clear();
     uint64_t bytes = 0;
+#if defined(STRATA_Q4_LITE)
+    std::vector<size_t> misses;
+#endif
     for (size_t i = 0; i < n; ++i) {
         const int64_t l = layers[i], e = experts[i];
         if (base_ == nullptr || dst[i] == nullptr || l < 0 || e < 0 || l >= n_layers_ || e >= n_expert_) return false;
@@ -4172,14 +4357,28 @@ bool FileExpertSource::copy_blobs(const int32_t* layers, const int32_t* experts,
             if (!copy_blob(l, e, dst[i])) return false;
             continue;
         }
+#if defined(STRATA_Q4_LITE)
+        if (fcache_ != nullptr) {
+            if (fcache_->get(index, layer_blob_bytes_[(size_t) l], dst[i])) continue;
+            misses.push_back(fills.size());
+        }
+#endif
         fills.push_back({0, l, e, dst[i]});
         bytes += layer_blob_bytes_[(size_t) l];
     }
     if (fills.empty()) return true;
     const auto t0 = std::chrono::steady_clock::now();
-    if (!read_direct(fills.data(), fills.size()))
-        for (const Fill& f : fills)   // a failed batch: each blob on its own (copy_from_files falls back to the mapping)
+    if (!read_direct(fills.data(), fills.size())) {
+        for (const Fill& f : fills)
             if (!copy_from_files(f.layer, f.e, f.dst)) return false;
+    }
+#if defined(STRATA_Q4_LITE)
+    else if (fcache_ != nullptr) {
+        for (const size_t m : misses)
+            fcache_->put((size_t) fills[m].layer * (size_t) n_expert_ + (size_t) fills[m].e,
+                         layer_blob_bytes_[(size_t) fills[m].layer], fills[m].dst);
+    }
+#endif
     file_us_.fetch_add((uint64_t) std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count(),
                        std::memory_order_relaxed);
     file_read_bytes_.fetch_add(bytes, std::memory_order_relaxed);
@@ -5584,11 +5783,22 @@ bool FileExpertSource::replace_resident(int64_t layer, int64_t in, int64_t out) 
     (void) at;
     // read beside the copy first: a failed read leaves `out` where it was
     if (ram_adapt_buf_.size() < (size_t) bytes) ram_adapt_buf_.resize((size_t) bytes);
+#if defined(STRATA_Q4_LITE)
+    const bool hit = fcache_hit(layer, in);
+    const auto t0 = std::chrono::steady_clock::now();
+    if (!copy_from_files(layer, in, ram_adapt_buf_.data())) return false;
+    if (!hit) {
+        file_us_.fetch_add((uint64_t) std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count(),
+                           std::memory_order_relaxed);
+        file_read_bytes_.fetch_add(bytes, std::memory_order_relaxed);
+    }
+#else
     const auto t0 = std::chrono::steady_clock::now();
     if (!copy_from_files(layer, in, ram_adapt_buf_.data())) return false;
     file_us_.fetch_add((uint64_t) std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count(),
                        std::memory_order_relaxed);
     file_read_bytes_.fetch_add(bytes, std::memory_order_relaxed);
+#endif
     return install_resident(layer, in, out, ram_adapt_buf_.data());
 }
 
@@ -5696,6 +5906,18 @@ void FileExpertSource::ram_worker() {
         }
         const uint64_t bytes = layer_blob_bytes_[(size_t) job->layer];
         job->buf.resize((size_t) bytes);
+#if defined(STRATA_Q4_LITE)
+        const bool hit = fcache_hit(job->layer, job->in);
+        const auto t0 = std::chrono::steady_clock::now();
+        const bool ok = copy_from_files(job->layer, job->in, job->buf.data());
+        if (!hit)
+            file_us_.fetch_add((uint64_t) std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count(),
+                               std::memory_order_relaxed);
+        if (ok) {
+            if (!hit) file_read_bytes_.fetch_add(bytes, std::memory_order_relaxed);
+            ram_staged_reads_.fetch_add(1, std::memory_order_relaxed);
+        }
+#else
         const auto t0 = std::chrono::steady_clock::now();
         const bool ok = copy_from_files(job->layer, job->in, job->buf.data());
         file_us_.fetch_add((uint64_t) std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count(),
@@ -5704,6 +5926,7 @@ void FileExpertSource::ram_worker() {
             file_read_bytes_.fetch_add(bytes, std::memory_order_relaxed);
             ram_staged_reads_.fetch_add(1, std::memory_order_relaxed);
         }
+#endif
         std::lock_guard<std::mutex> lk(ram_mu_);
         job->state = ok ? 2 : 3;
     }
@@ -7154,7 +7377,7 @@ bool check_experts_gguf(const std::string& gguf, const strata::kernels::cpu::Exp
 // an aligned buffer and scattered into the blobs - no copy through the file cache when the drive is read anyway.
 LoadStats load_experts_gguf(const std::string& gguf, uint8_t* dst, const strata::kernels::cpu::ExpertLayout& lay,
                             int threads, bool unbuffered, const std::atomic<int>* ready, const PadMap* pad,
-                            bool drop_behind = false) {
+                            bool drop_behind) {
     // where blob (l, e) goes in `dst`: packed (experts.bin) or the padded layout of pin by need
     auto dst_blob = [&lay, pad](int64_t l, int64_t e) -> uint64_t {
         return pad != nullptr ? pad->blob_off(l, e) : lay.blob_offset(l, e);
@@ -7862,6 +8085,9 @@ void ArenaExpertSource::close() {
     base_ = nullptr;
     blobs_ = 0;
     n_expert_ = 0;
+#if defined(STRATA_Q4_LITE)
+    pinned_bytes_ = 0;
+#endif
 }
 
 void ArenaExpertSource::prefetch(int64_t layer, int64_t expert) {

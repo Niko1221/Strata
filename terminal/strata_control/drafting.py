@@ -146,9 +146,9 @@ def sycl_arch_of_pci(driver: str, devid: str) -> str:
         return "intel_igpu"
     if driver == "xe" and 0xE200 <= n <= 0xE2FF:
         return "arc_b"
-    if driver == "i915" and (0x5690 <= n <= 0x56AF or n == 0x56BE):
+    if driver in ("i915", "xe") and (0x5690 <= n <= 0x56AF or n == 0x56BE):
         return "arc_a"
-    if driver == "i915" and 0x56B0 <= n <= 0x56BF:
+    if driver in ("i915", "xe") and 0x56B0 <= n <= 0x56BF:
         return "arc_a_pro"
     return "intel_igpu"
 
@@ -2286,6 +2286,47 @@ def qwen4_sycl_auto_dflash2(backend: str | None, archs: Any = None, *, engine: s
     return bool(ENGINE_SERVES_DFLASH2 and qwen4_arch_ok(backend, archs) and engine_reads_qwen4_dflash2(engine))
 
 
+#: L5: Per-card / per-backend default drafter table for Qwen4-35B-A3B under Auto.
+#: Each entry is `(backend, arch_prefixes, drafter)` checked in order before the generic MTP fallback:
+#: - Intel Battlemage (`bmg`) on SYCL -> DFlash2 (U1: verified faster both resident and under spill, 100% lossless).
+#: - Intel Alchemist / other (`acm`, `skl`, `xe3`) on SYCL -> MTP (or plain when build spills via `qwen4_auto_plain`).
+#: - NVIDIA CUDA (Blackwell/Ada/Ampere/Turing/GB10) and AMD HIP (RDNA4/RDNA3/RDNA3.5/RDNA2) -> MTP when build fits
+#:   (backed off to plain `"off"` on tight spill cards via `qwen4_auto_plain`), and Apple Metal -> MTP.
+QWEN4_CARD_DRAFTER_TABLE: tuple[tuple[str, tuple[str, ...], str], ...] = (
+    ("sycl", ("bmg-", "bmg_"), "dflash2"),
+    ("sycl", ("acm-", "arc_a", "skl-", "xe3", "ptl"), "mtp"),
+    ("cuda", ("sm_120", "sm_121", "sm_100", "sm_90", "sm_89", "sm_86", "sm_80", "sm_75"), "mtp"),
+    ("hip", ("gfx120", "gfx115", "gfx110", "gfx103"), "mtp"),
+    ("metal", (), "mtp"),
+)
+
+
+def qwen4_card_drafter(backend: str | None, archs: Any = None, *, model_name: str | None = None,
+                       vram_mib: float | None = None, args: list[Any] | None = None,
+                       engine: str | os.PathLike[str] | None = None) -> str:
+    """L5: Choose the Auto drafter for Qwen4-35B-A3B from `QWEN4_CARD_DRAFTER_TABLE` + tight-card spill rules."""
+    be = str(backend or "").strip().lower()
+    cards = [archs] if isinstance(archs, str) else list(archs or ())
+    low_archs = [str(c).strip().lower() for c in cards if str(c).strip()]
+    if be == "sycl" and qwen4_sycl_auto_dflash2(be, archs, engine=engine):
+        return "dflash2"
+    chosen = "mtp"
+    for row_be, prefixes, drafter in QWEN4_CARD_DRAFTER_TABLE:
+        if row_be != be:
+            continue
+        if not prefixes or any(a.startswith(prefixes) for a in low_archs):
+            chosen = drafter
+            break
+    if chosen == "dflash2":
+        if qwen4_r9700_win_split_blocks_df2(be, archs, args) or not (
+            ENGINE_SERVES_DFLASH2 and qwen4_arch_ok(be, archs) and engine_reads_qwen4_dflash2(engine)
+        ):
+            chosen = "mtp"
+    if chosen == "mtp" and qwen4_auto_plain(be, model_name, vram_mib):
+        return "off"
+    return chosen
+
+
 def choice_of(mode: Any, *, model_name: str | None = None, family: str | None = None, backend: str | None = None, archs: Any = None,
               args: list[Any] | None = None, vram_mib: float | None = None, canonical: bool | None = None,
               pack: str | Path | None = None, engine: str | os.PathLike[str] | None = None) -> str:
@@ -2301,10 +2342,10 @@ def choice_of(mode: Any, *, model_name: str | None = None, family: str | None = 
     if asked == "mtp":
         return "mtp"
     if pack is None and is_qwen4_model(model_name, family, args=args):
-        if asked == "auto" and qwen4_sycl_auto_dflash2(backend, archs, engine=engine):
-            return "dflash2"
+        if asked == "auto":
+            return qwen4_card_drafter(backend, archs, model_name=model_name, vram_mib=vram_mib, args=args, engine=engine)
         if asked != "dflash2":
-            return "off" if asked == "auto" and qwen4_auto_plain(backend, model_name, vram_mib) else "mtp"
+            return "mtp"
         if qwen4_r9700_win_split_blocks_df2(backend, archs, args):
             return "mtp"
         return "dflash2" if (ENGINE_SERVES_DFLASH2 and qwen4_arch_ok(backend, archs)
@@ -2503,14 +2544,15 @@ def data_dir_of(args: list[Any]) -> Path | None:
             if flag == "--pack" and path.name == "pack" and len(path.parents) > 1 and path.parents[1].name in ("metal", "main"):
                 # a .strata tier's converted files (qwen4_family.metal_paths / main_paths): <data>/models/<family>/<metal|main>/<tier>/pack, not <data>/packs/<tag>
                 for parent in path.parents:
-                    if parent.name.lower() == "models" and parent.parent != parent:
+                    if parent.name.lower() == "models" and parent.parent != parent and parent.parent != parent.parent.parent:
                         return parent.parent
-            return path.parents[up - 1] if len(path.parents) >= up else None
+            cand = path.parents[up - 1] if len(path.parents) >= up else None
+            return cand if (cand is not None and cand != cand.parent) else None
     for flag in ("--model", "--native", "--ple-gguf"):
         if flag in items and items.index(flag) + 1 < len(items):
             path = Path(items[items.index(flag) + 1])
             for parent in path.parents:
-                if parent.name.lower() == "models" and parent.parent != parent:
+                if parent.name.lower() == "models" and parent.parent != parent and parent.parent != parent.parent.parent:
                     return parent.parent
     return None
 

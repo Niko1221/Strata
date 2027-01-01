@@ -2401,6 +2401,35 @@ void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
         return;
     }
 #endif
+#ifdef STRATA_Q4_LITE
+    static const bool kburst_narrow = [] {
+        const char* flag = std::getenv("STRATA_GDN_AB_KBURST");
+        return flag != nullptr && std::atoi(flag) != 0;
+    }();
+    const bool aligned16 = ((reinterpret_cast<uintptr_t>(x) & 15u) == 0) &&
+                           ((reinterpret_cast<uintptr_t>(w_alpha) & 15u) == 0) &&
+                           ((reinterpret_cast<uintptr_t>(w_beta) & 15u) == 0);
+    if ((n_tok > 8 || (kburst_narrow && n_tok >= 4 && aligned16)) && (n_embd & 255) == 0) {
+        if (kburst_narrow && n_tok >= 4 && n_tok <= 8) {
+            static std::atomic<uint64_t> g_gdn_kburst_hits{0};
+            static const bool reg = [] {
+                std::atexit([] {
+                    const uint64_t h = g_gdn_kburst_hits.load(std::memory_order_relaxed);
+                    if (h > 0) std::fprintf(stderr, "strata q4-dispatch: gdn_ab_kburst=%llu\n", (unsigned long long) h);
+                });
+                return true;
+            }();
+            (void) reg;
+            g_gdn_kburst_hits.fetch_add(1, std::memory_order_relaxed);
+        }
+        const dim3 grid((unsigned) ((2 * h_v + 7) / 8), (unsigned) ((n_tok + 3) / 4));
+        gdn_ab_wide_kburst_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(
+            x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok);
+        check("gdn_ab_wide_kburst");
+        return;
+    }
+    if (n_tok > 8) {
+#else
     if (n_tok > 8) {
         if ((n_embd & 255) == 0) {
             const dim3 grid((unsigned) ((2 * h_v + 7) / 8), (unsigned) ((n_tok + 3) / 4));
@@ -2409,6 +2438,7 @@ void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
             check("gdn_ab_wide_kburst");
             return;
         }
+#endif
         const dim3 grid((unsigned) ((2 * h_v + 1) / 2), (unsigned) ((n_tok + 7) / 8));
         gdn_ab_tiled8_kernel<<<grid, 64, 0, (cudaStream_t) stream>>>(
             x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, gdn_ab_fast());
@@ -2508,10 +2538,20 @@ void gdn_step_norm_groups_q8(const GdnGroups& groups, const float* h, int conv_c
     check("gdn_step_norm_groups_q8");
 }
 
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+namespace { thread_local cudaEvent_t t_norm_event = nullptr; }
+void gdn_norm_waits_for(cudaEvent_t event) { t_norm_event = event; }
+#endif
+
 void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const float* gate, const float* beta,
                          const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, int n_tok,
                          const int32_t* n_keep, void* stream, int t_out_begin, void* xq_out) {
     GdnQ81* const xq = static_cast<GdnQ81*>(xq_out);   // S26: non-null = also the outputs' q8_1 (STRATA_QFUSE)
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+    cudaEvent_t late_z = t_norm_event;
+    t_norm_event = nullptr;
+    auto z_now = [&] { if (late_z != nullptr) { (void) cudaStreamWaitEvent((cudaStream_t) stream, late_z, 0); late_z = nullptr; } };
+#endif
     // n_tok: up to kVerifyLongT (a long window's second token group replays the state from its first token); the
     // default kernels loop over the tokens, the STRATA_GDN_SPLIT ones hold kVerifyMaxT per thread
     static const int split_min_t = [] {
@@ -2640,6 +2680,9 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
         const int pipe_min_t = (w64_pipe_mode >= 9 && w64_pipe_mode <= 12) ? 1 : ((w64_pipe_mode == 8 || w64_pipe_mode == 14) ? 2 : 16);
         const bool pipe_align = (((uintptr_t) h & 15u) == 0) && ((conv_channels & 3) == 0);
         if (w64_pipe_mode > 0 && pipe_align && n_tok >= pipe_min_t && n_tok <= kVerifyMaxT) {
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+            z_now();
+#endif
             cudaStream_t st = (cudaStream_t) stream;
             const bool want_out = (t_out_begin < n_tok);
             const bool ro_state = (n_keep == nullptr);
@@ -2741,12 +2784,18 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
                            state, h, conv_channels, gate, beta, y, h_k, h_v, n_tok, n_keep, t_out_begin);
             }
             const dim3 ng((unsigned) h_v, (unsigned) (n_tok - t_out_begin));
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+            z_now();
+#endif
             if (xq) launch_pdl(gdn_out_norm_pdl_kernel<true>, ng, dim3(S, RG), 0, st, z, gamma, eps, y, h_v, n_tok, n_keep, t_out_begin, xq);
             else launch_pdl(gdn_out_norm_pdl_kernel<false>, ng, dim3(S, RG), 0, st, z, gamma, eps, y, h_v, n_tok, n_keep, t_out_begin, nullptr);
             check("gdn_step_norm_multi (bv8)");
             return;
         }
     }
+#endif
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+    z_now();
 #endif
     // S26: the split runs where it is faster (n_tok >= split_min_t; STRATA_GDN_SPLIT=16 keeps T<=15 on single-kernel
     // fused path for fresh decode while saturating all 82 SMs with 128 blocks at T=16..64!)
@@ -2807,6 +2856,21 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
     }
     check("gdn_step_norm_multi");
 }
+
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL) && STRATA_VERIFY_MAX_T >= 8
+// chats_kernels.hpp: the output norm of rows [0, n_tok), as a kernel of its own behind gdn_step_groups_split8
+void gdn_out_norm_rows(const float* z, const float* gamma, float eps, float* y, int h_v, int n_tok, void* xq_out, void* stream) {
+    cudaStream_t st = (cudaStream_t) stream;
+    if (t_norm_event != nullptr) (void) cudaStreamWaitEvent(st, t_norm_event, 0);
+    t_norm_event = nullptr;
+    GdnQ81* const xq = static_cast<GdnQ81*>(xq_out);
+    const int32_t* const all = nullptr;
+    const dim3 ng((unsigned) h_v, (unsigned) n_tok);
+    if (xq) launch_pdl(gdn_out_norm_pdl_kernel<true>, ng, dim3(S, RG), 0, st, z, gamma, eps, y, h_v, n_tok, all, 0, xq);
+    else launch_pdl(gdn_out_norm_pdl_kernel<false>, ng, dim3(S, RG), 0, st, z, gamma, eps, y, h_v, n_tok, all, 0, xq);
+    check("gdn_out_norm_rows");
+}
+#endif
 
 namespace {
 // the GPU's clock in ns (the same sources as gpu_stamp_kernel)
@@ -5487,6 +5551,49 @@ void l2_prefetch_ranges(const L2PrefetchSet& set, void* stream) {
     l2_prefetch_kernel<<<blocks, 128, 0, (cudaStream_t) stream>>>(s, total);
     check("l2_prefetch_ranges");
 }
+
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+namespace {
+__global__ void l2_loader_kernel(const unsigned long long* list, const int32_t* start, int phases, const int* counter_) {
+#if !defined(__HIPCC__)
+    const volatile int* counter = counter_;
+    __shared__ int go;
+    const int me = (int) blockIdx.x + (int) gridDim.x * threadIdx.x, all = (int) (gridDim.x * blockDim.x);
+    const int base = threadIdx.x == 0 ? *counter : 0;
+    for (int p = 0; p < phases; ++p) {
+        if (threadIdx.x == 0) {
+            const long long t0 = clock64();
+            go = 1;
+            while (*counter - base < p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+                __nanosleep(250);
+#endif
+                if (clock64() - t0 > 12000000ll) { go = 0; break; }   // about 4 ms
+            }
+        }
+        __syncthreads();
+        if (go == 0) return;
+        for (int c = start[p] + me; c < start[p + 1]; c += all) {
+            const unsigned long long a = list[c] & 0xffffffffffffull;
+            const unsigned len = (unsigned) (list[c] >> 48) << 4;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+            asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(a), "r"(len) : "memory");
+#else
+            for (unsigned o = 0; o < len; o += 128) asm volatile("prefetch.global.L2 [%0];" ::"l"(a + o));
+#endif
+        }
+        __syncthreads();
+    }
+#else
+    (void) list; (void) start; (void) phases; (void) counter_;
+#endif
+}
+}  // namespace
+void l2_loader(const unsigned long long* list, const int32_t* start, int phases, const int* counter, int blocks, void* stream) {
+    l2_loader_kernel<<<(unsigned) std::max(1, blocks), 128, 0, (cudaStream_t) stream>>>(list, start, phases, counter);
+    check("l2_loader");
+}
+#endif
 
 void wait_flag_ge_stamped(const uint32_t* flag, uint32_t value, unsigned long long* t_in, unsigned long long* t_out,
                           void* stream) {

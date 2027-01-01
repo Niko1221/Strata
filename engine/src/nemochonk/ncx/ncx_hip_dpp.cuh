@@ -1,8 +1,10 @@
 // ncx_hip_dpp.cuh - RDNA2 lane exchange for the warp reductions and Walsh-Hadamard transforms.
 //
 // HIP's __shfl_xor is ds_bpermute_b32: a trip through the LDS pipeline for every exchange. The kernels here only exchange lanes at a constant
-// power-of-two distance, which gfx10.3 does in the register file (v_permlanex16 / v_permlane16 / dpp8). The value received is the same, so every
+// power-of-two distance, which gfx10.3 does in the register file (v_permlanex16 / v_permlane16). The value received is the same, so every
 // result is bit-identical; a distance the compiler cannot prove constant, another width or another type keeps HIP's own path.
+// Not dpp8 for the short distances: LLVM's machine sinking moves a v_mov_b32 dpp8 into a later `if (lane == 0)` that uses its result, where the
+// other lanes are off and it reads nothing from them. The permlane instructions are marked convergent and stay. ncx_hip_dpp_test covers it.
 // Include after the hip_compat headers. NCX_HIP_DPP=0 at compile time leaves __shfl_xor_sync alone.
 #pragma once
 #ifndef NCX_HIP_DPP
@@ -23,9 +25,9 @@ __device__ __forceinline__ T shfl_xor_sync(uint32_t mask, T value, int k, int wi
             __builtin_memcpy(&u, &value, 4);
             if (k == 16) r = __builtin_amdgcn_permlanex16(u, u, 0x76543210u, 0xfedcba98u, false, false);
             else if (k == 8) r = __builtin_amdgcn_permlane16(u, u, 0xfedcba98u, 0x76543210u, false, false);
-            else if (k == 4) r = __builtin_amdgcn_mov_dpp8(u, 4 | 5 << 3 | 6 << 6 | 7 << 9 | 0 << 12 | 1 << 15 | 2 << 18 | 3 << 21);
-            else if (k == 2) r = __builtin_amdgcn_mov_dpp8(u, 2 | 3 << 3 | 0 << 6 | 1 << 9 | 6 << 12 | 7 << 15 | 4 << 18 | 5 << 21);
-            else r = __builtin_amdgcn_mov_dpp8(u, 1 | 0 << 3 | 3 << 6 | 2 << 9 | 5 << 12 | 4 << 15 | 7 << 18 | 6 << 21);
+            else if (k == 4) r = __builtin_amdgcn_permlane16(u, u, 0x32107654u, 0xba98fedcu, false, false);
+            else if (k == 2) r = __builtin_amdgcn_permlane16(u, u, 0x54761032u, 0xdcfe98bau, false, false);
+            else r = __builtin_amdgcn_permlane16(u, u, 0x67452301u, 0xefcdab89u, false, false);
             T out;
             __builtin_memcpy(&out, &r, 4);
             return out;
