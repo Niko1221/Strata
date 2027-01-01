@@ -98,14 +98,36 @@ struct VisionMetalRuntime {
             if (!dev) return false;
             queue = [dev newCommandQueue];
             if (!queue) return false;
+            NSError* err = nil;
+#if defined(GLIMMER_METAL_EMBEDDED_SOURCE) && GLIMMER_METAL_EMBEDDED_SOURCE
+            MTLCompileOptions* opts = [MTLCompileOptions new];
+            opts.languageVersion = MTLLanguageVersion3_1;
+            if (@available(macOS 15.0, *)) {
+                opts.mathMode = MTLMathModeFast;
+            } else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+                opts.fastMathEnabled = YES;
+#pragma clang diagnostic pop
+            }
+            NSString* src = [[NSString alloc] initWithBytesNoCopy:const_cast<char*>(strata::glimmer::metal::kGlimmerMetalOpsSrc)
+                                                           length:strata::glimmer::metal::kGlimmerMetalOpsSrcLen
+                                                         encoding:NSUTF8StringEncoding
+                                                     freeWhenDone:NO];
+            lib = src ? [dev newLibraryWithSource:src options:opts error:&err] : nil;
+#else
             dispatch_data_t ddata = dispatch_data_create(
                 strata::glimmer::metal::kGlimmerMetallibBytes,
                 strata::glimmer::metal::kGlimmerMetallibSize,
                 dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
                 DISPATCH_DATA_DESTRUCTOR_DEFAULT);
-            NSError* err = nil;
             lib = [dev newLibraryWithData:ddata error:&err];
-            if (!lib) return false;
+#endif
+            if (!lib) {
+                std::fprintf(stderr, "[glimmer-metal] vision Metal library init failed: %s\n",
+                             err ? err.localizedDescription.UTF8String : "unknown");
+                return false;
+            }
 
             auto mk = [&](const char* name) -> id<MTLComputePipelineState> {
                 id<MTLFunction> fn = [lib newFunctionWithName:[NSString stringWithUTF8String:name]];
