@@ -15,7 +15,7 @@ import { choiceOptions, choiceValue, isNumberChoice, withChoice } from '../lib/s
 import { HY4_FAMILY, HY4_PARALLEL_CHOICES, INKLING_FAMILY, LING_FAMILY, NEMOCHONK_FAMILY, GLIMMER_FAMILY, DSV41_FAMILY, nativeCatalogModels } from '../lib/native-catalog';
 import { GLIMMER_EFFORT_CHOICES, GLIMMER_PARALLEL_CHOICES } from '../lib/glimmer-catalog';
 import { DSV41_EFFORT_CHOICES, DSV41_PARALLEL_CHOICES } from '../lib/dsv41-catalog';
-import { QWEN4_FAMILY, QWEN4_EFFORT_CHOICES, QWEN4_PARALLEL_CHOICES, isQwen4GgufBuild, qwen4LoopReady, qwen4MtpReady, qwen4ParallelOffered, nativeFieldShown } from '../lib/qwen4';
+import { QWEN4_FAMILY, QWEN4_EFFORT_CHOICES, QWEN4_PARALLEL_CHOICES, isQwen4CatalogGgufBuild, qwen4LoopReady, qwen4MtpReady, qwen4ParallelOffered, nativeFieldShown } from '../lib/qwen4';
 /** Native engine fields that apply only to the Qwen Flash-Next engine (strata-hy4 ignores them). */
 const HY4_HIDDEN_FIELDS = new Set(['mtp', 'batchMtp', 'layer_split', 'gpu_order', 'split_skip_if_fits', 'vram_elastic', 'vram_reserve_mib', 'prompt_cache_spread', 'vision_tokens', 'vision_min_tokens', 'parallel', 'effort_position', 'anthropic_thinking']);
 /** Native engine fields that Inkling-2-Mini (strata-inkling) ignores — no thinking mode, and `parallel` (1..64) IS shown! */
@@ -318,7 +318,7 @@ export function NativeSettings({ model, expanded = false, footerTarget, editorSt
     const nemoParallel = isNemo && !q4Size?.custom && q4Size?.nemochonk?.backend === 'cuda' && (q4Size.nemochonk.cards ?? 0) === 1;
     const q4MtpReady = !isQwen4 || qwen4MtpReady(q4Size?.model, undefined, q4Size?.qwen4?.backend);        // a .strata build: the engine takes no MTP yet (qwen4_family.STRATA_BUILD_FLAG_READY)
     const q4LoopReady = ownQuant4 && qwen4LoopReady(q4Size?.model, q4Size?.qwen4?.backend);        // Loop (2 steps) per build and backend (qwen4_family.LOOP_READY)
-    const q4MtpPaused = q4LoopReady && values.q4_loop === 'on' && (isQwen4GgufBuild(q4Size?.model) || q4Size?.qwen4?.backend !== 'metal');
+    const q4MtpPaused = q4LoopReady && values.q4_loop === 'on' && (isQwen4CatalogGgufBuild(q4Size?.model) || q4Size?.qwen4?.backend !== 'metal');
     const q4ParallelOffered = ownQuant4 && qwen4ParallelOffered(q4Size?.model, q4Size?.qwen4?.backend);        // Concurrent requests: a .strata build on the standalone host, (the engine takes --parallel since 0.2.27)
     const q4ParallelLocked = q4ParallelOffered && values.q4_loop === 'on';        // Loop (2 steps) runs one request at a time
     // Fields that belong to one family only: Ling's (thinking default, draft layer, expert skip), Qwen4's (effort, draft layer, loop), NemoChonk's, Glimmer's, and DeepSeek-V4.1's (effort, draft layer)

@@ -25,6 +25,23 @@ set(STRATA_SYCL_AOT "bmg-g31,bmg-g21" CACHE STRING "SYCL AOT targets (e.g. bmg-g
 set(STRATA_SYCL_LINK_JOBS "8" CACHE STRING "Parallel AOT ocloc link jobs (-fsycl-max-parallel-link-jobs)")
 option(STRATA_BUILD_TESTS "Build strata-glimmer unit tests" OFF)
 
+# #11140: Standalone builds (tools/packaging/glimmer/build.py) configure engine/src/glimmer
+# directly without engine/CMakeLists.txt, so strata_utf8_manifest() is not defined.
+# Fall back to the shared engine/cmake/strata-utf8.manifest so Windows binaries receive UTF-8 paths.
+function(_glimmer_utf8_manifest target)
+  if(COMMAND strata_utf8_manifest)
+    strata_utf8_manifest(${target})
+  elseif(EXISTS "${_glimmer_engine_root}/cmake/strata-utf8.manifest")
+    if(MSVC AND NOT STRATA_ENABLE_HIP)
+      target_sources(${target} PRIVATE "${_glimmer_engine_root}/cmake/strata-utf8.manifest")
+    elseif(WIN32 AND (STRATA_ENABLE_HIP OR STRATA_ENABLE_SYCL))
+      target_link_options(${target} PRIVATE
+        "LINKER:/MANIFEST:EMBED"
+        "LINKER:/MANIFESTINPUT:${_glimmer_engine_root}/cmake/strata-utf8.manifest")
+    endif()
+  endif()
+endfunction()
+
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   set(_glimmer_standalone ON)
   if(APPLE)
@@ -86,7 +103,7 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
         if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 13.0)
           set(CMAKE_CUDA_ARCHITECTURES "75;80;86;89;90;120a;121a" CACHE STRING "CUDA architectures" FORCE)
         else()
-          set(CMAKE_CUDA_ARCHITECTURES "70;75;80;86;89;90" CACHE STRING "CUDA architectures" FORCE)
+          set(CMAKE_CUDA_ARCHITECTURES "61;70;75;80;86;89;90" CACHE STRING "CUDA architectures" FORCE)
         endif()
         message(STATUS "strata-glimmer: auto-selected CMAKE_CUDA_ARCHITECTURES=${CMAKE_CUDA_ARCHITECTURES} (CUDA ${CMAKE_CUDA_COMPILER_VERSION})")
       endif()
@@ -106,6 +123,8 @@ endif()
 
 # ---- Apple Silicon Metal 3/4 Build Branch (M1..M5, ZERO +i8mm flags for M1 safety!) ----
 if(APPLE)
+  option(STRATA_GLIMMER_METAL_FORCE_SOURCE "Force runtime MSL 3.1 source loader instead of offline xcrun metallib" OFF)
+
   set(_glimmer_osx_deploy "${CMAKE_OSX_DEPLOYMENT_TARGET}")
   if(NOT _glimmer_osx_deploy OR _glimmer_osx_deploy STREQUAL "")
     set(_glimmer_osx_deploy "15.0")
@@ -119,45 +138,95 @@ if(APPLE)
   set(_glimmer_metallib        "${_glimmer_metal_gen_dir}/glimmer_kernels.metallib")
   set(_glimmer_metallib_hdr    "${_glimmer_metal_gen_dir}/glimmer_metallib_embedded.h")
 
-  add_custom_command(
-    OUTPUT "${_glimmer_metal_quant_air}"
-    COMMAND xcrun -sdk macosx metal -std=metal3.1 -mmacosx-version-min=${_glimmer_osx_deploy} -O3
-            -I "${_glimmer_engine_root}/include"
-            -c "${CMAKE_CURRENT_SOURCE_DIR}/metal/shaders/glimmer_quant.metal"
-            -o "${_glimmer_metal_quant_air}"
-    DEPENDS
-      "${CMAKE_CURRENT_SOURCE_DIR}/metal/shaders/glimmer_quant.metal"
-      "${_glimmer_engine_root}/include/strata/quant/strata-quant-common.h"
-    COMMENT "Compiling Metal shader glimmer_quant.metal (macosx${_glimmer_osx_deploy})"
-    VERBATIM
-  )
+  set(_glimmer_has_offline_metal OFF)
+  if(NOT STRATA_GLIMMER_METAL_FORCE_SOURCE)
+    execute_process(
+      COMMAND xcrun -sdk macosx -f metal
+      RESULT_VARIABLE _glimmer_metal_rc
+      OUTPUT_VARIABLE _glimmer_metal_bin
+      ERROR_QUIET
+      OUTPUT_STRIP_TRAILING_WHITESPACE
+    )
+    execute_process(
+      COMMAND xcrun -sdk macosx -f metallib
+      RESULT_VARIABLE _glimmer_metallib_rc
+      OUTPUT_VARIABLE _glimmer_metallib_bin
+      ERROR_QUIET
+      OUTPUT_STRIP_TRAILING_WHITESPACE
+    )
+    if(_glimmer_metal_rc EQUAL 0 AND _glimmer_metallib_rc EQUAL 0
+       AND EXISTS "${_glimmer_metal_bin}" AND EXISTS "${_glimmer_metallib_bin}")
+      execute_process(
+        COMMAND xcrun -sdk macosx metal --version
+        RESULT_VARIABLE _glimmer_metal_ver_rc
+        OUTPUT_QUIET
+        ERROR_QUIET
+      )
+      if(_glimmer_metal_ver_rc EQUAL 0)
+        set(_glimmer_has_offline_metal ON)
+      endif()
+    endif()
+  endif()
 
-  add_custom_command(
-    OUTPUT "${_glimmer_metal_ops_air}"
-    COMMAND xcrun -sdk macosx metal -std=metal3.1 -mmacosx-version-min=${_glimmer_osx_deploy} -O3
-            -c "${CMAKE_CURRENT_SOURCE_DIR}/metal/shaders/glimmer_ops.metal"
-            -o "${_glimmer_metal_ops_air}"
-    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/metal/shaders/glimmer_ops.metal"
-    COMMENT "Compiling Metal shader glimmer_ops.metal (macosx${_glimmer_osx_deploy})"
-    VERBATIM
-  )
+  if(_glimmer_has_offline_metal)
+    message(STATUS "strata-glimmer Metal: using offline xcrun metallib (macosx${_glimmer_osx_deploy})")
+    add_custom_command(
+      OUTPUT "${_glimmer_metal_quant_air}"
+      COMMAND xcrun -sdk macosx metal -std=metal3.1 -mmacosx-version-min=${_glimmer_osx_deploy} -O3
+              -I "${_glimmer_engine_root}/include"
+              -c "${CMAKE_CURRENT_SOURCE_DIR}/metal/shaders/glimmer_quant.metal"
+              -o "${_glimmer_metal_quant_air}"
+      DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/metal/shaders/glimmer_quant.metal"
+        "${_glimmer_engine_root}/include/strata/quant/strata-quant-common.h"
+      COMMENT "Compiling Metal shader glimmer_quant.metal (macosx${_glimmer_osx_deploy})"
+      VERBATIM
+    )
 
-  add_custom_command(
-    OUTPUT "${_glimmer_metallib}"
-    COMMAND xcrun -sdk macosx metallib "${_glimmer_metal_quant_air}" "${_glimmer_metal_ops_air}" -o "${_glimmer_metallib}"
-    DEPENDS "${_glimmer_metal_quant_air}" "${_glimmer_metal_ops_air}"
-    COMMENT "Linking glimmer_kernels.metallib"
-    VERBATIM
-  )
+    add_custom_command(
+      OUTPUT "${_glimmer_metal_ops_air}"
+      COMMAND xcrun -sdk macosx metal -std=metal3.1 -mmacosx-version-min=${_glimmer_osx_deploy} -O3
+              -c "${CMAKE_CURRENT_SOURCE_DIR}/metal/shaders/glimmer_ops.metal"
+              -o "${_glimmer_metal_ops_air}"
+      DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/metal/shaders/glimmer_ops.metal"
+      COMMENT "Compiling Metal shader glimmer_ops.metal (macosx${_glimmer_osx_deploy})"
+      VERBATIM
+    )
 
-  add_custom_command(
-    OUTPUT "${_glimmer_metallib_hdr}"
-    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/metal/tools/embed_metallib.py"
-            "${_glimmer_metallib}" "${_glimmer_metallib_hdr}"
-    DEPENDS "${_glimmer_metallib}" "${CMAKE_CURRENT_SOURCE_DIR}/metal/tools/embed_metallib.py"
-    COMMENT "Embedding glimmer_kernels.metallib into C++ header"
-    VERBATIM
-  )
+    add_custom_command(
+      OUTPUT "${_glimmer_metallib}"
+      COMMAND xcrun -sdk macosx metallib "${_glimmer_metal_quant_air}" "${_glimmer_metal_ops_air}" -o "${_glimmer_metallib}"
+      DEPENDS "${_glimmer_metal_quant_air}" "${_glimmer_metal_ops_air}"
+      COMMENT "Linking glimmer_kernels.metallib"
+      VERBATIM
+    )
+
+    add_custom_command(
+      OUTPUT "${_glimmer_metallib_hdr}"
+      COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/metal/tools/embed_metallib.py"
+              "${_glimmer_metallib}" "${_glimmer_metallib_hdr}"
+      DEPENDS "${_glimmer_metallib}" "${CMAKE_CURRENT_SOURCE_DIR}/metal/tools/embed_metallib.py"
+      COMMENT "Embedding glimmer_kernels.metallib into C++ header"
+      VERBATIM
+    )
+  else()
+    message(STATUS "strata-glimmer Metal: xcrun metal unavailable; using embedded MSL 3.1 runtime source loader")
+    add_custom_command(
+      OUTPUT "${_glimmer_metallib_hdr}"
+      COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/metal/tools/embed_metal_src.py"
+              "${CMAKE_CURRENT_SOURCE_DIR}/metal/shaders/glimmer_quant.metal"
+              "${CMAKE_CURRENT_SOURCE_DIR}/metal/shaders/glimmer_ops.metal"
+              "${_glimmer_metallib_hdr}"
+              --include-dir "${_glimmer_engine_root}/include"
+              --include-dir "${CMAKE_CURRENT_SOURCE_DIR}/metal/shaders"
+      DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/metal/shaders/glimmer_quant.metal"
+        "${CMAKE_CURRENT_SOURCE_DIR}/metal/shaders/glimmer_ops.metal"
+        "${CMAKE_CURRENT_SOURCE_DIR}/metal/tools/embed_metal_src.py"
+      COMMENT "Embedding Metal MSL shader sources into C++ header (runtime MSL 3.1 fallback)"
+      VERBATIM
+    )
+  endif()
 
   set(_glimmer_metal_includes
     "${CMAKE_CURRENT_SOURCE_DIR}/metal/shim"
@@ -173,6 +242,7 @@ if(APPLE)
     glimmer_vision.cpp
     metal/glimmer_metal_ctx.mm
     metal/glimmer_metal_engine.mm
+    metal/glimmer_vision_metal.mm
     "${_glimmer_metallib_hdr}"
   )
   target_include_directories(strata-glimmer PRIVATE ${_glimmer_metal_includes})
@@ -345,9 +415,7 @@ if(STRATA_ENABLE_SYCL)
     ${_glimmer_cpu_ffn_srcs}
     ${_glimmer_sycl_srcs}
   )
-  if(COMMAND strata_utf8_manifest)
-    strata_utf8_manifest(strata-glimmer)
-  endif()
+  _glimmer_utf8_manifest(strata-glimmer)
   target_include_directories(strata-glimmer PRIVATE ${_glimmer_sycl_includes})
   target_compile_definitions(strata-glimmer PRIVATE GLIMMER_VERSION="${GLIMMER_VERSION}" STRATA_GLIMMER_SYCL=1)
   if(STRATA_GLIMMER_AVX2 AND MSVC)
@@ -382,9 +450,7 @@ if(STRATA_ENABLE_SYCL)
       glimmer_vision.cpp
       ${_glimmer_cpu_ffn_srcs}
     )
-    if(COMMAND strata_utf8_manifest)
-      strata_utf8_manifest(glimmer_unit_tests)
-    endif()
+    _glimmer_utf8_manifest(glimmer_unit_tests)
     target_include_directories(glimmer_unit_tests PRIVATE ${_glimmer_sycl_includes})
     target_compile_definitions(glimmer_unit_tests PRIVATE GLIMMER_VERSION="${GLIMMER_VERSION}" STRATA_GLIMMER_SYCL=1)
     target_link_libraries(glimmer_unit_tests PRIVATE ${_glimmer_sycl_libs})
@@ -439,19 +505,28 @@ else()
     ${_glimmer_volta_srcs}
   )
 
-  # Blackwell sm_120a Wave-2 kernel bridge: compiled strictly for 120a ONLY so sm_70..sm_90 / sm_121a
-  # never compile sm_120a PTX (TMA / PDL / block-scaled MMA).
+  # Blackwell Wave-2 kernel bridge: compiled strictly for whichever of {120a, 121a} are requested
+  # so sm_61..sm_90 never compile Blackwell PTX (TMA / PDL / block-scaled MMA) while keeping
+  # sm_120 (BW_BIG/BW_SMALL) and sm_121 (DGX Spark GB10) cleanly separated at runtime.
   set(_glimmer_has_sm120_wave2 OFF)
+  set(_glimmer_w2_archs "")
   if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.8)
     string(JOIN ";" _glimmer_arch_str ${CMAKE_CUDA_ARCHITECTURES})
     if(_glimmer_arch_str MATCHES "(^|;)120a?($|;)")
+      list(APPEND _glimmer_w2_archs "120a")
+    endif()
+    if(_glimmer_arch_str MATCHES "(^|;)121a?($|;)")
+      list(APPEND _glimmer_w2_archs "121a")
+    endif()
+    if(_glimmer_w2_archs)
       set(_glimmer_has_sm120_wave2 ON)
     endif()
   endif()
   if(_glimmer_has_sm120_wave2)
+    string(JOIN ";" _glimmer_w2_archs_str ${_glimmer_w2_archs})
     add_library(glimmer_sm120_wave2_obj OBJECT glimmer_sm120_wave2.cu)
     set_target_properties(glimmer_sm120_wave2_obj PROPERTIES
-      CUDA_ARCHITECTURES "120a"
+      CUDA_ARCHITECTURES "${_glimmer_w2_archs_str}"
       CUDA_STANDARD 20
       CUDA_STANDARD_REQUIRED ON
     )
@@ -464,7 +539,7 @@ else()
       set_target_properties(glimmer_sm120_wave2_obj PROPERTIES CUDA_RUNTIME_LIBRARY Shared)
     endif()
     list(APPEND _glimmer_gpu_srcs $<TARGET_OBJECTS:glimmer_sm120_wave2_obj>)
-    message(STATUS "strata-glimmer: enabled Blackwell Wave-2 sm_120a kernel bridge")
+    message(STATUS "strata-glimmer: enabled Blackwell Wave-2 kernel bridge (archs=${_glimmer_w2_archs_str})")
   endif()
 endif()
 if(UNIX AND NOT APPLE)
@@ -477,13 +552,7 @@ add_executable(strata-glimmer
   ${_glimmer_gpu_srcs}
   ${_glimmer_cpu_ffn_srcs}
 )
-if(COMMAND strata_utf8_manifest)
-  strata_utf8_manifest(strata-glimmer)
-elseif(WIN32 AND STRATA_ENABLE_HIP AND EXISTS "${_glimmer_engine_root}/cmake/strata-utf8.manifest")
-  target_link_options(strata-glimmer PRIVATE
-    "LINKER:/MANIFEST:EMBED"
-    "LINKER:/MANIFESTINPUT:${_glimmer_engine_root}/cmake/strata-utf8.manifest")
-endif()
+_glimmer_utf8_manifest(strata-glimmer)
 if(_glimmer_standalone)
   if(STRATA_ENABLE_HIP)
     set_target_properties(strata-glimmer PROPERTIES HIP_ARCHITECTURES "${CMAKE_HIP_ARCHITECTURES}")
@@ -548,6 +617,15 @@ if(STRATA_BUILD_TESTS)
   )
   enable_testing()
   add_test(NAME glimmer_protocol_tests COMMAND glimmer_protocol_tests)
+
+  add_executable(glimmer_planner_test
+    tests/glimmer_planner_test.cpp
+  )
+  target_include_directories(glimmer_planner_test PRIVATE ${_glimmer_includes})
+  set_target_properties(glimmer_planner_test PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
+  )
+  add_test(NAME glimmer_planner_test COMMAND glimmer_planner_test)
 endif()
 
 if(STRATA_BUILD_TESTS AND NOT STRATA_ENABLE_HIP)
@@ -563,9 +641,7 @@ if(STRATA_BUILD_TESTS AND NOT STRATA_ENABLE_HIP)
     list(APPEND _glimmer_unit_test_srcs $<TARGET_OBJECTS:glimmer_sm120_wave2_obj>)
   endif()
   add_executable(glimmer_unit_tests ${_glimmer_unit_test_srcs})
-  if(COMMAND strata_utf8_manifest)
-    strata_utf8_manifest(glimmer_unit_tests)
-  endif()
+  _glimmer_utf8_manifest(glimmer_unit_tests)
   if(_glimmer_standalone)
     set_target_properties(glimmer_unit_tests PROPERTIES CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}")
   endif()
