@@ -118,13 +118,24 @@ void Engine::setup_experts_peer() {
     const size_t head_est = 0;
 #endif
     if (peer_pool) {
-        // Reserve room on peer GPU for 50/50 split LM head if peer has >= 2 GiB left for experts
-        uint64_t cap1_exp = (head_est > 0 && cap[1] > head_est + (2ull << 30)) ? (cap[1] - head_est) : cap[1];
+        // #12512: plan the peer pool with its FULL capacity first; only reserve room for the
+        // 50/50 split LM head when that plan leaves head_est + 128 MiB unused on the peer
+        // (never evict experts for the head: pool mode exists because the experts do not fit).
+        uint64_t cap1_exp = cap[1];
         if (!ncx::peer_plan_pool(pack, cap1_exp, pp, err)) {
             std::fprintf(stderr, "[ncx] peer: %s\n", err.c_str());
             if (strict) std::exit(6);
             one_card("no expert fits in the peer VRAM budget");
             return;
+        }
+        if (head_est > 0 && pp.bytes[1] <= cap[1] && cap[1] - pp.bytes[1] >= head_est + (128ull << 20)) {
+            cap1_exp = cap[1] - head_est;
+            if (!ncx::peer_plan_pool(pack, cap1_exp, pp, err)) {
+                std::fprintf(stderr, "[ncx] peer: %s\n", err.c_str());
+                if (strict) std::exit(6);
+                one_card("no expert fits in the peer VRAM budget");
+                return;
+            }
         }
         if (!peer->load_peer_only(pack, pp, err)) { std::fprintf(stderr, "[ncx] peer: %s\n", err.c_str()); std::exit(8); }
         peer_own1.swap(pp.owner);

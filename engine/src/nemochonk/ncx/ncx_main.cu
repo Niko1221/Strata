@@ -6827,7 +6827,7 @@ int Engine::pp_begin(int n_tokens, int tmax, bool allow_super) {
 #if defined(STRATA_USE_HIP)
     if (hip_dyn_kv && pos + n_tokens <= max_ctx) kv_ensure(pos + n_tokens);
 #endif
-    if (std::getenv("NCX_PP_CHUNK") && pp_max <= 0) return tmax;
+    if (pp_max <= 0) return tmax;  // NCX_PP_CHUNK=0 in env, or auto-off (peer-pool sets pp_max=0 in main)
     const double eff_vram_gib = (vram_cap_gib > 0.0)
         ? std::min((double)arch.vram_bytes / 1073741824.0, vram_cap_gib)
         : (double)arch.vram_bytes / 1073741824.0;
@@ -10883,6 +10883,11 @@ static int ncx_main_impl(int argc, char** argv) {
     e.peer_dev = (cmd == "plan" ? -1 : peer_dev_arg);
     e.peer_staged = peer_staged_arg;
     e.peer_pool = e.peer_dev >= 0 && peer_pool_arg;
+#if !defined(STRATA_USE_HIP)
+    // peer-pool: the borrowed big-chunk prefill (pp_max 8192) evicts hot expert slots and streams
+    // GiBs of slabs over PCIe (issue #12860) - keep it off unless NCX_PP_CHUNK asks for it.
+    if (e.peer_pool && !std::getenv("NCX_PP_CHUNK")) e.pp_max = 0;
+#endif
     e.peer_share0 = peer_share0_arg;
     e.vram_cap1_gib = vram_cap1;
     e.ram_gib = ram_gib_arg;
