@@ -3398,14 +3398,14 @@ async function routeInference(req, res, path, method, via) {
     : null;
   if(native.state().instances.length){
     if(path==='/v1/models'&&method==='GET'&&(lazyList.length||hotSwitchOn)){
-      const liveRows=nativeModelEntries(native.readyInstances());
+      const liveRows=nativeModelEntries(native.readyInstances(),await native.reasoningByInstance());
       const seenIds=new Set(liveRows.map(r=>r.id));
       const extraLazy=lazyList.length?lazyModelEntries(lazyList,seenIds):[];
       for(const r of extraLazy)seenIds.add(r.id);
       const extraInstalled=hotSwitchOn?installedModelEntries(readyInstalledModels(native),seenIds):[];
       return json(res,200,{object:'list',data:[...liveRows,...extraLazy,...extraInstalled]});
     }
-    if(path==='/v1/models'&&method==='GET')return json(res,200,{object:'list',data:nativeModelEntries(native.readyInstances())});
+    if(path==='/v1/models'&&method==='GET')return json(res,200,{object:'list',data:nativeModelEntries(native.readyInstances(),await native.reasoningByInstance())});
     if(method==='POST'&&['/v1/chat/completions','/v1/messages','/v1/responses'].includes(path)){if(store.get().serving?.pauseServing)return error(res,503,'New API requests are paused.');if(path==='/v1/responses'&&!native.state().capabilities.responses)return error(res,501,'Update the native Strata installation to use the Responses API.');if(hotSwitchFn)return nativeGateway({req,res,path,body:await readBody(req,maxBody),control:native,serving,mcpAllowed:model=>serving.mcpToolsAllowed(req,via,model),hotSwitch:hotSwitchFn});return nativeGateway({req,res,path,body:await readBody(req,maxBody),control:native,serving,mcpAllowed:model=>serving.mcpToolsAllowed(req,via,model)});}
   } else if (hotSwitchOn || lazyList.length) {
     const installedList = hotSwitchOn ? readyInstalledModels(native) : [];
