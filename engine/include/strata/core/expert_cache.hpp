@@ -186,6 +186,14 @@ public:
     /// Maximum contiguous byte span from `first_slot` to the end of `live_slots_` (always whole tail in contiguous/VMM,
     /// single-slab tail only in BankedSlabs).
     uint64_t contiguous_tail_bytes(int64_t first_slot) const;
+    /// BankedSlabs prefill-borrow helpers (#12878/#12885/#12814):
+    /// Find the highest slab boundary `first_slot` (keeping slab 0 intact) whose tail slabs cover `need_bytes`,
+    /// return total bytes of those tail slabs, and temporarily swap tail slabs for one contiguous prefill region.
+    int64_t banked_borrow_first_slot(uint64_t need_bytes) const;
+    uint64_t banked_tail_bytes(int64_t first_slot) const;
+    void* borrow_banked_region(int64_t first_slot, uint64_t need_bytes, uint64_t& out_bytes, std::string& err);
+    bool return_banked_region(std::string& err);
+    bool banked_borrowed() const { return banked_borrow_ptr_ != nullptr; }
 #endif
     int64_t segment_bytes() const { return seg_; }
     /// Bytes of the arena backed by VRAM now (a whole number of segments; the arena when not segmented).
@@ -348,6 +356,11 @@ private:
     std::vector<uint64_t> dev_off_;        ///< BankedSlabs: (uintptr_t)slot_ptr - (uintptr_t)base_
     int64_t live_slabs_ = 0;               ///< BankedSlabs: leading live slabs [0, live_slabs_)
     uint64_t layout_epoch_ = 0;            ///< incremented whenever BankedSlabs changes device pointers
+    uint8_t* banked_borrow_ptr_ = nullptr; ///< BankedSlabs: active contiguous prefill borrow region
+    uint64_t banked_borrow_bytes_ = 0;
+    int64_t banked_borrow_first_ = -1;
+    int64_t banked_borrow_k0_ = -1;
+    int64_t banked_borrow_prev_live_ = 0;
 #endif
 #if defined(STRATA_USE_HIP)
     bool ensure_blocking_staging(std::size_t bytes, std::string& err);

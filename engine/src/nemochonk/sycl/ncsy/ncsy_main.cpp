@@ -1110,7 +1110,7 @@ static int strata_entry(int argc, char** argv) {
         else if (a == "--prefix-cache") so.prefix_cache = std::atoi(nx().c_str()) != 0;
         else if (a == "--max-ckpts") so.max_ckpts = std::max(1, std::atoi(nx().c_str()));
         else if (a == "--parallel") o.parallel = std::max(1, std::min(Engine::kMaxParallel, std::atoi(nx().c_str())));
-        else if (a == "--dmtp5") { o.dmtp5 = nx(); o.spec = true; spec_set = true; }
+        else if (a == "--dmtp5") { o.dmtp5 = nx(); if (!spec_set) o.spec = true; spec_set = true; }
         else if (a == "--spec") { o.spec = std::atoi(nx().c_str()) != 0; spec_set = true; }
         else if (a == "--vision") o.vision = nx();
         else if (a == "--vision-mode") o.vision_gpu = (nx() == "gpu");
@@ -1192,7 +1192,7 @@ int main(int argc, char** argv) {
         auto nx = [&]() -> std::string { if (i + 1 >= argc) { std::fprintf(stderr, "missing value for %s\n", a.c_str()); std::exit(2); } return argv[++i]; };
         if (a == "--pack") o.pack = nx();
         else if (a == "--idx") o.idx = nx();
-        else if (a == "--dmtp5") { o.dmtp5 = nx(); o.spec = true; spec_set = true; }
+        else if (a == "--dmtp5") { o.dmtp5 = nx(); if (!spec_set) o.spec = true; spec_set = true; }
         else if (a == "--spec") { o.spec = std::atoi(nx().c_str()) != 0; spec_set = true; }
         else if (a == "--vision") o.vision = nx();
         else if (a == "--vision-mode") o.vision_gpu = (nx() == "gpu");

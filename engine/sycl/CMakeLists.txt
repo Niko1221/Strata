@@ -921,6 +921,10 @@ if(STRATA_SYCL_PARITY)   # (the option is declared above, next to STRATA_OWN_CPU
   add_test(NAME native_grouped_parity COMMAND native_grouped_parity)
   # STRATA_IQ_DECODE_FAST: the cheaper IQ decodes in the grouped expert kernels against the current ones, bitwise
   add_test(NAME native_grouped_parity_iq_decode COMMAND native_grouped_parity --iq)
+  if(STRATA_GEOMETRY STREQUAL "q4_lite" AND NOT STRATA_GEOMETRY_FILE)
+    add_test(NAME native_grouped_parity_iq_esimd COMMAND native_grouped_parity --iq-esimd)
+    set_tests_properties(native_grouped_parity_iq_esimd PROPERTIES SKIP_RETURN_CODE 77)
+  endif()
   # 0.1.40 (#783): the batched verify-window kernels against the ones they replace, bitwise (synthetic, no model)
   foreach(p IN ITEMS verify native_multi kv_steps resident_plan gr_multi resident_plan_ep)   # resident_plan_ep: port-only (#3273)
     strata_resolve(_src src/kernels/${p}_parity.cpp)

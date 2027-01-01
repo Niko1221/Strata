@@ -2,6 +2,7 @@
 // Supports: --version, --info, --export-tokenizer, --selfcheck, --bench (--parallel 1|4|8|32|64), --kld-eval, --serve, and direct CLI generation.
 // MIT License - Copyright (c) 2026 Strata contributors
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -28,7 +29,7 @@
 using namespace ink2;
 
 #ifndef INKLING_VERSION
-#define INKLING_VERSION "0.1.83"
+#define INKLING_VERSION "0.1.101"
 #endif
 
 static int cmd_export_tokenizer(const std::string& file, const std::string& dir) {
@@ -61,6 +62,20 @@ static int cmd_export_tokenizer(const std::string& file, const std::string& dir)
 static int cmd_info(const std::string& file, const std::string& vision, const std::string& dspark_path) {
     std::string err;
     // Check VisionShard (.strata) first
+    if (!SafetensorsAdapter::is_safetensors_path(file)) {
+        // #7373: check that the file can be opened before probing format
+        std::error_code dir_ec;
+        if (!std::filesystem::is_directory(file, dir_ec)) {
+            errno = 0;
+            std::FILE* probe = std::fopen(file.c_str(), "rb");
+            if (!probe) {
+                const int e = errno;
+                fprintf(stderr, "open: cannot open model file '%s': %s\n", file.c_str(), e ? std::strerror(e) : "open failed");
+                return 1;
+            }
+            std::fclose(probe);
+        }
+    }
     if (!SafetensorsAdapter::is_safetensors_path(file) && !GgufAdapter::is_gguf_path(file)) {
         strata::artifact::StrataFileReader rd;
         if (!rd.open(file, err)) {
@@ -92,11 +107,29 @@ static int cmd_info(const std::string& file, const std::string& vision, const st
         images = vision_probe(vision, vi, verr) ? 1 : 0;
         if (!images) fprintf(stderr, "vision shard: %s\n", verr.c_str());
     }
-    printf("arch=inkling2_loop format=%s build=%s layers=%d visits=%d hidden=%d vocab=%d experts=%d eos=%d drafter=%s images=%d image_pad=%d parallel=%d spec_opts=1 dspark_f32_widen=1\n",
+    // INK-33: detect DFlash 2 sidecar beside model file so --info reports drafter=dflash2 accurately.
+    auto has_dflash2_sidecar = [&](const std::string& mp) -> bool {
+        auto exists = [](const std::string& p) {
+            std::FILE* f = std::fopen(p.c_str(), "rb");
+            if (f) { std::fclose(f); return true; }
+            return false;
+        };
+        if (const char* e = std::getenv("STRATA_INK_DFLASH2"); e && *e) {
+            const std::string v(e);
+            if (exists(v) || exists(v + "/model.safetensors") || exists(v + "/dflash2.safetensors")) return true;
+        }
+        std::string dir = mp;
+        const size_t sl = dir.find_last_of("/\\");
+        dir = (sl == std::string::npos) ? std::string(".") : dir.substr(0, sl);
+        return exists(dir + "/dflash2.safetensors") || exists(dir + "/Inkling-2-Mini-DFlash2.safetensors") ||
+               exists(dir + "/Inkling-2-Mini-DFlash2/model.safetensors") || exists(dir + "/Inkling-2-Mini-DFlash2/dflash2.safetensors");
+    };
+    const char* drafter_str = has_dflash2_sidecar(file) ? "dflash2" : (m.dspark.present ? "dflash2" : "none");
+    printf("arch=inkling2_loop format=%s build=%s layers=%d visits=%d hidden=%d vocab=%d experts=%d eos=%d drafter=%s images=%d image_pad=%d parallel=%d spec_opts=1 dspark_f32_widen=1 vision_reader=1 hold_clear=1\n",
            source_kind_name(mf.kind),
            m.build.empty() ? "unknown" : m.build.c_str(),
            m.c.n_phys, m.c.n_visits, m.c.hidden, m.c.vocab_unpadded, m.c.n_experts, m.c.eos_token_id,
-           m.dspark.present ? "dspark" : "none", images, m.c.image_token_id, kMaxParallelSlots);
+           drafter_str, images, m.c.image_token_id, kMaxParallelSlots);
     return 0;
 }
 
@@ -1061,6 +1094,7 @@ int main(int argc, char** argv) {
 #endif
     ServeConfig cfg;
     cfg.version = INKLING_VERSION;
+    int requested_parallel = 1;
     bool mode_serve = false, mode_bench = false, mode_selfcheck = false, mode_info = false, mode_export = false;
     bool verify_hash = false;
     bool vision_reader_given = false;
@@ -1139,7 +1173,10 @@ int main(int argc, char** argv) {
         } else if (a == "--max-context" || a == "--ctx") {
             cfg.bopts.max_ctx = std::atoi(next().c_str());
         } else if (a == "--parallel" || a == "--batch" || a == "--slots") {
-            cfg.bopts.parallel = std::max(1, std::min(kMaxParallelSlots, std::atoi(next().c_str())));
+            requested_parallel = std::atoi(next().c_str());
+            cfg.bopts.parallel = std::max(1, std::min(kMaxParallelSlots, requested_parallel));
+        } else if (a == "--engine-builder") {
+            cfg.engine_builder = true;
         } else if (a == "--tail-role-token") {
             // #7241 (opt-in): the id of <|message_system|>; with --serve, the prompt checkpoint goes in front of a trailing level turn (ink_serve.h)
             cfg.tail_role_token = std::atoll(next().c_str());
@@ -1185,6 +1222,12 @@ int main(int argc, char** argv) {
             cfg.bopts.spec_plain = std::atof(next().c_str());
         } else if (a == "--dspark") {
             cfg.bopts.dspark_path = next();
+            // INK-33: warn clearly if --dspark points to an obsolete .pack file that DFlash 2 ignores
+            if (cfg.bopts.dspark_path.size() >= 5 &&
+                cfg.bopts.dspark_path.compare(cfg.bopts.dspark_path.size() - 5, 5, ".pack") == 0) {
+                fprintf(stderr, "[inkling] note: --dspark '%s' is a legacy .pack file and is not used by DFlash 2; place dflash2.safetensors beside the model (or set STRATA_INK_DFLASH2)\n",
+                        cfg.bopts.dspark_path.c_str());
+            }
         } else if (a == "--vram-experts-gb") {
             cfg.bopts.vram_experts_gb = std::atof(next().c_str());
         } else if (a == "--ram-experts-gb") {
@@ -1193,6 +1236,8 @@ int main(int argc, char** argv) {
             cfg.bopts.ssd_experts = true;
         } else if (a == "--vram-reserve-mib") {
             cfg.bopts.vram_reserve_mib = std::atoi(next().c_str());
+        } else if (a == "--vram-gib") {
+            cfg.bopts.vram_gib = std::atof(next().c_str());
         } else if (a == "--cpu-threads") {
             cfg.bopts.cpu_threads = std::atoi(next().c_str());
         } else if (a == "--gpu") {
@@ -1257,13 +1302,15 @@ int main(int argc, char** argv) {
                    "  --info PATH [--vision VISION] [--dspark PATH]\n"
                    "  --export-tokenizer PATH OUT_DIR\n"
                    "  --selfcheck [--native PATH] [--verify-hash] [--cpu] [--gpu N] [--gpus 1|2] [--kv auto|fp16|fp8|k8v8|k8v4]\n"
-                   "  --bench --native PATH [--parallel 1..64] [--gpu N] [--gpus 1..4] [--layer-split auto|K1,K2,...] [--ep-split F] [--vram-experts-gb F] [--ram-experts-gb F] [--ssd-experts] [--vram-reserve-mib N] [--cpu-threads N] [--kv auto|fp16|fp8|k8v8|k8v4] [--kv-offload auto|on|off] [--draft auto|dspark|off] [--prompt-len N] [--gen N]\n"
+                   "  --bench --native PATH [--parallel 1..64] [--gpu N] [--gpus 1..4] [--layer-split auto|spread|K1,K2,...] [--ep-split F] [--vram-experts-gb F] [--ram-experts-gb F] [--ssd-experts] [--vram-reserve-mib N] [--vram-gib F] [--cpu-threads N] [--kv auto|fp16|fp8|k8v8|k8v4] [--kv-offload auto|on|off] [--draft auto|dflash2|on|off] [--prompt-len N] [--gen N]\n"
+                   "  --draft auto|dflash2|on|off   speculative drafting via DFlash 2 (loads dflash2.safetensors beside the model or STRATA_INK_DFLASH2; 'on' forces loading even when experts spill; 'off' disables)\n"
+                   "  --no-anti-loop   disable the repetition-loop detector (default on: stops after 256 repeats of 1..4 tokens or 64 repeats of 5..32 tokens with finish reason 'repeat')\n"
                    "  --turbo | --turbo-max   opt-in speed presets (answers differ slightly; CUDA, HIP, Intel Arc B-series; see docs/INKLING_TURBO.md)\n"
                    "  --fast-kernels   this GPU's opt-in fast kernel set, the faster mode (answers differ slightly; STRATA_INK_FAST_KERNELS=1). HIP Radeon AI PRO R9700: Q8 trunk, GQA4 attention, K-coalesced MoE, Q4 unembed screen, DFlash 2 fast path, candidate rows. The default keeps the 0.2.23 answers with 512-token prompt steps above 4 slots or when VRAM is short. Any other GPU: one line, nothing changes\n"
                    "  --kld-eval REF.bin --native PATH\n"
                    "  --kv auto (the default): NVIDIA fp8 (half the bytes of fp16); AMD fp16, fp8 from 16 slots on a card of 36 GiB or less; Mac fp16; Intel fp16, fp8 from 16 slots. fp8 is --kv fp8 anywhere; k8v8 (int8 K and V, the bytes of fp8) and k8v4 (4-bit V) only when asked for (NVIDIA / CPU). An explicit --kv always wins. The start-up line [kv] says what was chosen and why.\n"
                    "  --kv-prealloc   (NVIDIA, one slot) map the K/V of the whole context the card holds (at most --max-context) at start-up so nothing grows while a request runs; the start refuses, with a message, if the mapping fails (STRATA_INK_KV_PREALLOC=1). Without it the K/V grows through virtual memory with no copy, and the context is set to what the card holds once the drafter is loaded.\n"
-                   "  --serve --native PATH [--vision VISION] [--vision-reader auto|gpu|cpu] [--vision-idle-s N] [--dspark PATH] [--max-context N] [--parallel 1..64] [--gpu N] [--gpus 1..4] [--layer-split auto|K1,K2,...] [--kv auto|fp16|fp8|k8v8|k8v4] [--kv-offload auto|on|off] [--kv-prealloc] [--draft auto|dspark|off]\n",
+                   "  --serve --native PATH [--engine-builder] [--vision VISION] [--vision-reader auto|gpu|cpu] [--vision-idle-s N] [--dspark PATH] [--max-context N] [--parallel 1..64] [--gpu N] [--gpus 1..4] [--layer-split auto|K1,K2,...] [--kv auto|fp16|fp8|k8v8|k8v4] [--kv-offload auto|on|off] [--kv-prealloc] [--draft auto|dflash2|on|off]\n",
                    INKLING_VERSION);
             return 0;
         } else {
@@ -1339,6 +1386,14 @@ int main(int argc, char** argv) {
         if (const char* e = std::getenv("STRATA_INK_SLOT_CACHE_MIB"); e && *e) cfg.slot_cache_bytes = std::max<long long>(0, std::atoll(e)) * 1048576LL;
     }
 
+    if (cfg.engine_builder && cfg.bopts.kv_prealloc && requested_parallel > 1) {
+        fprintf(stderr, "--kv-prealloc requires a single slot in builder mode\n");
+        return 2;
+    }
+    if (cfg.engine_builder && (!mode_serve || requested_parallel != cfg.bopts.parallel)) {
+        fprintf(stderr, "--engine-builder requires --serve and 1..%d slots\n", kMaxParallelSlots);
+        return 2;
+    }
     if (mode_serve) {
         strata::core::set_serve_error_line(true);
     }
@@ -1452,6 +1507,14 @@ int main(int argc, char** argv) {
         else fprintf(stderr, "[inkling] STRATA_INK_TAIL_SKIP=%s has no effect on the %s backend (%s): answers are exact\n", ts, backend->backend_name(), terr.c_str());
     }
 
+    if (cfg.engine_builder && cfg.bopts.kv_prealloc && requested_parallel > 1) {
+        fprintf(stderr, "--kv-prealloc requires a single slot in builder mode\n");
+        return 2;
+    }
+    if (cfg.engine_builder && (!mode_serve || requested_parallel != cfg.bopts.parallel)) {
+        fprintf(stderr, "--engine-builder requires --serve and 1..%d slots\n", kMaxParallelSlots);
+        return 2;
+    }
     if (mode_serve) {
         const int rc = run_serve_loop(cfg, mf, *backend);
         // QUIT: free the backend here, as the old end of main did, then leave without exit()'s own teardown (leave_after_quit, ink_serve.h)

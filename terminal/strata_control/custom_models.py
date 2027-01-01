@@ -21,11 +21,12 @@ MAX_SLUG = 40
 BADGE = "Custom"
 #: setup family id -> the tag setup gives its run configs (strata-<tag><size>.json); the Flash-Next family has none
 FAMILY_TAGS = {"qwen": "", "swift": "swift-", "coder": "coder-", "unsloth": "unsloth-", "gyro": "gyro-", "qwen36": "qwen36-",
-               "ornith": "ornith-1.5-35b-a3b-", "hy4-flash": "hy4-flash-", "inkling-2-mini": "inkling-2-mini-", "ling-3.2-air": "ling-3.2-air-", "qwen4-35b-a3b": "qwen4-35b-a3b-", "nemochonk": "nemochonk-"}
+               "ornith": "ornith-1.5-35b-a3b-", "hy4-flash": "hy4-flash-", "inkling-2-mini": "inkling-2-mini-", "ling-3.2-air": "ling-3.2-air-", "qwen4-35b-a3b": "qwen4-35b-a3b-", "nemochonk": "nemochonk-", "glimmer": "glimmer-"}
 #: the family a person sees (the app's and the Terminal's display groups)
 DISPLAY_FAMILY = {"qwen": "Qwen3.8-Flash-Next", "swift": "Qwen3.8-Flash-Next", "coder": "Qwen3.8-Flash-Next", "unsloth": "Qwen3.8-Flash-Next",
                   "gyro": "Qwen3.8-Flash-Next", "qwen36": "Qwen3.6-35B-A3B", "ornith": "Ornith-1.5-35B-A3B", "hy4-flash": "HY-4 Flash",
-                  "inkling-2-mini": "Inkling-2-Mini", "ling-3.2-air": "Ling-3.2-Air", "qwen4-35b-a3b": "Qwen4-35B-A3B", "nemochonk": "NemoChonk-Nano-95B-A7B"}
+                  "inkling-2-mini": "Inkling-2-Mini", "ling-3.2-air": "Ling-3.2-Air", "qwen4-35b-a3b": "Qwen4-35B-A3B", "nemochonk": "NemoChonk-Nano-95B-A7B",
+                  "glimmer": "Meta Muse-Glimmer 1.5 30B"}
 #: what a custom build may be written for: the model families the native engines run (HY-4 Flash only as .strata: its engine has no GGUF loader)
 SUPPORTED_FAMILIES = frozenset(FAMILY_TAGS)
 _CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f  ‪-‮⁦-⁩]")
@@ -84,7 +85,7 @@ def model_alias(base_family: str, label: object) -> str:
     """The name the server lists the build under in /v1/models: <family name>-custom-<slug>."""
     name = {"qwen": "qwen3.8-flash-next", "swift": "swift-qwen3.8-flash-next", "coder": "coder-qwen3.8-flash-next", "unsloth": "qwen3.8-flash-next-unsloth",
             "gyro": "qwen3.8-flash-next-gyro", "qwen36": "qwen3.6-35b-a3b", "ornith": "ornith-1.5-35b-a3b", "hy4-flash": "hy4-flash",
-            "inkling-2-mini": "inkling-2-mini"}.get(base_family, base_family)
+            "inkling-2-mini": "inkling-2-mini", "glimmer": "muse-glimmer"}.get(base_family, base_family)
     return f"{name}-custom-{slug(label)}"
 
 

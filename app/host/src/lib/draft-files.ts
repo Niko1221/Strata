@@ -175,7 +175,7 @@ export function numberedNames(items: readonly {id: string; name: string}[]) {
   return names;
 }
 
-const textTypes = /(?:^|[\\/])(?:Dockerfile|Makefile|GNUmakefile|CMakeLists\.txt)$|\.(?:txt|md|mdx|markdown|rst|csv|tsv|tsx?|jsx?|mts|cts|mjs|cjs|py|pyi|json|jsonc|jsonl|css|scss|less|sass|rs|go|sh|bash|zsh|ps1|bat|cmd|html?|ya?ml|toml|xml|log|sql|c|h|cc|cpp|cxx|hh|hpp|hxx|cu|cuh|inl|ipp|cs|java|kt|kts|swift|rb|php|cmake|metal|hlsl|glsl|wgsl|proto|zig|lua|dart|scala|r|jl|ex|exs|erl|hs|clj|groovy|gradle|dockerfile|makefile|mk|vue|svelte|astro|graphql|gql|prisma|tf|nix|ini|cfg|conf|env)$/i;
+const textTypes = /(?:^|[\\/])(?:Dockerfile|Makefile|GNUmakefile|CMakeLists\.txt)$|\.(?:txt|md|mdx|markdown|rst|csv|tsv|tsx?|jsx?|mts|cts|mjs|cjs|py|pyi|rpy|json|jsonc|jsonl|css|scss|less|sass|rs|go|sh|bash|zsh|ps1|bat|cmd|html?|ya?ml|toml|xml|log|sql|c|h|cc|cpp|cxx|hh|hpp|hxx|cu|cuh|inl|ipp|cs|java|kt|kts|swift|rb|php|cmake|metal|hlsl|glsl|wgsl|proto|zig|lua|dart|scala|r|jl|ex|exs|erl|hs|clj|groovy|gradle|dockerfile|makefile|mk|vue|svelte|astro|graphql|gql|prisma|tf|nix|ini|cfg|conf|env)$/i;
 const isPhoto = (file: File) => file.type.startsWith('image/') || /\.(png|jpe?g|webp|gif|svg|bmp)$/i.test(file.name);
 const isVideo = (file: File) => file.type.startsWith('video/') || /\.(mp4|webm|mov|m4v)$/i.test(file.name);
 const isAudio = (file: File) => file.type.startsWith('audio/') || /\.(mp3|wav|m4a|ogg|flac)$/i.test(file.name);

@@ -85,7 +85,7 @@ def fingerprint(arch: str | None, tensors: list[dict]) -> dict:
     for t in tensors:
         total_b += t["bytes"]
         total_e += t["elements"]
-        if qs.category(t["name"]) == "routed experts":
+        if qs.category(t["name"]) == "routed experts" and not t["name"].endswith((".scale", ".input_scale")):
             experts[t["type"]] += t["bytes"]
             exp_e += t["elements"]
     return {"arch": arch, "tensors": n, "bytes": total_b, "expert_bytes": dict(sorted(experts.items())),
@@ -119,14 +119,24 @@ def verdict(fp: dict, table: dict) -> tuple[str, str]:
         return "layout", ("the routed experts are stored exactly as in " + " / ".join(same) +
                           ", but the file is not one setup knows (a fine-tune with the same recipe?): it may run as "
                           "that size; not tested")
-    runs = set().union(*(v["expert_bytes"] for v in known.values()))
+    runs = set().union(*(v["expert_bytes"] for v in known.values())) | {"NVFP4"}
     other = sorted(set(fp["expert_bytes"]) - runs)
     if other:
         return "no", ("its routed experts use " + ", ".join(other) + ", a quantization no file Strata runs uses "
                       "(Strata's expert kernels cover " + ", ".join(sorted(runs)) + ")")
     seen = table.get("_roles", {})
-    new = [f"{r} {'/'.join(t for t in ts if t not in seen.get(r, []))}" for r, ts in fp.get("roles", {}).items()
-           if any(t not in seen.get(r, []) for t in ts)]
+    # #11873: NVFP4 models carry F32 companion `.scale` / `.input_scale` tensors and NVFP4 weights; do not false-flag them.
+    has_nvfp4 = "NVFP4" in fp.get("expert_bytes", {}) or any("NVFP4" in ts for ts in fp.get("roles", {}).values())
+    def _known_role_type(r: str, t: str) -> bool:
+        if t in seen.get(r, []):
+            return True
+        if has_nvfp4 and t == "NVFP4":
+            return True
+        if has_nvfp4 and t == "F32" and (r.endswith(".scale") or r.endswith(".input_scale")):
+            return True
+        return False
+    new = [f"{r} {'/'.join(t for t in ts if not _known_role_type(r, t))}" for r, ts in fp.get("roles", {}).items()
+           if any(not _known_role_type(r, t) for t in ts)]
     head = ("its routed experts use only quantizations Strata runs (" + ", ".join(fp["expert_bytes"]) +
             "), but this file is not one setup installs: not tested (and setup still refuses the GGUF names "
             "it lists as unsupported, such as UD-Q2_K_XL: this is a header reading, not a promise that it runs)")

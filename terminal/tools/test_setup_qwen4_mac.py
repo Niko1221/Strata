@@ -540,8 +540,9 @@ class Fit(unittest.TestCase):
         self.assertEqual(qwen4_fit.advise(None, 64, unified=True, build="Compact", backend="metal")["ram_need_gib"], round(qwen4_fit.metal_pool_gib("Compact", None, True) + qwen4_fit.UMA_RESERVE_GIB, 2))
 
     def test_the_other_backends_are_not_touched(self):
-        self.assertEqual(qwen4_fit.rows(24.0, 64), qwen4_fit.rows(24.0, 64, backend="cuda"))
-        self.assertEqual(qwen4_fit.recommend(None, 64, unified=True), qwen4_fit.recommend(None, 64, unified=True, backend="cuda"))
+        self.assertEqual(qwen4_fit.rows(24.0, 64), qwen4_fit.rows(24.0, 64, backend="hip"))
+        self.assertEqual(qwen4_fit.recommend(None, 64, unified=True), qwen4_fit.recommend(None, 64, unified=True, backend="hip"))
+        self.assertEqual(qwen4_fit.recommend(None, 64, unified=True, backend="cuda")["build"], "UD-Q5_K_XL")
 
     def test_the_draft_depth_is_two_on_a_mac_tier_and_three_elsewhere(self):
         self.assertEqual(qwen4_fit.mtp_spec_k("Apple M5 Max", "Compact", "metal"), 2)

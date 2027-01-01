@@ -105,13 +105,12 @@ public:
     static constexpr int kDirectMaxT = 8;
 
 private:
+    void cleanup();
     bool upload(const Pack& pack, const PeerPlan& plan, int first_rank, std::string& err);
-#if !defined(STRATA_USE_HIP)
     void dispatch_slice(int moe_slot, int T, const int32_t* d_ids0, const float* d_wts0, const __nv_bfloat16* d_lat0, float clamp, cudaStream_t st0, int buf = 0);
     const __nv_bfloat16* last_lat0_ = nullptr;
     float last_clamp_ = 0.0f;
-#endif
-    bool direct_ = true, timing_ = false, sm120_ar_ = false;
+    bool direct_ = true, timing_ = false, sm120_ar_ = false, xs1_a_owned_ = false;
     cudaEvent_t tev_[2][64] = {}, tev1_[2][64] = {};
     void* mb_ = nullptr;          // Mailbox in pinned host memory
     uint32_t* d_c0_ = nullptr;    // per-card call counters
@@ -139,11 +138,11 @@ private:
     float* d_ar_sum0_ = nullptr; // Task 20 AllReduce sum landing [8, 768]
     cudaStream_t s0c_ = nullptr; // dev0 copy stream (staged return path)
 #if defined(STRATA_USE_HIP)
-    float* d_yp0_ = nullptr;     // peer rows landing buffer [T*10, 768]
-    // staging (no P2P)
-    uint8_t* h_disp_ = nullptr;  // [T*10 ids | T*768 bf16]
-    float* h_ret_ = nullptr;     // [T*10, 768]
-    // HIP host-staged transport ring. HIP event re-recording cannot be assumed to snapshot
+    float* d_yp0_[2] = {nullptr, nullptr};     // double-buffered peer rows landing buffer [T*10, 768]
+    // staging (no P2P, double-buffered)
+    uint8_t* h_disp_[2] = {nullptr, nullptr};  // [T*10 ids | T*768 bf16]
+    float* h_ret_[2] = {nullptr, nullptr};     // [T*10, 768]
+    // HIP host-staged/P2P transport ring. HIP event re-recording cannot be assumed to snapshot
     // an outstanding cross-device wait the way the CUDA path is written against. The input
     // event makes the next layer's shared id/latent writes wait until the peer has consumed
     // the current layer's inputs.
@@ -151,8 +150,9 @@ private:
     cudaEvent_t ev_in_[kPipeSlots] = {}, ev_out_[kPipeSlots] = {};
     cudaEvent_t ev_yp_[kPipeSlots] = {}, ev_merge_[kPipeSlots] = {}, ev_rd_[kPipeSlots] = {};
     unsigned long long pipe_seq_ = 0;
-    int cur_slot_ = 0;
-    float *d_sum1_ = nullptr, *h_wts_ = nullptr;
+    int cur_slot_[2] = {-1, -1};
+    int prev_slot_[2] = {-1, -1};
+    float *d_sum1_ = nullptr, *h_wts_[2] = {nullptr, nullptr};
 #else
     float* d_yp0_[2] = {nullptr, nullptr};  // double-buffered peer rows landing buffer [T*10, 768]
     // staging (no P2P, double-buffered)
@@ -166,6 +166,7 @@ private:
     bool sum_ = false;
     bool inited_ = false;
     size_t sz_ids_ = 0, sz_lat_ = 0, sz_y_ = 0;
+    std::vector<uint8_t> lc1_, lc2_;  // per MoE slot expert codes (host copy, selects the sm_75 TC prefill path)
 
     // 50/50 split LM head state on peer GPU (#12512, CUDA-only)
     bool head_on_ = false;

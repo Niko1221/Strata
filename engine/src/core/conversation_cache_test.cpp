@@ -1887,6 +1887,127 @@ int main() {
               cache.best(next(b, 301), {}, true).tokens == (int64_t) own, "agents: a conversation's own old copy still goes");
     }
 #endif
+#ifdef STRATA_Q4_LITE
+    {
+        // #12734: a side request's conversation is parked, but never costs a long conversation its place
+        auto aside = [](std::initializer_list<int32_t> ids) { SavedConversation c = image(ids); c.aside = true; return c; };
+        auto tokens = [](int32_t salt) { return std::vector<int32_t>(ConversationCache::kAsideTokens, salt); };
+        auto held = [](const ConversationCache& c, std::vector<int64_t> prompt) { prompt.push_back(999); return c.best(prompt, {}, true).tokens; };
+        auto holds_long = [&](const ConversationCache& c, int32_t salt) {
+            return held(c, std::vector<int64_t>(ConversationCache::kAsideTokens, salt)) == int64_t(ConversationCache::kAsideTokens); };
+        ConversationCache c(1 << 20, 3);
+        check(c.put(image(tokens(1))) && c.put(image({1, 2, 3})) && c.put(aside({50, 51})) && c.size() == 3, "a side conversation takes a free slot");
+        check(c.put(aside({60, 61})) && c.size() == 3 && c.evictions() == 1 && held(c, {1, 2, 3}) == 0 && held(c, {50, 51}) == 2,
+              "with none free it takes the place of the oldest short one");
+        check(c.put(aside({60, 61, 62, 63})) && c.size() == 3 && c.evictions() == 1 && held(c, {60, 61, 62, 63}) == 4,
+              "its next turn replaces it without an eviction");
+        check(c.put(aside({70, 71})) && holds_long(c, 1) && held(c, {50, 51}) == 0, "... and the long one, the oldest of all, stays");
+        check(c.put(image(tokens(2))) && c.put(image(tokens(3))) && holds_long(c, 1) && holds_long(c, 2) && holds_long(c, 3),
+              "an ordinary park evicts side conversations before an older long one");
+        const size_t before = c.evictions();
+        check(!c.make_room_aside(1, 1) && !c.put(aside({80, 81})) && c.size() == 3 && c.evictions() == before,
+              "with every slot taken by long ones it is refused and nothing is evicted");
+        const size_t one = image(tokens(1)).bytes();
+        ConversationCache tight(one + 8, 4);
+        check(tight.put(image(tokens(1))) && !tight.put(aside({80, 81, 82})) && tight.size() == 1 && tight.evictions() == 0,
+              "nor is a long one evicted for its bytes");
+        auto long_aside = [&](int32_t salt) { SavedConversation c = image(tokens(salt)); c.aside = true; return c; };
+        ConversationCache grown(1 << 20, 2);
+        check(grown.put(image(tokens(1))) && grown.put(long_aside(2)) && grown.size() == 2, "a longer side conversation takes a free slot");
+        check(grown.put(aside({50, 51})) && holds_long(grown, 1) && !holds_long(grown, 2) && held(grown, {50, 51}) == 2,
+              "a later side conversation replaces it, and the ordinary long one stays");
+        check(grown.put(long_aside(3)) && grown.put(image(tokens(4))) && holds_long(grown, 1) && !holds_long(grown, 3) && holds_long(grown, 4),
+              "an ordinary park evicts a longer side conversation first too");
+        ConversationCache tiny(1 << 20, 2);
+        check(tiny.put(long_aside(2)) && tiny.put(aside({50, 51})) && tiny.put(aside({60, 61})) && holds_long(tiny, 2) &&
+                  held(tiny, {50, 51}) == 0 && held(tiny, {60, 61}) == 2,
+              "tiny side conversations replace each other before an older, longer one");
+        const int64_t base = ConversationCache::kAsideTokens;
+        auto sized = [](int32_t salt, int64_t n) { return image(std::vector<int32_t>((size_t) n, salt)); };
+        auto holds = [&](const ConversationCache& c, int64_t salt, int64_t n) { return held(c, std::vector<int64_t>((size_t) n, salt)) == n; };
+        SavedConversation longer = sized(5, base + 1); longer.aside = true;
+        ConversationCache full(1 << 20, 2);
+        check(full.put(sized(1, base + 2)) && full.put(sized(2, base)) && full.put(std::move(longer)) && full.size() == 2 &&
+                  holds(full, 1, base + 2) && !holds(full, 2, base) && holds(full, 5, base + 1),
+              "with every slot taken it replaces an ordinary one shorter than itself, not the older, longer one");
+        ConversationCache off(0, 4);
+        check(!off.make_room_aside(1, 1), "a disabled cache has no room");
+    }
+    {
+        // #12799: TP=2 checkpoints carry Rank 1 in stage_parts[0] and parked images carry Rank 1 in stage_images[0].
+        // Verify split/merge round-trip and ConversationCache prefix matching & retention across 2-rank images.
+        std::vector<ConversationCheckpoint> checks;
+        for (int len : {16, 32}) {
+            ConversationCheckpoint c;
+            c.ids.assign((size_t) len, 42);
+            c.gdn.assign(64, (uint8_t) (len & 0xff));
+            ConversationCheckpoint r1;
+            r1.ids = c.ids;
+            r1.gdn.assign(64, (uint8_t) ((len ^ 0x5a) & 0xff));
+            c.stage_parts.push_back(std::move(r1));
+            checks.push_back(std::move(c));
+        }
+        auto split = conversation_checkpoints_split(std::move(checks), 1);
+        check(split.stage0.size() == 2 && split.parts.size() == 1 && split.parts[0].size() == 2,
+              "tp2: checkpoint split extracts rank 1 part");
+        check(split.stage0[0].stage_parts.empty() && split.parts[0][1].gdn[0] == (uint8_t) (32 ^ 0x5a),
+              "tp2: split rank 0 has no stage_parts and rank 1 bytes intact");
+        SavedConversation img = image(std::vector<int32_t>(48, 42));
+        img.checkpoints = std::move(split.stage0);
+        SavedConversation img_r1 = image(std::vector<int32_t>(48, 42));
+        img_r1.checkpoints = std::move(split.parts[0]);
+        img.stage_images.push_back(std::move(img_r1));
+        ConversationCache tp2_cache(1 << 20, 4);
+        check(tp2_cache.put(std::move(img)) && tp2_cache.size() == 1, "tp2: parked 2-rank conversation stored");
+        std::vector<int64_t> follow_up(48, 42);
+        follow_up.push_back(99);
+        const auto m = tp2_cache.best(follow_up, {}, true);
+        check(m.tokens == 48 && m.live, "tp2: follow-up prompt matches full live prefix");
+        std::vector<int64_t> branch(32, 42);
+        branch.push_back(77);
+        const auto mb = tp2_cache.best(branch, {}, true);
+        check(mb.tokens == 32 && !mb.live, "tp2: branch prompt matches 32-token checkpoint");
+        SavedConversation taken = tp2_cache.take(m.index);
+        ConversationCheckpointSplit cs2;
+        cs2.stage0 = std::move(taken.checkpoints);
+        for (auto& si : taken.stage_images) cs2.parts.push_back(std::move(si.checkpoints));
+        std::vector<ConversationCheckpoint> merged;
+        check(conversation_checkpoints_merge(std::move(cs2), merged) && merged.size() == 2 &&
+              merged[0].stage_parts.size() == 1 && merged[1].stage_parts.size() == 1 &&
+              merged[1].stage_parts[0].gdn[0] == (uint8_t) (32 ^ 0x5a),
+              "tp2: merged checkpoints restore rank 1 stage_parts intact");
+    }
+    {
+        // #12745: spill-persist integrity rejects NaN/Inf float32 running-state snapshots
+        auto pack_floats = [](std::initializer_list<float> xs) {
+            std::vector<uint8_t> out(xs.size() * sizeof(float));
+            size_t i = 0;
+            for (float v : xs) { std::memcpy(out.data() + i * sizeof(float), &v, sizeof(float)); ++i; }
+            return out;
+        };
+        SavedConversation clean = image({1, 2, 3, 4});
+        clean.live.gdn = pack_floats({0.0f, 1.5f, -3.25f, 42.0f});
+        clean.live.ple = pack_floats({-0.5f, 0.25f});
+        clean.live.tails = pack_floats({1.0f, -1.0f});
+        clean.live.dead = pack_floats({0.0f});
+        check(saved_conversation_is_finite(clean), "spill integrity: finite snapshot accepted");
+
+        SavedConversation bad_nan = clean;
+        bad_nan.live.gdn = pack_floats({0.0f, std::numeric_limits<float>::quiet_NaN(), 1.0f});
+        check(!saved_conversation_is_finite(bad_nan), "spill integrity: NaN in live gdn rejected");
+
+        SavedConversation bad_inf = clean;
+        bad_inf.live.ple = pack_floats({1.0f, std::numeric_limits<float>::infinity()});
+        check(!saved_conversation_is_finite(bad_inf), "spill integrity: +Inf in live ple rejected");
+
+        SavedConversation bad_ckpt = clean;
+        ConversationCheckpoint ck;
+        ck.ids = {1, 2};
+        ck.tails = pack_floats({-std::numeric_limits<float>::infinity()});
+        bad_ckpt.checkpoints.push_back(std::move(ck));
+        check(!saved_conversation_is_finite(bad_ckpt), "spill integrity: -Inf in checkpoint tails rejected");
+    }
+#endif
     gdsf_eviction_policy();
     std::printf("conversation_cache_test: %d checks passed\n", checks);
 }
