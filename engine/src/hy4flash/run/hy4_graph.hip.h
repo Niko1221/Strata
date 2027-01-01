@@ -817,7 +817,7 @@ public:
         // and chunked <= 2 GiB expert-boundary-snapped hipHostRegister from the VERY FIRST try!
         const double ram_bytes = ram_limit_gb() * 1073741824.0;
 #ifdef _WIN32
-        const size_t pin_budget = (ram_bytes > 12.0 * 1073741824.0)
+        const size_t raw_pin_budget = (ram_bytes > 12.0 * 1073741824.0)
             ? (size_t)std::max(0.0, std::min(0.45 * ram_bytes, ram_bytes - 10.0 * 1073741824.0)) : 0;
 #else
         uint64_t ttm_budget = (uint64_t)std::max(0.0, 0.70 * ram_bytes);
@@ -839,8 +839,16 @@ public:
         ttm_budget = (pin_cap > pin_headroom) ? (pin_cap - pin_headroom) : 0;
         const double ram_cap_f = std::max(0.0, std::min(0.80 * ram_bytes, ram_bytes - 8.0 * 1073741824.0));
 #endif
-        const size_t pin_budget = pf_swap_capped ? 0 : (size_t)std::min<double>((double)ttm_budget, ram_cap_f);
+        const size_t raw_pin_budget = pf_swap_capped ? 0 : (size_t)std::min<double>((double)ttm_budget, ram_cap_f);
 #endif
+        // Deduct already-pinned mapped host allocations (--kv-resident / host KV, embed_tokens, tier-1 host experts)
+        // so pf_init() does not push total pinned host RAM past WDDM's 50% shared-memory cap or Linux TTM/cgroup ceilings.
+        size_t prior_pinned = host_big_bytes;
+        if (g.h_embed && g.man.T.count("model.embed_tokens.weight")) {
+            prior_pinned += (size_t)g.man.T.at("model.embed_tokens.weight").bytes;
+        }
+        if (g.h_arena) prior_pinned += (size_t)g.host_expert_bytes;
+        const size_t pin_budget = hy4_remaining_pin_budget(raw_pin_budget, prior_pinned);
         pf_streams_cold = (g.is_gguf && has_cold && (!getenv("HY4_PF_SSD_STREAM") || atoi(getenv("HY4_PF_SSD_STREAM")) != 0));
         if (pf_streams_cold) pf_pool.disk_path = g.path;
         pf_pin_lo = nullptr;
