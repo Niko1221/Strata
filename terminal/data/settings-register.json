@@ -53409,6 +53409,41 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_KQP_XE2",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/include/strata/kqp_b70.hpp",
+     "line": 54,
+     "backend": "sycl",
+     "fn": "env_flag"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL.md:543"
+   ],
+   "first_commit": "c342e5b404",
+   "first_date": "2026-12-30",
+   "since": null,
+   "last_commit": "c342e5b404",
+   "last_date": "2026-12-30",
+   "status": "opt-in",
+   "owner": "sycl",
+   "note": "Opt-in (=1), off by default: the ESIMD kernels and launch choices of STRATA_KQP_B70 on the other Xe2 GPUs; measured on an Arc 140V only (engine/sycl/include/strata/kqp_b70.hpp, #12679).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_KQ_GU_LANES",
    "backends": [
     "sycl"
