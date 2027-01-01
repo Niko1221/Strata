@@ -41,6 +41,16 @@ int main() {
     check(!ple_resident_admit(std::numeric_limits<uint64_t>::max(), table, std::numeric_limits<uint64_t>::max(), 8 * GiB),
           "sizes cannot overflow");
     check(!ple_resident_admit(0, table, arena, 0), "zero available");
+    // #6192: use the placed host footprint as the baseline and count only cache room not yet committed.
+    check(ple_placement_ram_need(table, 4 * GiB, GiB, 8 * GiB) == table + 11 * GiB,
+          "late snapshot preserves unused conversation cache budget and headroom");
+    check(ple_placement_ram_need(table, 4 * GiB, 5 * GiB, 8 * GiB) == table + 8 * GiB,
+          "already resident cache bytes do not inflate or underflow the budget");
+    check(ple_placement_ram_need(table, 0, 0, 8 * GiB) == table + 8 * GiB,
+          "an off conversation cache has no remaining budget");
+    check(!ple_placement_ram_need(0, 0, 0, 8 * GiB), "unknown table has no estimate");
+    check(!ple_placement_ram_need(UINT64_MAX, 0, 0, 1), "table plus headroom cannot overflow");
+    check(!ple_placement_ram_need(UINT64_MAX - 1, 2, 0, 1), "cache addition cannot overflow");
     // #4518: after the load, does the table's lock leave the automatic conversation cache no room?  (min free 2560 MiB, cache 40% of the
     // rest, 8192 MiB at most, 1024 MiB at least)
     {
