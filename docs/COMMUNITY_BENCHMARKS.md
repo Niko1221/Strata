@@ -20,6 +20,15 @@ and their limits. Report what you actually measured and label estimates separate
 
 ## Community reports
 
+- [2026-12-31: AMD Radeon RX 6600 8 GB (gfx1032), Windows 11, i5-11400F, 32 GB RAM](bench-results/2026-12-31-community-rx-6600-qwen4-35b-a3b-custom-qwen4-uncensored-ad-4/README.md):
+  custom Qwen4-35B-A3B MoE pack, project `0.1.59.1` (engine `0.1.94`), 98,304-token context, `--kv int8 --kv-resident 8192`,
+  expert cache auto-sized to 1,255 slots / 2.34 GiB VRAM with 12 GiB of experts in pinned RAM (resident RAM mode);
+  `tools/strata_bench.py`: chat decode 29.7 tok/s, 4K / 16K prefill 446.2 / 509.0 tok/s, agent cache hit 69.9 %; and the
+  [#3895](https://github.com/Niko1221/Strata/issues/3895) A/B on the same machine
+  ([report `-5`](bench-results/2026-12-31-community-rx-6600-qwen4-35b-a3b-custom-qwen4-uncensored-ad-5/README.md)): with
+  `STRATA_SH_STREAM=1` together with KV streaming the first request survives on Windows/RX 6000 (no launch failure), but
+  prefill drops 33-36 % (298.2 / 324.7 tok/s) with chat decode unchanged, and one agent session shows two zero-reuse
+  turns with 299 s / 312 s first tokens.
 - [2026-12-30: AMD Radeon RX 9070 XT 16 GB (gfx1201), Windows 11, Ryzen 7 9800X3D, 32 GB DDR5-6000](bench-results/2026-12-30-community-rx-9070-xt-win-qwen4-35b-a3b-ud-iq4-xs/README.md):
   Terminal `0.2.46` (engine `0.1.98`), `Qwen4-35B-A3B` `UD-IQ4_XS` at 131,072-token context, `--kv int8`;
   `tools/strata_bench.py --long`: chat decode 104.9 tok/s, 4K / 16K / 32K prefill 2,651.9 / 2,974.9 / 2,961.7 tok/s
