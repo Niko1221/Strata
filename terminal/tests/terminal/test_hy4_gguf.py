@@ -229,6 +229,12 @@ class Catalog(unittest.TestCase):
             self.assertEqual(by["IQ2_CH"]["hy4"]["context"], 131072)
             self.assertTrue(by["IQ2_CH"]["images"])
 
+    def test_the_rows_follow_the_computer_asked_about_not_this_one(self):
+        with mock.patch.object(hy4_gguf, "runs_here", return_value=False):          # this computer has no card
+            self.assertEqual(list(self.rows({"ram_gb": 192.0, "gpus": [NV]})), list(hy4_gguf.ORDER))
+        with mock.patch.object(hy4_gguf, "runs_here", return_value=True):           # it has one, the computer asked about does not
+            self.assertEqual(self.rows({"ram_gb": 192.0, "gpus": []}), {})
+
     def test_a_pc_with_64_gb_ram_recommends_iq2_ch_and_warns_on_q4_k_m(self):
         by = self.rows({"ram_gb": 64.0, "gpus": [{"index": 0, "name": "NVIDIA RTX 4060", "vram_gb": 8.0, "usable": True, "vendor": "nvidia"}]})
         self.assertEqual(by["IQ2_CH"]["on_this_pc"], "fits")
