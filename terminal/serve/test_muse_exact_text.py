@@ -9,7 +9,7 @@ from serve.frontend import ChatTemplate
 SRC = ("{%- macro esc(value) -%}\n    {{- value | string\n" + D._ESC_ALL + "\n{%- endmacro -%}\n"
        "{%- for m in messages -%}<|start|>{{ m.role }}<|message|>{%- if m.content is string -%}{{- esc(m.content) -}}{%- else -%}"
        "{%- for p in m.content -%}{{- esc(p.text) -}}{%- endfor -%}{%- endif -%}<|eot|>{%- endfor -%}{# <atem:function_calls> #}")
-NAMES = [t for t in D.CONTROL if t.endswith("|>")] + ["<|reserved_special_token_2047|>"]
+NAMES = [*D.CONTROL, "<|reserved_special_token_2047|>"]
 
 
 class ExactText(unittest.TestCase):
@@ -28,7 +28,8 @@ class ExactText(unittest.TestCase):
 
     def test_other_markup_reaches_the_model_unchanged(self):
         for x in ('TAGS = ("<|thought|>", "<image>")', "<video>", "a <|im_start|> b", "if (a <| b) {", "x |> f <| y", "<|eot", "a < b",
-                  "<|EOT|>", "vector<int>", "x <- 1"):
+                  "<|EOT|>", "vector<int>", "x <- 1", 'tag = "<|reserved_special_token_{i}|>"', "<|reserved_special_token_NAME|>",
+                  "<|reserved_special_token_|>", "<|reserved_special_token_12"):
             with self.subTest(x):
                 self.assertEqual(self.body(x + "\n"), x + "\n")
 
