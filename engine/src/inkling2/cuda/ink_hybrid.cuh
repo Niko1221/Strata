@@ -20,6 +20,7 @@
 #include "../ink_cold_store.hpp"
 #include "../ink_elastic_sec4.hpp"
 #include "../ink_host_avx2.h"
+#include "../ink_host_avxvnni.h"
 #include "../ink_host_avx512.h"
 #include "strata/platform/commit.hpp"
 #include "strata/core/moe_wave_plan.hpp"
@@ -307,8 +308,20 @@ inline float dot_mx8_row_h(const uint8_t* w, const uint8_t* sc, const float* x, 
 #endif
 }
 
-// S_K codes with a whole-row SIMD kernel in ink_host_avx2.cpp (the 2/3/4/5/6-bit formats; S8 and the trit format use the per-group path)
-inline bool sk_fast(int code) noexcept { return host_avx2::available() && code >= FMT_S2_K && code <= FMT_S6_K; }
+// S_K codes with a whole-row SIMD kernel in ink_host_avx2.cpp / ink_host_avxvnni.cpp (2/3/4/5/6-bit formats; S8 and trit use per-group)
+inline bool sk_use_avxvnni() noexcept {
+    static const bool v = host_avxvnni::available();
+    return v;
+}
+inline bool sk_fast(int code) noexcept { return (sk_use_avxvnni() || host_avx2::available()) && code >= FMT_S2_K && code <= FMT_S6_K; }
+inline bool sk_row_multi(const uint8_t* row, int fmt, int sb_bytes, int n_sb, const uint8_t* const* xq, int T, float* out) noexcept {
+    return sk_use_avxvnni() ? host_avxvnni::dot_sk_row_multi(row, fmt, sb_bytes, n_sb, xq, T, out)
+                            : host_avx2::dot_sk_row_multi(row, fmt, sb_bytes, n_sb, xq, T, out);
+}
+inline bool sk_pair_multi(const uint8_t* row, int fmt, int sb_bytes, const uint8_t* const* xq, int T, float* out0, float* out1) noexcept {
+    return sk_use_avxvnni() ? host_avxvnni::dot_sk_pair_multi(row, fmt, sb_bytes, xq, T, out0, out1)
+                            : host_avx2::dot_sk_pair_multi(row, fmt, sb_bytes, xq, T, out0, out1);
+}
 
 inline void quant_q8_1_h(const float* x, InkQ8_1_G64* out, int cols) noexcept {
     const int ng = cols >> 6;
@@ -369,6 +382,9 @@ inline void s15_unpack64_h(const uint8_t* pl, int g, int8_t out[64]) noexcept {
 inline float dot_sk_sub64_h(const uint8_t* pl, int fmt, int g, const InkQ8_1_G64& xb, float eff) noexcept {
     if (host_use_avx512()) {
         return host_avx512::dot_sk_sub64(pl, fmt, g, xb.qs, xb.d, xb.s, eff, s15_trit_lut_h());
+    }
+    if (sk_use_avxvnni()) {
+        return host_avxvnni::dot_sk_sub64(pl, fmt, g, xb.qs, xb.d, xb.s, eff, s15_trit_lut_h());
     }
     if (host_avx2::available()) {
         return host_avx2::dot_sk_sub64(pl, fmt, g, xb.qs, xb.d, xb.s, eff, s15_trit_lut_h());
@@ -688,8 +704,8 @@ inline void eval_expert_f32_h(const InkHostExpertMeta& em, const float* x, float
             const uint8_t* ur = gr + row_b;
             float g = 0.0f, u = 0.0f;
             if (fast) {   // SIMD unpack of the whole row (same sums, same order as the loop below)
-                host_avx2::dot_sk_row_multi(gr, em.gu_code, sb, 9, xqp, 1, &g);
-                host_avx2::dot_sk_row_multi(ur, em.gu_code, sb, 9, xqp, 1, &u);
+                sk_row_multi(gr, em.gu_code, sb, 9, xqp, 1, &g);
+                sk_row_multi(ur, em.gu_code, sb, 9, xqp, 1, &u);
             } else
             for (int s = 0; s < 9; ++s) {
                 const uint8_t* bg = gr + s * sb;
@@ -739,7 +755,7 @@ inline void eval_expert_f32_h(const InkHostExpertMeta& em, const float* x, float
             const uint8_t* blk0 = dn_base + (size_t)pr * pair_b;
             float y0 = 0.0f, y1 = 0.0f;
             if (fast) {
-                host_avx2::dot_sk_pair_multi(blk0, em.dn_code, sb, hqp, 1, &y0, &y1);
+                sk_pair_multi(blk0, em.dn_code, sb, hqp, 1, &y0, &y1);
                 y_out[2 * pr]     = y0;
                 y_out[2 * pr + 1] = y1;
                 continue;
@@ -838,8 +854,8 @@ inline void eval_expert_batch_f32_h(
             const uint8_t* ur = gr + row_b;
             float g[MAX_T] = {}, u[MAX_T] = {};
             if (fastb) {
-                host_avx2::dot_sk_row_multi(gr, em.gu_code, sb, 9, xqpb, T, g);
-                host_avx2::dot_sk_row_multi(ur, em.gu_code, sb, 9, xqpb, T, u);
+                sk_row_multi(gr, em.gu_code, sb, 9, xqpb, T, g);
+                sk_row_multi(ur, em.gu_code, sb, 9, xqpb, T, u);
             } else
             for (int s = 0; s < 9; ++s) {
                 const uint8_t* bg = gr + s * sb;
@@ -901,7 +917,7 @@ inline void eval_expert_batch_f32_h(
             const uint8_t* blk0 = dn_base + (size_t)pr * pair_b;
             float y0[MAX_T] = {}, y1[MAX_T] = {};
             if (fastb) {
-                host_avx2::dot_sk_pair_multi(blk0, em.dn_code, sb, hqpb, T, y0, y1);
+                sk_pair_multi(blk0, em.dn_code, sb, hqpb, T, y0, y1);
                 for (int t = 0; t < T; ++t) {
                     ys[t][2 * pr]     = y0[t];
                     ys[t][2 * pr + 1] = y1[t];
@@ -1038,8 +1054,8 @@ inline void expert_phase1(const InkHostExpertMeta& em, const uint8_t* body, cons
             const uint8_t* ur = gr + row_b;
             float g = 0.0f, u = 0.0f;
             if (fast) {
-                host_avx2::dot_sk_row_multi(gr, em.gu_code, sb, 9, xqp, 1, &g);
-                host_avx2::dot_sk_row_multi(ur, em.gu_code, sb, 9, xqp, 1, &u);
+                sk_row_multi(gr, em.gu_code, sb, 9, xqp, 1, &g);
+                sk_row_multi(ur, em.gu_code, sb, 9, xqp, 1, &u);
             } else {
                 for (int s = 0; s < 9; ++s) {
                     const uint8_t* bg = gr + s * sb;
@@ -1119,7 +1135,7 @@ inline void expert_phase2(const InkHostExpertMeta& em, const uint8_t* body, cons
             const uint8_t* blk0 = dn_base + (size_t)pr * pair_b;
             float y0 = 0.0f, y1 = 0.0f;
             if (fast) {
-                host_avx2::dot_sk_pair_multi(blk0, em.dn_code, sb, hqp, 1, &y0, &y1);
+                sk_pair_multi(blk0, em.dn_code, sb, hqp, 1, &y0, &y1);
             } else {
                 for (int s = 0; s < 9; ++s) {
                     const uint8_t* blk = blk0 + s * sb;

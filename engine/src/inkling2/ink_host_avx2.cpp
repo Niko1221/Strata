@@ -3,22 +3,41 @@
 // guarded at runtime by strata::quant::caps().avx2 so non-AVX2 CPUs (e.g. Ivy Bridge Xeon E5 v2, #6618)
 // never execute an AVX2/FMA instruction.
 // MIT License - Copyright (c) 2026 Strata contributors
+#if defined(INK_HOST_AVXVNNI_TU)
+#include "ink_host_avxvnni.h"
+#else
 #include "ink_host_avx2.h"
+#endif
 #include "strata/quant/isa.hpp"
 
 #include <cmath>
 #include <cstring>
 
-#if defined(INK_BUILD_HOST_AVX2) && defined(__AVX2__)
+#if defined(INK_HOST_AVXVNNI_TU)
+#if defined(INK_BUILD_HOST_AVXVNNI) && (defined(__AVXVNNI__) || defined(_MSC_VER))
 #include <immintrin.h>
 #define INK_TU_HAS_AVX2 1
+#define INK_TU_USE_VNNI 1
+#endif
+#elif defined(INK_BUILD_HOST_AVX2) && defined(__AVX2__)
+#include <immintrin.h>
+#define INK_TU_HAS_AVX2 1
+#define INK_TU_USE_VNNI 0
 #endif
 
+#if defined(INK_HOST_AVXVNNI_TU)
+namespace strata::ink::host_avxvnni {
+#else
 namespace strata::ink::host_avx2 {
+#endif
 
 bool available() noexcept {
 #if defined(INK_TU_HAS_AVX2)
+#if defined(INK_HOST_AVXVNNI_TU)
+    static const bool ok = strata::quant::caps().avx_vnni;
+#else
     static const bool ok = strata::quant::caps().avx2;
+#endif
     return ok;
 #else
     return false;
@@ -68,12 +87,17 @@ inline int32_t avx2_hsum_epi32(__m256i v) noexcept {
 }
 
 inline int32_t avx2_dot_u8_i8_64(__m256i u0, __m256i u1, const int8_t* qs) noexcept {
-    const __m256i ones = _mm256_set1_epi16(1);
     const __m256i q0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(qs));
     const __m256i q1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(qs + 32));
+#if INK_TU_USE_VNNI
+    const __m256i acc = _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), u0, q0);
+    return avx2_hsum_epi32(_mm256_dpbusd_avx_epi32(acc, u1, q1));
+#else
+    const __m256i ones = _mm256_set1_epi16(1);
     const __m256i p0 = _mm256_madd_epi16(_mm256_maddubs_epi16(u0, q0), ones);
     const __m256i p1 = _mm256_madd_epi16(_mm256_maddubs_epi16(u1, q1), ones);
     return avx2_hsum_epi32(_mm256_add_epi32(p0, p1));
+#endif
 }
 
 inline void s15_unpack64_local(const uint8_t* pl, int g, int8_t out[64], const int8_t (*lut)[5]) noexcept {
@@ -98,6 +122,7 @@ inline void s15_unpack64_local(const uint8_t* pl, int g, int8_t out[64], const i
 
 }  // namespace
 
+#if !defined(INK_HOST_AVXVNNI_TU)
 float dot_sf4_row(const uint8_t* p, const uint8_t* sc, float w_outer, const float* x, int cols,
                   const float* e4_lut) noexcept {
     const int nb = cols >> 4;
@@ -250,6 +275,8 @@ void dot_mx8_row_multi(const uint8_t* w, const uint8_t* sc,
     }
 }
 
+#endif  // !INK_HOST_AVXVNNI_TU
+
 float dot_sk_sub64(const uint8_t* pl, int fmt, int g, const int8_t* qs, float x_d, float x_s,
                    float eff, const int8_t (*s15_lut)[5]) noexcept {
     int32_t isum = 0;
@@ -278,10 +305,15 @@ float dot_sk_sub64(const uint8_t* pl, int fmt, int g, const int8_t* qs, float x_
         const __m256i p1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + 32));
         const __m256i q0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(qs));
         const __m256i q1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(qs + 32));
+#if INK_TU_USE_VNNI
+        const __m256i a0 = _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), _mm256_abs_epi8(p0), _mm256_sign_epi8(q0, p0));
+        isum = avx2_hsum_epi32(_mm256_dpbusd_avx_epi32(a0, _mm256_abs_epi8(p1), _mm256_sign_epi8(q1, p1)));
+#else
         const __m256i ones = _mm256_set1_epi16(1);
         const __m256i a0 = _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_abs_epi8(p0), _mm256_sign_epi8(q0, p0)), ones);
         const __m256i a1 = _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_abs_epi8(p1), _mm256_sign_epi8(q1, p1)), ones);
         isum = avx2_hsum_epi32(_mm256_add_epi32(a0, a1));
+#endif
         return eff * x_d * (float)isum;
     } else {
         alignas(32) uint8_t u[64];
@@ -509,12 +541,18 @@ bool dot_sk_pair_multi(const uint8_t* row, int fmt, int sb_bytes, const uint8_t*
 
 bool dot_sk_row_multi(const uint8_t*, int, int, int, const uint8_t* const*, int, float*) noexcept { return false; }
 bool dot_sk_pair_multi(const uint8_t*, int, int, const uint8_t* const*, int, float*, float*) noexcept { return false; }
+#if !defined(INK_HOST_AVXVNNI_TU)
 float dot_sf4_row(const uint8_t*, const uint8_t*, float, const float*, int, const float*) noexcept { return 0.0f; }
 float dot_mx8_row(const uint8_t*, const uint8_t*, const float*, int, const float*, const float*) noexcept { return 0.0f; }
 void dot_sf4_row_multi(const uint8_t*, const uint8_t*, float, const float* const*, int, int, const float*, float*) noexcept {}
 void dot_mx8_row_multi(const uint8_t*, const uint8_t*, const float* const*, int, int, const float*, float*) noexcept {}
+#endif
 float dot_sk_sub64(const uint8_t*, int, int, const int8_t*, float, float, float, const int8_t (*)[5]) noexcept { return 0.0f; }
 
 #endif
 
+#if defined(INK_HOST_AVXVNNI_TU)
+}  // namespace strata::ink::host_avxvnni
+#else
 }  // namespace strata::ink::host_avx2
+#endif
