@@ -204,13 +204,14 @@ struct NcxRawBuf {
         if (n == len) return;
         clear();
         if (n == 0) return;
-#if defined(__linux__) && defined(MADV_HUGEPAGE)
+#if defined(__linux__) && defined(MADV_NOHUGEPAGE)
         if (n >= (4u << 20)) {
             void* p = nullptr;
             const size_t n_al = (n + 4095u) & ~size_t{4095u};
-            if (posix_memalign(&p, 2u << 20, n_al) == 0 && p != nullptr) {
+            if (posix_memalign(&p, 4096u, n_al) == 0 && p != nullptr) {
                 ptr = static_cast<uint8_t*>(p);
-                (void)madvise(ptr, n_al, MADV_HUGEPAGE);
+                // Avoid synchronous THP compaction stalls against pinned expert RAM.
+                (void)madvise(ptr, n_al, MADV_NOHUGEPAGE);
                 len = n;
                 return;
             }
