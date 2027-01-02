@@ -8,6 +8,7 @@ import { roomBeforeSummary, type CompactionModel } from '../lib/compaction-room'
 import { localeTag, tr } from '../lib/i18n';
 import { go, useStore } from '../lib/store';
 import { nativeState, subscribeNative } from '../lib/native';
+import { instanceEngineDetails } from '../lib/engine-version';
 import { chatInstance, instanceReady } from '../lib/no-model';
 import { nativeSensors, withHostSensors } from '../lib/native-monitor';
 import { defaultGpuSet, gpuId, gpuMetric, gpuTotalShown, hasReading, shortGpuName } from '../lib/monitor-hardware';
@@ -110,8 +111,9 @@ const Device = memo(function Device() {
   const instance = chatInstance(native);
   const primary = instance && instanceReady(instance) ? instance : undefined;
   const runtime = primary?.metrics?.engine;
-  const version = primary ? native?.engine?.version : config?.running ? config.version : null;
-  const backend = primary ? hardware?.accelerator?.backend : config?.running ? config.backend : null;
+  const details = primary && instanceEngineDetails(primary, native?.engine);
+  const version = details ? details.version : config?.running ? config.version : null;
+  const backend = details ? details.backend ?? hardware?.accelerator?.backend : config?.running ? config.backend : null;
   const offline = useStore(s => s.connection === 'offline');
   const host = useStore(s => s.monitor);
   const sensors = useMemo(() => native && native.instances.length ? nativeSensors(native, hardware) : null, [native, hardware]);
