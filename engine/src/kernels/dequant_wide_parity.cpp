@@ -60,6 +60,10 @@ static std::vector<uint8_t> make_blocks(const Type& t, int64_t rows, int64_t col
 // One row per FP16 scale bit pattern and every possible signed byte in the row.
 // Start one row into a two-byte-aligned table and keep guards around the output.
 static bool check_q8_pairs(cudaStream_t s, bool bench) {
+    int dev, major;
+    ck(cudaGetDevice(&dev), "Q8_0 device");
+    ck(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev), "Q8_0 compute capability");
+    const bool pairs = major >= 7;   // dq_fp16x2_fast_arch in dequant_bf16.cu
     constexpr int rows = 65536, cols = 256, guard = 8;
     std::vector<uint16_t> blocks(1 + (rows + 1) * 8 * 17);
     for (int r = 0; r < rows; ++r) {
@@ -73,18 +77,21 @@ static bool check_q8_pairs(cudaStream_t s, bool bench) {
         }
     }
     std::vector<uint16_t> ref(rows * cols + 2 * guard), got(ref.size());
-    uint16_t *src = nullptr, *out = nullptr;
+    uint16_t *src = nullptr, *storage = nullptr;
     ck(cudaMalloc((void**) &src, blocks.size() * 2), "Q8_0 blocks");
-    ck(cudaMalloc((void**) &out, ref.size() * 2), "Q8_0 output");
+    ck(cudaMalloc((void**) &storage, (ref.size() + 1) * 2), "Q8_0 output");
     ck(cudaMemcpyAsync(src, blocks.data(), blocks.size() * 2, cudaMemcpyHostToDevice, s), "Q8_0 upload");
     bool ok = true;
     for (int mode : {1, 2}) {
+        // On Pascal both modes would run the same fallback. Offset the reference by one half
+        // to select the scalar kernel. Mode 2 keeps its aligned output. Check both guards in each mode.
+        uint16_t* out = storage + (!pairs && mode == 1 ? 1 : 0);
         K::dequant_set_fast(mode);
         const auto before = K::dequant_fast_launches();
         auto convert = [&] { K::dequant_f16(8, src + 1, 1, rows, cols, out + guard, s); };
         ck(cudaMemsetAsync(out, 0xa5, ref.size() * 2, s), "Q8_0 fill");
         convert();
-        ok &= K::dequant_fast_launches() - before == (mode == 2 ? 1u : 0u);
+        ok &= K::dequant_fast_launches() - before == (pairs && mode == 2 ? 1u : 0u);
         auto& host = mode == 1 ? ref : got;
         ck(cudaMemcpyAsync(host.data(), out, host.size() * 2, cudaMemcpyDeviceToHost, s), "Q8_0 download");
         ck(cudaStreamSynchronize(s), "Q8_0 sync");
@@ -106,7 +113,7 @@ static bool check_q8_pairs(cudaStream_t s, bool bench) {
     }
     K::dequant_set_fast(-1);
     cudaFree(src);
-    cudaFree(out);
+    cudaFree(storage);
     ok &= ref == got;
     std::printf("Q8_0 FP16 scale x byte, offset and guards: %s\n", ok ? "OK (bitwise)" : "FAILED");
     return ok;
