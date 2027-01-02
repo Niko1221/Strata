@@ -20,6 +20,11 @@ and their limits. Report what you actually measured and label estimates separate
 
 ## Community reports
 
+- [2027-01-02: NVIDIA RTX 5060 Ti 16 GB (sm_120, PCIe 3.0 x8), Core i7-7700, 56 GiB RAM, Windows 11](bench-results/2027-01-02-community-rtx-5060-ti-16gb-win-qwen4-35b-a3b-ud-q4-k-xl/README.md):
+  stock `v0.2.49` (`3a78c82f1`, engine `0.1.101`, CUDA 13.2.51 `q4_lite` source build), `Qwen4-35B-A3B` `UD-Q4_K_XL` at `262,144`-token context (`--kv k8v4 --kv-resident 16384 --prefill auto:16384 --vram-elastic`);
+  `tools/strata_bench.py --long`: chat decode **98.6 tok/s** (0.40 s TTFT), 4K / 16K / 32K fresh prefill **2,484.5 / 3,396.5 / 3,626.3 tok/s** (TTFT 1.64 / 4.77 / 8.90 s), agent decode **128.9 tok/s** with **68.9 %** conversation-cache hit.
+  Plus a **65-minute back-to-back soak test**: **990/990** saved requests HTTP 200 (0 errors/OOMs, 4.05 M prompt tokens, 189 K generated tokens, decode drift 95.0 → 96.3 tok/s, max GPU temp 70.1 °C, VRAM flat 15.38–15.70 GiB). Speed and stability only: no correctness check was run.
+
 - [2026-12-30: AMD Radeon RX 9070 XT 16 GB (gfx1201), Windows 11, Ryzen 7 9800X3D, 32 GB DDR5-6000](bench-results/2026-12-30-community-rx-9070-xt-win-qwen4-35b-a3b-ud-iq4-xs/README.md):
   Terminal `0.2.46` (engine `0.1.98`), `Qwen4-35B-A3B` `UD-IQ4_XS` at 131,072-token context, `--kv int8`;
   `tools/strata_bench.py --long`: chat decode 104.9 tok/s, 4K / 16K / 32K prefill 2,651.9 / 2,974.9 / 2,961.7 tok/s
