@@ -125,6 +125,7 @@ static double now_s() {
 #ifdef PASCAL
 #undef PASCAL  // windows.h defines PASCAL as __stdcall, colliding with ncx::ArchClass::PASCAL
 #endif
+#include "strata/platform/commit.hpp"  // after windows.h: it keeps WIN32_LEAN_AND_MEAN
 // With `pack`, only the pages of its mapped view leave the working set. Use this once the expert tiers are filled: EmptyWorkingSet would
 // drop them too, and each of their pages then faults again when a CPU expert first reads it.
 static void ncx_trim_working_set(const ncx::Pack* pack = nullptr) {
@@ -157,8 +158,9 @@ static double ncx_host_commit_usable_gib(bool vision_cpu, double* out_avail_gib 
     MEMORYSTATUSEX ms;
     ms.dwLength = sizeof ms;
     if (!GlobalMemoryStatusEx(&ms)) return -1.0;
-    const double av = (double)ms.ullAvailPageFile / 1073741824.0;
-    const double tot = (double)ms.ullTotalPageFile / 1073741824.0;
+    const uint64_t grow = strata::platform::commit_growth((uint64_t)ms.ullTotalPhys);  // a page file that Windows manages is not at its full size yet (#5742)
+    const double av = (double)strata::platform::commit_available((uint64_t)ms.ullAvailPageFile, grow) / 1073741824.0;
+    const double tot = (double)strata::platform::commit_available((uint64_t)ms.ullTotalPageFile, grow) / 1073741824.0;
     if (out_avail_gib) *out_avail_gib = av;
     if (out_total_gib) *out_total_gib = tot;
     return ncx::win_commit_usable_gib(av, tot, vision_cpu);
