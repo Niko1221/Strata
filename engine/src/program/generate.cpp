@@ -35965,8 +35965,8 @@ int main(int argc, char** argv) {
                     if (p.cache->banked()) {
                         const auto t_rl = Clock::now();
                         const uint64_t epoch_before = p.cache->layout_epoch();
-                        auto rollback_banked_state = [&] {
-                            if (p.cache->layout_epoch() == epoch_before) return;
+                        auto rollback_banked_state = [&](bool force = false) {
+                            if (!force && p.cache->layout_epoch() == epoch_before) return;
                             int64_t evict_from = std::min<int64_t>(first, p.cache->slots());
                             if (p.first_now >= 0 && p.first_now < evict_from) evict_from = p.first_now;
                             bool evicted = false;
@@ -36002,8 +36002,16 @@ int main(int argc, char** argv) {
                         }
                         if (!p.sp->relayout(want_p, bptr, bbytes, e, tail_p, kv_stage_p)) {
                             std::string rerr;
-                            (void) p.cache->return_banked_region(rerr);
-                            rollback_banked_state();
+                            const bool ret_ok = p.cache->return_banked_region(rerr);
+                            if (!ret_ok) {
+                                if (!rerr.empty()) {
+                                    if (!e.empty()) e += "; ";
+                                    e += "return_banked_region failed: " + rerr;
+                                }
+                                std::fprintf(stderr, "strata serve: banked borrow cleanup failed after relayout error: %s\n",
+                                             rerr.empty() ? "unknown error" : rerr.c_str());
+                            }
+                            rollback_banked_state(/*force=*/!ret_ok || p.cache->banked_borrowed());
                             return false;
                         }
                         p.first_now = first;
