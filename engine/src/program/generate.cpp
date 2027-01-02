@@ -35776,19 +35776,26 @@ int main(int argc, char** argv) {
                                                                                      : want_full;
                 // `exact`: a planned segment read on - the loan it was read with (what is left would size another)
                 const int64_t want_raw = exact > 0 ? std::min(exact, o.prefill_chunk) : want_seg;
-                int64_t want = exact <= 0 ? itl_cap_chunk(want_raw) : want_raw;
+                const int64_t want_itl = exact <= 0 ? itl_cap_chunk(want_raw) : want_raw;
+                int64_t want = want_itl;
+                itl_lent_capped = want_itl < want_raw;
+                bool f21_capped = false;
 #if defined(STRATA_Q4_LITE) && defined(_WIN32) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
                 // F21 (#11872): on Windows WDDM CUDA at >100K active context, large auto chunks (>= 4096) can
-                // intermittently stall/fault in batched prefill; cap auto chunks to 2048 past 100K unless overridden.
+                // intermittently stall/fault in batched prefill (o.batch > 1); keep full auto chunk on single-slot
+                // serve (o.batch <= 1) unless STRATA_WIN_LONG_CHUNK is explicitly set.
                 if (exact <= 0 && o.prefill_auto && !o.prefill_head_alias && (kv_stage_end > 100000 || n > 100000)) {
                     static const int64_t win_long_cap = [] {
                         const char* e = ::strata::program::RuntimeConfig::value("STRATA_WIN_LONG_CHUNK");
-                        return e != nullptr && e[0] != '\0' ? std::atoll(e) : 2048ll;
+                        return e != nullptr && e[0] != '\0' ? std::atoll(e) : -1ll;
                     }();
-                    if (win_long_cap > 0 && want > win_long_cap) want = win_long_cap;
+                    const int64_t eff_cap = win_long_cap >= 0 ? win_long_cap : (o.batch > 1 ? 2048ll : 0ll);
+                    if (eff_cap > 0 && want > eff_cap) {
+                        want = eff_cap;
+                        f21_capped = true;
+                    }
                 }
 #endif
-                itl_lent_capped = want < want_raw;
                 if (want <= 0) {
                     e = "prefill: cannot lend buffers for an empty request segment";
                     return false;
@@ -36021,7 +36028,14 @@ int main(int argc, char** argv) {
                     int64_t n_lent = 0;
                     for (const PfPart& p : pf_parts) n_lent += (int64_t) p.lent.size();
                     std::fprintf(stderr, "strata batch: busy lend cap %lld -> %lld tokens (%lld cache slots lent, target %.0f ms)\n",
-                                 (long long) want_raw, (long long) want, (long long) n_lent, itl_target_ms);
+                                 (long long) want_raw, (long long) want_itl, (long long) n_lent, itl_target_ms);
+                    std::fflush(stderr);
+                }
+                if (f21_capped) {
+                    int64_t n_lent = 0;
+                    for (const PfPart& p : pf_parts) n_lent += (int64_t) p.lent.size();
+                    std::fprintf(stderr, "strata prefill: WDDM >100K batched cap %lld -> %lld tokens (%lld cache slots lent)\n",
+                                 (long long) want_itl, (long long) want, (long long) n_lent);
                     std::fflush(stderr);
                 }
                 if (trace) {
