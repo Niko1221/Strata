@@ -5,6 +5,8 @@
 #include "strata/hy4flash_gguf/vision.hpp"
 #include <condition_variable>
 #include <cstdint>
+#include <deque>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -112,7 +114,6 @@ private:
     bool capture_ring_checkpoint(const ServeState& state, int pos, const std::vector<int32_t>& ids,
                                  const std::vector<ImageSpanHash>& images, int32_t rope_delta,
                                  RingCheckpoint& out);
-    void bg_worker_loop();
     void event_locked(const char* name, int tokens) const;
 
     mutable std::mutex tier_mu_;
@@ -121,17 +122,10 @@ private:
     RingCheckpoint system_ckpt_;
     RingCheckpoint turn_end_ckpt_;
 
-    // C2: Async debounced background SSD writer
-    std::mutex bg_mu_;
-    std::condition_variable bg_cv_;
-    std::optional<SessionPayload> bg_pending_;
-    std::chrono::steady_clock::time_point bg_due_{};
-    bool bg_flush_now_ = false;
-    bool bg_stop_ = false;
-    bool bg_busy_ = false;
+    // C2: Bounded async background SSD writer (decoupled from tier_mu_ during NVMe I/O)
+    AsyncSessionSpillWriter bg_writer_{tier_mu_, tier_};
     int bg_debounce_ms_ = 1500;
     int bg_min_tokens_ = 1024;
-    std::thread bg_thread_;
 };
 
 } // namespace strata::hy4_flash
