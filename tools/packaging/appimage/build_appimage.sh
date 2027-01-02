@@ -348,6 +348,8 @@ stage_build2() {
     for lib in $(ldd "$SRC" | awk "/=> \// {print \$3}"); do
       base=$(basename "$lib")
       case "$base" in
+        # System Mesa may need a newer Wayland client than the build chroot provides.
+        libwayland-client.so.*) continue ;;
         libc.so.*|libm.so.*|libdl.so.*|libpthread.so.*|librt.so.*|libresolv.so.*|ld-linux*.so.*|libstdc++.so.*|libgcc_s.so.*) continue ;;
       esac
       [ -e "$APPDIR/usr/lib/$base" ] || cp -L "$lib" "$APPDIR/usr/lib/$base"

@@ -149,6 +149,29 @@ class Stages(unittest.TestCase):
         self.assertIn("gtk-query-immodules-3.0", b2)
         self.assertIn("immodules.cache", b2)
 
+    def test_fcitx_dependency_copy_leaves_wayland_client_to_the_system(self):
+        if not BASH or os.name == "nt":
+            self.skipTest("needs a POSIX bash")
+        loop = re.search(r"^    for lib in .*?^    done$", stage_body("build2"), re.M | re.S)
+        self.assertIsNotNone(loop, "Fcitx dependency-copy loop missing")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            libs = root / "dependencies"
+            dest = root / "AppDir" / "usr" / "lib"
+            libs.mkdir()
+            dest.mkdir(parents=True)
+            names = ("libFcitx5GClient.so.2", "libX11.so.6", "libwayland-client.so.0", "libwayland-client.so.0.23.0")
+            for name in names:
+                (libs / name).write_text(name, encoding="utf-8")
+            # Supply ldd output without installing Fcitx or entering the build chroot.
+            ldd = 'ldd() {\n' + "\n".join(
+                f"  printf '{name} => %s/{name} (0x1)\\n' \"$TEST_LIB_DIR\"" for name in names
+            ) + "\n}\n"
+            env = dict(os.environ, TEST_LIB_DIR=str(libs), SRC="unused", APPDIR=str(root / "AppDir"))
+            result = subprocess.run([BASH, "-euc", ldd + loop.group()], env=env, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual({p.name for p in dest.iterdir()}, set(names[:2]))
+
     def test_list_option_runs(self):
         if not BASH or os.name == "nt":
             self.skipTest("needs a POSIX bash")
