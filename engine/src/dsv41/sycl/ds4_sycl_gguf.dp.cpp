@@ -8,6 +8,7 @@
 #include "ds4_sycl_q10_esimd.hpp"
 #include "ds4_sycl_w2_esimd.hpp"
 #include "ds4_sycl_w3_esimd.hpp"
+#include "ds4_sycl_w4_esimd.hpp"
 #include "ds4_gguf.cuh"
 #include "ds4_iq.cuh"
 
@@ -1732,6 +1733,13 @@ bool mv(const x3::MvJob* jobs, int n, cudaStream_t s) {
             if (!m.raw || !q.xf || !q.y || q.ncol < 1 || q.ncol > x3::kMaxMvCols || m.k > kMaxQK) return false;
             const int dev_mv = sycl_rt::device_from_stream(s);
             const size_t ld_m = row_stride_of(m);
+            // Wave-4 Intel Xe2 Battlemage: packed-tile Q5_K verify GEMM & fused LM-head + greedy argmax (0 B extra VRAM).
+            if (m.K == iq::kQ5_K &&
+                sycl_w4::w4_q5k_mv_esimd(sq, dev_mv, static_cast<const uint8_t*>(m.raw), ld_m,
+                                         q.xf, q.ncol > 1 ? q.xf_cs : static_cast<size_t>(m.k),
+                                         q.y, q.y_cs, q.bias, q.alpha, m.n, m.k, q.ncol)) {
+                continue;
+            }
             // Wave-3 Intel Xe2 Battlemage: use xe2_iq_fast_unpack_dpas for IQ2_XXS/XS/S, IQ3_XXS/S
             // (3.24x-5.56x faster on real Arc Pro B70; Q1_0 keeps faster Wave-2 q10 path).
             const bool prefer_w3 =
@@ -2180,7 +2188,11 @@ bool f16_rows_ok(int type) { return type == kTypeMXFP4 || supported(type); }
 bool f16_rows(int type, const uint8_t* w, int k, int n, uint16_t* dst, int ldd, cudaStream_t s) {
     if (!w || !dst || k <= 0 || n <= 0) return false;
     auto& sq = sycl_rt::queue_from_stream(s);
-    const auto tbl = sycl_rt::iq_tables_of(sycl_rt::device_from_stream(s));
+    const int dev = sycl_rt::device_from_stream(s);
+    if (type == kQ5_K && sycl_w4::w4_is_packed_q5k(w)) {
+        return sycl_w4::w4_dequant_packed_q5k_rows(sq, dev, w, type_row_bytes(type, k), k, n, dst, ldd, false);
+    }
+    const auto tbl = sycl_rt::iq_tables_of(dev);
     const size_t ld = type_row_bytes(type, k);
     if (ld == 0) return false;
 #define F16R(T) launch_dq_rows<T>(sq, w, ld, k, n, dst, ldd, false, tbl)
@@ -2262,7 +2274,11 @@ bool mv(const MvJob* jobs, int n, cudaStream_t s) {
 bool dequant_rows(int type, const void* raw, size_t ld, int k, int n, uint16_t* dst, bool bf16, cudaStream_t s) {
     if (!raw || !dst || k <= 0 || n <= 0 || (k % 32) != 0) return false;
     auto& sq = sycl_rt::queue_from_stream(s);
-    const auto tbl = sycl_rt::iq_tables_of(sycl_rt::device_from_stream(s));
+    const int dev = sycl_rt::device_from_stream(s);
+    if (type == kQ5_K && sycl_w4::w4_is_packed_q5k(raw)) {
+        return sycl_w4::w4_dequant_packed_q5k_rows(sq, dev, raw, ld, k, n, dst, k, bf16);
+    }
+    const auto tbl = sycl_rt::iq_tables_of(dev);
 #define DQR(T) launch_dq_rows<T>(sq, static_cast<const uint8_t*>(raw), ld, k, n, dst, k, bf16, tbl)
     DS4_SYCL_IQ_SWITCH(type, DQR)
 #undef DQR

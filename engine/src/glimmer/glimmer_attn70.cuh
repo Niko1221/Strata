@@ -44,7 +44,7 @@ __global__ void __launch_bounds__(kWarps * 32) k_split_attention70(
     const float* __restrict__ q, const void* __restrict__ cache_k, const void* __restrict__ cache_v,
     float* __restrict__ part_o, float* __restrict__ part_m, float* __restrict__ part_l,
     const int* __restrict__ d_pos, int T, int n_head, int n_kv, int sw_win, int kv_cap, float scale, int splits,
-    const int* __restrict__ row_depth = nullptr, const uint32_t* __restrict__ row_mask = nullptr) {
+    const int* __restrict__ row_depth = nullptr, const uint16_t* __restrict__ row_mask = nullptr) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 700)
     using namespace nvcuda;
     using namespace split70;
@@ -79,7 +79,7 @@ __global__ void __launch_bounds__(kWarps * 32) k_split_attention70(
     const int sr = lane >> 1, sc0 = (lane & 1) * (kKT / 2);
     const int my_tok = tok0 + sr / kHpk;
     const int my_end = (my_tok < T) ? key_end(my_tok) : 0, my_beg = (my_tok < T) ? tok_beg(my_tok) : 0;
-    const uint32_t my_mask = (row_mask && my_tok < T) ? row_mask[my_tok] : 0xffffffffu;
+    const uint32_t my_mask = (row_mask && my_tok < T) ? static_cast<uint32_t>(row_mask[my_tok]) : 0xffffffffu;
 
     wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> qa[8];
     wmma::fragment<wmma::accumulator, 16, 16, 16, float> o[8];

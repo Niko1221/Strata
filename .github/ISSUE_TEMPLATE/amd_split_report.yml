@@ -4,10 +4,11 @@ title: "[Engine] AMD split engine: <your card> x <count>"
 labels: ["engine", "amd-split-report"]
 body:
   - type: markdown
-    value: |
-      Strata runs the all-cards split engine by itself on Radeon AI PRO R9700 / RX 9070 (gfx1201). On other AMD cards (RX 9060, RX 7000, the 780M and similar) it only starts when you ask for it with `strata launch --split-engine on`, and it prints one line asking you to report whether it works. We cannot test those cards, so your report is how we learn.
+    attributes:
+      value: |
+        Strata runs the all-cards split engine by itself on Radeon AI PRO R9700 / RX 9070 (gfx1201). On other AMD cards (RX 9060, RX 7000, the 780M and similar) it only starts when you ask for it with `strata launch --split-engine on`, and it prints one line asking you to report whether it works. We cannot test those cards, so your report is how we learn.
 
-      Write only what you saw. A report that says "it did not start" is as useful as one that says "it works".
+        Write only what you saw. A report that says "it did not start" is as useful as one that says "it works".
   - type: input
     id: card
     attributes:

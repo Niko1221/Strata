@@ -414,7 +414,7 @@ struct MtpDraft {
         // Latent MoE (512 experts, top-16) + shared expert
         hipLaunchKernelGGL(k_rms_rows, dim3(1), dim3(256), 0, st, (const float*)d_state, wf("ffn_norm.weight"), d_f4, d_hn, HID, c.rms_eps);
         linear_f32(st, wf("ffn_gate_inp.weight"), MOE_E, HID, d_f4, d_scores, 1);
-        hipLaunchKernelGGL(k_router_topk_w32, dim3(1), dim3(32), 0, st, (const float*)d_scores, wf("exp_probs_b.bias"), d_ids, d_wts, MOE_TOPK, c.routed_scale, (const uint4*)nullptr, (uint4*)nullptr);
+        hipLaunchKernelGGL(k_router_topk_w32, dim3(1), dim3(32), 0, st, (const float*)d_scores, wf("exp_probs_b.bias"), d_ids, d_wts, MOE_TOPK, c.routed_scale, (const uint4*)nullptr, (uint4*)nullptr, 0.0f, (const uint4*)nullptr);
         lin("ffn_routed_down.weight", d_hn, d_f1, 1);
         hipLaunchKernelGGL(mtpk::k_mtp_f2h_rows, dim3((1536 + 255) / 256), dim3(256), 0, st, (const float*)d_f1, d_zh, 1536);
 

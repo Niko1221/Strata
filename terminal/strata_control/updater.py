@@ -85,12 +85,77 @@ class Busy(UpdateError):
         self.serving = serving
 
 
+_WIN_CRASH_CODES = {
+    0xC0000005: "access violation",
+    0xC000001D: "illegal instruction",
+    0xC0000409: "stack buffer overrun",
+    0xC0000135: "missing DLL",
+    0xC0000139: "entry point not found in DLL",
+    0xC0000142: "DLL initialization failed",
+    0xC000007B: "bad image format",
+    0xC00000FD: "stack overflow",
+    0xC0000094: "integer division by zero",
+    0xC0000096: "privileged instruction",
+}
+
+_POSIX_CRASH_SIGNALS = {
+    4: "SIGILL",
+    6: "SIGABRT",
+    7: "SIGBUS",
+    8: "SIGFPE",
+    11: "SIGSEGV",
+}
+
+
+def crash_signal_words(returncode: int | None) -> str | None:
+    """Return a plain crash description when `returncode` indicates a fatal crash signal or Windows NTSTATUS fault
+    (SIGSEGV, SIGABRT, SIGILL, SIGBUS, SIGFPE, 0xC0000005, ...); None for normal/non-crash exits."""
+    if returncode is None or isinstance(returncode, bool):
+        return None
+    try:
+        rc = int(returncode)
+    except (TypeError, ValueError):
+        return None
+    if rc == 0:
+        return None
+    if rc < 0 and os.name != "nt":
+        sig = -rc
+        if sig in _POSIX_CRASH_SIGNALS:
+            return f"killed by signal {sig} ({_POSIX_CRASH_SIGNALS[sig]})"
+        return None
+    if os.name != "nt" and rc > 128 and (rc - 128) in _POSIX_CRASH_SIGNALS:
+        sig = rc - 128
+        return f"killed by signal {sig} ({_POSIX_CRASH_SIGNALS[sig]}, exit {rc})"
+    # Also recognize POSIX -11/-6/-4/-7/-8 and 139/134/132/135/136 passed via cross-platform logs or mocks
+    if rc < 0 and (-rc) in _POSIX_CRASH_SIGNALS:
+        sig = -rc
+        return f"killed by signal {sig} ({_POSIX_CRASH_SIGNALS[sig]})"
+    if rc in (132, 134, 135, 136, 139):
+        sig = rc - 128
+        return f"killed by signal {sig} ({_POSIX_CRASH_SIGNALS[sig]}, exit {rc})"
+    code = rc & 0xFFFFFFFF
+    if code in _WIN_CRASH_CODES:
+        return f"exit code 0x{code:08X} ({_WIN_CRASH_CODES[code]})"
+    if 0xC0000000 <= code < 0xD0000000:
+        return f"exit code 0x{code:08X} (fatal system exception)"
+    return None
+
+
 class TestStartFailed(UpdateError):
     __test__ = False                       # not a pytest class
 
     #: reasons that say the graphics card or memory was busy, not that the engine is broken
     BUSY = re.compile(r"timed?[ -]?out|out of memory|\boom\b|not enough (gpu |video |free )?memory|vram|memory allocation|"
                       r"cudaerrormemory|device (is )?(busy|in use)|resource busy|no free (gpu|memory)", re.I)
+
+    #: fatal crash signals / hardware exceptions that MUST NEVER be misclassified as a busy GPU (#12253, #12273, #12278)
+    CRASH = re.compile(
+        r"\bsig(?:segv|abrt|ill|bus|fpe)\b|segmentation fault|segfault|access violation|illegal instruction|"
+        r"0xc000[0-9a-f]{4}\b|3221225477\b|killed by signal (?:4|6|7|8|11)\b|"
+        r"(?:exited|exit(?:\s+code)?)\s+(?:-(?:4|6|7|8|11)|13[24569])\b|"
+        r"gpu runtime (?:probe|init) (?:crashed|failed)",
+        re.I,
+    )
 
     @staticmethod
     def plain(label: str, reason: str, busy: bool, hint: str | None) -> str:
@@ -107,6 +172,8 @@ class TestStartFailed(UpdateError):
                 "It did not answer `--version` in time or at all."
         elif library:
             cause = f"The engine needs the system library {library}, and this computer does not have it."
+        elif TestStartFailed.CRASH.search(reason):
+            cause = "The engine crashed on startup."
         elif "one-token probe" in low:
             cause = "The engine started but stopped before it answered a test question."
         elif "--version exited" in low or "could not run" in low:
@@ -126,8 +193,13 @@ class TestStartFailed(UpdateError):
 
     def __init__(self, label: str, reason: str, *, busy: bool | None = None, hint: str | None = None):
         # busy: True/False says outright whether the card or memory was busy (the wait-expired reasons carry the engine's log tail, which
-        # mentions VRAM on every healthy start and must not be read as a busy card, #3683); None reads it from the words of the reason
-        self.busy = bool(self.BUSY.search(reason)) if busy is None else busy
+        # mentions VRAM on every healthy start and must not be read as a busy card, #3683); None reads it from the words of the reason.
+        # Fatal crash signals (SIGSEGV/SIGABRT/SIGILL/0xC0000005) are NEVER a busy GPU (#12253, #12273, #12278).
+        self.crashed = bool(self.CRASH.search(reason))
+        if busy is None:
+            self.busy = False if self.crashed else bool(self.BUSY.search(reason))
+        else:
+            self.busy = bool(busy)
         if hint is None and self.busy:
             hint = ("The graphics card or memory looks busy: close programs that use the card (games, video, other models) "
                     "and run `strata update` again.")
@@ -528,7 +600,7 @@ def _archive_size(archive: Path, fmt: str) -> int:
         return sum(m.size for m in tar.getmembers() if m.isfile())
 
 
-def _extract_with_links(archive: Path, destination: Path, fmt: str) -> None:
+def _extract_with_links(archive: Path, destination: Path, fmt: str, *, on_progress=None) -> None:
     """Like `components.safe_extract`, but a relative symbolic link that stays inside `destination` is allowed. A Control bundle's
     Python needs them (libpython, terminfo). Every name is checked before anything is written; hard links, devices, absolute
     links and links that leave the folder are refused."""
@@ -551,6 +623,8 @@ def _extract_with_links(archive: Path, destination: Path, fmt: str) -> None:
             if resolved != root and root not in resolved.parents:
                 raise components.UnsafeArchive(f"the symbolic link {m.name!r} leaves the package")
         destination.mkdir(parents=True, exist_ok=True)
+        total_bytes = sum(max(0, int(m.size)) for m in members if m.isfile())
+        done_bytes = 0
         links = []
         for m in members:
             target = components._check_member_within(destination, m.name)
@@ -563,6 +637,9 @@ def _extract_with_links(archive: Path, destination: Path, fmt: str) -> None:
                     shutil.copyfileobj(source, out)
                 if m.mode & 0o111:
                     target.chmod(0o755)
+                done_bytes += max(0, int(m.size))
+                if on_progress is not None:
+                    on_progress(done_bytes, total_bytes or 1, m.name)
             else:
                 links.append((target, m.linkname))
         for target, linkname in links:
@@ -570,7 +647,7 @@ def _extract_with_links(archive: Path, destination: Path, fmt: str) -> None:
             os.symlink(linkname, target)
 
 
-def extract(archive: Path, destination: Path, fmt: str, installed_bytes: int, *, allow_links: bool = False) -> None:
+def extract(archive: Path, destination: Path, fmt: str, installed_bytes: int, *, allow_links: bool = False, on_progress=None) -> None:
     """Unpack into a fresh folder. The archive's own total size must not exceed what the signed feed declared, so a package
     cannot grow into a disk-filling bomb; names and links are checked by `components.safe_extract` before anything is written
     (an engine package may not contain links; a Control bundle may contain relative links that stay inside it)."""
@@ -585,9 +662,9 @@ def extract(archive: Path, destination: Path, fmt: str, installed_bytes: int, *,
         shutil.rmtree(destination, ignore_errors=True)
     try:
         if allow_links:
-            _extract_with_links(archive, destination, fmt)
+            _extract_with_links(archive, destination, fmt, on_progress=on_progress)
         else:
-            components.safe_extract(archive, destination, fmt=fmt)
+            components.safe_extract(archive, destination, fmt=fmt, on_progress=on_progress)
     except components.ComponentError as exc:
         shutil.rmtree(destination, ignore_errors=True)
         raise UpdateError(f"the archive was refused: {exc}", 5) from None
@@ -721,11 +798,18 @@ def qwen_engine_wanted(ctx: Context, want_engine: bool = False) -> bool:
     return not shape_engine.installed_shapes(ctx.components)
 
 
-def shape_decisions(feed: feedmod.Feed, ctx: Context) -> list[dict]:
-    """What an update would do for each model-shape engine installed for this backend, from the feed alone."""
+def shape_decisions(feed: feedmod.Feed, ctx: Context, want_shapes: tuple[str, ...] | list[str] = ()) -> list[dict]:
+    """What an update would do for each model-shape engine installed for this backend (plus any explicitly requested ``want_shapes``), from the feed alone."""
     from strata_control import shape_engine
-    decisions = (shape_engine.decide_one(feed, ctx, shape) for shape in shape_engine.installed_shapes(ctx.components))
-    return [row for row in decisions if row["installed"] is not None]
+    wanted = [s for s in want_shapes if shape_engine.valid(s)]
+    seen = set(shape_engine.installed_shapes(ctx.components))
+    ordered = list(shape_engine.installed_shapes(ctx.components)) + [s for s in wanted if s not in seen]
+    out = []
+    for shape in ordered:
+        row = shape_engine.decide_one(feed, ctx, shape)
+        if row["installed"] is not None or shape in wanted:
+            out.append(row)
+    return out
 
 
 NOT_USED_NOTE = ("not installed: this PC has only the engine of a model of its own (see below); the Strata engine, which runs the Qwen models, "
@@ -812,6 +896,14 @@ def _choose_engine(feed: feedmod.Feed, ctx: Context, state: State) -> tuple[dict
                 report["note"] = ec.arch_notice(tuple(sorted({a for p in hip for a in p.archs if a.startswith("gfx")})), ctx.hardware["gfx"])
         return report, None
     report["download_bytes"] = offered.size
+    report["size_bytes"] = offered.size
+    report["version"] = offered.version
+    report["identity"] = offered.manifest_sha256
+    report["url"] = offered.url
+    report["sha256"] = offered.sha256
+    report["backend"] = offered.backend
+    if offered.variant:
+        report["variant"] = offered.variant
     if installed is None:
         report["status"] = "install"
         return report, offered
@@ -964,16 +1056,17 @@ def sweep_stale_partials(root: Path, *, now: float | None = None, max_age_s: flo
         return []
 
 
-def check(ctx: Context, want_engine: bool = False) -> dict:
+def check(ctx: Context, want_engine: bool = False, want_shapes: tuple[str, ...] | list[str] = ()) -> dict:
     """Read the signed feed and say what an update would do for the engine, Control and the app. Downloads nothing but the feed.
-    ``want_engine``: the caller is about to start a Qwen model, so the Strata engine is wanted even on an Inkling-only PC."""
+    ``want_engine``: the caller is about to start a Qwen model, so the Strata engine is wanted even on an Inkling-only PC.
+    ``want_shapes``: model shapes explicitly requested for installation/check even if not yet installed locally."""
     with update_lock(ctx.components):
         sweep_stale_partials(ctx.components, lock_held=True)
         state = State(ctx.components)
         feed = open_feed(ctx, state)
         report = {"feed": {"source": ctx.source, "sequence": feed.sequence, "channel": feed.channel, "key_id": feed.key_id,
                            "generated_at": feed.generated_at, "trusted_by": "test key file" if signing.extra_keys_in_effect(ctx.environ) else "built-in keys"},
-                  "engine": decide_engine(feed, ctx, state, want_engine), "shape_engines": shape_decisions(feed, ctx), "control": decide_control(feed, ctx, state),
+                  "engine": decide_engine(feed, ctx, state, want_engine), "shape_engines": shape_decisions(feed, ctx, want_shapes=want_shapes), "control": decide_control(feed, ctx, state),
                   "app": decide_app(feed, ctx), "serving": _serving_or_empty(ctx), "hardware": ctx.hardware}
         state.data["last_check"] = _last_check(ctx, report)
         state.save()
@@ -988,8 +1081,10 @@ def _last_check(ctx: Context, report: dict, control_version: str | None = None) 
         "engine": report["engine"]["offered"]["version"] if report["engine"]["status"] in ("available", "install") and report["engine"]["offered"] else None,
         "app": report["app"]["offered"] if report["app"]["status"] == "available" else None,
         # the engines of model shapes (Inkling-2-Mini's): what the feed offers that is newer, with the installed version it was for (the notice is dropped when that changes)
-        "shapes": {row["shape"]: {"version": row["offered"], "installed": row["installed"], "title": row["title"],
-                                 "backend": ctx.hardware.get("backend") or "cpu", "bytes": row.get("download_bytes") or 0}
+        "shapes": {row["shape"]: {"version": row["offered"], "installed": row["installed"],
+                                  "backend": row.get("backend") or ctx.hardware.get("backend") or "cpu",
+                                  "title": row["title"], "bytes": row.get("download_bytes") or 0,
+                                  "identity": row.get("identity") or ""}
                    for row in report.get("shape_engines") or [] if row["status"] == "available" and row["offered"]},
         # the versions this result is for, so a later Control, engine or app change drops the cached notice
         "control": control_version or ec.runtime_version(), "engine_installed": ec.newest_installed_version(ctx.components)}
@@ -1102,15 +1197,40 @@ def dedupe_engine_files(component: ec.EngineComponent, components_root: Path) ->
     return saved_bytes
 
 
+def _phase_progress_emitter(ctx: Context, phase: str, component: str, label: str, message_prefix: str):
+    """Build a throttled per-file progress callback for post-download phases (#12397)."""
+    last = {"at": 0.0, "pct": -1}
+
+    def on_progress(done: int, total: int, rel: str = "") -> None:
+        now = time.monotonic()
+        pct = min(100, int(done * 100 / total)) if total else 100
+        if now - last["at"] >= 0.2 or (pct != last["pct"] and pct in (0, 100)):
+            last["at"], last["pct"] = now, pct
+            ctx.emit({
+                "event": "progress",
+                "phase": phase,
+                "component": component,
+                "label": label,
+                "done": done,
+                "total": total,
+                "percent": pct,
+                "file": rel,
+                "message": f"{message_prefix} ({pct}%)",
+            })
+    return on_progress
+
+
 def stage_engine(ctx: Context, feed: feedmod.Feed, pkg: feedmod.EnginePackage, archive: Path, *, component_id: str = ec.COMPONENT_ID) -> tuple[Path, ec.EngineComponent]:
     """Unpack and check a downloaded engine package in a staging component folder. Returns (staging root, component). `component_id`: the engine of a model shape
     (strata_control/shape_engine.py) is read and checked as its own component, never as the Strata engine."""
     stage_root = new_stage(ctx.components)
     folder = stage_root / "engine" / folder_name(pkg)
-    ctx.say("verify", f"Unpacking {pkg.label}", component="engine")
+    comp_name = "engine" if component_id == ec.COMPONENT_ID else component_id
+    ctx.say("verify", f"Unpacking {pkg.label}", component=comp_name)
     longpath.long_path(folder.parent).mkdir(parents=True, exist_ok=True)
     try:
-        extract(archive, folder, pkg.format, pkg.installed_bytes)
+        extract(archive, folder, pkg.format, pkg.installed_bytes,
+                on_progress=_phase_progress_emitter(ctx, "extract", comp_name, pkg.label, f"Extracting {pkg.label}"))
         manifest = folder / ec.MANIFEST
         if not manifest.is_file():
             raise UpdateError(f"the package has no {ec.MANIFEST}", 5)
@@ -1128,12 +1248,13 @@ def stage_engine(ctx: Context, feed: feedmod.Feed, pkg: feedmod.EnginePackage, a
             if a != b]
         if mismatches:
             raise UpdateError(f"the package says something different from the signed feed ({', '.join(mismatches)}); not installed", 5)
-        ctx.say("verify", "Checking the package signature and every file", component="engine")
+        ctx.say("verify", "Checking the package signature and every file", component=comp_name)
         outer = ec._verifier
         signing.install_component_verifier(ctx.trusted)
         try:
             ec.verify_signature(component, {**ctx.environ, ec.ENV_REQUIRE_SIGNED: "1"})
-            ec.verify(component, full=True)
+            ec.verify(component, full=True,
+                      on_progress=_phase_progress_emitter(ctx, "verify", comp_name, pkg.label, f"Verifying {pkg.label}"))
         except ec.ComponentProblem as exc:
             raise UpdateError(f"the package failed its check: {exc}", 5) from None
         finally:
@@ -1171,7 +1292,12 @@ def _config_component_id(source) -> str:
         comp = ec.reference_component(exe)                       # "component:strata-q4-lite/strata-q4-lite" names the same component as the plain reference
         if comp and comp != ec.COMPONENT_ID:
             return comp
-    exe_base = exe.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    exe_norm = exe.replace("\\", "/")
+    m_shape = re.search(r"/shapes/([a-z][a-z0-9_]*)/", exe_norm.lower())
+    if m_shape:
+        from strata_control import shape_engine
+        return shape_engine.component_id(m_shape.group(1))
+    exe_base = exe_norm.rsplit("/", 1)[-1].lower()
     if exe_base.startswith("strata-hy4"):
         return "strata-hy4"
     if exe_base.startswith("strata-inkling"):
@@ -1182,8 +1308,12 @@ def _config_component_id(source) -> str:
         return "strata-nemochonk"
     if exe_base.startswith("strata-dsv41"):
         return "strata-dsv41"
+    if exe_base.startswith("strata-glimmer"):
+        return "strata-glimmer"
+    if exe_base.startswith("strata-q4-lite"):
+        return "strata-q4-lite"
     arch = str(cfg.get("arch") or "").strip().lower()
-    if arch in ("hy4flash", "hy4"):
+    if arch in ("hy4flash", "hy4", "hy4-flash"):
         return "strata-hy4"
     if arch in ("inkling2", "inkling2_loop"):
         return "strata-inkling"
@@ -1193,13 +1323,17 @@ def _config_component_id(source) -> str:
         return "strata-nemochonk"
     if arch in ("deepseek41", "deepseek4", "deepseek-v4.1-flash"):
         return "strata-dsv41"
+    if arch in ("glimmer", "muse-glimmer", "muse_glimmer", "muse"):
+        return "strata-glimmer"
     if arch == "qwen4exp_q4_lite":                       # Qwen4-35B-A3B: the shape engine of q4_lite (strata_control/qwen4_family.py COMPONENT)
         return "strata-q4-lite"
-    # #9955: older or hand-edited Qwen4 configs without arch / component:strata-q4-lite still name qwen4-35b-a3b
+    # #9955 / #12670: older or hand-edited shape-model configs without arch / component reference still name the model family
     model_name = str(cfg.get("model_name") or "").strip().lower()
     base_family = str(cfg.get("base_family") or "").strip().lower()
     if model_name.startswith("qwen4-35b-a3b") or base_family.startswith("qwen4-35b-a3b"):
         return "strata-q4-lite"
+    if model_name.startswith(("muse-glimmer", "glimmer", "muse-")) or base_family.startswith(("muse-glimmer", "glimmer", "muse-")):
+        return "strata-glimmer"
     args = cfg.get("args")
     if isinstance(args, list):
         arg_list = [str(a) for a in args]
@@ -1212,6 +1346,8 @@ def _config_component_id(source) -> str:
             return "strata-hy4"
         native = next((arg_list[i + 1] for i, a in enumerate(arg_list) if a in ("--native", "--model") and i + 1 < len(arg_list)), "")
         low = native.lower()
+        if "muse-glimmer" in low or "glimmer" in low:
+            return "strata-glimmer"
         if low.endswith(".strata"):
             return "strata-inkling" if "inkling" in low else "strata-ling32" if "ling-3.2" in low else "strata-nemochonk" if "nemochonk" in low else "strata-q4-lite" if "qwen4-35b-a3b" in low else "strata-hy4"
         if arg_set & _SHAPE_ONLY_FLAGS:                  # --vram-experts-gb and the like belong to a shape engine, never to `strata`
@@ -1339,6 +1475,79 @@ def _same_failure_again(ctx: "Context | None", component: ec.EngineComponent, re
     return isinstance(before, dict) and before.get("version") == now["version"] and before.get("reason") == now["reason"]
 
 
+_HIP_INIT_PROBE_CODE = (
+    "import ctypes, sys\n"
+    "try:\n"
+    "    lib = ctypes.CDLL(sys.argv[1])\n"
+    "    fn = getattr(lib, 'hipGetDeviceCount', None)\n"
+    "    if fn is not None:\n"
+    "        n = ctypes.c_int(0)\n"
+    "        fn(ctypes.byref(n))\n"
+    "except OSError:\n"
+    "    pass\n"
+)
+
+
+def _bundled_hip_runtime_lib(package_dir: Path) -> Path | None:
+    """Locate a bundled HIP runtime shared library (`libamdhip64.so*` / `amdhip64*.dll`) inside `package_dir`."""
+    patterns = ("amdhip64*.dll",) if os.name == "nt" else ("libamdhip64.so*",)
+    for d in ec.package_lib_dirs(Path(package_dir)):
+        folder = Path(d)
+        if not folder.is_dir():
+            continue
+        for pat in patterns:
+            matches = sorted(p for p in folder.glob(pat) if p.is_file())
+            if matches:
+                # Prefer the canonical unversioned soname (`libamdhip64.so` / `libamdhip64.so.6` / `libamdhip64.so.7`) first
+                return matches[0]
+    return None
+
+
+def probe_gpu_runtime(package_dir: Path, env: dict, timeout: float = 30.0) -> tuple[bool, str]:
+    """Fast, safe subprocess GPU runtime init probe (#12253, #12273, #12278): catches broken GPU runtime libraries
+    (such as a segfaulting bundled `libhsa-runtime64.so.1` inside `hsa_init()` / `GpuAgent::InitDma`) that `--version`
+    never touches, without false-failing headless/no-GPU systems or unit-test stub libraries.
+
+    Checks (in isolated child subprocesses so a native crash can never harm the updater):
+    1. If `strata-device[.exe]` is bundled in `package_dir`, run `strata-device --list-devices`.
+    2. If a HIP runtime library (`libamdhip64.so*` / `amdhip64*.dll`) is bundled in `package_dir`, invoke
+       `hipGetDeviceCount(&n)` in a child Python subprocess using the package's own library path.
+    Only fatal crash signals/NTSTATUS exceptions or probe timeouts fail; 0-device / headless / non-ELF test stubs pass.
+    """
+    from strata_control.childenv import quiet_crash_env
+    pkg = Path(package_dir)
+    run_env = quiet_crash_env(dict(env))
+    cflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    probe = pkg / ("strata-device.exe" if os.name == "nt" else "strata-device")
+    if probe.is_file():
+        try:
+            done = subprocess.run([str(probe), "--list-devices"], capture_output=True, text=True, errors="replace",
+                                  timeout=timeout, env=run_env, cwd=str(pkg), creationflags=cflags)
+        except subprocess.TimeoutExpired:
+            return False, "GPU runtime probe timed out (strata-device --list-devices)"
+        except (OSError, subprocess.SubprocessError):
+            done = None
+        if done is not None:
+            sig = crash_signal_words(done.returncode)
+            if sig:
+                return False, f"GPU runtime probe crashed ({sig})"
+    hip_lib = _bundled_hip_runtime_lib(pkg)
+    if hip_lib is not None and sys.executable and Path(sys.executable).is_file():
+        try:
+            done = subprocess.run([sys.executable, "-c", _HIP_INIT_PROBE_CODE, str(hip_lib)],
+                                  capture_output=True, text=True, errors="replace",
+                                  timeout=timeout, env=run_env, cwd=str(pkg), creationflags=cflags)
+        except subprocess.TimeoutExpired:
+            return False, "GPU runtime probe timed out (hipGetDeviceCount)"
+        except (OSError, subprocess.SubprocessError):
+            done = None
+        if done is not None:
+            sig = crash_signal_words(done.returncode)
+            if sig:
+                return False, f"GPU runtime probe crashed ({sig})"
+    return True, ""
+
+
 def binary_smoke(component: ec.EngineComponent, timeout: float = 60, ctx: "Context | None" = None) -> dict:
     """No model installed yet: the engine must at least load (its libraries resolve, the GPU runtime initialises the loader) and
     report its version. Weaker than a one-token answer, and reported as such. With ``ctx`` a failure keeps the engine's output in
@@ -1367,8 +1576,9 @@ def binary_smoke(component: ec.EngineComponent, timeout: float = 60, ctx: "Conte
                                                      f"({len(options)} of them), so it runs", "output": ""}
         kept = _keep_text(ctx, component, f"$ {' '.join(command)}\nexit code {done.returncode}\n--- stderr\n{done.stderr or ''}\n--- stdout\n{done.stdout or ''}\n")
         library = missing_library(text)
-        tail = (done.stderr or done.stdout).strip().splitlines()[-1:] or ["no output"]
-        reason = f"--version exited {done.returncode}: {tail[0][:200]}"
+        sig = crash_signal_words(done.returncode)
+        tail = (done.stderr or done.stdout).strip().splitlines()[-1:] or ([sig] if sig else ["no output"])
+        reason = f"--version exited {done.returncode}" + (f" ({sig})" if sig else "") + f": {tail[0][:200]}"
         if library and library not in reason:
             reason += f" (error while loading shared libraries: {library}: cannot open shared object file)"
         if devices:
@@ -1382,7 +1592,13 @@ def binary_smoke(component: ec.EngineComponent, timeout: float = 60, ctx: "Conte
                     + (f" and attach this log: {kept}." if kept else "."))
             raise TestStartFailed(component.version, reason, busy=False, hint=hint)
         hint = f"Run `strata update --force` to try again; if it fails again, report it with the log: {kept}" if kept else None
-        raise TestStartFailed(component.version, reason, hint=hint)
+        raise TestStartFailed(component.version, reason, busy=False if sig else None, hint=hint)
+    probe_ok, probe_why = probe_gpu_runtime(component.root, env, timeout=min(float(timeout), 30.0))
+    if not probe_ok:
+        kept = _keep_text(ctx, component, f"$ gpu-runtime-probe {component.root}\n{probe_why}\n")
+        reason = f"GPU runtime probe failed: {probe_why}"
+        hint = (f"Run `strata update --force` to try again; if it fails again, report it with the log: {kept}" if kept else None)
+        raise TestStartFailed(component.version, reason, busy=False, hint=hint)
     return {"mode": "binary-only", "detail": "no model is installed yet, so the engine was run with --version only",
             "output": done.stdout.strip()[:200]}
 
@@ -1481,14 +1697,20 @@ def _test_progress(ctx: Context, component: ec.EngineComponent):
              "verifying_generation": "has loaded the model; waiting for it to answer one token",
              "ready_file_not_matched": "says it is ready; checking that it is the engine Strata started"}
 
+    stage_pct = {"loading": 35, "ready_file_not_matched": 65, "verifying_generation": 80}
+
     def progress(status: dict) -> None:
         phase = status.get("phase") if status.get("state") == "starting" else None
         if phase not in words:
             return
         now = time.monotonic()
-        if phase != seen["phase"] or now - seen["at"] >= 30:
+        if phase != seen["phase"] or now - seen["at"] >= 15:
             seen["phase"], seen["at"] = phase, now
-            ctx.say("test", f"Engine {component.version} {words[phase]} ({int(now - began)} s)", component="engine")
+            elapsed = int(now - began)
+            pct = stage_pct.get(phase, 50)
+            msg = f"Testing new engine... Engine {component.version} {words[phase]} ({elapsed} s)"
+            ctx.say("test", msg, component="engine", label=f"engine {component.version}",
+                    done=pct, total=100, percent=pct, stage=phase, elapsed_s=elapsed)
 
     return progress
 
@@ -1511,7 +1733,8 @@ def _test_start_failure(component: ec.EngineComponent, started: dict, ctx: Conte
         return TestStartFailed(component.version, f"it was still loading the model after {minutes} minutes", busy=True,
                                hint="Nothing was changed. A slow disk or a card that other programs are using can do this: close them and run "
                                     "`strata update` again." + kept)
-    reason = f"it did not answer a one-token probe ({error or started.get('state')}){tail}"
+    sig = crash_signal_words(started.get("engine_exit_code")) or crash_signal_words(started.get("returncode"))
+    reason = f"it did not answer a one-token probe ({error or started.get('state')}" + (f", {sig}" if sig else "") + f"){tail}"
     try:
         library = missing_library(tail) or missing_library(log.read_text(errors="replace"))
     except OSError:
@@ -1520,10 +1743,12 @@ def _test_start_failure(component: ec.EngineComponent, started: dict, ctx: Conte
         if not missing_library(reason):
             reason += f" | error while loading shared libraries: {library}: cannot open shared object file"
         return TestStartFailed(component.version, reason, busy=False, hint=library_hint(library, linux_family()) + f" The engine's log from this test is in {log}.")
+    crashed = bool(sig) or bool(TestStartFailed.CRASH.search(reason))
     # #4692: "report it with the log" named no log. The engine's words stay out of the sentence, but the person is told where the kept log is.
-    hint = (None if TestStartFailed.BUSY.search(reason) else
+    # #12253/#12273/#12278: a crash (SIGSEGV/SIGABRT/SIGILL/0xC0000005) is NEVER blamed on a busy graphics card.
+    hint = (None if (not crashed and TestStartFailed.BUSY.search(reason)) else
             f"Run `strata update --force` to try again; if it fails again, report it with the log: {log}")
-    return TestStartFailed(component.version, reason, hint=hint)
+    return TestStartFailed(component.version, reason, busy=False if crashed else None, hint=hint)
 
 
 TEST_CONTEXT = 4096
@@ -1799,13 +2024,14 @@ def default_test_start(stage_root: Path, component: ec.EngineComponent, ctx: Con
 MOVE_PATIENCE_S = 40.0
 
 
-def _move_dir(source: Path, destination: Path, *, patience: float = MOVE_PATIENCE_S, sleep=time.sleep, clock=time.monotonic) -> None:
+def _move_dir(source: Path, destination: Path, *, patience: float = MOVE_PATIENCE_S, sleep=time.sleep, clock=time.monotonic, on_wait=None) -> None:
     """Put a checked folder where it belongs. A rename is the normal way; on Windows it is refused for as long as any program (the virus
     scanner, the indexer, Explorer) holds one file inside the folder, so it is retried for `patience` seconds. If it is still refused,
     the folder is copied instead: a copy needs only to read the files, and the caller checks the copy again (every file's hash is
     verified when the engine is chosen), so a copy that is wrong is never used."""
     last = None
-    deadline = clock() + patience
+    began = clock()
+    deadline = began + patience
     attempt = 0
     while True:
         try:
@@ -1816,11 +2042,23 @@ def _move_dir(source: Path, destination: Path, *, patience: float = MOVE_PATIENC
             if clock() >= deadline:
                 break
             attempt += 1
+            if on_wait is not None:
+                try:
+                    on_wait(attempt, max(0.0, clock() - began))
+                except Exception:                                  # noqa: BLE001
+                    pass
             sleep(min(0.4 * attempt, 3.0))
+    dest_lp = longpath.long_path(destination)
+    if dest_lp.is_dir():
+        try:
+            if not any(dest_lp.iterdir()):
+                dest_lp.rmdir()
+        except OSError:
+            pass
     try:
-        shutil.copytree(longpath.long_path(source), longpath.long_path(destination))
+        shutil.copytree(longpath.long_path(source), dest_lp, dirs_exist_ok=False)
     except OSError as exc:
-        shutil.rmtree(longpath.long_path(destination), ignore_errors=True)
+        shutil.rmtree(dest_lp, ignore_errors=True)
         raise UpdateError(f"the new engine could not be moved into place ({longpath.describe_oserror(last)}); copying it did not work "
                           f"either ({longpath.describe_oserror(exc)})", 6) from None
     shutil.rmtree(longpath.long_path(source), ignore_errors=True)         # the staging folder is removed again at the end; a held file waits
@@ -1956,10 +2194,14 @@ def _finish_engine_install(ctx: Context, state: State, pkg: feedmod.EnginePackag
     before_installed, _ = installed_engine(root, ctx.hardware)
     before_identity = preset_marks.identity_of(before_installed, _manifest_sha(before_installed.root)) if before_installed else None
     try:
-        ctx.say("test", f"Test-starting engine {pkg.label} before switching to it", component="engine")
+        ctx.say("test", f"Testing new engine {pkg.label} before switching to it", component="engine")
+        ctx.emit({"event": "progress", "phase": "test", "component": "engine", "label": f"engine {pkg.label}",
+                  "done": 10, "total": 100, "percent": 10, "stage": "start", "message": f"Testing new engine {pkg.label}..."})
         runner = ctx.test_start or default_test_start
         try:
             smoke = runner(stage_root, staged, ctx)
+            ctx.emit({"event": "progress", "phase": "test", "component": "engine", "label": f"engine {pkg.label}",
+                      "done": 100, "total": 100, "percent": 100, "stage": "passed", "message": f"Engine {pkg.label} test passed"})
         except TestStartFailed as exc:
             try:                                             # a model of Strata's own launch holds the card: one next step, not the engine's words
                 own = [s for s in ctx.serving() if str(s.get("profile", "")).startswith("launch-")]
@@ -1985,6 +2227,15 @@ def _finish_engine_install(ctx: Context, state: State, pkg: feedmod.EnginePackag
         final = live / name
         staged_folder = stage_root / "engine" / name
         damaged_copy: Path | None = None
+        ctx.emit({"event": "progress", "phase": "install", "component": "engine", "label": f"engine {pkg.label}",
+                  "done": 0, "total": 100, "percent": 0, "message": f"Installing engine {pkg.label}..."})
+
+        def _install_wait(attempt: int, elapsed_s: float) -> None:
+            pct = min(90, 10 + attempt * 5)
+            msg = f"Installing engine {pkg.label} (waiting for file lock, {int(elapsed_s)} s)..."
+            ctx.emit({"event": "progress", "phase": "install", "component": "engine", "label": f"engine {pkg.label}",
+                      "done": pct, "total": 100, "percent": pct, "message": msg})
+
         if final.exists():
             if (final / ec.MANIFEST).is_file() and _manifest_sha(final) == pkg.manifest_sha256:
                 try:
@@ -2001,25 +2252,27 @@ def _finish_engine_install(ctx: Context, state: State, pkg: feedmod.EnginePackag
                     damaged_copy = live / ".damaged" / final.name
                     shutil.rmtree(longpath.long_path(live / ".damaged"), ignore_errors=True)
                     (live / ".damaged").mkdir(parents=True, exist_ok=True)
-                    _move_dir(final, damaged_copy)
-                    _move_dir(staged_folder, final)
+                    _move_dir(final, damaged_copy, on_wait=_install_wait)
+                    _move_dir(staged_folder, final, on_wait=_install_wait)
                     try:
                         dedupe_engine_files(ec.read_manifest(final), root)
                     except (ec.ComponentProblem, OSError):
                         pass
             else:
                 final = live / f"{name}-{pkg.manifest_sha256[:8]}"
-                _move_dir(staged_folder, final)
+                _move_dir(staged_folder, final, on_wait=_install_wait)
                 try:
                     dedupe_engine_files(ec.read_manifest(final), root)
                 except (ec.ComponentProblem, OSError):
                     pass
         else:
-            _move_dir(staged_folder, final)
+            _move_dir(staged_folder, final, on_wait=_install_wait)
             try:
                 dedupe_engine_files(ec.read_manifest(final), root)
             except (ec.ComponentProblem, OSError):
                 pass
+        ctx.emit({"event": "progress", "phase": "install", "component": "engine", "label": f"engine {pkg.label}",
+                  "done": 100, "total": 100, "percent": 100, "message": f"Installed engine {pkg.label}"})
         ctx.say("switch", f"Switching to engine {pkg.label}", component="engine")
         section = state.section("engine")
         old_pin = section.pop("pinned", None)
@@ -2354,6 +2607,19 @@ def active_control(root: Path) -> dict | None:
         return None
 
 
+def installed_control_version(ctx: Context) -> str | None:
+    """Use the newer of the running Control and the cached update pointer (#10122)."""
+    cached = (active_control(ctx.components) or {}).get("version")
+    running = ec.runtime_version()
+    if not cached or not running:
+        return cached or running
+    try:
+        return max((cached, running), key=feedmod.version_key)
+    except feedmod.FeedError:
+        # Preserve the cached value and its existing validation when either version cannot be ordered.
+        return cached
+
+
 def source_tree_version(root: Path | None = None) -> str | None:
     """The version of a source checkout (it has no VERSION file): the project version in its CMakeLists.txt, the same rule `strata --version` uses.
     Used only to PRINT what a checkout runs (`update --check` said `Control  ?: available`); the decision to stage a Control copy does not use it."""
@@ -2368,7 +2634,7 @@ def source_tree_version(root: Path | None = None) -> str | None:
 def decide_control(feed: feedmod.Feed, ctx: Context, state: State) -> dict:
     here = ctx.hardware["platform"]
     pkg = next((p for p in feed.control if p.platform == here), None)
-    installed = (active_control(ctx.components) or {}).get("version") or ec.runtime_version()
+    installed = installed_control_version(ctx)
     report = {"installed": installed, "offered": pkg.version if pkg else None, "status": "not-in-feed", "download_bytes": 0}
     if pkg is None:
         return report
@@ -2613,7 +2879,7 @@ def _installed_before(name: str, ctx: Context):
         if name == "engine":
             return _engine_view(installed_engine(ctx.components, ctx.hardware)[0])
         if name == "control":
-            return (active_control(ctx.components) or {}).get("version") or ec.runtime_version()
+            return installed_control_version(ctx)
     except Exception:                                   # noqa: BLE001 - reporting only
         pass
     return None
@@ -2652,14 +2918,20 @@ def _model_check(ctx: Context, feed: feedmod.Feed, state: State, *, engine: bool
     gate.consent(serving, "It would update the " + " and the ".join(changes) + ".")
 
 
-def _shape_steps(ctx: Context, feed: feedmod.Feed, engine: bool) -> list:
-    """One step for each model-shape engine installed here (strata_control/shape_engine.py): the explicit update brings it up to the feed's, beside the older one; the Strata engine is
-    not touched. A PC that never installed one has no such step."""
+def _shape_steps(ctx: Context, feed: feedmod.Feed, engine: bool, want_shapes: tuple[str, ...] | list[str] = ()) -> list:
+    """One step for each model-shape engine installed here (strata_control/shape_engine.py), plus any explicitly requested ``want_shapes``
+    (#12583 / #12641: installing a missing model-specific shape engine from the GUI/CLI). The Strata engine is not touched."""
     if not engine:
         return []
     from strata_control import shape_engine
-    def step(shape: str) -> dict:
-        result = shape_engine.update_one(ctx, feed, shape, install_missing=False)
+    requested = [s for s in want_shapes if shape_engine.valid(s)]
+    if requested:
+        targets = [(shape, True) for shape in dict.fromkeys(requested)]
+    else:
+        targets = [(shape, False) for shape in shape_engine.installed_shapes(ctx.components)]
+
+    def step(shape: str, install_missing: bool) -> dict:
+        result = shape_engine.update_one(ctx, feed, shape, install_missing=install_missing)
         if result.get("changed"):                          # the new engine sits beside the old one: a model that is running keeps the old one until it is started again
             try:
                 if ctx.serving():
@@ -2668,7 +2940,8 @@ def _shape_steps(ctx: Context, feed: feedmod.Feed, engine: bool) -> list:
             except Exception:                              # noqa: BLE001 - not knowing is not a reason to fail the update
                 pass
         return result
-    return [(shape_engine.component_id(shape), (lambda shape=shape: step(shape))) for shape in shape_engine.installed_shapes(ctx.components)]
+    return [(shape_engine.component_id(shape), (lambda shape=shape, install_missing=install_missing: step(shape, install_missing)))
+            for shape, install_missing in targets]
 
 
 MOVE_COMPONENT = "model-move"
@@ -2778,10 +3051,12 @@ def _move_steps(ctx: Context, engine: bool) -> list:
 
 
 def run_update(ctx: Context, *, engine: bool = True, control: bool = True, app: bool = False, want_engine: bool = False,
-               control_first_handoff: bool = False) -> dict:
+               want_shapes: tuple[str, ...] | list[str] = (), control_first_handoff: bool = False) -> dict:
     """`strata update`: the feed once, then the engine, Control and (if asked) the app installer, each reported separately.
     A component that fails does not undo one that succeeded; the exit code is the worst one.
     ``want_engine``: a Qwen launch asks for the Strata engine explicitly, so it is part of this update even on an Inkling-only PC.
+    ``want_shapes``: one or more shape names (e.g. ``("hy4",)``) to install or update explicitly (#12583 / #12641). When non-empty and
+    ``want_engine`` is False, only those shape engine(s) are touched (skipping the generic Strata engine).
     ``control_first_handoff``: when True and a newer Control is available alongside engine/app steps, update Control FIRST and return
     a ``control_handoff`` target so the CLI can immediately re-run the rest of the update under the newly installed Control in one pass."""
     require_acquisition("the update")
@@ -2799,8 +3074,10 @@ def run_update(ctx: Context, *, engine: bool = True, control: bool = True, app: 
             offer = decide_control(feed, ctx, state)
             if offer["status"] != "available" or offer.get("identity") != (staging or expected):
                 raise UpdateError("The Control offer changed. Review the update again.", 5)
+        want_shapes_list = tuple(want_shapes or ())
+        run_main_engine = engine and (qwen_engine_wanted(ctx, want_engine) if not want_shapes_list else want_engine)
         if not staging:                                   # a download beside a loaded model changes nothing
-            _model_check(ctx, feed, state, engine=engine, control=control)
+            _model_check(ctx, feed, state, engine=run_main_engine, control=control)
         control_done = False
         if control_first_handoff and control and (engine or app):
             ctl_decision = decide_control(feed, ctx, state)
@@ -2819,8 +3096,8 @@ def run_update(ctx: Context, *, engine: bool = True, control: bool = True, app: 
                     failure = failure or exc
                     control_done = True
         if control_handoff is None:
-            steps = ([("engine", lambda: update_engine(ctx, feed, state))] if engine and qwen_engine_wanted(ctx, want_engine) else []) + \
-                    _shape_steps(ctx, feed, engine) + \
+            steps = ([("engine", lambda: update_engine(ctx, feed, state))] if run_main_engine else []) + \
+                    _shape_steps(ctx, feed, engine, want_shapes=want_shapes_list) + \
                     _move_steps(ctx, engine) + \
                     _epoch_refresh_steps(ctx, engine) + \
                     ([("control", lambda: update_control(ctx, feed, state))] if (control and not control_done) else []) + \

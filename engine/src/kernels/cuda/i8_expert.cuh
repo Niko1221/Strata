@@ -645,7 +645,11 @@ i8_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restr
     const int nv = e_hi - e_lo;   // entries of this tile (the rest of the tile is empty)
     I8P blob = i8_uniform(I8_GPTR(grp_ptr[g]));
     const int tid = threadIdx.x, tx = tid & 15, ty = tid >> 4;
+#if defined(STRATA_Q4_LITE) && defined(__HIPCC__)
+    if (__builtin_expect(blob == nullptr, 0)) {
+#else
     if (blob == nullptr) {
+#endif
         if (blockIdx.y == 0u && tid == 0) atomicAdd(&g_decode_null_expert_hits, 1u);
         if constexpr (GU) {
             iq_zero_hq_tile(hq, (int) (L.n_ff / 32), (int) blockIdx.y, e_lo, e_hi, tid, I8_NT);
@@ -1069,7 +1073,11 @@ i8b_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __rest
     const int nv = e_hi - e_lo;
     I8P blob = i8_uniform(I8_GPTR(grp_ptr[g]));
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
+#if defined(STRATA_Q4_LITE) && defined(__HIPCC__)
+    if (__builtin_expect(blob == nullptr, 0)) {
+#else
     if (blob == nullptr) {
+#endif
         if (blockIdx.y == 0u && tid == 0) atomicAdd(&g_decode_null_expert_hits, 1u);
         if constexpr (GU) {
             const int nb_h = (int) (L.n_ff / 32);

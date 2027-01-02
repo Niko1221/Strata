@@ -40,6 +40,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import binary_deps  # noqa: E402
+import hip_runtime_check  # noqa: E402
 import lib_notices  # noqa: E402
 import elf_check  # noqa: E402
 from strata_control import engine_component as ec, shape_engine  # noqa: E402
@@ -261,6 +262,33 @@ def build(src: Path, backend: str, version: str, target: str, out: Path, *, entr
             if bad:
                 raise SystemExit("refusing to package: a program or library looks for libraries in a folder of the build machine (RUNPATH / RPATH), so a PC without them would not start it:\n  "
                                  + "\n  ".join(bad) + "\nBuild with -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON -DCMAKE_INSTALL_RPATH='$ORIGIN' (see tools/packaging/elf_check.py).")
+            if backend == "hip":
+                bad_hip = hip_runtime_check.check_folder(staging)
+                if bad_hip:
+                    raise SystemExit("refusing to package Linux HIP engine with known-broken ROCm runtime (#12253/#12266/#12273/#12278):\n  "
+                                     + "\n  ".join(bad_hip))
+        # #10934: RDNA2 (gfx103x / rx6000 / rdna2) Inkling HIP archives must bundle rocBLAS so
+        # +2.97x RDNA2 FP16-out prompt GEMMs activate automatically with zero user setup.
+        if shape == "inkling2" and backend == "hip" and (
+            variant in ("rx6000", "rdna2")
+            or any(str(a).lower().startswith("gfx103") for a in archs)
+        ):
+            rel_paths = [f["path"].lower() for f in files]
+            if target.startswith("linux"):
+                has_rocblas = any(Path(p).name.startswith("librocblas.so") for p in rel_paths)
+                if not has_rocblas:
+                    raise SystemExit(
+                        "refusing to package Linux RDNA2 Inkling HIP engine without librocblas.so.5 "
+                        "(required for #10934 RDNA2 prompt GEMMs; bundle verified ROCm 7.14.1 librocblas.so.5 + rocblas/library)"
+                    )
+            elif target.startswith("windows"):
+                has_dll = any(Path(p).name == "rocblas.dll" for p in rel_paths)
+                has_lib = any("rocblas/library/" in p for p in rel_paths)
+                if not (has_dll and has_lib):
+                    raise SystemExit(
+                        "refusing to package Windows RDNA2 Inkling HIP engine without rocblas.dll and rocblas/library "
+                        "(required for #10934 RDNA2 prompt GEMMs)"
+                    )
         if target.startswith("macos"):
             _refuse_too_new_for_mac(staging)
         component_id = shape_engine.component_id(shape) if shape else ec.COMPONENT_ID     # the engine of a model shape is its own component (strata_control/shape_engine.py)
@@ -293,14 +321,14 @@ def build(src: Path, backend: str, version: str, target: str, out: Path, *, entr
 
 
 def _default_search(target: str) -> list[Path]:
-    """Where a Windows build finds the redistributable DLLs its engine imports: the CUDA/HIP toolkits and PATH."""
+    """Where a Windows build finds the redistributable DLLs its engine imports: the CUDA/HIP/ROCm toolkits (incl. ROCm LLVM libomp140.x86_64.dll) and PATH."""
     if not target.startswith("windows"):
         return []
     found: list[Path] = []
-    for var in ("CUDA_PATH", "HIP_PATH"):
+    for var in ("CUDA_PATH", "HIP_PATH", "ROCM_PATH"):
         root = os.environ.get(var)
         if root:
-            found += [Path(root) / "bin" / "x64", Path(root) / "bin"]
+            found += [Path(root) / "bin" / "x64", Path(root) / "bin", Path(root) / "lib" / "llvm" / "bin"]
     found += [Path(x) for x in os.environ.get("PATH", "").split(os.pathsep) if x]
     return [d for d in found if d.is_dir()]
 
@@ -425,6 +453,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--allow-stale-vision", action="store_true",
                     help="package a CUDA picture reader whose BUILD.json vision_archs do not cover the package's archs (it will fail on those cards)")
     ap.add_argument("--no-picture-reader", action="store_true", help="ship a macOS package without strata-vision on purpose (pictures stay off)")
+    ap.add_argument("--hip-probe", action="store_true",
+                    help="with --verify on a Linux HIP package: execute isolated env -i hsa_init() + hipGetDeviceCount() probe")
+    ap.add_argument("--require-gpu", action="store_true",
+                    help="with --verify --hip-probe: fail if /dev/kfd is absent or hipGetDeviceCount() < 1")
     a = ap.parse_args(argv)
     if a.verify:
         try:
@@ -444,6 +476,22 @@ def main(argv: list[str] | None = None) -> int:
             for rel, name in bad:
                 print(f"{a.verify}: REFUSED: {rel} needs {name}, which is neither bundled nor an OS / GPU driver library")
             return 1
+        if component.platform.startswith("linux") and component.backend == "hip":
+            bad_hip = hip_runtime_check.check_folder(a.verify)
+            if bad_hip:
+                for line in bad_hip:
+                    print(f"{a.verify}: REFUSED: {line}")
+                return 1
+            if a.hip_probe:
+                probe_bad, probe_info = hip_runtime_check.probe_folder(a.verify, require_gpu=a.require_gpu)
+                if probe_bad:
+                    for line in probe_bad:
+                        print(f"{a.verify}: REFUSED: {line}")
+                    return 1
+                if probe_info.get("ok"):
+                    print(f"{a.verify}: HIP probe ok (hsa_init=0, hip_devices={probe_info.get('device_count')}, rocr={probe_info.get('rocr_build_id', 'unknown')})")
+                elif probe_info.get("skipped_no_kfd"):
+                    print(f"{a.verify}: HIP probe skipped (/dev/kfd absent)")
         print(f"{a.verify}: ok ({len(component.files)} files, manifest sha256 {package_sha256(a.verify)})")
         return 0
     if a.stamp_vision:

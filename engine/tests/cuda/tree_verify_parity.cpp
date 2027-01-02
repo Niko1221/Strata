@@ -1,5 +1,7 @@
 // tests/cuda/tree_verify_parity.cpp - GPU parity & microbench for Spec S2 UBTree + Bole/TreeWY kernels.
 #include "strata/kernels/tree_verify_kernels.hpp"
+#include "strata/kernels/dflash2.hpp"
+#include "strata/kernels/sampler.hpp"
 #include "strata/kernels/ngram.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/native_ple_postops.hpp"
@@ -916,6 +918,299 @@ int main(int argc, char** argv) {
     cudaFree(d_gate); cudaFree(d_beta); cudaFree(d_z); cudaFree(d_gam);
     cudaFree(d_y); cudaFree(d_y_lin); cudaFree(d_par); cudaFree(d_anc); cudaFree(d_tc); cudaFree(d_xq);
     cudaStreamDestroy(st);
+
+#ifdef STRATA_RTX30_CUDA
+    // Test: calibrated multi-CTA Tree-16 selector (BF16 + Q4_0, rows=7 and 14, with/without log_z_tail)
+    {
+        std::printf("\n[calibrated df2_select_tree16_calibrated parity]\n");
+        std::mt19937 crng(777123u);
+        std::normal_distribution<float> cnd(0.0f, 0.8f);
+        constexpr int RANK = 256;
+        constexpr int VOC = 512;
+        std::vector<float> h_pred_f((size_t) VOC * RANK), h_succ_f((size_t) VOC * RANK);
+        std::vector<uint16_t> h_pred_bf((size_t) VOC * RANK), h_succ_bf((size_t) VOC * RANK);
+        for (size_t i = 0; i < h_pred_f.size(); ++i) {
+            h_pred_bf[i] = f32_to_bf16(cnd(crng));
+            h_pred_f[i] = bf16_to_f32_h(h_pred_bf[i]);
+            h_succ_bf[i] = f32_to_bf16(cnd(crng));
+            h_succ_f[i] = bf16_to_f32_h(h_succ_bf[i]);
+        }
+        auto pack_q4 = [&](const std::vector<float>& src, std::vector<uint8_t>& dst, std::vector<float>& deq) {
+            constexpr int BLKS = RANK / 32;
+            dst.assign((size_t) VOC * BLKS * 18u, 0u);
+            deq.assign(src.size(), 0.0f);
+            for (int row = 0; row < VOC; ++row) {
+                for (int b = 0; b < BLKS; ++b) {
+                    const float* s = src.data() + (size_t) row * RANK + b * 32;
+                    float am = 0.0f;
+                    for (int j = 0; j < 32; ++j) am = std::max(am, std::fabs(s[j]));
+                    const float df = am / 7.0f;
+                    const __half dh = __float2half(df);
+                    const float d = __half2float(dh);
+                    uint16_t d16 = 0;
+                    std::memcpy(&d16, &dh, 2);
+                    uint8_t* o = dst.data() + ((size_t) row * BLKS + b) * 18u;
+                    o[0] = (uint8_t) (d16 & 0xffu);
+                    o[1] = (uint8_t) (d16 >> 8);
+                    const float id = (d > 0.0f) ? (1.0f / d) : 0.0f;
+                    for (int j = 0; j < 16; ++j) {
+                        const int q0 = std::clamp((int) std::lrintf(s[j] * id) + 8, 0, 15);
+                        const int q1 = std::clamp((int) std::lrintf(s[j + 16] * id) + 8, 0, 15);
+                        o[2 + j] = (uint8_t) (q0 | (q1 << 4));
+                        deq[(size_t) row * RANK + b * 32 + j] = (float) (q0 - 8) * d;
+                        deq[(size_t) row * RANK + b * 32 + j + 16] = (float) (q1 - 8) * d;
+                    }
+                }
+            }
+        };
+        std::vector<uint8_t> h_pred_q4, h_succ_q4;
+        std::vector<float> h_pred_q4f, h_succ_q4f;
+        pack_q4(h_pred_f, h_pred_q4, h_pred_q4f);
+        pack_q4(h_succ_f, h_succ_q4, h_succ_q4f);
+
+        uint16_t *d_pred_bf = nullptr, *d_succ_bf = nullptr;
+        uint8_t *d_pred_q4 = nullptr, *d_succ_q4 = nullptr;
+        ck(cudaMalloc(&d_pred_bf, h_pred_bf.size() * 2), "m");
+        ck(cudaMalloc(&d_succ_bf, h_succ_bf.size() * 2), "m");
+        ck(cudaMalloc(&d_pred_q4, h_pred_q4.size()), "m");
+        ck(cudaMalloc(&d_succ_q4, h_succ_q4.size()), "m");
+        ck(cudaMemcpy(d_pred_bf, h_pred_bf.data(), h_pred_bf.size() * 2, cudaMemcpyHostToDevice), "cp");
+        ck(cudaMemcpy(d_succ_bf, h_succ_bf.data(), h_succ_bf.size() * 2, cudaMemcpyHostToDevice), "cp");
+        ck(cudaMemcpy(d_pred_q4, h_pred_q4.data(), h_pred_q4.size(), cudaMemcpyHostToDevice), "cp");
+        ck(cudaMemcpy(d_succ_q4, h_succ_q4.data(), h_succ_q4.size(), cudaMemcpyHostToDevice), "cp");
+
+        float *d_hp = nullptr, *d_un = nullptr, *d_lzt = nullptr, *d_lat = nullptr, *d_reach = nullptr;
+        int32_t *d_tok = nullptr, *d_anc_t = nullptr, *d_otok = nullptr, *d_opar = nullptr, *d_odep = nullptr;
+        uint32_t* d_oanc = nullptr;
+        ck(cudaMalloc(&d_hp, 14 * RANK * 4), "m");
+        ck(cudaMalloc(&d_un, 14 * 16 * 4), "m");
+        ck(cudaMalloc(&d_lzt, 14 * 4), "m");
+        ck(cudaMalloc(&d_lat, 14 * 256 * 4), "m");
+        ck(cudaMalloc(&d_tok, 14 * 16 * 4), "m");
+        ck(cudaMalloc(&d_anc_t, 4), "m");
+        ck(cudaMalloc(&d_otok, 16 * 4), "m");
+        ck(cudaMalloc(&d_opar, 16 * 4), "m");
+        ck(cudaMalloc(&d_odep, 16 * 4), "m");
+        ck(cudaMalloc(&d_oanc, 16 * 4), "m");
+        ck(cudaMalloc(&d_reach, 16 * 4), "m");
+
+        const int32_t anchor_tok = 19;
+        ck(cudaMemcpy(d_anc_t, &anchor_tok, 4, cudaMemcpyHostToDevice), "cp");
+
+        for (int rows : {7, 14}) {
+            std::vector<float> h_hp((size_t) rows * RANK);
+            std::vector<float> h_un((size_t) rows * 16u);
+            std::vector<float> h_lzt((size_t) rows);
+            std::vector<int32_t> h_tok((size_t) rows * 16u);
+            for (auto& x : h_hp) x = cnd(crng) * 0.5f;
+            for (auto& x : h_un) x = cnd(crng) * 2.0f;
+            for (int r = 0; r < rows; ++r) {
+                h_lzt[r] = -1.5f + 0.2f * (float) r;
+                for (int c = 0; c < 16; ++c) h_tok[r * 16 + c] = 1 + (r * 31 + c * 7) % (VOC - 1);
+            }
+            ck(cudaMemcpy(d_hp, h_hp.data(), h_hp.size() * 4, cudaMemcpyHostToDevice), "cp");
+            ck(cudaMemcpy(d_un, h_un.data(), h_un.size() * 4, cudaMemcpyHostToDevice), "cp");
+            ck(cudaMemcpy(d_lzt, h_lzt.data(), h_lzt.size() * 4, cudaMemcpyHostToDevice), "cp");
+            ck(cudaMemcpy(d_tok, h_tok.data(), h_tok.size() * 4, cudaMemcpyHostToDevice), "cp");
+
+            for (int q4 = 0; q4 <= 1; ++q4) {
+                for (int use_lzt = 0; use_lzt <= 1; ++use_lzt) {
+                    const auto& pf = q4 ? h_pred_q4f : h_pred_f;
+                    const auto& sf = q4 ? h_succ_q4f : h_succ_f;
+                    const strata::spec::Df2Tree16CalParams cal{1.5f, 0.5f, 0.5f, 1.0f};
+                    std::vector<float> sc0(16u), scp((size_t) (rows - 1) * 256u), r_alpha((size_t) rows, 1.0f);
+                    for (int r = 0; r < rows; ++r) {
+                        const float beta = (r == 0) ? cal.beta0 : cal.beta_deep;
+                        if (r == 0) {
+                            for (int c = 0; c < 16; ++c) {
+                                float dot = 0.0f;
+                                for (int k = 0; k < RANK; ++k) dot += pf[(size_t) anchor_tok * RANK + k] * h_hp[k] * sf[(size_t) h_tok[c] * RANK + k];
+                                sc0[c] = h_un[c] + beta * dot;
+                            }
+                        } else {
+                            for (int p = 0; p < 16; ++p) {
+                                const int pt = h_tok[(r - 1) * 16 + p];
+                                for (int c = 0; c < 16; ++c) {
+                                    const int ct = h_tok[r * 16 + c];
+                                    float dot = 0.0f;
+                                    for (int k = 0; k < RANK; ++k) dot += pf[(size_t) pt * RANK + k] * h_hp[r * RANK + k] * sf[(size_t) ct * RANK + k];
+                                    scp[((r - 1) * 16 + p) * 16 + c] = h_un[r * 16 + c] + beta * dot;
+                                }
+                            }
+                        }
+                        if (use_lzt) {
+                            float umax = h_un[r * 16];
+                            for (int j = 1; j < 16; ++j) umax = std::max(umax, h_un[r * 16 + j]);
+                            const float um = std::max(umax, h_lzt[r]);
+                            float zt = 0.0f;
+                            for (int j = 0; j < 16; ++j) zt += std::exp(h_un[r * 16 + j] - um);
+                            const float den = zt + std::exp(h_lzt[r] - um);
+                            r_alpha[r] = (den > 0.0f) ? (zt / den) : 0.0f;
+                        }
+                    }
+                    const strata::spec::TreePlan16 ref = strata::spec::select_tree16_calibrated_host(
+                        rows, 16, anchor_tok, h_tok.data(), sc0.data(), scp.data(), cal, use_lzt ? r_alpha.data() : nullptr);
+
+                    df2_select_tree16_calibrated(
+                        d_hp, d_un, d_tok,
+                        q4 ? reinterpret_cast<const uint16_t*>(d_pred_q4) : d_pred_bf,
+                        q4 ? reinterpret_cast<const uint16_t*>(d_succ_q4) : d_succ_bf,
+                        RANK, rows, 16, d_anc_t, cal.tau, cal.beta0, cal.beta_deep, cal.gamma,
+                        d_lat, d_otok, d_opar, d_odep, d_oanc, d_reach, nullptr, q4 != 0, use_lzt ? d_lzt : nullptr);
+
+                    int32_t g_tok[16], g_par[16], g_dep[16];
+                    uint32_t g_anc[16];
+                    float g_reach[16];
+                    ck(cudaMemcpy(g_tok, d_otok, 64, cudaMemcpyDeviceToHost), "d2h");
+                    ck(cudaMemcpy(g_par, d_opar, 64, cudaMemcpyDeviceToHost), "d2h");
+                    ck(cudaMemcpy(g_dep, d_odep, 64, cudaMemcpyDeviceToHost), "d2h");
+                    ck(cudaMemcpy(g_anc, d_oanc, 64, cudaMemcpyDeviceToHost), "d2h");
+                    ck(cudaMemcpy(g_reach, d_reach, 64, cudaMemcpyDeviceToHost), "d2h");
+                    bool eq = true;
+                    float max_err = 0.0f;
+                    for (int u = 0; u < 16; ++u) {
+                        if (g_tok[u] != ref.tok[u] || g_par[u] != ref.parent[u] ||
+                            g_dep[u] != ref.depth[u] || g_anc[u] != ref.anc_mask[u]) eq = false;
+                        max_err = std::max(max_err, std::fabs(g_reach[u] - ref.reach[u]));
+                    }
+                    std::printf("  cal_tree16 rows=%2d %s lzt=%d: eq=%d max_reach_err=%.3e\n",
+                                rows, q4 ? "Q4_0" : "BF16", use_lzt, eq ? 1 : 0, max_err);
+                    check(eq && max_err < 1e-5f, "df2_select_tree16_calibrated matches host reference");
+                }
+            }
+        }
+
+        if (do_bench) {
+            cudaEvent_t e0, e1;
+            ck(cudaEventCreate(&e0), "ev"); ck(cudaEventCreate(&e1), "ev");
+            constexpr int IT = 200;
+            for (int w = 0; w < 20; ++w) {
+                df2_select_tree16(d_hp, d_un, d_tok, d_pred_bf, d_succ_bf, RANK, 7, 16, d_anc_t,
+                                  d_otok, d_opar, d_odep, d_oanc, d_reach, nullptr, false, nullptr);
+            }
+            ck(cudaDeviceSynchronize(), "sync");
+            ck(cudaEventRecord(e0), "ev");
+            for (int w = 0; w < IT; ++w) {
+                df2_select_tree16(d_hp, d_un, d_tok, d_pred_bf, d_succ_bf, RANK, 7, 16, d_anc_t,
+                                  d_otok, d_opar, d_odep, d_oanc, d_reach, nullptr, false, nullptr);
+            }
+            ck(cudaEventRecord(e1), "ev"); ck(cudaEventSynchronize(e1), "sync");
+            float ms_legacy = 0.0f; ck(cudaEventElapsedTime(&ms_legacy, e0, e1), "el");
+            for (int w = 0; w < 20; ++w) {
+                df2_select_tree16_calibrated(d_hp, d_un, d_tok, d_pred_bf, d_succ_bf, RANK, 7, 16, d_anc_t,
+                                             1.5f, 0.5f, 0.5f, 1.0f, d_lat,
+                                             d_otok, d_opar, d_odep, d_oanc, d_reach, nullptr, false, nullptr);
+            }
+            ck(cudaDeviceSynchronize(), "sync");
+            ck(cudaEventRecord(e0), "ev");
+            for (int w = 0; w < IT; ++w) {
+                df2_select_tree16_calibrated(d_hp, d_un, d_tok, d_pred_bf, d_succ_bf, RANK, 7, 16, d_anc_t,
+                                             1.5f, 0.5f, 0.5f, 1.0f, d_lat,
+                                             d_otok, d_opar, d_odep, d_oanc, d_reach, nullptr, false, nullptr);
+            }
+            ck(cudaEventRecord(e1), "ev"); ck(cudaEventSynchronize(e1), "sync");
+            float ms_cal = 0.0f; ck(cudaEventElapsedTime(&ms_cal, e0, e1), "el");
+            for (int w = 0; w < 20; ++w) {
+                df2_select_tree16_calibrated(d_hp, d_un, d_tok, reinterpret_cast<const uint16_t*>(d_pred_q4),
+                                             reinterpret_cast<const uint16_t*>(d_succ_q4), RANK, 7, 16, d_anc_t,
+                                             1.5f, 0.5f, 0.5f, 1.0f, d_lat,
+                                             d_otok, d_opar, d_odep, d_oanc, d_reach, nullptr, true, nullptr);
+            }
+            ck(cudaDeviceSynchronize(), "sync");
+            ck(cudaEventRecord(e0), "ev");
+            for (int w = 0; w < IT; ++w) {
+                df2_select_tree16_calibrated(d_hp, d_un, d_tok, reinterpret_cast<const uint16_t*>(d_pred_q4),
+                                             reinterpret_cast<const uint16_t*>(d_succ_q4), RANK, 7, 16, d_anc_t,
+                                             1.5f, 0.5f, 0.5f, 1.0f, d_lat,
+                                             d_otok, d_opar, d_odep, d_oanc, d_reach, nullptr, true, nullptr);
+            }
+            ck(cudaEventRecord(e1), "ev"); ck(cudaEventSynchronize(e1), "sync");
+            float ms_cal_q4 = 0.0f; ck(cudaEventElapsedTime(&ms_cal_q4, e0, e1), "el");
+            std::printf("  bench (rows=7, T=16): legacy=%.1f us | cal_BF16=%.1f us | cal_Q4=%.1f us\n",
+                        ms_legacy * 1000.0f / IT, ms_cal * 1000.0f / IT, ms_cal_q4 * 1000.0f / IT);
+            cudaEventDestroy(e0); cudaEventDestroy(e1);
+        }
+
+        cudaFree(d_pred_bf); cudaFree(d_succ_bf); cudaFree(d_pred_q4); cudaFree(d_succ_q4);
+        cudaFree(d_hp); cudaFree(d_un); cudaFree(d_lzt); cudaFree(d_lat); cudaFree(d_tok);
+        cudaFree(d_anc_t); cudaFree(d_otok); cudaFree(d_opar); cudaFree(d_odep); cudaFree(d_oanc); cudaFree(d_reach);
+    }
+#endif  // STRATA_RTX30_CUDA
+
+    // Test: depth-keyed GPU exp-race tree verification parity vs sequential T=1 sample_tokens
+    {
+        std::printf("\n[depth-keyed GPU exp-race tree sampling parity]\n");
+        std::mt19937 srng(424242u);
+        std::normal_distribution<float> snd(0.0f, 3.0f);
+        constexpr int NV = 4096;
+        constexpr int T = 16;
+        constexpr int H = 64;
+        constexpr uint64_t POS0 = 1000ull;
+
+        strata::spec::TreePlan16 tp{};
+        tp.T = T;
+        const int32_t pars[T] = {-1, 0, 0, 1, 1, 2, 3, 5, 5, 6, 7, 8, 9, 10, 11, 12};
+        for (int u = 0; u < T; ++u) {
+            tp.tok[u] = 10 + u * 3;
+            tp.parent[u] = pars[u];
+            tp.depth[u] = (u == 0) ? 0 : (tp.depth[pars[u]] + 1);
+        }
+        std::vector<int32_t> tail(32);
+        for (int i = 0; i < 32; ++i) tail[i] = 10 + (i % 12) * 3;
+        std::vector<int32_t> h_hist((size_t) T * H);
+        strata::spec::tree_penalty_rows(tail.data(), (int64_t) tail.size(), tp, T, H, h_hist.data());
+
+        std::vector<float> h_logits((size_t) T * NV);
+        for (auto& x : h_logits) x = snd(srng);
+
+        float* d_logits = nullptr;
+        int *d_hist = nullptr, *d_out_tree = nullptr, *d_out_seq = nullptr;
+        ck(cudaMalloc(&d_logits, h_logits.size() * 4), "m");
+        ck(cudaMalloc(&d_hist, h_hist.size() * 4), "m");
+        ck(cudaMalloc(&d_out_tree, T * 4), "m");
+        ck(cudaMalloc(&d_out_seq, T * 4), "m");
+        ck(cudaMemcpy(d_logits, h_logits.data(), h_logits.size() * 4, cudaMemcpyHostToDevice), "cp");
+        ck(cudaMemcpy(d_hist, h_hist.data(), h_hist.size() * 4, cudaMemcpyHostToDevice), "cp");
+
+        for (int pen_on = 0; pen_on <= 1; ++pen_on) {
+            strata::kernels::SamplerParams sp{};
+            sp.temperature = 0.7f;
+            sp.top_k = 40;
+            sp.top_p = 0.9f;
+            sp.min_p = 0.05f;
+            sp.seed = 42ull;
+            sp.gumbel = true;
+            sp.penalty_last_n = pen_on ? H : 0;
+            sp.penalty_repeat = pen_on ? 1.1f : 1.0f;
+
+            strata::kernels::SamplerSlotRow rows[T];
+            for (int u = 0; u < T; ++u) {
+                rows[u].params = sp;
+                rows[u].params.counter = POS0 + (uint64_t) tp.depth[u];
+                rows[u].history = pen_on ? (d_hist + (size_t) u * H) : nullptr;
+                rows[u].history_len = pen_on ? H : 0;
+                rows[u].logits_row = u;
+                rows[u].out_idx = u;
+            }
+            const bool ok_slots = strata::kernels::sample_tokens_slots(d_logits, NV, rows, T, d_out_tree, nullptr);
+            check(ok_slots, "exp_race_tree: sample_tokens_slots succeeded");
+            for (int u = 0; u < T; ++u) {
+                strata::kernels::SamplerParams sp_u = sp;
+                sp_u.counter = POS0 + (uint64_t) tp.depth[u];
+                strata::kernels::sample_tokens(d_logits + (size_t) u * NV, 1, NV,
+                                               pen_on ? (d_hist + (size_t) u * H) : nullptr,
+                                               pen_on ? H : 0, sp_u, d_out_seq + u, nullptr);
+            }
+            int g_tree[T] = {}, g_seq[T] = {};
+            ck(cudaMemcpy(g_tree, d_out_tree, sizeof(g_tree), cudaMemcpyDeviceToHost), "d2h");
+            ck(cudaMemcpy(g_seq, d_out_seq, sizeof(g_seq), cudaMemcpyDeviceToHost), "d2h");
+            int diff = 0;
+            for (int u = 0; u < T; ++u) if (g_tree[u] != g_seq[u]) ++diff;
+            std::printf("  exp_race_tree pen=%d: diff=%d/%d\n", pen_on, diff, T);
+            check(diff == 0, "exp_race_tree: bit-exact match vs sequential T=1 sample_tokens");
+        }
+        cudaFree(d_logits); cudaFree(d_hist); cudaFree(d_out_tree); cudaFree(d_out_seq);
+    }
 
     if (g_fail == 0) std::printf("tree_verify_parity: PASS\n");
     return g_fail ? 1 : 0;

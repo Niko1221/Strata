@@ -3507,8 +3507,8 @@
   "s9216": "Partager sur le réseau local",
   "s9217": "Basculez entre les versions installées du moteur ou supprimez celles inutilisées.",
   "s9218": "Un modèle est en cours d’exécution. Déchargez-le d’abord dans Modèles, puis réessayez.",
-  "s9219": "Recommandé · 99,9 % de la qualité d’origine",
-  "s9220": "Quasi sans perte · 99,8 % de la qualité d’origine",
+  "s9219": "Mode pair NVLink",
+  "s9220": "Partager les experts, les couches denses et la tête de sortie directement entre les deux cartes NVIDIA via NVLink P2P au lieu d’un découpage par couches.",
   "s9221": "Équilibré · 98,7 % de qualité (~95 % dans 32 Go de VRAM)",
   "s9222": "Compact · tient dans 32 Go de VRAM",
   "s9223": "Recommandé · 26,2 Gio, tient aisément dans 32 Go de VRAM",
@@ -3703,5 +3703,8 @@
   "s9010f": "L’objectif est en pause. Tapez /goal resume pour continuer.",
   "s9010g": "L’objectif n’a pas pu être lu, je l’ai donc mis en pause. Tapez /goal resume pour continuer.",
   "s9010h": "Vos propres règles sont trop longues pour ce modèle. Il lit les {0} premiers caractères sur {1} et sait où se trouve le reste.",
-  "s9010i": "Les règles de {0} sont trop longues pour ce modèle. Il lit les {1} premiers caractères sur {2} et sait où se trouve le reste."
+  "s9010i": "Les règles de {0} sont trop longues pour ce modèle. Il lit les {1} premiers caractères sur {2} et sait où se trouve le reste.",
+  "s9010j": "Le système n’a pas autorisé Strata à exécuter ou à accéder aux fichiers du moteur.",
+  "s9010k": "Vérifiez les permissions de fichiers et les options de montage de vos dossiers Strata et de modèles, puis réessayez.",
+  "exportAsMarkdown": "Exporter en Markdown"
 }

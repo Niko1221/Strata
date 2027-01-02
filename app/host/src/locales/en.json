@@ -3507,8 +3507,8 @@
   "s9216": "Share on local network",
   "s9217": "Switch between installed engine versions or remove unused ones.",
   "s9218": "A model is running. Unload it in Models first, then try again.",
-  "s9219": "Recommended · 99.9% base quality",
-  "s9220": "Near-lossless · 99.8% base quality",
+  "s9219": "NVLink peer mode",
+  "s9220": "Share experts, dense layers, and output head directly across both NVIDIA cards over NVLink P2P instead of layer split.",
   "s9221": "Balanced · 98.7% quality (~95% in 32 GB VRAM)",
   "s9222": "Compact · fits 32 GB VRAM",
   "s9223": "Recommended · 26.2 GiB, fits 32 GB VRAM easily",
@@ -3703,5 +3703,8 @@
   "s9010f": "The goal is paused. Type /goal resume to go on.",
   "s9010g": "The goal could not be read, so I paused it. Type /goal resume to go on.",
   "s9010h": "Your own rules are too long for this model. It reads the first {0} of {1} characters and is told where the rest stands.",
-  "s9010i": "The rules in {0} are too long for this model. It reads the first {1} of {2} characters and is told where the rest stands."
+  "s9010i": "The rules in {0} are too long for this model. It reads the first {1} of {2} characters and is told where the rest stands.",
+  "s9010j": "The system did not allow Strata to run or access the engine files.",
+  "s9010k": "Check file permissions and mount options for your Strata and model folders, then try again.",
+  "exportAsMarkdown": "Export as Markdown"
 }

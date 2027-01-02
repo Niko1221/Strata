@@ -173,7 +173,7 @@ export function SettingsStorage() {
     const nativeBusy = reading || !!native?.error || !!native?.jobs.some(j => j.state === 'running');
     const loadedNative = new Set(native?.instances.map(i => i.model));
     const labels = useMemo(() => storageLabels(native), [native?.catalog, native?.installed]);
-    const nativeModels = (native?.installed?.models ?? []).filter(m => !m.retired && (m.ready || (m.diskGb ?? 0) > 0));
+    const nativeModels = (native?.installed?.models ?? []).filter(m => !m.retired && (m.ready || (m.diskGb ?? 0) > 0 || !!m.config));
     // Older, retired models can still occupy disk. Keep Control's explanation with each record.
     const retiredModels = (native?.installed?.models ?? []).filter(m => m.retired);
     const rows = nativeModels.length + retiredModels.length + versions.length;
@@ -222,7 +222,7 @@ export function SettingsStorage() {
         const name = storageName(m, labels);
         const keep = keepsModelFiles(m);
         const action = tr(keep ? 'Remove from library…' : 'Delete files…');
-        const status = [m.custom ? tr('Local') : m.ready ? tr('Downloaded') : '', loadedNative.has(m.model) && tr('Loaded'), storageSize(m.diskGb)].filter(Boolean);
+        const status = [m.custom ? tr('Local') : m.ready ? tr('Downloaded') : tr('Missing files'), loadedNative.has(m.model) && tr('Loaded'), storageSize(m.diskGb)].filter(Boolean);
         return <li className="storage-model" key={m.model}>
             <span className="storage-model__name" title={m.model_name || m.model}>
                 <strong>{name}</strong>

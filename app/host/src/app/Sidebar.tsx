@@ -5,13 +5,13 @@ import { focusNavigation } from './ChatNavigation';
 import { searchLibrary } from '../lib/chat-sync';
 import {sessionTitle} from '../lib/session-title';
 import { tr } from '../lib/i18n';
-import { nativeState, useNative } from '../lib/native';
+import { isTp2Active, nativeState, useNative } from '../lib/native';
 import { modelFamilyIcon } from '../lib/model-icons';
 import { chosenRemote, remoteReadiness } from '../lib/composer-model';
 import { chatInstance, noModelNotice } from '../lib/no-model';
 import { useBoardNeed } from '../lib/use-board';
 /** Quiet navigation, with the same destinations at every window size. */
-import { memo, useSyncExternalStore, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
+import { memo, useCallback, useSyncExternalStore, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { FloatingMenu } from '../components/FloatingMenu';
 import { measureFrame } from '../lib/overlay-place';
 import { QuitStrataDialog } from '../components/QuitStrata';
@@ -22,9 +22,11 @@ import { href, useLocation, type Route } from '../lib/router';
 import { cx, relTime, relTimeShort } from '../lib/format';
 import { useMedia } from '../lib/responsive';
 import { historyEvent, historyMatches, setHistoryJump, type ChatFilter, type HistoryMatch, type HistoryView } from '../lib/chat-history';
+import { bulkTargets, pruneCheckedIds, selectableChatIds, toggleAllChecked, toggleCheckedId } from '../lib/chat-bulk';
 import { useImeKeys } from '../lib/ime-keys';
 import type { Session } from '../lib/types';
 import { runCommand } from '../lib/commands';
+import { focusChatComposer } from '../lib/composer-focus';
 import { useBindings } from '../lib/shortcut-bindings';
 import { useListWindow } from '../components/ListTools';
 import { Btn, Dialog, Icon, IconBtn, Select, Empty, type IconName } from '../components/ui';
@@ -46,6 +48,29 @@ const DraftMark = memo(function DraftMark({ id }: { id: string }) {
 function hasDraft(id: string) {
     return !!(draftText(id) || draftFiles(id).files.length || pendingChatPhotos(id).length);
 }
+
+/** One chat row in the sidebar. Memoised so unchanged chats do not re-render on every streaming token flush (#11893). */
+const SessionRow = memo(function SessionRow({ session: s, visibleChat, current, working, attentionText, onSelect, onMenu }: {
+    session: Session;
+    visibleChat: string | null;
+    current: boolean;
+    working: boolean;
+    attentionText: string;
+    onSelect: (id: string) => void;
+    onMenu: (id: string, trigger: HTMLElement) => void;
+}) {
+    useStore(s => s.language);
+    return <div>
+      <div className="ws__session row"><a className="navsession" href={href('chat', s.id)} data-working={working || undefined} aria-current={current ? 'page' : undefined} onClick={e => { if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) { e.preventDefault(); onSelect(s.id); } }}
+          onKeyDown={e => {
+            if (e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')) {
+                e.preventDefault();
+                onMenu(s.id, e.currentTarget);
+            }
+          }}
+          onContextMenu={e => { e.preventDefault(); onMenu(s.id, e.currentTarget); }} title={sessionTitle(s)}>{attentionText ? <span className="navsession__decision" role="img" aria-label={tr(attentionText)} title={tr(attentionText)}><Icon name="chat" size={15}/></span> : tr(working ? <span className="navsession__working" role="img" aria-label={tr("Working")} title={tr("Working")}><svg viewBox="0 0 16 16" aria-hidden="true" focusable="false"><circle className="navsession__track" cx="8" cy="8" r="6"/><circle className="navsession__arc" cx="8" cy="8" r="6" pathLength="100"/></svg></span> : null)}<span className="navsession__title">{sessionTitle(s)}</span><DraftMark id={s.id}/>{tr(attentionText ? <span className="navsession__decision-text" aria-hidden="true">{tr(attentionText)}</span> : s.pinned ? <span aria-label={tr("Pinned")}><Icon name="pin" size={12}/></span> : <span className="navsession__time">{tr(relTimeShort(s.updatedAt))}</span>)}{tr(!working && isUnread(s, visibleChat) ? <span className="navsession__unread" aria-label={tr("Unread")}/> : null)}</a><button className="st-btn st-btn--icon session-overflow" aria-label={tr("Actions for {0}", [sessionTitle(s)])} onClick={e => onMenu(s.id, e.currentTarget)}><Icon name="ellipsis" size={16}/></button></div>
+    </div>;
+});
 
 export function Sidebar({ containerRef }: {
     containerRef: RefObject<HTMLElement | null>;
@@ -158,10 +183,11 @@ export function Sidebar({ containerRef }: {
         if (!inst) return '';
         const fam = n?.catalog?.families.find(f => f.sizes.some(s => s.id === inst.model));
         const sz = fam?.sizes.find(s => s.id === inst.model);
-        return `1\x1f${fam?.title ?? ''}\x1f${inst.label}\x1f${inst.model}\x1f${sz?.model ?? ''}\x1f${inst.gpus.join(',')}\x1f${inst.status}\x1f${inst.phase}`;
+        return `1\x1f${fam?.title ?? ''}\x1f${inst.label}\x1f${inst.model}\x1f${sz?.model ?? ''}\x1f${inst.gpus.join(',')}\x1f${inst.status}\x1f${inst.phase}\x1f${isTp2Active(inst) ? 'tp2' : ''}`;
     });
     const native = nativeChipKey ? nativeState() : null;
     const nativeCurrent = chatInstance(native);
+    const nativeTp2 = isTp2Active(nativeCurrent);
     const nativeFamily = nativeCurrent ? native?.catalog?.families.find(f => f.sizes.some(s => s.id === nativeCurrent.model)) : undefined;
     const nativeSize = nativeFamily?.sizes.find(s => s.id === nativeCurrent!.model);
     // Chat follows the explicit API choice even with a local model running.
@@ -199,6 +225,18 @@ export function Sidebar({ containerRef }: {
     }, [matching, workspaces]);
     function openMenu(id: string, trigger: HTMLElement) { menuTrigger.current = trigger; setMenuId(id); }
     function closeMenu() { setMenuId(null); menuTrigger.current?.focus(); }
+    // Keep row callbacks stable across streaming flushes so unchanged SessionRow items stay memoised (#11893).
+    const openMenuRef = useRef(openMenu);
+    openMenuRef.current = openMenu;
+    const onMenu = useCallback((id: string, trigger: HTMLElement) => openMenuRef.current(id, trigger), []);
+    const compactRef = useRef(compact);
+    compactRef.current = compact;
+    const onSelectRow = useCallback((id: string) => {
+        if (compactRef.current) focusChat.current = id;
+        setNavOpen(false);
+        go('chat', id);
+        if (window.location.hash === href('chat', id)) selectSession(id);
+    }, []);
     function focusAfterRemoval() {
         const nav = containerRef.current;
         const triggerRow = menuTrigger.current?.closest('.ws__session');
@@ -212,20 +250,9 @@ export function Sidebar({ containerRef }: {
     }
     function chatRows(rows: Session[]) {
         return <div className="navsessions">
-            {tr(rows.slice(0, 20).map(s => <div key={s.id}>
-              <div className="ws__session row"><a className="navsession" href={href('chat', s.id)} data-working={working.has(s.id) || undefined} aria-current={activeSession === s.id && location.route === 'chat' ? 'page' : undefined} onClick={e => { if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) { e.preventDefault();
-                    if (compact) focusChat.current = s.id;
-                    setNavOpen(false);
-                    go('chat', s.id);
-                    if (window.location.hash === href('chat', s.id)) selectSession(s.id); } }}
-                  onKeyDown={e => {
-                    if (e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')) {
-                        e.preventDefault();
-                        openMenu(s.id, e.currentTarget);
-                    }
-                  }}
-                  onContextMenu={e => { e.preventDefault(); openMenu(s.id, e.currentTarget); }} title={sessionTitle(s)}>{attention(s) ? <span className="navsession__decision" role="img" aria-label={tr(attention(s))} title={tr(attention(s))}><Icon name="chat" size={15}/></span> : tr(working.has(s.id) ? <span className="navsession__working" role="img" aria-label={tr("Working")} title={tr("Working")}><svg viewBox="0 0 16 16" aria-hidden="true" focusable="false"><circle className="navsession__track" cx="8" cy="8" r="6"/><circle className="navsession__arc" cx="8" cy="8" r="6" pathLength="100"/></svg></span> : null)}<span className="navsession__title">{sessionTitle(s)}</span><DraftMark id={s.id}/>{tr(attention(s) ? <span className="navsession__decision-text" aria-hidden="true">{tr(attention(s))}</span> : s.pinned ? <span aria-label={tr("Pinned")}><Icon name="pin" size={12}/></span> : <span className="navsession__time">{tr(relTimeShort(s.updatedAt))}</span>)}{tr(!working.has(s.id) && isUnread(s, visibleChat) ? <span className="navsession__unread" aria-label={tr("Unread")}/> : null)}</a><button className="st-btn st-btn--icon session-overflow" aria-label={tr("Actions for {0}", [sessionTitle(s)])} onClick={e => openMenu(s.id, e.currentTarget)}><Icon name="ellipsis" size={16}/></button></div>
-            </div>))}
+            {tr(rows.slice(0, 20).map(s => (
+              <SessionRow key={s.id} session={s} visibleChat={visibleChat} current={activeSession === s.id && location.route === 'chat'} working={working.has(s.id)} attentionText={attention(s)} onSelect={onSelectRow} onMenu={onMenu}/>
+            )))}
             {!rows.length && !offline && !failedCount && <p className="small muted ws__empty">{tr(historyLoading ? 'Loading chats…' : 'No chats yet')}</p>}
         </div>;
     }
@@ -239,7 +266,7 @@ export function Sidebar({ containerRef }: {
         </div>
       </div>
       <div className="nav__scroll">
-        <button className="st-btn st-btn--primary nav-new" aria-label={tr("New chat")} title={tr("New chat")} onClick={() => runCommand('new')}>
+        <button type="button" className="st-btn st-btn--primary nav-new" aria-label={tr("New chat")} title={tr("New chat")} onClick={e => { e.currentTarget.blur(); runCommand('new'); requestAnimationFrame(() => focusChatComposer(document)); }}>
           <Icon name="new-chat" size={18}/><span>{tr("New chat")}</span>
         </button>
         {!collapsed ? <div className="ws">
@@ -250,7 +277,7 @@ export function Sidebar({ containerRef }: {
           {workspaces.length <= 1 ? <div className="ws__group">{chatRows(matching)}</div> : workspaces.map(w => {
                 const expanded = folders[w.id] !== false;
                 return <div className="ws__group" key={w.id}>
-              <div className={cx('ws__row', activeWorkspace === w.id && 'is-active')}><button className="ws__name" title={w.name} aria-expanded={expanded} onClick={() => { setActiveWorkspace(w.id); setFolders(f => ({ ...f, [w.id]: !expanded })); }}><Icon name="chevron" size={14} className={cx('ws__chev', expanded && 'is-open')}/><Icon name="folder" size={17}/><span>{w.name}</span></button><div className="ws__actions"><IconBtn name="new-chat" title={tr("New chat in {0}", [w.name])} onClick={() => { setActiveWorkspace(w.id); setFolders(f => ({ ...f, [w.id]: true })); setNavOpen(false); runCommand('new'); }}/><IconBtn name="pencil" title={tr("Rename {0}", [w.name])} onClick={() => { setWsName(w.name); setNavOpen(false); setRenameWsId(w.id); }}/>{tr(w.id !== 'root' ? <IconBtn name="x" title={tr("Remove {0} from sidebar", [w.name])} onClick={() => { setNavOpen(false); setRemoveWorkspaceId(w.id); }}/> : null)}</div></div>
+              <div className={cx('ws__row', activeWorkspace === w.id && 'is-active')}><button className="ws__name" title={w.name} aria-expanded={expanded} onClick={() => { setActiveWorkspace(w.id); setFolders(f => ({ ...f, [w.id]: !expanded })); }}><Icon name="chevron" size={14} className={cx('ws__chev', expanded && 'is-open')}/><Icon name="folder" size={17}/><span>{w.name}</span></button><div className="ws__actions"><IconBtn name="new-chat" title={tr("New chat in {0}", [w.name])} onClick={() => { (document.activeElement as HTMLElement | null)?.blur?.(); setActiveWorkspace(w.id); setFolders(f => ({ ...f, [w.id]: true })); setNavOpen(false); runCommand('new'); requestAnimationFrame(() => focusChatComposer(document)); }}/><IconBtn name="pencil" title={tr("Rename {0}", [w.name])} onClick={() => { setWsName(w.name); setNavOpen(false); setRenameWsId(w.id); }}/>{tr(w.id !== 'root' ? <IconBtn name="x" title={tr("Remove {0} from sidebar", [w.name])} onClick={() => { setNavOpen(false); setRemoveWorkspaceId(w.id); }}/> : null)}</div></div>
               {expanded && chatRows(groups.get(w.id) ?? [])}
             </div>;
             })}
@@ -276,7 +303,12 @@ export function Sidebar({ containerRef }: {
         <SidebarUpdateCard collapsed={collapsed}/>
         {status === 'No model loaded' && !workingLine && !remoteChoice ?
           <NavLink route="models" label={tr("Models")} icon="models" current={location.route === 'tuning' ? 'models' : location.route}/> :
-        <button className="enginechip" data-state={status === 'Ready' ? 'ready' : ['Reading prompt', 'Thinking', 'Generating', 'Loading'].includes(status) ? 'busy' : 'off'} data-active={['models', 'tuning'].includes(location.route) || undefined} aria-current={['models', 'tuning'].includes(location.route) ? 'page' : undefined} onClick={() => go('models')} title={tr("{0} \u00B7 {1} \u00B7 {2}", [modelName, workingLine ?? modelQuant, tr(status)])} aria-label={tr("{0} \u00B7 {1}", [modelName, workingLine ?? modelQuant])}><span className="enginechip__family"><Icon name={modelFamilyIcon(current?.family)} size={20}/><span className="enginechip__dot"/></span><span className="enginechip__text nav__rail-hide"><span className="enginechip__title">{modelName}</span><span className="enginechip__sub">{workingLine ?? modelQuant}</span></span></button>}
+        <button className="enginechip" data-state={status === 'Ready' ? 'ready' : ['Reading prompt', 'Thinking', 'Generating', 'Loading'].includes(status) ? 'busy' : 'off'} data-active={['models', 'tuning'].includes(location.route) || undefined} aria-current={['models', 'tuning'].includes(location.route) ? 'page' : undefined} onClick={() => go('models')} title={tr("{0} \u00B7 {1} \u00B7 {2}", [nativeTp2 ? `${modelName} · TP=2` : modelName, workingLine ?? modelQuant, tr(status)])} aria-label={tr("{0} \u00B7 {1}", [nativeTp2 ? `${modelName} · TP=2` : modelName, workingLine ?? modelQuant])}><span className="enginechip__family"><Icon name={modelFamilyIcon(current?.family)} size={20}/></span>
+          <span className="enginechip__text">
+            <span className="enginechip__title">{modelName}{nativeTp2 ? <span className="enginechip__tp">TP=2</span> : null}</span>
+            <span className="enginechip__sub">{workingLine ?? modelQuant}</span>
+            <span className="enginechip__dot"/>
+          </span></button>}
         <DownloadsDock onReviewStorage={() => { setSettingsSection('Storage'); go('settings'); }}/>
         <NavLink route="tasks" label={tr("Tasks")} icon="clock" current={location.route} badge={boardNeed > 0 ? boardNeed : undefined}/>
         {spaciousNav ? <NavLink route="monitor" label={tr("Monitor")} icon="activity" current={location.route}/> : null}
@@ -363,6 +395,9 @@ function AllChats({ active, attention, sessions, working, initial, onClose }: {
     const offline = useStore(s => s.historyOffline);
     const failed = useStore(s => s.historyFailures.length > 0);
     const [purge, setPurge] = useState<Session[]>([]);
+    const [bulkTrash, setBulkTrash] = useState<Session[]>([]);
+    const [selectMode, setSelectMode] = useState(false);
+    const [checkedIds, setCheckedIds] = useState<Set<string>>(() => new Set());
     const [saving, setSaving] = useState(false);
     const [results, setResults] = useState<{ index: string; term: string; matches?: Awaited<ReturnType<typeof searchLibrary>> }>();
     const [retry, setRetry] = useState(0);
@@ -445,8 +480,55 @@ function AllChats({ active, attention, sessions, working, initial, onClose }: {
     function update(patch: Partial<HistoryView>) {
         ++request.current;
         setCursor(undefined);
+        if (patch.filter !== undefined || patch.workspace !== undefined) setCheckedIds(new Set());
         setView(previous => ({ ...previous, ...patch }));
         if (list.root.current) list.root.current.scrollTop = 0;
+    }
+    const visibleChats = useMemo(() => allMatching.map(r => r.chat), [allMatching]);
+    const activeChecked = useMemo(() => pruneCheckedIds(checkedIds, visibleChats, working), [checkedIds, visibleChats, working]);
+    const eligibleIds = useMemo(() => selectableChatIds(visibleChats, working), [visibleChats, working]);
+    const allEligibleChecked = eligibleIds.length > 0 && eligibleIds.every(id => activeChecked.has(id));
+    const bulk = useMemo(() => bulkTargets(activeChecked, visibleChats, working), [activeChecked, visibleChats, working]);
+    function toggleSelectMode() {
+        setSelectMode(prev => {
+            if (prev) setCheckedIds(new Set());
+            return !prev;
+        });
+    }
+    async function runBulkTrash(targets: Session[]) {
+        if (!targets.length || saving) return;
+        setSaving(true);
+        try {
+            for (const chat of targets) {
+                if (!working.has(chat.id) && !chat.trashedAt) await changeTrash(chat.id);
+            }
+            setCheckedIds(new Set());
+        } finally {
+            setSaving(false);
+            setBulkTrash([]);
+            input.current?.focus();
+        }
+    }
+    async function runBulkRestoreTrash(targets: Session[]) {
+        if (!targets.length || saving) return;
+        setSaving(true);
+        try {
+            for (const chat of targets) {
+                if (chat.trashedAt) await changeTrash(chat.id, true);
+            }
+            setCheckedIds(new Set());
+        } finally {
+            setSaving(false);
+            input.current?.focus();
+        }
+    }
+    function runBulkArchive(targets: Session[]) {
+        if (!targets.length || saving) return;
+        for (const chat of targets) {
+            if (!working.has(chat.id) && !chat.trashedAt) toggleArchive(chat.id);
+        }
+        setCheckedIds(new Set());
+        input.current?.focus();
     }
     async function choose(row: Session) {
         setCursor(row.id);
@@ -496,17 +578,53 @@ function AllChats({ active, attention, sessions, working, initial, onClose }: {
         {workspaces.length > 1 && <Select ariaLabel={tr('Workspace')} translateLabels={false} value={workspace}
             options={[{ value: '', label: tr('All workspaces') }, ...workspaces.map(w => ({ value: w.id, label: w.name, title: w.path }))]}
             onChange={value => update({ workspace: value })}/>}
+        <Btn size="sm" variant={selectMode ? 'primary' : 'ghost'} className="history-select-toggle" aria-pressed={selectMode}
+            disabled={!selectMode && eligibleIds.length === 0}
+            onClick={toggleSelectMode}>{tr(selectMode ? 'Done selecting' : 'Select')}</Btn>
       </div>
+      {selectMode && <div className="history-bulkbar" role="toolbar" aria-label={tr('Select')}>
+        <Btn size="sm" variant="ghost" disabled={saving || eligibleIds.length === 0}
+            onClick={() => setCheckedIds(prev => toggleAllChecked(prev, visibleChats, working))}>
+          {tr(allEligibleChecked ? 'Clear selection' : 'Select all')}
+        </Btn>
+        <span className="small muted" role="status">{tr('{0} selected', [bulk.selected.length])}</span>
+        <span className="spacer"/>
+        {filter === 'Trash' ? <>
+          <Btn size="sm" disabled={saving || !bulk.canRestoreTrash.length}
+              onClick={() => void runBulkRestoreTrash(bulk.canRestoreTrash)}>{tr('Restore')}</Btn>
+          <Btn size="sm" variant="danger" disabled={saving || !bulk.canPurge.length}
+              onClick={() => setPurge(bulk.canPurge)}>{tr('Delete permanently')}</Btn>
+        </> : <>
+          {bulk.canArchive.length > 0 && <Btn size="sm" disabled={saving}
+              onClick={() => runBulkArchive(bulk.canArchive)}>{tr('Archive')}</Btn>}
+          {bulk.canUnarchive.length > 0 && <Btn size="sm" disabled={saving}
+              onClick={() => runBulkArchive(bulk.canUnarchive)}>{tr('Restore')}</Btn>}
+          <Btn size="sm" variant="danger" disabled={saving || !bulk.canTrash.length}
+              onClick={() => setBulkTrash(bulk.canTrash)}>{tr('Move to Trash')}</Btn>
+        </>}
+      </div>}
       {searchFailed && <div className="chat-read-failure" role="status">{tr('Results may be incomplete')}<Btn size="sm" onClick={() => {setResults(undefined); setRetry(n => n + 1);}}>{tr('Retry')}</Btn></div>}
       {(offline || failed) && <HistoryIssue offline={offline} loading={loading} onRetry={() => input.current?.focus()}/>}
       <div className="all-chats__rows" ref={list.root}>
-        <div id={listId} role="listbox" aria-label={tr('Search results')} aria-busy={loading || searching}>
+        <div id={listId} role="listbox" aria-label={tr('Search results')} aria-busy={loading || searching} aria-multiselectable={selectMode || undefined}>
           {allMatching.slice(0, list.end).map(({chat, title, first, state, workspaceName}, i) => {
             const expiry = chat.trashedAt && Date.parse(chat.trashedAt);
             const expiryText = expiry && Number.isFinite(expiry)
                 ? tr("Deletes {0}", [new Date(expiry + TRASH_RETENTION_MS).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })]) : '';
+            const busyRow = working.has(chat.id);
+            const checked = selectMode && activeChecked.has(chat.id);
             return <button data-list-item className="recent-chat history-hit" key={chat.id} id={listId + '-' + i}
-                role="option" aria-selected={i === index} tabIndex={-1} onClick={() => choose(chat)}>
+                role="option" aria-selected={selectMode ? checked : i === index} aria-checked={selectMode ? checked : undefined}
+                data-checked={checked || undefined} disabled={selectMode && busyRow}
+                title={selectMode && busyRow ? tr('Wait for this chat to finish.') : undefined}
+                tabIndex={-1} onClick={() => {
+                  if (selectMode) {
+                    if (!busyRow) setCheckedIds(prev => toggleCheckedId(prev, chat.id));
+                    return;
+                  }
+                  void choose(chat);
+                }}>
+              {selectMode && <span className="history-check" data-checked={checked || undefined} aria-hidden="true">{checked ? <Icon name="check" size={12}/> : null}</span>}
               <Icon name={local ? 'pencil' : chat.pinned ? 'pin' : 'chat'} size={18}/>
               <span className="history-copy"><b><MatchText text={title} term={term}/></b>
                 {local ? <small>{tr('Unsent draft')}</small> : first && <small><MatchText text={first.excerpt} term={term}/></small>}
@@ -538,16 +656,29 @@ function AllChats({ active, attention, sessions, working, initial, onClose }: {
             <Btn size="sm" onClick={() => {toggleArchive(selected.id); input.current?.focus();}}>{tr('Restore selected chat')}</Btn>
             <Btn size="sm" variant="ghost" onClick={() => {void changeTrash(selected.id); input.current?.focus();}}>{tr('Move to Trash')}</Btn>
           </>
-          : selected && <>{!local && <Btn size="sm" variant="ghost" disabled={working.has(selected.id)}
-            onClick={() => {void changeTrash(selected.id); input.current?.focus();}}>{tr('Move to Trash')}</Btn>}<span aria-hidden="true">↑ ↓ &nbsp; {tr('Navigate')}</span><span aria-hidden="true">↵ &nbsp; {tr(local ? 'Open draft' : term ? 'Open match' : 'Open chat')}</span></>}
+          : selected && <>{!local && <>
+            <Btn size="sm" variant="ghost" disabled={working.has(selected.id)}
+              onClick={() => { toggleArchive(selected.id); input.current?.focus(); }}>{tr('Archive')}</Btn>
+            <Btn size="sm" variant="ghost" disabled={working.has(selected.id)}
+              onClick={() => {void changeTrash(selected.id); input.current?.focus();}}>{tr('Move to Trash')}</Btn>
+          </>}<span aria-hidden="true">↑ ↓ &nbsp; {tr('Navigate')}</span><span aria-hidden="true">↵ &nbsp; {tr(local ? 'Open draft' : term ? 'Open match' : 'Open chat')}</span></>}
         <span role="status">{tr(loading || searching ? 'Searching older chats…' : incomplete ? 'Results may be incomplete' : allMatching.length === 1 ? '1 chat' : '{0} chats', [allMatching.length])}</span>
       </div>
     </Dialog>
-    <Dialog open={!!purge.length} compact title={tr(purge.length > 1 ? 'Empty Trash?' : 'Delete permanently?')}
+    <Dialog open={!!bulkTrash.length} compact title={bulkTrash.length === 1 ? tr('Move to Trash?') : tr('Move {0} chats to Trash?', [bulkTrash.length])}
+      onClose={() => setBulkTrash([])} actions={<>
+        <Btn data-initial-focus onClick={() => setBulkTrash([])}>{tr('Cancel')}</Btn>
+        <Btn variant="danger" disabled={saving} onClick={() => void runBulkTrash(bulkTrash)}>{tr('Move to Trash')}</Btn>
+      </>}>
+        <p><strong>{bulkTrash.length === 1 ? sessionTitle(bulkTrash[0]) : tr('{0} chats', [bulkTrash.length])}</strong></p>
+        <p>{tr(bulkTrash.length === 1 ? 'You can restore this chat for seven days. Original files stay on your computer.' : 'You can restore these chats for seven days. Original files stay on your computer.')}</p>
+    </Dialog>
+    <Dialog open={!!purge.length} compact title={purge.length > 1 ? (selectMode ? tr('Delete {0} chats permanently?', [purge.length]) : tr('Empty Trash?')) : tr('Delete permanently?')}
       onClose={() => setPurge([])} actions={<>
         <Btn data-initial-focus onClick={() => setPurge([])}>{tr('Cancel')}</Btn>
         <Btn variant="danger" onClick={() => {
           for (const chat of purge) if (sessions.includes(chat) && chat.trashedAt) deleteSession(chat.id);
+          setCheckedIds(new Set());
           setSaving(true);
           void flushSessions().finally(() => { setSaving(false); input.current?.focus(); });
           setPurge([]);

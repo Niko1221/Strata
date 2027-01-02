@@ -1,6 +1,7 @@
 import { isGlimmer } from './glimmer.mjs';
 import { isInkling } from './inkling.mjs';
 import { isHy4, isHy4Gguf } from './hy4.mjs';
+import { isNemochonk } from './nemochonk.mjs';
 import { validMcpName, MCP_NAME_HELP } from './mcp-names.mjs';
 import { SPEED_SWITCH_TABLE, DRAFTING_FAMILIES as GENERATED_DRAFTING_FAMILIES, DFLASH2_MODEL_PATTERN, DFLASH2_NAMED_FAMILIES, DFLASH2_NAMED_PATTERN } from './policy-generated.mjs';
 /** Editable native keys. Unknown config keys and program paths stay intact. */
@@ -125,7 +126,8 @@ export function validateNativeSettings(values,config){
 
   if(key==='args'){if(!Array.isArray(value)||value.length>200||value.some(v=>typeof v!=='string'||v.length>4000||/[\n\r\0]/.test(v))||value.some(v=>['--host','--port','--api-key'].includes(v)))throw new Error('Engine arguments must be text values. Network access stays managed by Strata.');result.args=[...value];continue;}
   if(key==='env'){if(!value||typeof value!=='object'||Array.isArray(value))throw new Error('Engine environment must be an object.');const env={};for(const [name,text] of Object.entries(value)){if(!ENV_FLAG.test(name)||typeof text!=='string'||text.length>4000||text.includes('\0'))throw new Error('Use STRATA_ environment flags with text values.');env[name]=text;}result.env=env;continue;}
-  if(key==='sampling'){if(!value||typeof value!=='object'||Array.isArray(value))throw new Error('Sampling must be an object.');const limits={temperature:[0,10],top_p:[Number.MIN_VALUE,1],top_k:[1,64],min_p:[0,1],repetition_penalty:[Number.MIN_VALUE,10],presence_penalty:[0,10],frequency_penalty:[0,10],penalty_last_n:[0,1048576],seed:[1,2147483647]};for(const [name,n] of Object.entries(value)){if(name==='experimental_speed_projection'){if(typeof n!=='boolean')throw new Error('Speed projection must be on or off.');continue;}if(!limits[name]||!Number.isFinite(n)||(['top_k','seed','penalty_last_n'].includes(name)&&!Number.isInteger(n))||n<limits[name][0]||n>limits[name][1])throw new Error(`Choose a valid sampling ${name}.`);}result.sampling={...value};continue;}
+  if(key==='sampling'){if(!value||typeof value!=='object'||Array.isArray(value))throw new Error('Sampling must be an object.');const limits={temperature:[0,10],top_p:[Number.MIN_VALUE,1],top_k:[1,64],min_p:[0,1],repetition_penalty:[Number.MIN_VALUE,10],presence_penalty:[0,10],frequency_penalty:[0,10],penalty_last_n:[0,1048576],seed:[1,2147483647]};for(const [name,n] of Object.entries(value)){if(name==='experimental_speed_projection'){if(typeof n!=='boolean')throw new Error('Speed projection must be on or off.');continue;}if(!limits[name]||!Number.isFinite(n)||(['top_k','seed','penalty_last_n'].includes(name)&&!Number.isInteger(n))||n<limits[name][0]||n>limits[name][1])throw new Error(`Choose a valid sampling ${name}.`);}const sampling={...value};if(isNemochonk(config)){delete sampling.repetition_penalty;delete sampling.presence_penalty;delete sampling.frequency_penalty;}result.sampling=sampling;continue;}
+  if(key==='context'){if(value===null||value===''){result.context=null;continue;}if(typeof value!=='number'||!Number.isSafeInteger(value)||value<1024||value>16777216)throw new Error('Conversation context: choose a whole number from 1024 to 16777216.');result.context=value;continue;}
   let field=NATIVE_FIELDS.find(f=>f.id===key);
   if(key==='parallel' && isGlimmer(config))field={...field,max:64};
   if(!field)throw new Error(`Unknown native setting: ${key}`);

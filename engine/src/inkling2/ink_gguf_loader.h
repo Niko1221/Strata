@@ -487,9 +487,55 @@ struct GgufAdapter {
             }
             c.build_visit_schedule();
 
-            // Detect quant summary for build label
+            // INK-15: derive quant summary from GGUF general.file_type metadata first, falling back to first expert tensor type.
+            auto file_type_label = [](uint64_t ft) -> const char* {
+                switch (ft) {
+                    case 0:  return "F32";
+                    case 1:  return "F16";
+                    case 2:  return "Q4_0";
+                    case 3:  return "Q4_1";
+                    case 7:  return "Q8_0";
+                    case 8:  return "Q5_0";
+                    case 9:  return "Q5_1";
+                    case 10: return "Q2_K";
+                    case 11: return "Q3_K_S";
+                    case 12: return "Q3_K_M";
+                    case 13: return "Q3_K_L";
+                    case 14: return "Q4_K_S";
+                    case 15: return "Q4_K_M";
+                    case 16: return "Q5_K_S";
+                    case 17: return "Q5_K_M";
+                    case 18: return "Q6_K";
+                    case 19: return "IQ2_XXS";
+                    case 20: return "IQ2_XS";
+                    case 21: return "Q2_K_S";
+                    case 22: return "IQ3_XS";
+                    case 23: return "IQ3_XXS";
+                    case 24: return "IQ1_S";
+                    case 25: return "IQ4_NL";
+                    case 26: return "IQ3_S";
+                    case 27: return "IQ3_M";
+                    case 28: return "IQ2_S";
+                    case 29: return "IQ2_M";
+                    case 30: return "IQ4_XS";
+                    case 31: return "IQ1_M";
+                    case 32: return "BF16";
+                    case 36: return "TQ1_0";
+                    case 37: return "TQ2_0";
+                    case 38: return "MXFP4";
+                    default: return nullptr;
+                }
+            };
+            const char* ft_lbl = nullptr;
+            if (const auto* ftv = meta.get("general.file_type")) {
+                if (ftv->type == strata::MetaType::U32 || ftv->type == strata::MetaType::U64 ||
+                    ftv->type == strata::MetaType::I32 || ftv->type == strata::MetaType::I64) {
+                    const int64_t fti = static_cast<int64_t>(ftv->u);
+                    if (fti >= 0) ft_lbl = file_type_label(static_cast<uint64_t>(fti));
+                }
+            }
             const strata::TensorInfo* ex0 = model->find(is_rewrite_layout ? "blk.0.ffn_gate_up_exps.weight" : "blk.0.ffn_gate_exps.weight");
-            m.build = std::string("GGUF-") + (ex0 ? ex0->type_name() : "CUSTOM");
+            m.build = std::string("GGUF-") + (ft_lbl ? ft_lbl : (ex0 ? ex0->type_name() : "CUSTOM"));
         }
 
         // 2. Assemble canonical Section 1 trunk tensors from GGUF
@@ -847,11 +893,11 @@ struct GgufAdapter {
                               "model.llm.attn_res.mlp_queries." + std::to_string(il), {D})) return false;
 
             if (c.num_passes > 1 && il >= c.core_start && il < c.core_end) {
-                static const char* mods[4]      = {"attn", "k", "v", "mlp"};
-                static const char* ggml_mods[4] = {"q_ctrl", "k_ctrl", "v_ctrl", "ffn_ctrl"};
-                const bool use_ggml_ctrl = (model->find(b + "loop_q_ctrl_down.weight") != nullptr);
+                static const char* mods[4]             = {"attn", "k", "v", "mlp"};
+                static const char* controller_names[4] = {"q_ctrl", "k_ctrl", "v_ctrl", "ffn_ctrl"};
+                const bool has_named_controllers = (model->find(b + "loop_q_ctrl_down.weight") != nullptr);
                 for (int mi = 0; mi < 4; ++mi) {
-                    const std::string gp = b + "loop_" + (use_ggml_ctrl ? ggml_mods[mi] : mods[mi]) + "_";
+                    const std::string gp = b + "loop_" + (has_named_controllers ? controller_names[mi] : mods[mi]) + "_";
                     const std::string cp = p + "controllers." + mods[mi] + ".";
                     if (!copy_vec_f32(gp + "down.weight",   cp + "down_weight",   {c.gate_rank, 2 * D})) return false;
                     if (!copy_vec_f32(gp + "gain.weight",   cp + "gain_weight",   {D, c.gate_rank})) return false;
@@ -1106,7 +1152,7 @@ struct GgufAdapter {
         return true;
     }
 
-    bool read_expert_body(size_t dir_index, int n_experts, std::vector<uint8_t>& out, std::string& err) const {
+    bool read_expert_body_into(size_t dir_index, int n_experts, uint8_t* dst, size_t dst_cap, std::string& err) const {
         if (dir_index >= expert_dir.size()) {
             err = "GGUF: expert dir_index out of bounds";
             return false;
@@ -1114,12 +1160,15 @@ struct GgufAdapter {
         const int il = static_cast<int>(dir_index) / n_experts;
         const int e  = static_cast<int>(dir_index) % n_experts;
         const auto& lm = layers[il];
-        out.assign(lm.body_bytes, 0);
+        if (!dst || dst_cap < lm.body_bytes) {
+            err = "GGUF: expert destination buffer too small";
+            return false;
+        }
 
         if (lm.is_nvfp4_to_sf4) {
             // Zero-requantization bit-exact repack GGUF NVFP4 -> canonical .strata v1.1 SF4 (interleaved even=gate, odd=up)
             float hdr[4] = {lm.gate_scale[e], 1.0f, lm.dn_scale[e], 1.0f};
-            std::memcpy(out.data(), hdr, 16);
+            std::memcpy(dst, hdr, 16);
             const size_t D = static_cast<size_t>(lm.hidden);
             const size_t F = static_cast<size_t>(lm.inter);
             const size_t src_gu_row_b = (D / 64) * 36;
@@ -1130,7 +1179,7 @@ struct GgufAdapter {
                 : (lm.up_base + static_cast<size_t>(e) * lm.up_stride);
             const uint8_t* d_src = lm.dn_base + static_cast<size_t>(e) * lm.dn_stride;
 
-            uint8_t* w13_p = out.data() + 16;
+            uint8_t* w13_p = dst + 16;
             uint8_t* w13_s = w13_p + (2 * F) * (D / 2);
             for (size_t j = 0; j < F; ++j) {
                 gguf_detail::repack_gguf_nvfp4_row_to_sf4(
@@ -1145,7 +1194,7 @@ struct GgufAdapter {
                     static_cast<int64_t>(D));
             }
 
-            uint8_t* w2_p = out.data() + lm.dn_offset;
+            uint8_t* w2_p = dst + lm.dn_offset;
             uint8_t* w2_s = w2_p + D * (F / 2);
             for (size_t r = 0; r < D; ++r) {
                 gguf_detail::repack_gguf_nvfp4_row_to_sf4(
@@ -1171,19 +1220,29 @@ struct GgufAdapter {
         hdr.up_scale   = lm.up_scale[e];
         hdr.dn_scale   = lm.dn_scale[e];
         hdr.reserved   = 0u;
-        std::memcpy(out.data(), &hdr, sizeof(hdr));
+        std::memcpy(dst, &hdr, sizeof(hdr));
 
         if (lm.is_fused_gu) {
-            std::memcpy(out.data() + 32, lm.gu_base + static_cast<size_t>(e) * lm.gu_stride, lm.gu_stride);
+            std::memcpy(dst + 32, lm.gu_base + static_cast<size_t>(e) * lm.gu_stride, lm.gu_stride);
         } else {
-            std::memcpy(out.data() + 32, lm.gu_base + static_cast<size_t>(e) * lm.gu_stride, lm.gu_stride);
-            std::memcpy(out.data() + 32 + lm.gu_stride, lm.up_base + static_cast<size_t>(e) * lm.up_stride, lm.up_stride);
+            std::memcpy(dst + 32, lm.gu_base + static_cast<size_t>(e) * lm.gu_stride, lm.gu_stride);
+            std::memcpy(dst + 32 + lm.gu_stride, lm.up_base + static_cast<size_t>(e) * lm.up_stride, lm.up_stride);
         }
-        std::memcpy(out.data() + lm.dn_offset, lm.dn_base + static_cast<size_t>(e) * lm.dn_stride, lm.dn_stride);
+        std::memcpy(dst + lm.dn_offset, lm.dn_base + static_cast<size_t>(e) * lm.dn_stride, lm.dn_stride);
         strata::core::release_mapped_pages(lm.gu_base + static_cast<size_t>(e) * lm.gu_stride, lm.gu_stride);
         if (!lm.is_fused_gu) strata::core::release_mapped_pages(lm.up_base + static_cast<size_t>(e) * lm.up_stride, lm.up_stride);
         strata::core::release_mapped_pages(lm.dn_base + static_cast<size_t>(e) * lm.dn_stride, lm.dn_stride);
         return true;
+    }
+
+    bool read_expert_body(size_t dir_index, int n_experts, std::vector<uint8_t>& out, std::string& err) const {
+        if (dir_index >= expert_dir.size()) {
+            err = "GGUF: expert dir_index out of bounds";
+            return false;
+        }
+        const int il = static_cast<int>(dir_index) / n_experts;
+        out.resize(layers[il].body_bytes);
+        return read_expert_body_into(dir_index, n_experts, out.data(), out.size(), err);
     }
 };
 

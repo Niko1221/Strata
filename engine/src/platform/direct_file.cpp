@@ -90,6 +90,9 @@ struct DirectFile::Impl {
     std::deque<Pending> queue;          // submitted, not yet issued
     std::condition_variable cv;
     bool stop = false;
+#if defined(STRATA_Q4_LITE)
+    size_t inflight = 0;                // overlapped ReadFile requests owned by kernel I/O Manager until IOCP completion
+#endif
     std::vector<std::thread> pool;
 
     Req* take() {
@@ -103,12 +106,16 @@ struct DirectFile::Impl {
         return r;
     }
 
+#if defined(STRATA_Q4_LITE)
+    void issue(const Pending& p, Req* r) {
+#else
     void issue(const Pending& p) {
         Req* r;
         {
             std::lock_guard<std::mutex> lk(mu);
             r = take();
         }
+#endif
         std::memset(&r->ov, 0, sizeof r->ov);
         r->ov.Offset = (DWORD) (p.offset & 0xFFFFFFFFull);
         r->ov.OffsetHigh = (DWORD) (p.offset >> 32);
@@ -117,6 +124,9 @@ struct DirectFile::Impl {
             const DWORD e = GetLastError();
             if (e != ERROR_IO_PENDING) {
                 std::lock_guard<std::mutex> lk(mu);
+#if defined(STRATA_Q4_LITE)
+                if (inflight > 0) --inflight;
+#endif
                 free_reqs.push_back(r);
                 // at or past end of file: a zero-byte completion; anything else: a failed one
                 immediate.push_back(Completion{p.tag, 0, e == ERROR_HANDLE_EOF});
@@ -129,11 +139,21 @@ struct DirectFile::Impl {
         std::unique_lock<std::mutex> lk(mu);
         for (;;) {
             cv.wait(lk, [&] { return stop || !queue.empty(); });
+#if defined(STRATA_Q4_LITE)
+            if (stop) return;           // #12570: do not launch new NVMe reads while shutting down
+            const Pending p = queue.front();
+            queue.pop_front();
+            Req* r = take();
+            ++inflight;
+            lk.unlock();
+            issue(p, r);
+#else
             if (stop && queue.empty()) return;
             const Pending p = queue.front();
             queue.pop_front();
             lk.unlock();
             issue(p);
+#endif
             lk.lock();
         }
     }
@@ -153,7 +173,14 @@ struct DirectFile::Impl {
 DirectFile::DirectFile() : impl_(new Impl) {}
 DirectFile::~DirectFile() {
     close();
+#if defined(STRATA_Q4_LITE)
+    // Only free OVERLAPPED blocks after every in-flight IRP drained; if a disconnected NVMe timed out, avoid UAF.
+    if (impl_->inflight == 0) {
+        for (Req* r : impl_->all_reqs) delete r;
+    }
+#else
     for (Req* r : impl_->all_reqs) delete r;
+#endif
     delete impl_;
 }
 
@@ -225,6 +252,33 @@ bool DirectFile::open(const std::string& path, std::string& err) {
 
 void DirectFile::close() {
     impl_->stop_pool();
+#if defined(STRATA_Q4_LITE)
+    // #12570: cancel any in-flight overlapped NVMe reads and drain their IOCP completions before closing handles or
+    // freeing OVERLAPPED structs, preventing orphaned IRPs / UAF on Windows shutdown or device disconnect.
+    if (impl_->file != INVALID_HANDLE_VALUE && impl_->inflight > 0) {
+        (void) CancelIoEx(impl_->file, nullptr);
+        if (impl_->port != nullptr) {
+            const ULONGLONG deadline = GetTickCount64() + 5000ull;
+            OVERLAPPED_ENTRY entries[64];
+            while (impl_->inflight > 0) {
+                const ULONGLONG now = GetTickCount64();
+                if (now >= deadline) break;
+                const DWORD wait_ms = (DWORD) (deadline - now > 250ull ? 250ull : (deadline - now));
+                ULONG got = 0;
+                if (!GetQueuedCompletionStatusEx(impl_->port, entries, 64, &got, wait_ms, FALSE)) {
+                    if (GetLastError() == WAIT_TIMEOUT) continue;
+                    break;
+                }
+                std::lock_guard<std::mutex> lk(impl_->mu);
+                for (ULONG i = 0; i < got; ++i) {
+                    if (entries[i].lpOverlapped == nullptr) continue;
+                    if (impl_->inflight > 0) --impl_->inflight;
+                    impl_->free_reqs.push_back((Req*) entries[i].lpOverlapped);
+                }
+            }
+        }
+    }
+#endif
     if (impl_->port != nullptr) CloseHandle(impl_->port);
     if (impl_->file != INVALID_HANDLE_VALUE) CloseHandle(impl_->file);
     impl_->port = nullptr;
@@ -280,6 +334,9 @@ int DirectFile::wait(Completion* out, int max, int timeout_ms) {
             continue;
         }
         Req* r = (Req*) entries[i].lpOverlapped;
+#if defined(STRATA_Q4_LITE)
+        if (impl_->inflight > 0) --impl_->inflight;
+#endif
         const uint32_t status = (uint32_t) r->ov.Internal;   // an NTSTATUS
         Completion c;
         c.tag = r->tag;

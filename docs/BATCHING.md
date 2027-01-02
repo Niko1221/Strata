@@ -1,6 +1,6 @@
 # Several requests at once (batch slots)
 
-By default Strata serves **one request at a time**: the others wait in the server's queue. With `"parallel": N`
+By default Strata serves **one request at a time**: the others wait in the server's queue and get their turn in the order they came. With `"parallel": N`
 (the engine's `--batch N`, also spelled `--slots N`) the engine keeps up to N conversations open and decodes them
 **together**: every verify window then carries one token of each conversation, so the dense weights, the shared
 expert, the head and every routed expert two conversations share are read once per window for all of them.
@@ -52,6 +52,17 @@ engine's free-memory log before using it on a smaller card. If it cannot run (on
 `--batch-groups` above 1 or with helper-GPU expert caches or `--remote-expert-opt`, a layer split with two stages on one
 GPU) the engine says so and batches as usual. RTX PRO 5000 owners measured +31% to +39% total throughput with 2 to 4
 clients on one GPU (a RX R9700 run too).
+
+**Short follow-ups on one GPU (opt-in).** With `--batch-mtp`, set `STRATA_SLOT_READ=1` in the engine's
+`env` to let a slot read the new part of a conversation it still holds. This avoids copying the whole history
+back to the main session and then into the slot again. Look for `slot_read=1` in `INFO` and `reads its
+conversation's next turn in its own windows` in the engine log. The first prompt still takes the usual path.
+
+This needs ordinary batch MTP and fixed slot KV (streaming with `--kv-resident` works).
+The KQP ring scheduler, shared pool and elastic KV slots use the usual admission.
+Pictures, pinned prefixes, logprobs and turns longer than `STRATA_SLOT_READ_MAX` new tokens (default 1024)
+use the usual admission. The slot reads at most two tokens per window. If that is slower than copying the
+history and reading in chunks, lower the limit or unset `STRATA_SLOT_READ`.
 
 **With a layer split** (e.g. `"layer_split": "24"` on two GPUs, `"parallel": 2`, `--spec 4 --mtp ...`) it works the
 same way, with the slot drafters on the **last stage's GPU** (where the solo drafter and the head are): each slot gets a
@@ -228,10 +239,11 @@ ran 3-4x slower, a request alone included. `--parallel N` is honoured as asked e
     `512` tokens; zero or negative allows every eligible chunk). This needs CUDA 12.4+ headers and a driver with
     Green Context support including `cuGreenCtxStreamCreate`. Otherwise the engine uses the default streams.
     (Two-way disjoint partitioning follows Perence, MIT.)
-- **A long prompt gives way to a short one** (#656's cooperative preemption): when a request with a prompt under
-  half as long is waiting, the server sends `BYIELD`; at its next chunk boundary the long read stops, the part read
-  so far is copied into a slot, the short request is admitted, and the long one then goes on from its slot with the
-  same chunks. The HTTP server allows two give-ways per request by default. To allow more, set
+- **A long prompt gives way to a short one** (#656's cooperative preemption): when a request is waiting that has at
+  most half as many tokens to read as the one being read, the server sends `BYIELD`; at its next chunk
+  boundary the long read stops, the part read so far is copied into a slot, the short request is admitted, and the
+  long one then goes on from its slot with the same chunks. The next turn of a conversation that a free slot holds
+  counts with its new tokens only. The HTTP server allows two give-ways per request by default. To allow more, set
   `STRATA_YIELDS_MAX` in the server process environment before startup. Use `0` to disable give-way;
   invalid or negative values use the default. A higher limit lets more short turns through but can
   delay a long read when short requests keep arriving.
@@ -348,7 +360,7 @@ instead of 85-92.
 The same randomised load (`soak`: three streams, cold joins of 4-64K, short questions, follow-ups of earlier joins,
 clients leaving mid-read and mid-answer; 5 minutes, the same seed) on main and in this mode: 167 and 180 requests
 answered; the longest gap inside a stream 9.8 and 1.0 s (90th percentile 8.5 and 0.7 s); the joins' TTFT median 3.8
-and 4.6 s. A request that comes during a read still waits for it, unless its prompt is under half as long (`BYIELD`).
+and 4.6 s. A request that comes during a read still waits for it, unless it has at most half as many tokens to read (`BYIELD`).
 
 A 16 GB card on each side (`--vram-reserve-mib 16600 --kv-resident 16384`, the same flags otherwise):
 

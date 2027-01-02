@@ -3507,8 +3507,8 @@
   "s9216": "Im lokalen Netzwerk teilen",
   "s9217": "Zwischen installierten Engine-Versionen wechseln oder nicht mehr benötigte entfernen.",
   "s9218": "Ein Modell wird ausgeführt. Entladen Sie es zuerst unter „Modelle“ und versuchen Sie es erneut.",
-  "s9219": "Empfohlen · 99,9 % Basisqualität",
-  "s9220": "Nahezu verlustfrei · 99,8 % Basisqualität",
+  "s9219": "NVLink-Peer-Modus",
+  "s9220": "Experten, dichte Schichten und Ausgabekopf direkt über NVLink P2P auf beide NVIDIA-Karten statt per Layer-Split aufteilen.",
   "s9221": "Ausgewogen · 98,7 % Qualität (~95 % in 32 GB VRAM)",
   "s9222": "Kompakt · passt in 32 GB VRAM",
   "s9223": "Empfohlen · 26,2 GiB, passt problemlos in 32 GB VRAM",
@@ -3703,5 +3703,8 @@
   "s9010f": "Das Ziel ist angehalten. Geben Sie /goal resume ein, um fortzufahren.",
   "s9010g": "Das Ziel konnte nicht gelesen werden, deshalb habe ich es pausiert. Geben Sie /goal resume ein, um fortzufahren.",
   "s9010h": "Ihre eigenen Regeln sind für dieses Modell zu lang. Es liest die ersten {0} von {1} Zeichen und erfährt, wo der Rest steht.",
-  "s9010i": "Die Regeln in {0} sind für dieses Modell zu lang. Es liest die ersten {1} von {2} Zeichen und erfährt, wo der Rest steht."
+  "s9010i": "Die Regeln in {0} sind für dieses Modell zu lang. Es liest die ersten {1} von {2} Zeichen und erfährt, wo der Rest steht.",
+  "s9010j": "Das System hat Strata nicht erlaubt, die Engine-Dateien auszuführen oder darauf zuzugreifen.",
+  "s9010k": "Prüfen Sie die Dateiberechtigungen und Mount-Optionen für Ihre Strata- und Modellordner und versuchen Sie es erneut.",
+  "exportAsMarkdown": "Als Markdown exportieren"
 }

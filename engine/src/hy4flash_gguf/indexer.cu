@@ -29,6 +29,277 @@ std::atomic<uint64_t> g_idx_fast_select_hits{0};
 std::atomic<uint64_t> g_idx_tc_score_hits{0};
 std::atomic<uint64_t> g_idx_fast_pool1_hits{0};
 std::atomic<uint64_t> g_idx_async_rewind_hits{0};
+std::atomic<uint64_t> g_idx_cert132_hits{0};
+std::atomic<uint64_t> g_idx_cert132_pools_scanned{0};
+std::atomic<uint64_t> g_idx_cert132_survivors{0};
+
+bool idx_cert132_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_HY4_FLASH_IDX_CERT132");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    return on;
+}
+
+__device__ __forceinline__ int cert_dp4a_s8(uint32_t a, uint32_t b, int c) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610
+    return __dp4a(static_cast<int>(a), static_cast<int>(b), c);
+#else
+    const int ia = static_cast<int>(a), ib = static_cast<int>(b);
+    int r = c;
+    r += ((ia << 24) >> 24) * ((ib << 24) >> 24);
+    r += ((ia << 16) >> 24) * ((ib << 16) >> 24);
+    r += ((ia << 8) >> 24) * ((ib << 8) >> 24);
+    r += (ia >> 24) * (ib >> 24);
+    return r;
+#endif
+}
+
+__device__ __forceinline__ uint32_t cert_pack_s8x4(int q0, int q1, int q2, int q3) {
+    return (static_cast<uint32_t>(q0) & 0xFFu) |
+           ((static_cast<uint32_t>(q1) & 0xFFu) << 8) |
+           ((static_cast<uint32_t>(q2) & 0xFFu) << 16) |
+           ((static_cast<uint32_t>(q3) & 0xFFu) << 24);
+}
+
+__device__ __forceinline__ uint16_t cert_f32_to_f16_up(float v) {
+    if (v <= 0.0f) return 0u;
+    if (!(v < 65504.0f)) return 0x7BFFu;  // max finite FP16
+    __half h = __float2half_rn(v);
+    uint16_t bits = __half_as_ushort(h);
+    if (__half2float(h) < v && bits < 0x7BFFu) bits = static_cast<uint16_t>(bits + 1u);
+    return bits;
+}
+
+__device__ __forceinline__ unsigned cert_sort_key(float f) {
+    const unsigned u = __float_as_uint(f);
+    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+
+/// Quantize newly committed FP32 pooled keys [n_pool .. n_pool + n_new) into exact 132 B IdxPool132
+/// (int8[128] + FP16 scale + outward-rounded FP16 L2 residual norm rho). Graph-safe via device cnt.
+__global__ void __launch_bounds__(128) cert132_quantize_commit_k(
+    const float* __restrict__ pooled, IdxPool132* __restrict__ out132,
+    int n_tok, int kpool, const int32_t* __restrict__ cnt, int explicit_base, int explicit_n) {
+    const int base = (cnt != nullptr) ? cnt[1] : explicit_base;
+    const int n_new = (cnt != nullptr) ? ((cnt[0] + n_tok) / kpool) : explicit_n;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int warps = static_cast<int>(blockDim.x) >> 5;
+    const int g = static_cast<int>(blockIdx.x) * warps + warp;
+    if (g >= n_new) return;
+
+    const int pool_idx = base + g;
+    const float4 k4 = reinterpret_cast<const float4*>(pooled + static_cast<std::size_t>(pool_idx) * 128u)[lane];
+    float amax = fmaxf(fmaxf(fabsf(k4.x), fabsf(k4.y)), fmaxf(fabsf(k4.z), fabsf(k4.w)));
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, o));
+
+    const __half sh = __float2half_rn(amax * (1.0f / 127.0f));
+    const float s = __half2float(sh);
+    const float inv_s = (s > 0.0f) ? __fdiv_rn(1.0f, s) : 0.0f;
+    const int q0 = s > 0.0f ? max(-127, min(127, __float2int_rn(__fmul_rn(k4.x, inv_s)))) : 0;
+    const int q1 = s > 0.0f ? max(-127, min(127, __float2int_rn(__fmul_rn(k4.y, inv_s)))) : 0;
+    const int q2 = s > 0.0f ? max(-127, min(127, __float2int_rn(__fmul_rn(k4.z, inv_s)))) : 0;
+    const int q3 = s > 0.0f ? max(-127, min(127, __float2int_rn(__fmul_rn(k4.w, inv_s)))) : 0;
+
+    const float e0 = __fmaf_rn(-static_cast<float>(q0), s, k4.x);
+    const float e1 = __fmaf_rn(-static_cast<float>(q1), s, k4.y);
+    const float e2 = __fmaf_rn(-static_cast<float>(q2), s, k4.z);
+    const float e3 = __fmaf_rn(-static_cast<float>(q3), s, k4.w);
+    float err2 = __fmaf_rn(e0, e0, __fmaf_rn(e1, e1, __fmaf_rn(e2, e2, __fmul_rn(e3, e3))));
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) err2 = __fadd_rn(err2, __shfl_xor_sync(0xFFFFFFFFu, err2, o));
+
+    IdxPool132* dst = out132 + pool_idx;
+    reinterpret_cast<uint32_t*>(dst->q)[lane] = cert_pack_s8x4(q0, q1, q2, q3);
+    if (lane == 0) {
+        dst->scale_f16 = __half_as_ushort(sh);
+        const float rho = __fsqrt_rn(fmaxf(err2, 0.0f)) * 1.002f + 1e-6f;
+        dst->rho_f16 = cert_f32_to_f16_up(rho);
+    }
+}
+
+/// Stage 1: Scan 132 B IdxPool132 via __dp4a with dual-int8 query (15-bit query precision, 4.3 KiB SMEM)
+/// producing mathematically certified [score_lo, score_hi] bounds (3.88x less HBM bandwidth than FP32!).
+__global__ void __launch_bounds__(256) cert132_bounds_k(
+    const float* __restrict__ iq, const float* __restrict__ wgt,
+    const IdxPool132* __restrict__ pool132,
+    float* __restrict__ score_lo, float* __restrict__ score_hi,
+    int pool_stride, int n_tok, int kpool, int n_keep,
+    const int32_t* __restrict__ q_pos, bool select_tail) {
+    const int t = static_cast<int>(blockIdx.y);
+    if (t >= n_tok) return;
+    const int pos = q_pos[t];
+    const int nv = select_tail ? (pos / kpool) : ((pos + 1) / kpool);
+    if (nv <= n_keep) return;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    __shared__ uint32_t sh_qhi[16][32];
+    __shared__ uint32_t sh_qlo[16][32];
+    __shared__ float sh_shi[16];
+    __shared__ float sh_slo[16];
+    __shared__ float sh_qnorm[16];
+    __shared__ float sh_qerr[16];
+    __shared__ float sh_wgt[16];
+
+    // 8 warps cooperatively quantize all 16 query heads into dual-int8 (q_hi + q_lo) with exact residual norm.
+#pragma unroll
+    for (int pass = 0; pass < 2; ++pass) {
+        const int h = warp + pass * 8;
+        const float4 q4 = reinterpret_cast<const float4*>(
+            iq + (static_cast<std::size_t>(t) * 16u + h) * 128u)[lane];
+        float amax = fmaxf(fmaxf(fabsf(q4.x), fabsf(q4.y)), fmaxf(fabsf(q4.z), fabsf(q4.w)));
+        float n2 = __fmaf_rn(q4.x, q4.x, __fmaf_rn(q4.y, q4.y, __fmaf_rn(q4.z, q4.z, __fmul_rn(q4.w, q4.w))));
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, o));
+            n2 = __fadd_rn(n2, __shfl_xor_sync(0xFFFFFFFFu, n2, o));
+        }
+        const float s_hi = amax * (1.0f / 127.0f);
+        const float inv_hi = (s_hi > 0.0f) ? __fdiv_rn(1.0f, s_hi) : 0.0f;
+        const int h0 = s_hi > 0.0f ? max(-127, min(127, __float2int_rn(__fmul_rn(q4.x, inv_hi)))) : 0;
+        const int h1 = s_hi > 0.0f ? max(-127, min(127, __float2int_rn(__fmul_rn(q4.y, inv_hi)))) : 0;
+        const int h2 = s_hi > 0.0f ? max(-127, min(127, __float2int_rn(__fmul_rn(q4.z, inv_hi)))) : 0;
+        const int h3 = s_hi > 0.0f ? max(-127, min(127, __float2int_rn(__fmul_rn(q4.w, inv_hi)))) : 0;
+        sh_qhi[h][lane] = cert_pack_s8x4(h0, h1, h2, h3);
+
+        const float r0 = __fmaf_rn(-static_cast<float>(h0), s_hi, q4.x);
+        const float r1 = __fmaf_rn(-static_cast<float>(h1), s_hi, q4.y);
+        const float r2 = __fmaf_rn(-static_cast<float>(h2), s_hi, q4.z);
+        const float r3 = __fmaf_rn(-static_cast<float>(h3), s_hi, q4.w);
+        float ramax = fmaxf(fmaxf(fabsf(r0), fabsf(r1)), fmaxf(fabsf(r2), fabsf(r3)));
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) ramax = fmaxf(ramax, __shfl_xor_sync(0xFFFFFFFFu, ramax, o));
+        const float s_lo = ramax * (1.0f / 127.0f);
+        const float inv_lo = (s_lo > 0.0f) ? __fdiv_rn(1.0f, s_lo) : 0.0f;
+        const int l0 = s_lo > 0.0f ? max(-127, min(127, __float2int_rn(__fmul_rn(r0, inv_lo)))) : 0;
+        const int l1 = s_lo > 0.0f ? max(-127, min(127, __float2int_rn(__fmul_rn(r1, inv_lo)))) : 0;
+        const int l2 = s_lo > 0.0f ? max(-127, min(127, __float2int_rn(__fmul_rn(r2, inv_lo)))) : 0;
+        const int l3 = s_lo > 0.0f ? max(-127, min(127, __float2int_rn(__fmul_rn(r3, inv_lo)))) : 0;
+        sh_qlo[h][lane] = cert_pack_s8x4(l0, l1, l2, l3);
+
+        const float e0 = __fmaf_rn(-static_cast<float>(l0), s_lo, r0);
+        const float e1 = __fmaf_rn(-static_cast<float>(l1), s_lo, r1);
+        const float e2 = __fmaf_rn(-static_cast<float>(l2), s_lo, r2);
+        const float e3 = __fmaf_rn(-static_cast<float>(l3), s_lo, r3);
+        float qe2 = __fmaf_rn(e0, e0, __fmaf_rn(e1, e1, __fmaf_rn(e2, e2, __fmul_rn(e3, e3))));
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) qe2 = __fadd_rn(qe2, __shfl_xor_sync(0xFFFFFFFFu, qe2, o));
+        if (lane == 0) {
+            sh_shi[h] = s_hi;
+            sh_slo[h] = s_lo;
+            sh_qnorm[h] = __fsqrt_rn(fmaxf(n2, 0.0f));
+            sh_qerr[h] = __fsqrt_rn(fmaxf(qe2, 0.0f)) * 1.002f + 1e-6f;
+            sh_wgt[h] = wgt[static_cast<std::size_t>(t) * 16u + h];
+        }
+    }
+    __syncthreads();
+
+    const int warps_per_block = static_cast<int>(blockDim.x) >> 5;
+    const int stride_pools = static_cast<int>(gridDim.x) * warps_per_block;
+    for (int j = static_cast<int>(blockIdx.x) * warps_per_block + warp; j < nv; j += stride_pools) {
+        const IdxPool132* kp = pool132 + j;
+        const uint32_t kq4 = __ldg(reinterpret_cast<const uint32_t*>(kp->q) + lane);
+        const float ks = __half2float(__ushort_as_half(__ldg(&kp->scale_f16)));
+        const float krho = __half2float(__ushort_as_half(__ldg(&kp->rho_f16)));
+
+        int kn2 = cert_dp4a_s8(kq4, kq4, 0);
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) kn2 += __shfl_xor_sync(0xFFFFFFFFu, kn2, o);
+        const float khat_norm = ks * __fsqrt_rn(static_cast<float>(kn2));
+
+        float total_L = 0.0f;
+        float total_U = 0.0f;
+#pragma unroll
+        for (int h = 0; h < 16; ++h) {
+            int d_hi = cert_dp4a_s8(kq4, sh_qhi[h][lane], 0);
+            int d_lo = cert_dp4a_s8(kq4, sh_qlo[h][lane], 0);
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) {
+                d_hi += __shfl_xor_sync(0xFFFFFFFFu, d_hi, o);
+                d_lo += __shfl_xor_sync(0xFFFFFFFFu, d_lo, o);
+            }
+            if (lane == 0) {
+                const float dot_hat = ks * __fmaf_rn(sh_shi[h], static_cast<float>(d_hi),
+                                                     __fmul_rn(sh_slo[h], static_cast<float>(d_lo)));
+                const float qn = sh_qnorm[h];
+                const float err = __fmaf_rn(qn, krho,
+                                  __fmaf_rn(khat_norm, sh_qerr[h],
+                                            1e-4f * qn * khat_norm + 1e-5f));
+                const float d_lo_r = fmaxf(dot_hat - err, 0.0f);
+                const float d_hi_r = fmaxf(dot_hat + err, 0.0f);
+                const float wh = sh_wgt[h];
+                if (wh >= 0.0f) {
+                    total_L = __fmaf_rn(d_lo_r, wh, total_L);
+                    total_U = __fmaf_rn(d_hi_r, wh, total_U);
+                } else {
+                    total_L = __fmaf_rn(d_hi_r, wh, total_L);
+                    total_U = __fmaf_rn(d_lo_r, wh, total_U);
+                }
+            }
+        }
+        if (lane == 0) {
+            const std::size_t off = static_cast<std::size_t>(t) * static_cast<std::size_t>(pool_stride) + j;
+            score_lo[off] = total_L;
+            score_hi[off] = total_U;
+        }
+    }
+}
+
+/// Stage 3: Exact FP32 rerank ONLY on certified boundary survivors (U_j >= tau_k), producing
+/// 100.000% bit-exact FP32 scores identical to `score_k`.
+__global__ void __launch_bounds__(256) cert132_rerank_k(
+    const float* __restrict__ iq, const float* __restrict__ wgt,
+    const float* __restrict__ pooled, float* __restrict__ score_out,
+    const int32_t* __restrict__ surv_idx, const int32_t* __restrict__ d_n_surv,
+    int pool_stride, int surv_stride, int n_tok) {
+    const int t = static_cast<int>(blockIdx.y);
+    if (t >= n_tok) return;
+    const int n_surv = d_n_surv[t];
+    if (n_surv <= 0) return;
+
+    __shared__ float4 sh_iq[16][32];
+    __shared__ float sh_wgt[16];
+    const float4* iq4 = reinterpret_cast<const float4*>(iq + static_cast<std::size_t>(t) * 16u * 128u);
+    for (int idx = static_cast<int>(threadIdx.x); idx < 16 * 32; idx += static_cast<int>(blockDim.x)) {
+        sh_iq[idx >> 5][idx & 31] = iq4[idx];
+    }
+    if (static_cast<int>(threadIdx.x) < 16) {
+        sh_wgt[threadIdx.x] = wgt[static_cast<std::size_t>(t) * 16u + threadIdx.x];
+    }
+    __syncthreads();
+
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int warps_per_block = static_cast<int>(blockDim.x) >> 5;
+    const int stride_s = static_cast<int>(gridDim.x) * warps_per_block;
+    const int32_t* srow = surv_idx + static_cast<std::size_t>(t) * static_cast<std::size_t>(surv_stride);
+
+    for (int s = static_cast<int>(blockIdx.x) * warps_per_block + warp; s < n_surv; s += stride_s) {
+        const int j = srow[s];
+        const float4 k4 = reinterpret_cast<const float4*>(pooled + static_cast<std::size_t>(j) * 128u)[lane];
+        float total = 0.0f;
+#pragma unroll
+        for (int h = 0; h < 16; ++h) {
+            const float4 q4 = sh_iq[h][lane];
+            float dot = __fmaf_rn(q4.x, k4.x, 0.0f);
+            dot = __fmaf_rn(q4.y, k4.y, dot);
+            dot = __fmaf_rn(q4.z, k4.z, dot);
+            dot = __fmaf_rn(q4.w, k4.w, dot);
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1)
+                dot = __fadd_rn(dot, __shfl_xor_sync(0xFFFFFFFFu, dot, off));
+            if (lane == 0)
+                total = __fmaf_rn(fmaxf(dot, 0.0f), sh_wgt[h], total);
+        }
+        if (lane == 0)
+            score_out[static_cast<std::size_t>(t) * static_cast<std::size_t>(pool_stride) + j] = total;
+    }
+}
 
 constexpr int kMaxCarryBatchLayers = 16;
 struct IdxCarryBatch {
@@ -615,6 +886,74 @@ __device__ __forceinline__ int block_excl_scan256(int val, int tid, int* warp_to
     return (v + (warp > 0 ? warp_tot[warp - 1] : 0)) - val;
 }
 
+/// Stage 2: Exact 4-pass 8-bit MSB radix cutoff on certified lower bounds `score_lo` to find exact
+/// sound threshold tau_k (the n_keep-th largest L_j), compacting survivors (U_j >= tau_k) into
+/// `surv_idx` and setting eliminated pools (U_j < tau_k) to -INFINITY so exact top-K parity is 100.000%.
+__global__ void __launch_bounds__(256) cert132_cutoff_k(
+    float* __restrict__ score_lo_out, const float* __restrict__ score_hi,
+    int32_t* __restrict__ surv_idx, int32_t* __restrict__ d_n_surv,
+    int pool_stride, int surv_stride, int kpool, int n_keep,
+    const int32_t* __restrict__ q_pos, bool select_tail) {
+    const int t = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int pos = q_pos[t];
+    const int nv = select_tail ? (pos / kpool) : ((pos + 1) / kpool);
+    if (nv <= n_keep || n_keep <= 0) {
+        if (tid == 0) d_n_surv[t] = 0;
+        return;
+    }
+
+    float* slo = score_lo_out + static_cast<std::size_t>(t) * static_cast<std::size_t>(pool_stride);
+    const float* shi = score_hi + static_cast<std::size_t>(t) * static_cast<std::size_t>(pool_stride);
+    int32_t* sidx = surv_idx + static_cast<std::size_t>(t) * static_cast<std::size_t>(surv_stride);
+
+    __shared__ int hist[256];
+    __shared__ int warp_tot[8];
+    __shared__ int s_chosen;
+    __shared__ int s_gt_above;
+    __shared__ int s_nsurv;
+
+    unsigned prefix = 0u;
+    int rem = n_keep;
+    for (int pass = 0; pass < 4; ++pass) {
+        const int shift = 24 - 8 * pass;
+        const unsigned mask = (pass == 0) ? 0u : (~0u << (shift + 8));
+        hist[tid] = 0;
+        __syncthreads();
+        for (int j = tid; j < nv; j += 256) {
+            const unsigned k = cert_sort_key(slo[j]);
+            if (pass == 0 || (k & mask) == prefix)
+                atomicAdd(&hist[(k >> shift) & 255u], 1);
+        }
+        __syncthreads();
+        const int bin = 255 - tid;
+        const int val = hist[bin];
+        const int excl = block_excl_scan256(val, tid, warp_tot);
+        const int incl = excl + val;
+        if (excl < rem && incl >= rem) {
+            s_chosen = bin;
+            s_gt_above = excl;
+        }
+        __syncthreads();
+        prefix |= static_cast<unsigned>(s_chosen) << shift;
+        rem -= s_gt_above;
+    }
+    const unsigned tau_u = prefix;
+
+    if (tid == 0) s_nsurv = 0;
+    __syncthreads();
+    for (int j = tid; j < nv; j += 256) {
+        if (cert_sort_key(shi[j]) >= tau_u) {
+            const int dst = atomicAdd(&s_nsurv, 1);
+            sidx[dst] = j;
+        } else {
+            slo[j] = -INFINITY;
+        }
+    }
+    __syncthreads();
+    if (tid == 0) d_n_surv[t] = s_nsurv;
+}
+
 /// Exact 4-pass 8-bit MSB radix/histogram top-k preserving lowest-index tie-break and ascending index order
 /// (0-ULP bit-identical to select_k).
 __global__ __launch_bounds__(kBlock) void select_fast_k(const float* __restrict__ score, int32_t* __restrict__ sel,
@@ -840,9 +1179,14 @@ __global__ __launch_bounds__(kBlock) void select_k(const float* __restrict__ sco
 }  // namespace
 
 IndexerCache::~IndexerCache() {
-    for (void* p : pooled) cudaFree(p);
-    for (void* p : vg) cudaFree(p);
-    for (void* p : verify_vg) cudaFree(p);
+    if (cert132_host_exact) {
+        for (void* p : pooled_host) if (p != nullptr) cudaFreeHost(p);
+    } else {
+        for (void* p : pooled) if (p != nullptr) cudaFree(p);
+    }
+    for (void* p : pooled_132) if (p != nullptr) cudaFree(p);
+    for (void* p : vg) if (p != nullptr) cudaFree(p);
+    for (void* p : verify_vg) if (p != nullptr) cudaFree(p);
 #if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
     for (void* p : legacy_env_buf) if (p != nullptr) cudaFree(p);
 #endif
@@ -857,7 +1201,7 @@ std::size_t indexer_cache_bytes(int n_layers, int key_dim, int kpool, int max_to
 }
 
 bool indexer_cache_init(IndexerCache& c, const std::vector<int32_t>& block_has_indexer, int key_dim,
-                        int kpool, int max_tokens, std::string& err) {
+                        int kpool, int max_tokens, std::string& err, bool host_exact_keys) {
     if (key_dim <= 0 || kpool <= 0 || max_tokens <= 0) {
         err = "indexer_cache_init: positive extents";
         return false;
@@ -873,7 +1217,11 @@ bool indexer_cache_init(IndexerCache& c, const std::vector<int32_t>& block_has_i
     c.n_pool = 0;
     c.carry = 0;
     c.pooled.assign((std::size_t) n, nullptr);
+    c.pooled_host.assign((std::size_t) n, nullptr);
+    c.pooled_132.assign((std::size_t) n, nullptr);
     c.vg.assign((std::size_t) n, nullptr);
+    c.cert132_enabled = idx_cert132_on() && (key_dim == 128);
+    c.cert132_host_exact = c.cert132_enabled && host_exact_keys;
     // Allocated and ZEROED before anything captures, like the epoch arena in patch 03: a counter a graph
     // reads has to exist and be sane at capture time, not just at replay time.
     if (cudaMalloc(&c.counters, 2 * sizeof(int32_t)) != cudaSuccess ||
@@ -884,16 +1232,58 @@ bool indexer_cache_init(IndexerCache& c, const std::vector<int32_t>& block_has_i
         return false;
     }
     for (int i = 0; i < n; ++i) {
-        if (cudaMalloc(&c.pooled[(std::size_t) i],
-                       (std::size_t) c.max_pool * key_dim * sizeof(float)) != cudaSuccess ||
-            cudaMalloc(&c.vg[(std::size_t) i],
+        if (c.cert132_host_exact) {
+            void* hp = nullptr;
+            void* dp = nullptr;
+            if (cudaHostAlloc(&hp, (std::size_t) c.max_pool * key_dim * sizeof(float),
+                              cudaHostAllocMapped) != cudaSuccess ||
+                cudaHostGetDevicePointer(&dp, hp, 0) != cudaSuccess) {
+                cudaGetLastError();
+                if (hp != nullptr) cudaFreeHost(hp);
+                err = "indexer_cache_init: no pinned host RAM for exact indexer rerank keys";
+                return false;
+            }
+            c.pooled_host[(std::size_t) i] = hp;
+            c.pooled[(std::size_t) i] = dp;
+        } else {
+            if (cudaMalloc(&c.pooled[(std::size_t) i],
+                           (std::size_t) c.max_pool * key_dim * sizeof(float)) != cudaSuccess) {
+                cudaGetLastError();
+                err = "indexer_cache_init: no room for the pooled keys (" +
+                      std::to_string(indexer_cache_bytes(n, key_dim, kpool, max_tokens) / (1024 * 1024)) +
+                      " MiB for " + std::to_string(n) + " sparse blocks)";
+                return false;
+            }
+        }
+        if (c.cert132_enabled) {
+            if (cudaMalloc(&c.pooled_132[(std::size_t) i],
+                           (std::size_t) c.max_pool * sizeof(IdxPool132)) != cudaSuccess) {
+                cudaGetLastError();
+                if (c.cert132_host_exact) {
+                    err = "indexer_cache_init: no VRAM for 132 B certified INT8 indexer pool";
+                    return false;
+                }
+                // Graceful degrade if VRAM is tight while FP32 pooled keys already fit in VRAM.
+                c.cert132_enabled = false;
+                for (void*& p132 : c.pooled_132) {
+                    if (p132 != nullptr) { cudaFree(p132); p132 = nullptr; }
+                }
+            }
+        }
+        if (cudaMalloc(&c.vg[(std::size_t) i],
                        (std::size_t) 2 * key_dim * kpool * sizeof(float)) != cudaSuccess) {
             cudaGetLastError();
-            err = "indexer_cache_init: no room for the pooled keys (" +
-                  std::to_string(indexer_cache_bytes(n, key_dim, kpool, max_tokens) / (1024 * 1024)) +
-                  " MiB for " + std::to_string(n) + " sparse blocks)";
+            err = "indexer_cache_init: no room for the in-flight indexer carry";
             return false;
         }
+    }
+    if (c.cert132_enabled && n > 0) {
+        const double mib_132 = static_cast<double>(n) * c.max_pool * sizeof(IdxPool132) / (1024.0 * 1024.0);
+        const double mib_f32 = static_cast<double>(n) * c.max_pool * key_dim * sizeof(float) / (1024.0 * 1024.0);
+        std::fprintf(stderr,
+                     "HY4_FLASH_IDX_CERT132 enabled: %d sparse layers x %d pools = %.1f MiB VRAM "
+                     "(3.88x smaller than %.1f MiB FP32; exact_rerank=%s)\n",
+                     n, c.max_pool, mib_132, mib_f32, c.cert132_host_exact ? "pinned_host" : "vram");
     }
 #if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
     static const bool leg_idx_on = [] {
@@ -1011,6 +1401,14 @@ std::size_t indexer_scratch_bytes(int heads, int key_dim, int kpool, int n_tok, 
     b += (((std::size_t) ((n_tok / kpool) + 2) * sizeof(int32_t)) + 15) & ~(std::size_t) 15;  // pool pos
     b += 4096;  // the Q8_1 images below, rounded up with room for the block padding
     b += (std::size_t) own::act_size(key_dim, n_tok);
+    if (idx_cert132_on() && key_dim == 128 && n_tok <= 32) {
+        const std::size_t cert_f = (std::size_t) max_pool * (std::size_t) n_tok * sizeof(float);
+        const std::size_t cert_i = (std::size_t) max_pool * (std::size_t) n_tok * sizeof(int32_t);
+        const std::size_t cert_c = (std::size_t) n_tok * sizeof(int32_t);
+        b += (cert_f + 15u) & ~std::size_t(15u);
+        b += (cert_i + 15u) & ~std::size_t(15u);
+        b += (cert_c + 15u) & ~std::size_t(15u);
+    }
 #if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
     if (own::indexer_hmma_legacy_supported()) {
         b += (own::indexer_legacy_scratch_bytes(n_tok, max_pool) + 15u) & ~std::size_t(15u);
@@ -1055,6 +1453,14 @@ void indexer_select(IndexerCache& c, int layer, const IndexerWeights& w, const I
     float* score = (float*) take((std::size_t) c.max_pool * n_tok * sizeof(float));
     int32_t* ppos = (int32_t*) take((std::size_t) ((n_tok / kp) + 2) * sizeof(int32_t));
     void* ikq8 = take((std::size_t) own::act_size(kd, n_tok) + 2048);
+    float* cert_score_hi = nullptr;
+    int32_t* cert_surv_idx = nullptr;
+    int32_t* cert_n_surv = nullptr;
+    if (c.cert132_enabled && n_tok <= 32) {
+        cert_score_hi = (float*) take((std::size_t) c.max_pool * (std::size_t) n_tok * sizeof(float));
+        cert_surv_idx = (int32_t*) take((std::size_t) c.max_pool * (std::size_t) n_tok * sizeof(int32_t));
+        cert_n_surv = (int32_t*) take((std::size_t) n_tok * sizeof(int32_t));
+    }
 #if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
     const std::size_t leg_sc_bytes = c.legacy_hmma_enabled ? own::indexer_legacy_scratch_bytes(n_tok, c.max_pool) : 0u;
     void* leg_sc = (leg_sc_bytes > 0u) ? take(leg_sc_bytes) : nullptr;
@@ -1134,6 +1540,15 @@ void indexer_select(IndexerCache& c, int layer, const IndexerWeights& w, const I
             pstage, (float*)c.pooled[(std::size_t)layer], kd, max_new, n_tok, kp, cnt);
         carry_store_k<<<grid_for((long long) 2 * kd * kp), kBlock, 0, s>>>(vgs, (float*) c.vg[(std::size_t) layer],
                                                                           kd, kp, n_tok, cnt);
+    }
+    // W2-1: Keep 132 B Certified INT8 pool synchronized with newly completed pools (CUDA-Graph safe!).
+    if (c.cert132_enabled && layer < (int) c.pooled_132.size() && c.pooled_132[(std::size_t) layer] != nullptr) {
+        const int max_new = n_tok / kp + 1;
+        const unsigned qblocks = static_cast<unsigned>(std::max(1, (max_new + 3) / 4));
+        cert132_quantize_commit_k<<<qblocks, 128, 0, s>>>(
+            static_cast<const float*>(c.pooled[(std::size_t) layer]),
+            static_cast<IdxPool132*>(c.pooled_132[(std::size_t) layer]),
+            n_tok, kp, cnt, 0, 0);
     }
     // The caller advances both counters once for all layers; this one only writes its own rows.
 #if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
@@ -1216,6 +1631,22 @@ void indexer_select(IndexerCache& c, int layer, const IndexerWeights& w, const I
         dim3 g((unsigned) (score_blocks > 0 ? score_blocks : 1), (unsigned) n_tok);
         reference_score_k<16, 128><<<g, 128, 0, s>>>(iqr, wgt, (const float*)c.pooled[layer], score, c.max_pool,
                                                      kp, q_pos, plan.n_top, plan.select_tail);
+    } else if (!reference && c.cert132_enabled && n_tok <= 32 &&
+               cert_score_hi != nullptr && cert_surv_idx != nullptr && cert_n_surv != nullptr &&
+               layer < (int) c.pooled_132.size() && c.pooled_132[(std::size_t) layer] != nullptr) {
+        // W2-1: Certified 132 B INT8 Pool Screen + Exact FP32 Survivor Rerank (3.88x less HBM, 100.000% top-K parity!).
+        const int score_blocks = std::min(2 * idx_sm_count(), (c.max_pool + 7) / 8);
+        dim3 gb((unsigned) (score_blocks > 0 ? score_blocks : 1), (unsigned) n_tok);
+        cert132_bounds_k<<<gb, 256, 0, s>>>(
+            iqr, wgt, static_cast<const IdxPool132*>(c.pooled_132[(std::size_t) layer]),
+            score, cert_score_hi, c.max_pool, n_tok, kp, plan.n_top, q_pos, plan.select_tail);
+        cert132_cutoff_k<<<(unsigned) n_tok, 256, 0, s>>>(
+            score, cert_score_hi, cert_surv_idx, cert_n_surv,
+            c.max_pool, c.max_pool, kp, plan.n_top, q_pos, plan.select_tail);
+        cert132_rerank_k<<<gb, 256, 0, s>>>(
+            iqr, wgt, static_cast<const float*>(c.pooled[(std::size_t) layer]),
+            score, cert_surv_idx, cert_n_surv, c.max_pool, c.max_pool, n_tok);
+        g_idx_cert132_hits.fetch_add(1, std::memory_order_relaxed);
     } else if (use_bf16_tc_score && n_tok >= 16 && c.max_pool >= 4096 &&
                own::indexer_scores_bf16_tc_v2(iqr, wgt, (const float*) c.pooled[(std::size_t) layer],
                                               score, c.max_pool, n_tok, kp, cnt, c.max_pool, stream)) {
@@ -1388,7 +1819,121 @@ IndexerStats indexer_stats() {
         g_idx_fast_select_hits.load(std::memory_order_relaxed),
         g_idx_tc_score_hits.load(std::memory_order_relaxed),
         g_idx_fast_pool1_hits.load(std::memory_order_relaxed),
+        g_idx_cert132_hits.load(std::memory_order_relaxed),
+        g_idx_cert132_pools_scanned.load(std::memory_order_relaxed),
+        g_idx_cert132_survivors.load(std::memory_order_relaxed),
     };
+}
+
+bool indexer_cert132_selftest(int n_pools, int n_keep, int* out_mismatches, int* out_survivors, std::string& err) {
+    if (n_pools <= n_keep || n_keep <= 0) {
+        err = "indexer_cert132_selftest: need n_pools > n_keep > 0";
+        return false;
+    }
+    const int kpool = 4;
+    const int n_sel = kpool * n_keep + kpool;
+    const int32_t q_pos_h = n_pools * kpool + 2;
+    std::vector<float> h_pooled((std::size_t) n_pools * 128u);
+    std::vector<float> h_iq(16u * 128u);
+    std::vector<float> h_wgt(16u);
+    uint32_t st = 0x13579BDFu;
+    auto randf = [&]() -> float {
+        st = st * 1664525u + 1013904223u;
+        return static_cast<float>(static_cast<int32_t>(st >> 8) - 8388608) * (1.0f / 8388608.0f);
+    };
+    for (int p = 0; p < n_pools; ++p) {
+        float ss = 0.0f;
+        for (int d = 0; d < 128; ++d) {
+            float v = randf();
+            // Inject structured spikes on ~600 pools so top-K distribution matches real sparse attention!
+            if (p % 17 == 0 && d < 32) v += 0.65f * ((p % 34 == 0) ? 1.0f : -0.5f);
+            h_pooled[(std::size_t) p * 128u + d] = v;
+            ss += v * v;
+        }
+        const float inv = 1.0f / std::sqrt(ss / 128.0f + 1e-5f);
+        for (int d = 0; d < 128; ++d) h_pooled[(std::size_t) p * 128u + d] *= inv;
+    }
+    for (int h = 0; h < 16; ++h) {
+        for (int d = 0; d < 128; ++d) h_iq[(std::size_t) h * 128u + d] = randf() + ((d < 32) ? 0.35f : 0.0f);
+        h_wgt[(std::size_t) h] = (h % 5 == 0) ? (-0.25f - 0.1f * h) : (0.5f + 0.15f * h); // mixed signs!
+    }
+
+    float *d_pooled = nullptr, *d_iq = nullptr, *d_wgt = nullptr;
+    float *d_sc_ref = nullptr, *d_sc_lo = nullptr, *d_sc_hi = nullptr;
+    IdxPool132* d_p132 = nullptr;
+    int32_t *d_sel_ref = nullptr, *d_sel_c = nullptr, *d_surv = nullptr, *d_nsurv = nullptr, *d_qpos = nullptr, *d_cnt = nullptr;
+    auto cleanup = [&]() {
+        if (d_pooled) cudaFree(d_pooled);
+        if (d_iq) cudaFree(d_iq);
+        if (d_wgt) cudaFree(d_wgt);
+        if (d_sc_ref) cudaFree(d_sc_ref);
+        if (d_sc_lo) cudaFree(d_sc_lo);
+        if (d_sc_hi) cudaFree(d_sc_hi);
+        if (d_p132) cudaFree(d_p132);
+        if (d_sel_ref) cudaFree(d_sel_ref);
+        if (d_sel_c) cudaFree(d_sel_c);
+        if (d_surv) cudaFree(d_surv);
+        if (d_nsurv) cudaFree(d_nsurv);
+        if (d_qpos) cudaFree(d_qpos);
+        if (d_cnt) cudaFree(d_cnt);
+    };
+    const int32_t h_cnt[2] = {0, n_pools};
+    if (cudaMalloc(&d_pooled, h_pooled.size() * sizeof(float)) != cudaSuccess ||
+        cudaMalloc(&d_iq, h_iq.size() * sizeof(float)) != cudaSuccess ||
+        cudaMalloc(&d_wgt, h_wgt.size() * sizeof(float)) != cudaSuccess ||
+        cudaMalloc(&d_sc_ref, (std::size_t) n_pools * sizeof(float)) != cudaSuccess ||
+        cudaMalloc(&d_sc_lo, (std::size_t) n_pools * sizeof(float)) != cudaSuccess ||
+        cudaMalloc(&d_sc_hi, (std::size_t) n_pools * sizeof(float)) != cudaSuccess ||
+        cudaMalloc(&d_p132, (std::size_t) n_pools * sizeof(IdxPool132)) != cudaSuccess ||
+        cudaMalloc(&d_sel_ref, (std::size_t) n_sel * sizeof(int32_t)) != cudaSuccess ||
+        cudaMalloc(&d_sel_c, (std::size_t) n_sel * sizeof(int32_t)) != cudaSuccess ||
+        cudaMalloc(&d_surv, (std::size_t) n_pools * sizeof(int32_t)) != cudaSuccess ||
+        cudaMalloc(&d_nsurv, sizeof(int32_t)) != cudaSuccess ||
+        cudaMalloc(&d_qpos, sizeof(int32_t)) != cudaSuccess ||
+        cudaMalloc(&d_cnt, 2 * sizeof(int32_t)) != cudaSuccess ||
+        cudaMemcpy(d_pooled, h_pooled.data(), h_pooled.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemcpy(d_iq, h_iq.data(), h_iq.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemcpy(d_wgt, h_wgt.data(), h_wgt.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemcpy(d_qpos, &q_pos_h, sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemcpy(d_cnt, h_cnt, sizeof(h_cnt), cudaMemcpyHostToDevice) != cudaSuccess) {
+        cleanup();
+        err = "indexer_cert132_selftest: CUDA alloc/copy failed";
+        return false;
+    }
+
+    const int blocks = std::min(2 * idx_sm_count(), (n_pools + 7) / 8);
+    // 1. Full FP32 reference
+    score_k<16, 128><<<dim3((unsigned) std::max(1, blocks), 1u), 256>>>(
+        d_iq, d_wgt, d_pooled, d_sc_ref, n_pools, 1, kpool, d_cnt);
+    select_fast_k<<<1, 256>>>(d_sc_ref, d_sel_ref, n_pools, n_sel, kpool, n_keep, d_qpos, true);
+
+    // 2. Certified 132 B INT8 screen + exact FP32 survivor rerank
+    cert132_quantize_commit_k<<<(unsigned) ((n_pools + 3) / 4), 128>>>(
+        d_pooled, d_p132, 0, kpool, nullptr, 0, n_pools);
+    cert132_bounds_k<<<dim3((unsigned) std::max(1, blocks), 1u), 256>>>(
+        d_iq, d_wgt, d_p132, d_sc_lo, d_sc_hi, n_pools, 1, kpool, n_keep, d_qpos, true);
+    cert132_cutoff_k<<<1, 256>>>(
+        d_sc_lo, d_sc_hi, d_surv, d_nsurv, n_pools, n_pools, kpool, n_keep, d_qpos, true);
+    cert132_rerank_k<<<dim3((unsigned) std::max(1, blocks), 1u), 256>>>(
+        d_iq, d_wgt, d_pooled, d_sc_lo, d_surv, d_nsurv, n_pools, n_pools, 1);
+    select_fast_k<<<1, 256>>>(d_sc_lo, d_sel_c, n_pools, n_sel, kpool, n_keep, d_qpos, true);
+
+    std::vector<int32_t> sel_ref((std::size_t) n_sel), sel_c((std::size_t) n_sel);
+    int32_t n_surv_h = 0;
+    if (cudaDeviceSynchronize() != cudaSuccess ||
+        cudaMemcpy(sel_ref.data(), d_sel_ref, (std::size_t) n_sel * sizeof(int32_t), cudaMemcpyDeviceToHost) != cudaSuccess ||
+        cudaMemcpy(sel_c.data(), d_sel_c, (std::size_t) n_sel * sizeof(int32_t), cudaMemcpyDeviceToHost) != cudaSuccess ||
+        cudaMemcpy(&n_surv_h, d_nsurv, sizeof(int32_t), cudaMemcpyDeviceToHost) != cudaSuccess) {
+        cleanup();
+        err = "indexer_cert132_selftest: kernel execution/readback failed";
+        return false;
+    }
+    int mis = 0;
+    for (int i = 0; i < n_sel; ++i) if (sel_ref[(std::size_t) i] != sel_c[(std::size_t) i]) ++mis;
+    if (out_mismatches) *out_mismatches = mis;
+    if (out_survivors) *out_survivors = n_surv_h;
+    cleanup();
+    return true;
 }
 
 }  // namespace strata::hy4_flash

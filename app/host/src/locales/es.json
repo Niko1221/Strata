@@ -3507,8 +3507,8 @@
   "s9216": "Compartir en la red local",
   "s9217": "Cambia entre versiones instaladas del motor o elimina las que no uses.",
   "s9218": "Hay un modelo en ejecución. Descárgalo primero en Modelos y vuelve a intentarlo.",
-  "s9219": "Recomendado · 99,9 % de calidad base",
-  "s9220": "Casi sin pérdida · 99,8 % de calidad base",
+  "s9219": "Modo peer NVLink",
+  "s9220": "Compartir expertos, capas densas y cabezal de salida directamente entre ambas tarjetas NVIDIA por NVLink P2P en lugar de división por capas.",
   "s9221": "Equilibrado · 98,7 % de calidad (~95 % en 32 GB de VRAM)",
   "s9222": "Compacto · cabe en 32 GB de VRAM",
   "s9223": "Recomendado · 26,2 GiB, cabe holgadamente en 32 GB de VRAM",
@@ -3703,5 +3703,8 @@
   "s9010f": "El objetivo está en pausa. Escribe /goal resume para continuar.",
   "s9010g": "No se pudo leer el objetivo, así que lo pausé. Escribe /goal resume para continuar.",
   "s9010h": "Tus propias reglas son demasiado largas para este modelo. Lee los primeros {0} de {1} caracteres y se le indica dónde está el resto.",
-  "s9010i": "Las reglas de {0} son demasiado largas para este modelo. Lee los primeros {1} de {2} caracteres y se le indica dónde está el resto."
+  "s9010i": "Las reglas de {0} son demasiado largas para este modelo. Lee los primeros {1} de {2} caracteres y se le indica dónde está el resto.",
+  "s9010j": "El sistema no permitió que Strata ejecutara o accediera a los archivos del motor.",
+  "s9010k": "Comprueba los permisos de archivos y las opciones de montaje de tus carpetas de Strata y de modelos, y vuelve a intentarlo.",
+  "exportAsMarkdown": "Exportar como Markdown"
 }

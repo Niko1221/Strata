@@ -1,0 +1,49 @@
+{
+  "total": {
+    "requests": 4808,
+    "tokens": 4073402,
+    "successful_tokens": 4070043,
+    "statuses": {
+      "stop": 4803,
+      "disconnect": 4,
+      "error": 1
+    },
+    "weighted_decode_tps": 86.287,
+    "median": 88.5,
+    "min": 37.3,
+    "max": 127.9,
+    "at_least_100": 696,
+    "request_seconds": 53509
+  },
+  "session_1": {
+    "requests": 2607,
+    "tokens": 2510027,
+    "successful_tokens": 2506668,
+    "statuses": {
+      "stop": 2602,
+      "disconnect": 4,
+      "error": 1
+    },
+    "weighted_decode_tps": 85.165,
+    "median": 86.7,
+    "min": 37.3,
+    "max": 127.9,
+    "at_least_100": 303,
+    "request_seconds": 33045
+  },
+  "session_2": {
+    "requests": 2201,
+    "tokens": 1563375,
+    "successful_tokens": 1563375,
+    "statuses": {
+      "stop": 2201
+    },
+    "weighted_decode_tps": 88.148,
+    "median": 90.7,
+    "min": 55.2,
+    "max": 124.5,
+    "at_least_100": 393,
+    "request_seconds": 20464
+  },
+  "operator_reported_rotations": 26
+}

@@ -28,67 +28,36 @@
 ## 模型
 
 <details>
-<summary><img src="../media/models/deepseek.svg" width="22" alt="" align="middle"> &nbsp;<b>DeepSeek-V4.1-Flash-1214</b></summary>
+<summary><img src="../media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Qwen4-35B-A3B</b></summary>
 
 | 提供方 | 可选项 |
 | --- | --- |
-| **ISTA-DASLab · GSQ-RCO** | IQ1\_S (1.50 bpw, 96.71 GiB), IQ1\_M (1.75 bpw, 112.73 GiB), IQ2\_XXS (2.00 bpw, 129.27 GiB) |
+| **Strata** | Compact (11.49 GB · 12 GiB 显卡), Balanced (22.64 GB · 24 GiB 显卡), Ultra (28.08 GB · 32 GiB 显卡) |
+| **ISTA-DASLab · GSQ-RCO（推荐 GGUF）** | Q3\_K\_XXS (14.46 GB), Q3\_K (16.61 GB), Q3\_K\_XL (18.77 GB), Q4\_K\_S (20.92 GB)，以及 IQ2\_S, Q2\_K\_XL, IQ3\_XXS, IQ3\_S |
+| **Unsloth · Dynamic v3.5（兼容 v2）** | UD-IQ2\_XS, UD-Q2\_K\_XL, UD-IQ3\_XXS, UD-IQ4\_XS, UD-Q4\_K\_M, UD-Q4\_K\_XL, UD-Q5\_K\_XL, UD-Q6\_K\_XL, UD-Q8\_K\_XL（双版 v3.5 + v2），以及完整 UD/Q8 目录 |
 
-内置扩展文件：**DSpark-3 MoE 草稿器**（7.92 GiB，默认自适应开启）、**Engram 表**（IQ4\_NL GGUF 103.0 GiB、Q8\_0 GGUF 或官方 1214 MXFP8 safetensors 189.1 GiB）和 **Vision 视觉模块**（`mmproj-Q8_0` 0.48 GiB / `mmproj-BF16` 0.91 GiB）。
+内置扩展文件：**MTP / DFlash-2 草稿器**（默认开启）、**Vision 视觉模块**（全显存动态弹性 GPU 视觉）和可选 **Loop（2 步）** 适配器。
 
-支持 NVIDIA、AMD、Intel Arc 和 Apple Silicon，直接从 GGUF 在 **12 GiB 及以上显卡**上运行，并自动启用内存溢出与热点专家显存池。
+每个版本包都能在 6 GiB 显卡或 16 GiB 内存的 Mac 上启动，匹配的双 NVIDIA 显卡自动启用 2 卡张量并行（`TP=2`），内存越多运行越快。
 
-[DeepSeek-V4.1-Flash-1214 模型卡](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) · [ISTA-DASLab GSQ-RCO GGUF](https://huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF)
-
-</details>
-
-<details>
-<summary><img src="../media/models/meta.svg" width="22" alt="" align="middle"> &nbsp;<b>Meta Muse-Glimmer 1.5 30B</b></summary>
-
-| 提供方 | 可选项 |
-| --- | --- |
-| **ISTA-DASLab · 推荐** | GSQ-RCO IQ2\_XS (10.23 GiB), IQ2\_S (10.99 GiB), IQ3\_XXS (11.76 GiB), IQ3\_S (12.52 GiB) |
-| **Unsloth** | NVFP4 (15.24 GiB), UD-Q4\_K\_XL (14.61 GiB), UD-IQ4\_XS, UD-Q5\_K\_XL, UD-Q6\_K\_XL, Q8\_0, BF16 |
-| **Meta** | INT4-Q4\_K (14.61 GiB) |
-
-内置扩展文件：**DFlash-2 草稿器**（1.53 GiB）和 **Vision 视觉模块**（1.91 GiB）。
-
-支持 NVIDIA、AMD、Intel Arc 和 Apple Silicon，适合 11–32 GiB 显卡，显存更小的显卡也可配合内存溢出启动。
-
-[ISTA-DASLab GSQ-RCO GGUF](https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF) · [Unsloth GGUF](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF) · [Meta GGUF](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF)
+[Hugging Face 上的 Strata 版本包](https://huggingface.co/strata-engine/Qwen4-35B-A3B-Strata) · [ISTA-DASLab GSQ-RCO GGUF](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) · [Unsloth GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) · [模型指南](../QWEN4_35B.md)
 
 </details>
 
 <details>
 <summary><img src="../media/models/mistral.svg" width="22" alt="" align="middle"> &nbsp;<b>Mistral 5 NemoChonk Nano</b></summary>
 
-| 版本包 | 大小 | 适合 |
-| --- | --- | --- |
-| **Strata Ultra** | 47.22 GiB | 完整质量（47 GiB 显存 + 内存） |
-| **Strata Compact** | 35.53 GiB | 较小配置（40 GiB 显存 + 内存） |
+| 提供方 | 可选项 |
+| --- | --- |
+| **ISTA-DASLab · GSQ-RCO（推荐 GGUF）** | IQ2\_XXS (26.21 GiB), IQ2\_XS (28.95 GiB), IQ2\_S (31.71 GiB), IQ3\_XXS (34.47 GiB), IQ3\_S (37.22 GiB) |
+| **Strata** | Ultra (47.22 GiB · 完整 4.25-bit MXFP4), Compact (35.53 GiB)，以及 Kujirachan CHiPS-Abliterated Ultra & Compact |
+| **社区 GGUF / Safetensors** | Unsloth UD-Q4\_K\_XL (49.72 GiB 原生 MXFP4，24 GB Mac 亦可流式运行), Q4\_K\_M, MXFP4\_MOE, Q8\_0，官方 BF16 + MXFP4 |
 
-可选扩展文件：**DMTP-5 草稿器**（1.00 GiB）和 **Vision 视觉模块**（1.62 GiB）。
+可选扩展文件：**DMTP-5 草稿器**（1.00 GiB，支持的显卡默认开启）和 **Pixtral Vision 视觉模块**（1.62 GiB，NVIDIA、AMD 与 Apple Silicon 原生 GPU 加速）。
 
-最低 8 GiB 显卡即可配合内存或 SSD 溢出启动，内存越多运行越快。
+最低 8 GiB 显卡即可配合内存或 SSD 溢出启动，支持双卡自动张量并行（`TP=2`）、单卡 CUDA 连续批处理（`--parallel 1..4`）以及最高 1M 上下文。
 
-[Hugging Face 上的 Strata 版本包](https://huggingface.co/strata-engine/NemoChonk-Nano-95B-A7B-Preview-Strata) · [引擎指南](../NEMOCHONK.md)
-
-</details>
-
-<details>
-<summary><img src="../media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Qwen4-35B-A3B</b></summary>
-
-| 版本包 | 大小 | 适合 |
-| --- | --- | --- |
-| **Strata Compact** | 11.49 GB | 12 GiB 显卡 |
-| **Strata Balanced** | 22.64 GB | 24 GiB 显卡 |
-| **Strata Ultra** | 28.08 GB | 32 GiB 显卡 |
-
-**Unsloth:** UD-Q4_K_XL, UD-IQ4_XS, UD-IQ3_XXS。
-
-每个版本包都能在 6 GiB 显卡或 16 GiB 内存的 Mac 上启动，内存越多运行越快。
-
-[Hugging Face 上的 Strata 版本包](https://huggingface.co/strata-engine/Qwen4-35B-A3B-Strata)
+[ISTA-DASLab GSQ-RCO GGUF](https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF) · [Hugging Face 上的 Strata 版本包](https://huggingface.co/strata-engine/NemoChonk-Nano-95B-A7B-Preview-Strata) · [引擎指南](../NEMOCHONK.md)
 
 </details>
 
@@ -107,17 +76,51 @@
 </details>
 
 <details>
-<summary><img src="../media/models/hunyuan.svg" width="22" alt="" align="middle"> &nbsp;<b>Tencent Hy4-Flash</b></summary>
+<summary><img src="../media/models/hunyuan.svg" width="22" alt="" align="middle"> &nbsp;<b>Tencent Hy4.1-Flash</b></summary>
 
-| 版本包 | 系统内存 (RAM) | 显卡 |
-| --- | --- | --- |
-| **SQ-64** | 64 GiB | 8、12 或 16 GiB |
-| **SQ-96** | 96 GiB | 8 或 12 GiB |
-| **SQ-128** | 128 GiB | 8 或 12 GiB |
+| 提供方 | 可选项 |
+| --- | --- |
+| **ISTA-DASLab · GSQ-RCO（推荐 GGUF）** | IQ2\_XXS (41.36 GiB), IQ2\_S (50.38 GiB), Q2\_K\_XL (54.88 GiB), Q3\_K\_S (63.95 GiB) + 共享 BF16 (118.0 GiB) 或紧凑 IQ4\_NL (33.19 GiB) Engram |
+| **AngelSlim GGUF** | IQ2\_CH (58.43 GiB), IQ2\_AH (66.72 GiB), Q4\_K\_M (97.78 GiB) + 共享 FP8 Engram (59.01 GiB) |
+| **Xylolabs GGUF** | IQ2\_M (52.40 GiB), IQ3\_XXS (60.43 GiB), IQ3\_S (67.28 GiB), IQ4\_XS (80.97 GiB) + 共享 IQ4\_NL Engram (33.19 GiB) |
+| **旧版 Hy4.0 `.strata`** | 继续支持本地 SQ-64、SQ-96、SQ-128 版本包 |
 
-名称中的数字表示该版本包所适配的系统内存大小。
+内置扩展文件：**DFly2.1 草稿器**（`Q8_0`，默认开启）和 **Vision 视觉模块**（`mmproj-Q8_0`，748 MiB）。支持 NVIDIA、AMD、Intel Arc 和 Apple Silicon，最高 1M 上下文。
 
-[Hugging Face 上的 Hy4-Flash 版本包](https://huggingface.co/strata-engine/Hy4-Flash-Strata)
+[ISTA-DASLab GSQ-RCO GGUF](https://huggingface.co/ISTA-DASLab/Hy4.1-flash-GSQ-RCO-GGUF) · [AngelSlim GGUF](https://huggingface.co/AngelSlim/Hy4.1-flash-GGUF) · [Xylolabs GGUF](https://huggingface.co/Xylolabs/Hy4.1-flash-GGUF)
+
+</details>
+
+<details>
+<summary><img src="../media/models/deepseek.svg" width="22" alt="" align="middle"> &nbsp;<b>DeepSeek-V4.1-Flash-1214</b></summary>
+
+| 提供方 | 可选项 |
+| --- | --- |
+| **ISTA-DASLab · GSQ-RCO** | IQ1\_S (1.50 bpw, 96.71 GiB), IQ1\_M (1.75 bpw, 112.73 GiB), IQ2\_XXS (2.00 bpw, 129.27 GiB) |
+
+内置扩展文件：**DSpark-3 MoE 草稿器**（7.92 GiB，默认自适应开启）、**Engram 表**（IQ4\_NL GGUF 103.0 GiB、Q8\_0 GGUF 或官方 1214 MXFP8 safetensors 189.1 GiB）和 **Vision 视觉模块**（`mmproj-Q8_0` 0.48 GiB / `mmproj-BF16` 0.91 GiB）。
+
+支持 NVIDIA、AMD、Intel Arc（Windows）和 Apple Silicon，直接从 GGUF 在 **12 GiB 及以上显卡**上运行，并自动启用内存溢出与热点专家显存池。
+
+[DeepSeek-V4.1-Flash-1214 模型卡](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) · [ISTA-DASLab GSQ-RCO GGUF](https://huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF) · [模型指南](../DEEPSEEK41.md)
+
+</details>
+
+<details>
+<summary><img src="../media/models/meta.svg" width="22" alt="" align="middle"> &nbsp;<b>Meta Muse-Glimmer 1.5 30B</b></summary>
+
+| 提供方 | 可选项 |
+| --- | --- |
+| **ISTA-DASLab · 推荐** | GSQ-RCO IQ2\_XS (10.23 GiB), IQ2\_S (10.99 GiB), IQ3\_XXS (11.76 GiB), IQ3\_S (12.52 GiB) |
+| **Unsloth** | NVFP4 (15.24 GiB), UD-Q4\_K\_XL (14.61 GiB), UD-IQ4\_XS (14.60 GiB), UD-Q5\_K\_XL (20.28 GiB), UD-Q6\_K\_XL (24.44 GiB), Q8\_0 (27.58 GiB), BF16 (51.90 GiB)，以及完整 UD 目录 |
+| **Meta** | INT4-Q4\_K (14.61 GiB) |
+| **Kujirachan** | CHiPS-Abliterated GSQ-RCO 与 Unsloth 变体 |
+
+内置扩展文件：**DFlash-2 草稿器**（1.53 GiB）和 **Vision 视觉模块**（`mmproj-Q8_0`，1.91 GiB）。
+
+支持 NVIDIA、AMD、Intel Arc 和 Apple Silicon，适合 11–32 GiB 显卡，显存更小的显卡也可配合内存溢出启动。
+
+[ISTA-DASLab GSQ-RCO GGUF](https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF) · [Unsloth GGUF](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF) · [Meta GGUF](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF)
 
 </details>
 
@@ -126,7 +129,7 @@
 
 | 版本包 | 大小 | 适合 |
 | --- | --- | --- |
-| **SQ-96** | 80.88 GiB | 96 GiB 及以上内存，或 128 GiB 统一内存 |
+| **Strata SQ-96** | 80.88 GiB | 96 GiB 及以上内存，或 128 GiB 统一内存 |
 
 可选扩展文件：**MTP 草稿器**（0.92 GiB）和 **Vision 视觉模块**（0.81 GiB）。
 
@@ -137,28 +140,19 @@
 </details>
 
 <details>
-<summary><img src="../media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Qwen3.6-35B-A3B · Ornith-1.5-35B-A3B</b></summary>
-
-**Unsloth:** UD-Q4_K_XL, UD-Q6_K_XL, Q8_0。这些是目前文档中收录的该模型的版本。
-
-**Ornith AI (MIT):** Q4_K_M、Q5_K_M、Q6_K、Q8_0。与 Qwen3.6-35B-A3B 架构相同，使用相同的引擎路径。目录条目来自 eSPiYa 的补丁。
-
-[模型指南和兼容性](../QWEN36.md) · [Ornith 的大小和设置](../MODELS.md#ornith-15-35b-a3b)
-
-</details>
-
-<details>
 <summary><picture><source media="(prefers-color-scheme: dark)" srcset="../media/models/thinking-machines-white.png"><img src="../media/models/thinking-machines.png" height="22" alt="Thinking Machines" align="middle"></picture> &nbsp;<b>Inkling 2 Mini</b></summary>
 
 | 提供方 | 可选项 |
 | --- | --- |
 | **Strata** | SQ-20 (19.37 GB), SQ-15 (14.35 GB), SQ-10 (10.47 GB) |
-| **GSQ-RCO** | IQ3\_S (11.43 GB) |
+| **ISTA-DASLab · GSQ-RCO** | IQ3\_S (11.43 GB) |
 | **Unsloth** | UD-Q4\_K\_XL (17.63 GB) |
+
+内置扩展文件：**DFlash-2 草稿器**（0.55 GB）和 **Vision 视觉模块**（0.64 GB）。
 
 SQ-20 适合 24 GiB 显卡，SQ-15 适合 16 GiB，SQ-10 适合 12 GiB。最低 4 GiB 显卡即可起步。
 
-[Hugging Face 上的 Strata 版本包](https://huggingface.co/strata-engine/Inkling-2-Mini-Strata) · [Unsloth GGUF 文件](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF) · [GSQ-RCO IQ3_S](https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF)
+[Hugging Face 上的 Strata 版本包](https://huggingface.co/strata-engine/Inkling-2-Mini-Strata) · [GSQ-RCO IQ3_S](https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF) · [Unsloth GGUF 文件](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF)
 
 </details>
 
@@ -182,7 +176,7 @@ SQ-20 适合 24 GiB 显卡，SQ-15 适合 16 GiB，SQ-10 适合 12 GiB。最低 
 winget install Niko1221.Strata
 ```
 
-<sub>文件: `Strata-0.2.45-windows-x64-setup.exe` · `Strata-0.2.45-linux-x86_64.AppImage` · `Strata-0.2.45-macos-arm64.dmg`</sub>
+<sub>文件: `Strata-0.2.49-windows-x64-setup.exe` · `Strata-0.2.49-linux-x86_64.AppImage` · `Strata-0.2.49-macos-arm64.dmg`</sub>
 
 <p align="center">
   <img src="../media/app-chat.png" width="900" alt="Strata 桌面应用，聊天和实时代码预览并排显示">
@@ -319,6 +313,13 @@ strata launch
 <a href="https://github.com/deepthinker2001"><img src="https://images.weserv.nl/?url=github.com/deepthinker2001.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="deepthinker2001" title="deepthinker2001"></a>
 <a href="https://github.com/Baztan64"><img src="https://images.weserv.nl/?url=github.com/Baztan64.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="Baztan64" title="Baztan64"></a>
 <a href="https://github.com/GillesN-68"><img src="https://images.weserv.nl/?url=github.com/GillesN-68.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="GillesN-68" title="GillesN-68"></a>
+<a href="https://github.com/wengzhiwen"><img src="https://images.weserv.nl/?url=github.com/wengzhiwen.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="wengzhiwen" title="wengzhiwen"></a>
+<a href="https://github.com/philosopherkk"><img src="https://images.weserv.nl/?url=github.com/philosopherkk.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="philosopherkk" title="philosopherkk"></a>
+<a href="https://github.com/hassanhabib"><img src="https://images.weserv.nl/?url=github.com/hassanhabib.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="hassanhabib" title="hassanhabib"></a>
+<a href="https://github.com/tori3ama"><img src="https://images.weserv.nl/?url=github.com/tori3ama.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="tori3ama" title="tori3ama"></a>
+<a href="https://github.com/ChihweiLHBird"><img src="https://images.weserv.nl/?url=github.com/ChihweiLHBird.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="ChihweiLHBird" title="ChihweiLHBird"></a>
+<a href="https://github.com/tinokahnefend"><img src="https://images.weserv.nl/?url=github.com/tinokahnefend.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="tinokahnefend" title="tinokahnefend"></a>
+<a href="https://github.com/Sabatha781"><img src="https://images.weserv.nl/?url=github.com/Sabatha781.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="Sabatha781" title="Sabatha781"></a>
 <!-- supporters:end -->
 
 所有支持者以及如何支持 Strata：[SUPPORTERS.md](../../SUPPORTERS.md)

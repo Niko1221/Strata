@@ -10,6 +10,9 @@
 #include "strata/core/rtx30_q4.hpp"
 #endif  // STRATA_RTX30_CUDA
 #include "strata/core/sm120_series.hpp"
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+#include "strata/core/start_fast.hpp"
+#endif
 #include "strata/prefill/fused_tile_rule.hpp"
 
 #include <cstdio>
@@ -167,6 +170,11 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             }
 #endif
             if (main_vram_bytes >= kVheadMinVramBytes) t.push_back({"STRATA_VHEAD_BITPLANE", "1"});
+#ifdef STRATA_Q4_LITE
+            // #12062 (B4): calibrated DFlash2 Tree-16 (+20.6% on RTX 3090 sm_86, lossless parity).
+            // Scoped to >= 20 GiB Ampere/Ada (sm_120 Blackwell stays on native BW_DEEP_SPEC linear DFlash2).
+            if (main_vram_bytes >= (20ull << 30)) t.push_back({"STRATA_DF2_TREE16_CAL", "1"});
+#endif
         }
         if (!defaults026 && adapt_fetch_default_card(major, minor, main_vram_bytes)) t.push_back({"STRATA_ADAPT_FETCH", "2"});
 #ifdef STRATA_RTX30_CUDA
@@ -204,7 +212,12 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             {"STRATA_KQP_CUDA_FAST", "1"},
             {"STRATA_HC_BF16TC", "1"},
             {"STRATA_K256_CPASYNC", "1"},
+#if !defined(STRATA_Q4_LITE)
+            // T17 / #12457: on Qwen4 (q4_lite) Ada sm_89, STRATA_PF_GEMM_W8A8=1 drops prompt top-1 to 90%
+            // (KL mean 0.03310, max 0.39568 on RTX 4090 Compact; 95% / 0.17620 on RTX 4060 #12457) for only
+            // ~4-8% prefill delta; keep opt-in on q4_lite (matching sm_86/GB10) while leaving flash_next untouched.
             {"STRATA_PF_GEMM_W8A8", "1"},
+#endif
             {"STRATA_PA_I8_TR", "1"},
             {"STRATA_DQ_FAST", "1"},
             {"STRATA_AD102_QSA", "1"},
@@ -221,6 +234,17 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
         }
 #endif
         if (main_vram_bytes >= kVheadMinVramBytes) t.push_back({"STRATA_VHEAD_BITPLANE", "1"});
+#ifdef STRATA_Q4_LITE
+        // #12062 (B4): calibrated DFlash2 Tree-16 (+17.3% on RTX 4090 sm_89, lossless parity).
+        if (main_vram_bytes >= (20ull << 30)) t.push_back({"STRATA_DF2_TREE16_CAL", "1"});
+        // v0.2.48 Ada (sm_89) 0-ULP speed wave (RTX 4090 ABBA, 100% bit-exact):
+        t.push_back({"STRATA_DF2_SM89_GEMM", "1"});
+        if (main_sm_count >= 114) t.push_back({"STRATA_AD102_B6_EXTRA", "1"});
+        t.push_back({"STRATA_PF_FUSED_TILE", "32"});
+        t.push_back({"STRATA_PLE_BATCH_FUSED", "1"});
+        t.push_back({"STRATA_IQ4NL_GATHER_VECTOR", "1"});
+        t.push_back({"STRATA_GDN_AB_KBURST", "1"});
+#endif
 #if defined(_WIN32)
         // R3: bring Windows CUDA >=64-SM Ada cards (RTX 4080/4090/L40S; excludes <64-SM 4060/4070) to Linux GDN_TC parity.
         if (main_sm_count >= 64) {
@@ -254,7 +278,9 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
         };
 #ifdef STRATA_Q4_OPT
         if (strata::core::q4_opt_enabled()) {
+#ifndef STRATA_Q4_LITE
             t.push_back({"STRATA_Q4_D_PDL", "1"});
+#endif
             t.push_back({"STRATA_SMALL_UNR", "3"});
         }
 #endif
@@ -283,7 +309,9 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
         };
 #ifdef STRATA_Q4_OPT
         if (strata::core::q4_opt_enabled()) {
+#ifndef STRATA_Q4_LITE
             t.push_back({"STRATA_Q4_D_PDL", "1"});
+#endif
             t.push_back({"STRATA_SMALL_UNR", "3"});
         }
 #endif
@@ -336,11 +364,19 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             t.push_back({"STRATA_PF_OWN_CHUNK", "8192"});
             // v0.2.45 (#11014) RTX 5090 silicon-verified 0-ULP winners (128/128 bit-exact, net-faster prefill + decode):
             t.push_back({"STRATA_HC_BF16TC_PDL", "1"});
+#ifdef STRATA_Q4_LITE
+            // F15: fix live reader env var names (STRATA_HC_BF16TC_NG4, STRATA_PF_PRUNE_L39) and remove dead STRATA_PF_GDN_PIPE.
+            t.push_back({"STRATA_HC_BF16TC_NG4", "1"});
+            // v0.2.45 PRO 6000 Blackwell BW_BIG silicon-verified 0-ULP winner (+1.65% Plain TG, +1.25% DFlash-2 TG, 64/64 exact):
+            t.push_back({"STRATA_HC_BF16TC_SM120", "1"});
+            t.push_back({"STRATA_PF_PRUNE_L39", "1"});
+#else
             t.push_back({"STRATA_HC_BF16TC_NG", "4"});
             // v0.2.45 PRO 6000 Blackwell BW_BIG silicon-verified 0-ULP winner (+1.65% Plain TG, +1.25% DFlash-2 TG, 64/64 exact):
             t.push_back({"STRATA_HC_BF16TC_SM120", "1"});
             t.push_back({"STRATA_PF_GDN_PIPE", "1"});
             t.push_back({"STRATA_PF_PRUNE_39", "1"});
+#endif
             // CUDA 13.0 sm_120 (170 SMs): double-stage fused GDN conv+scan (strictly guarded by qualify_schedule).
             if (cudart_version >= 13000) t.push_back({"STRATA_PF_GDN_DOUBLE_STAGE", "1"});
         } else if (!bw_big) {
@@ -360,7 +396,9 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
 #endif
 #ifdef STRATA_Q4_OPT
         if (strata::core::q4_opt_enabled()) {
+#ifndef STRATA_Q4_LITE
             t.push_back({"STRATA_Q4_D_PDL", "1"});
+#endif
             t.push_back({"STRATA_SMALL_UNR", "3"});
             if (main_vram_bytes > kAdaptFetchMaxVramBytes || nv8211_main_card_flag() != 0) {
                 t.push_back({"STRATA_GRAPH_PRIO", "1"});
@@ -501,7 +539,9 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
         };
 #ifdef STRATA_Q4_OPT
         if (strata::core::q4_opt_enabled()) {
+#ifndef STRATA_Q4_LITE
             t.push_back({"STRATA_Q4_D_PDL", "1"});
+#endif
             t.push_back({"STRATA_SMALL_UNR", "3"});
         }
 #endif
@@ -511,10 +551,94 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
     return t;
 }
 
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+// STRATA_SM120_FILL=1 (default ON on sm_120 in Qwen4 CUDA builds; STRATA_SM120_FILL=0 turns it off):
+// one switch for the "fill the card" kernels and launch orders on RTX 50 cards.  Each class has its own list,
+// measured on that class; nothing is taken over from one to the other: 160 and more shader units (measured on an
+// RTX 5090), 48 and fewer (measured on an RTX 5070).  Between 49 and 159 SMs (RTX 5070 Ti / 5080 / PRO 5000)
+// nothing was measured, so only the conservative host-side parts are enabled there.  Any user-set switch wins.
+static void apply_fill_set(NvArchClass ac, int sms) {
+    const char* env = std::getenv("STRATA_SM120_FILL");
+    if (env != nullptr && env[0] == '0') return;   // explicit disable escape hatch
+    const bool is_sm120 = (ac == NvArchClass::BwBig || ac == NvArchClass::BwSmall);
+    const bool explicit_on = (env != nullptr && env[0] == '1');
+    if (!explicit_on) {
+        if (!is_sm120 || off("STRATA_SM120_PERF") || strata::qwen_defaults_026()) return;
+    }
+    auto put_if_unset = [](const char* k, const char* v) -> bool {
+        if (std::getenv(k) != nullptr) return false;
+#if defined(_WIN32)
+        _putenv_s(k, v);
+#else
+        setenv(k, v, 0);
+#endif
+        return true;
+    };
+    // Host-side / early switches (applied before any conversation cache / PLE / decode loop reads them)
+    const std::pair<const char*, const char*> early_list[] = {
+        {"STRATA_START_FAST", "1"},
+        {"STRATA_START_MERGE", "0"},
+        {"STRATA_PLE_FAST", "1"},
+        {"STRATA_COPY_FAST", "1"},
+    };
+    for (const auto& kv : early_list) (void) put_if_unset(kv.first, kv.second);
+    start_park_defaults();
+    std::vector<std::pair<const char*, const char*>> t;
+    if (ac == NvArchClass::BwBig && sms >= 160)
+        t = {
+            {"STRATA_Q8X", "1"},
+            {"STRATA_L2_LOADER", "8"},
+            {"STRATA_GATE_LOW", "1"},
+            {"STRATA_LATE_Z", "1"},
+            {"STRATA_EXPERT_FAST", "1"},
+            {"STRATA_PP_TWIN", "20"},
+            {"STRATA_HC_FAST", "4"},
+            {"STRATA_HC_WIDE", "3"},
+            {"STRATA_HC_TRIGGER", "early"},
+            {"STRATA_QSA_ATTN_FUSE", "1"},
+            {"STRATA_QSA_INDEX_FUSE", "1"},
+            {"STRATA_ROUTER_FUSE", "1"},
+            {"STRATA_SPARSE_PDL_EARLY", "1"},
+            {"STRATA_EXPERT_WIDE", "1"},
+            {"STRATA_DENSE_WIDE", "1"},
+            {"STRATA_DENSE_WIDE_FORM", "1"},
+            {"STRATA_L2_LOADER_WIDE", "1"},
+            {"STRATA_DRAFT_FUSE", "1"},
+            {"STRATA_CHATS", "1"},
+        };
+    else if (ac == NvArchClass::BwSmall && ((sms >= 36 && sms <= 48) || (explicit_on && sms > 0 && sms <= 48)))
+        t = {
+            {"STRATA_HC_FAST", "3"},
+            {"STRATA_HC_WIDE", "2"},
+            {"STRATA_HC_TRIGGER", "early"},
+            {"STRATA_QSA_ATTN_FUSE", "1"},
+            {"STRATA_QSA_INDEX_FUSE", "1"},
+            {"STRATA_DENSE_WIDE", "1"},
+            {"STRATA_DRAFT_FUSE", "1"},
+        };
+    int n = 0;
+    std::string names;
+    for (const auto& kv : t) {
+        if (!put_if_unset(kv.first, kv.second)) continue;
+        names += std::string(n++ ? " " : "") + (kv.first + 7) + "=" + kv.second;
+    }
+    if (t.empty())
+        std::fprintf(stderr, "strata: STRATA_SM120_FILL=1: no measured list for this card (%d shader units; STRATA_SM120_FILL=0 turns it off): only what runs on the processor is on\n", sms);
+    else
+        std::fprintf(stderr, "strata: STRATA_SM120_FILL=1: %d switches for this class of cards (%d shader units; STRATA_SM120_FILL=0 turns them off; a switch you set is kept): %s\n", n, sms, names.c_str());
+}
+#endif
+
 std::vector<std::string> apply_nv_defaults(int major, int minor, uint64_t main_vram_bytes, int cudart_version, bool sm75_tensor_cores, int main_sm_count) {
     const NvArchClass ac = classify_nv_arch(major, minor, main_sm_count);
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+    apply_fill_set(ac, main_sm_count);
+#endif
     std::vector<std::string> set;
     bool fetch_set = false, split_set = false;
+#ifdef STRATA_Q4_LITE
+    bool spec_cost_set = false;
+#endif
     for (const auto& kv : nv_default_env(major, minor, strata::qwen_defaults_026(), main_vram_bytes, cudart_version, sm75_tensor_cores, main_sm_count)) {
         if (std::getenv(kv.first.c_str()) != nullptr) continue;   // the user's setting wins, whatever it is
 #if defined(_WIN32)
@@ -525,9 +649,15 @@ std::vector<std::string> apply_nv_defaults(int major, int minor, uint64_t main_v
         set.push_back(kv.first);
         if (kv.first == "STRATA_ADAPT_FETCH") fetch_set = true;
         if (kv.first == "STRATA_GDN_SPLIT") split_set = true;
+#ifdef STRATA_Q4_LITE
+        if (kv.first == "STRATA_SPEC_COST") spec_cost_set = true;
+#endif
     }
     adapt_fetch_default_flag() = fetch_set;
     gdn_split_default_flag() = split_set;
+#ifdef STRATA_Q4_LITE
+    spec_cost_default_flag() = spec_cost_set;
+#endif
     if (!set.empty()) {
         const char* arch_label = nv_arch_class_name(ac);
         const char* perf_env   = ac == NvArchClass::AmpereDc ? "STRATA_SM80_PERF"
