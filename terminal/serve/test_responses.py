@@ -196,6 +196,15 @@ class Parsing(unittest.TestCase):
         self.assertEqual(found_tool_list(tools, {"input": "hi"}), (tools, {}))
         self.assertEqual(found_tool_list(None, req), (None, {}))
 
+    def test_listed_search_keeps_namespace_context_and_one_schema_per_name(self):
+        duplicate = {**FOUND, "tools": FOUND["tools"] * 2}
+        req = {"tools": [SEARCH_TOOL], "input": [duplicate, {**FOUND, "call_id": "s2"}]}
+        listed, names = found_tool_list(request_tools(req)[0], req)
+        self.assertEqual([t["name"] for t in listed], ["tool_search", "mcp__fs.read"])
+        self.assertEqual(listed[-1]["description"], "Files.")
+        self.assertEqual(names["mcp__fs.read"], ("mcp__fs", "read", "function"))
+        self.assertEqual(input_messages(req, found_listed=True)[0]["content"].count("mcp__fs.read"), 1)
+
     def test_a_namespace_is_described_once_and_a_tool_found_again_is_only_named(self):
         """Two searches of one turn find the same namespace: its description is said once, before its tools, and the
         search the model reads second only names the tools the first one declared (results arrive in any order)."""
@@ -534,6 +543,15 @@ class Server(unittest.TestCase):
 
 
 class OverHttp(Server):
+    def test_qwen4_without_a_tool_list_keeps_the_search_result_in_history(self):
+        self.svc.family = "qwen4"
+        call = {"type": "tool_search_call", "call_id": "s1", "execution": "client", "arguments": {"query": "files"}}
+        status, _ = self.post({"model": "m", "input": [{"role": "user", "content": "go"}, call, FOUND]})
+        self.assertEqual(status, 200)
+        prompt = self.tok.decode(self.engine.last_prompt)
+        self.assertIn("mcp__fs: Files.", prompt)
+        self.assertIn('"name": "mcp__fs.read"', prompt)
+
     def test_non_streaming_text_with_reasoning(self):
         code, r = self.post({"model": "m", "input": "hi", "store": False})
         self.assertEqual(code, 200)

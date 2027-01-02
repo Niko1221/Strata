@@ -13230,8 +13230,8 @@ def make_handler(svc: Service):
             responses_api.check_request(req)
             req = {k: v for k, v in req.items() if k != "prompt_cache_key"}      # accepted and ignored here: Codex gives every sub-agent the same key (serve/responses.py)
             q4 = svc.family == "qwen4"                       # Qwen4 calls only the tools of its tool list: finds go there
-            messages = responses_api.input_messages(req, found_listed=q4)
             tools, names, skipped = responses_api.request_tools(req)
+            messages = responses_api.input_messages(req, found_listed=q4 and tools is not None)
             if q4:
                 tools, found_names = responses_api.found_tool_list(tools, req)
                 names = {**found_names, **names}
