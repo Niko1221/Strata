@@ -10553,7 +10553,9 @@ class Service:
                                     )
                                 else:
                                     extra = self.tok.encode(IM_END + "\n<|im_start|>user\n" + note + IM_END
-                                                            + "\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+                                                            + "\n<|im_start|>assistant\n"
+                                                            + ("<think></think>" if self.family == "qwen4"   # Qwen4's template writes thinking off with no newlines
+                                                               else "<think>\n\n</think>\n\n")
                                                             + (forced_text or ""), parse_special=True)
                                 if max_new - n - len(extra) >= TOOL_RETRY_MIN_ROOM:
                                     dropped = hold.drop()

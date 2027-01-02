@@ -362,6 +362,25 @@ class JsonAndInklingHoldAndMinFloor(unittest.TestCase):
         self.assertIsNotNone(done.get("tool_markup_retry"))
         self.assertEqual(done["tool_markup_retry"]["reason"], "rejected")
 
+    def test_qwen4_family_arms_the_hold_and_retries_with_its_empty_think_block(self):
+        # Qwen4 sets family "qwen4" but reads its XML calls with OutputParser: the hold must arm for it (#9638, #9089)
+        tok = ByteTokenizer()
+        bad = "Let me check.\n" + call("psh", command="ls")
+        eng = Scripted(tok, ["</think>\n\n" + bad, call("pwsh", command="ls")])
+        svc = Service(eng, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        svc.family = "qwen4"
+        evs, done = [], None
+        for kind, payload in svc.run([1, 2, 3], True, TOOLS, 4000, {}, cancel=mock.MagicMock(is_set=lambda: False), declared_only=True):
+            if kind == "event":
+                evs.append(payload)
+            elif kind == "done":
+                done = payload
+        self.assertEqual([e.call.name for e in evs if e.kind == "tool_call"], ["pwsh"])
+        self.assertNotIn("<function=psh>", "".join(e.text or "" for e in evs if e.kind == "content"))
+        self.assertEqual(done["tool_markup_retry"]["reason"], "rejected")
+        retry = tok.decode(eng.prompts[1])
+        self.assertTrue(retry.endswith("<|im_start|>assistant\n<think></think>"), retry[-60:])
+
     def test_strata_min_completion_tokens_triggers_overflow_for_compaction(self):
         from serve.server import ContextOverflow
         tok = ByteTokenizer()
