@@ -22441,8 +22441,10 @@ int main(int argc, char** argv) {
             return e != nullptr ? (uint64_t) std::max(0LL, std::atoll(e)) << 20 : uint64_t{0};
         }();
         auto spill_push = [&](strata::core::SavedConversation&& v) {
-            if (spill_nowait == 0 || spill_writer->can_push()) { spill_writer->push(std::move(v)); return; }
-            const SpillWaitScope wait_scope(spill_wait_active, spill_flush_bytes);   // (the watchdog sees the blocks move, #6726)
+            if (spill_writer->can_push()) { spill_writer->push(std::move(v)); return; }
+            // no free place: the request may wait for the write in flight, and the watchdog has to see its blocks move (#6726)
+            const SpillWaitScope wait_scope(spill_wait_active, spill_flush_bytes);
+            if (spill_nowait == 0) { spill_writer->push(std::move(v)); return; }
             const uint64_t need = (uint64_t) v.bytes(), floor = (uint64_t) std::max<int64_t>(o.conversation_cache_min_free_mib, 0) << 20;
             auto fits = [&] {
                 uint64_t held = need;
