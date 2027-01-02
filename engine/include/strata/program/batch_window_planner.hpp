@@ -189,9 +189,9 @@ struct EpochWindowPlan {
 ///      reached, next_cursor resets to 0. Eliminates cyclic-rotation graph thrashing (e.g. 2
 ///      graphs instead of 15 for 15 active MTP slots on win_cap=16) with 100% fairness and 0-ULP.
 inline EpochWindowPlan plan_epoch_window(const bool* active, const int* slot_rows, int n_slots,
-                                         int win_cap, std::size_t cursor) noexcept {
+                                         int win_cap, std::size_t cursor, int max_writers = kMaxPlannerSlots) noexcept {
     EpochWindowPlan plan{};
-    if (active == nullptr || slot_rows == nullptr || n_slots <= 0 || win_cap <= 0) {
+    if (active == nullptr || slot_rows == nullptr || n_slots <= 0 || win_cap <= 0 || max_writers <= 0) {
         plan.epoch_done = true;
         return plan;
     }
@@ -213,7 +213,7 @@ inline EpochWindowPlan plan_epoch_window(const bool* active, const int* slot_row
     }
 
     // Case 1: every active slot fits in one window -> canonical ascending slot order, 1 graph!
-    if (total_active_rows <= int64_t(win_cap)) {
+    if (active_count <= max_writers && total_active_rows <= int64_t(win_cap)) {
         for (int b = 0; b < n; ++b) {
             if (!active[b]) continue;
             const int r = (slot_rows[b] > 0) ? slot_rows[b] : 1;
@@ -244,7 +244,7 @@ inline EpochWindowPlan plan_epoch_window(const bool* active, const int* slot_row
         if (!active[b]) continue;
         int r = (slot_rows[b] > 0) ? slot_rows[b] : 1;
         if (plan.count == 0 && r > win_cap) r = win_cap;
-        if (plan.total_rows + r > win_cap) {
+        if (plan.count >= max_writers || r > win_cap - plan.total_rows) {
             next_unpacked = b;
             break;
         }

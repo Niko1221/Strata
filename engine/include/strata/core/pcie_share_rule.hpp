@@ -8,10 +8,39 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <vector>
 
 #include "strata/kernels/gfx_arch.hpp"
 
 namespace strata {
+
+/// A tuning request temporarily overrides the shared drive. Restore the primary share and
+/// both sets of stage shares on every exit, including cancellation and failed admission.
+class ScopedPcieOverride {
+public:
+    ScopedPcieOverride(bool& active, int& primary, std::vector<int>& stages, std::vector<int>& pipeline)
+        : active_(active), primary_(primary), stages_(stages), pipeline_(pipeline),
+          was_active_(active), saved_primary_(primary), saved_stages_(stages), saved_pipeline_(pipeline) {
+        active_ = true;
+    }
+    ScopedPcieOverride(const ScopedPcieOverride&) = delete;
+    ScopedPcieOverride& operator=(const ScopedPcieOverride&) = delete;
+    ~ScopedPcieOverride() {
+        active_ = was_active_;
+        primary_ = saved_primary_;
+        stages_.swap(saved_stages_);
+        pipeline_.swap(saved_pipeline_);
+    }
+
+private:
+    bool& active_;
+    int& primary_;
+    std::vector<int>& stages_;
+    std::vector<int>& pipeline_;
+    bool was_active_;
+    int saved_primary_;
+    std::vector<int> saved_stages_, saved_pipeline_;
+};
 
 /// The shipped ceiling and the 0.95 of the rule that follows the pool.
 inline constexpr double kPcieCeilingShipped = 0.60;
@@ -46,12 +75,17 @@ inline bool pcie_k_rule_default(bool discrete, bool v026, const char* env) {
     return discrete && !v026;
 }
 
+/// STRATA_PCIE_FRAC_DEFAULT=confirm opts into automatic calibration with one-step confirmation.
+inline bool pcie_confirm_hybrid_step(const char* env) {
+    return env != nullptr && std::strcmp(env, "confirm") == 0;
+}
+
 /// PcieAuto on a HIP part outside gfx12 (gfx12 has it through the decode defaults).  `env` is STRATA_PCIE_FRAC_DEFAULT (nullptr unset): "auto"
-/// turns it on for any HIP part; any other value (for example "old", which the caller also reads to keep the start-up rule) leaves it off.
+/// or "confirm" turns it on for any HIP part; any other value (for example "old", which the caller also reads to keep the start-up rule) leaves it off.
 /// Unset: on for discrete gfx103x (RX 6000) and discrete RDNA3 (gfx1100 / gfx1101 / gfx1102: RX 7000 / W7000), off for every other part,
 /// for an integrated GPU (gfx1035 / gfx1036 / gfx1103 / gfx115x APUs share the host's RAM) and under the master switch 026.
 inline bool pcie_auto_hip_default(const char* gcn_arch, bool discrete, bool v026, const char* env) {
-    if (env != nullptr && env[0] != 0) return std::strcmp(env, "auto") == 0;
+    if (env != nullptr && env[0] != 0) return std::strcmp(env, "auto") == 0 || pcie_confirm_hybrid_step(env);
     return discrete && !v026 && gcn_arch != nullptr &&
            (std::strncmp(gcn_arch, "gfx103", 6) == 0 || strata::kernels::gfx_arch_is_discrete_rdna3(gcn_arch));
 }

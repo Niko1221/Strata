@@ -221,6 +221,7 @@ void CpuMoeMissPool::configure(const CpuMoeActivationPlan& plan, double link_gbs
     dma_reprobe_trial_= false;
     reprobe_countdown_= 0;
     reprobe_interval_ = 256;
+    pending_hybrid_frac_ = -1.0;
     prev_hybrid_frac_ = clamp01(plan.initial_pcie_frac < 0.99 ? plan.initial_pcie_frac : 0.55);
 }
 
@@ -240,9 +241,14 @@ void CpuMoeMissPool::force_share(double pcie_frac) noexcept {
 
 double CpuMoeMissPool::on_window(double ms_run, int64_t jobs, double cur_frac,
                                  double* out_tc_us, double* out_cpu_gbs,
-                                 bool* out_dma_won, int active_batch_rows) noexcept {
+                                 bool* out_dma_won, int active_batch_rows, bool request_override) noexcept {
     if (out_dma_won != nullptr) *out_dma_won = false;
     if (!calib_on_) return -1.0;
+    // The request may have explicitly chosen the very same share as the automatic one.
+    if (request_override) {
+        mark(ms_run, jobs);
+        return -1.0;
+    }
 
     // A10 (#11311): when settled on pure DMA after 2 slow readings, count down 256..1024 windows
     // and then temporarily restore the previous hybrid share for 12 windows to test whether CPU recovered.
@@ -302,6 +308,8 @@ double CpuMoeMissPool::on_window(double ms_run, int64_t jobs, double cur_frac,
     const bool was_trial = dma_reprobe_trial_;
     dma_reprobe_trial_ = false;
     if (!was_trial) ++updates_;
+    const double pending = pending_hybrid_frac_;
+    pending_hybrid_frac_ = -1.0;
 
     if (!(tc_us > 1.0) || !(blob_bytes_ > 0.0) || !(link_gbs_ > 0.0)) return -1.0;
 
@@ -333,10 +341,18 @@ double CpuMoeMissPool::on_window(double ms_run, int64_t jobs, double cur_frac,
             prev_hybrid_frac_ = next_frac;
         }
     } else {
+        const bool ordinary = !was_trial && slow_dma_streak_ == 0;
         slow_dma_streak_ = 0;
         reprobe_interval_ = 256;
         next_frac = strata::pcie_share_for(link_gbs_, cpu_gbs, ceiling, k_rule_on_);
         next_frac = std::min(ceiling, std::max(thr_.share_floor, next_frac));
+        // A single noisy reading near a rounding boundary can move an expert between CPU and GPU.
+        // Confirm one grid step within the existing three readings. Keep warmup and DMA recovery immediate.
+        if (thr_.confirm_hybrid_step && ordinary && updates_ > 1 &&
+            std::lround(std::fabs(next_frac - cur_frac) * 20.0) == 1 && next_frac != pending) {
+            pending_hybrid_frac_ = next_frac;
+            next_frac = cur_frac;
+        }
         prev_hybrid_frac_ = next_frac;
         if (!was_trial && updates_ >= 3) calib_on_ = false;
     }
