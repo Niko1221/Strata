@@ -257,6 +257,8 @@ public:
     /// last), besides the three above: restore() and a slot go back to these too.  At most marks_cap() a conversation
     /// (DS4_RESTORE_POINTS, 4; 0: none kept), the least recently used giving way; each check_bytes() of host RAM.
     void mark(bool shared = false);
+    /// Keep the current prompt start if there is room without evicting a shared restore point.
+    void mark_prompt_start();
     int marks_cap() const;
     size_t check_bytes() const;
     /// The positions restore() can go back to, latest first (a slot keeps them: it can be taken back at any of them).
