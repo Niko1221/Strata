@@ -11,6 +11,7 @@
 #endif
 
 #include <algorithm>
+#include <limits>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -1015,6 +1016,175 @@ inline void anon_free(void* p, size_t bytes) {
 #else
     ::munmap(p, bytes);
 #endif
+}
+
+/// Per-NUMA-node memory & 1 GiB HugeTLB inventory (Linux /sys/devices/system/node).
+struct NumaNodeMem {
+    int node = 0;
+    uint64_t total_bytes = 0;
+    uint64_t free_bytes = 0;
+    uint64_t avail_bytes = 0;   // MemFree + reclaimable FilePages (excluding Shmem/Unevictable) + SReclaimable
+    uint64_t free_huge1g = 0;   // free 1 GiB HugeTLB pages on this node
+};
+
+/// Discover online NUMA nodes and live per-node RAM / 1 GiB hugepage availability (< 0.1 ms).
+/// Excludes non-reclaimable Shmem and Unevictable bytes from Linux node FilePages.
+inline std::vector<NumaNodeMem> numa_node_mem() {
+    std::vector<NumaNodeMem> out;
+#if defined(__linux__)
+    std::vector<int> ids;
+    if (std::FILE* nf = std::fopen("/sys/devices/system/node/online", "r")) {
+        char buf[256] = {};
+        if (std::fgets(buf, (int) sizeof(buf), nf) != nullptr) {
+            const char* p = buf;
+            while (*p != '\0') {
+                while (*p == ' ' || *p == ',' || *p == '\n' || *p == '\r') ++p;
+                if (*p < '0' || *p > '9') break;
+                char* end1 = nullptr;
+                unsigned long a = std::strtoul(p, &end1, 10);
+                unsigned long b = a;
+                p = end1;
+                if (*p == '-') {
+                    ++p;
+                    char* end2 = nullptr;
+                    b = std::strtoul(p, &end2, 10);
+                    p = end2;
+                }
+                for (unsigned long nd = a; nd <= b && nd < 256ul; ++nd) ids.push_back((int) nd);
+            }
+        }
+        std::fclose(nf);
+    }
+    std::sort(ids.begin(), ids.end());
+    ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+    for (int nd : ids) {
+        NumaNodeMem m{};
+        m.node = nd;
+        char path[160] = {};
+        std::snprintf(path, sizeof(path), "/sys/devices/system/node/node%d/meminfo", nd);
+        if (std::FILE* f = std::fopen(path, "r")) {
+            char line[256] = {};
+            uint64_t file_p = 0, srecl = 0, shmem_b = 0, unev_b = 0;
+            while (std::fgets(line, (int) sizeof(line), f)) {
+                unsigned long long kb = 0;
+                const char* colon = std::strchr(line, ':');
+                if (colon == nullptr) continue;
+                if (std::strstr(line, " MemTotal:") && std::sscanf(colon + 1, "%llu", &kb) == 1)
+                    m.total_bytes = (uint64_t) kb << 10;
+                else if (std::strstr(line, " MemFree:") && std::sscanf(colon + 1, "%llu", &kb) == 1)
+                    m.free_bytes = (uint64_t) kb << 10;
+                else if (std::strstr(line, " FilePages:") && std::sscanf(colon + 1, "%llu", &kb) == 1)
+                    file_p = (uint64_t) kb << 10;
+                else if (std::strstr(line, " SReclaimable:") && std::sscanf(colon + 1, "%llu", &kb) == 1)
+                    srecl = (uint64_t) kb << 10;
+                else if (std::strstr(line, " Shmem:") && std::sscanf(colon + 1, "%llu", &kb) == 1)
+                    shmem_b = (uint64_t) kb << 10;
+                else if (std::strstr(line, " Unevictable:") && std::sscanf(colon + 1, "%llu", &kb) == 1)
+                    unev_b = (uint64_t) kb << 10;
+            }
+            std::fclose(f);
+            const uint64_t non_recl = shmem_b + unev_b;
+            const uint64_t recl_file = file_p > non_recl ? (file_p - non_recl) : 0ull;
+            const uint64_t est = m.free_bytes + recl_file + srecl;
+            m.avail_bytes = m.total_bytes > 0 ? std::min(m.total_bytes, est) : est;
+        }
+        std::snprintf(path, sizeof(path),
+                      "/sys/devices/system/node/node%d/hugepages/hugepages-1048576kB/free_hugepages", nd);
+        if (std::FILE* hf = std::fopen(path, "r")) {
+            unsigned long long n1g = 0;
+            if (std::fscanf(hf, "%llu", &n1g) == 1) m.free_huge1g = (uint64_t) n1g;
+            std::fclose(hf);
+        }
+        out.push_back(m);
+    }
+#endif
+    return out;
+}
+
+/// One contiguous sub-range mbind slice produced by water-fill asymmetric NUMA equalization.
+struct NumaPlanSlice {
+    size_t off = 0;
+    size_t len = 0;
+    unsigned long mask[4] = {0, 0, 0, 0};
+    int mode = 3;      // 2 = MPOL_BIND (single node), 3 = MPOL_INTERLEAVE (multi-node)
+    int n_nodes = 0;
+};
+
+/// Compute headroom-equalizing mbind slices across a single contiguous [0, map_len) VMA on asymmetric or symmetric
+/// multi-socket NUMA systems (e.g., 128 GiB Node 0 / 192 GiB Node 1 -> binds excess 64 GiB to Node 1, interleaves
+/// the rest 50/50 so both sockets keep equal post-load free RAM). Pure algorithm (zero syscalls).
+inline std::vector<NumaPlanSlice> plan_asymmetric_numa(const std::vector<NumaNodeMem>& nodes,
+                                                       size_t map_len, size_t align, bool huge1g = false) {
+    std::vector<NumaPlanSlice> plan;
+    if (map_len == 0 || nodes.empty()) return plan;
+    const size_t al = align == 0 ? (size_t) 4096 : align;
+
+    struct Cand {
+        int node;
+        uint64_t cap;
+    };
+    std::vector<Cand> active;
+    active.reserve(nodes.size());
+    for (const NumaNodeMem& nm : nodes) {
+        if (nm.node < 0 || nm.node >= 256) continue;
+        const uint64_t c = huge1g ? (nm.free_huge1g << 30) : nm.avail_bytes;
+        if (c > 0) active.push_back({nm.node, c});
+    }
+    if (active.empty()) {
+        for (const NumaNodeMem& nm : nodes) {
+            if (nm.node >= 0 && nm.node < 256) active.push_back({nm.node, 1ull});
+        }
+    }
+    if (active.empty()) return plan;
+
+    auto make_slice = [&](size_t off, size_t len, size_t count) -> NumaPlanSlice {
+        NumaPlanSlice sl{};
+        sl.off = off;
+        sl.len = len;
+        sl.n_nodes = (int) count;
+        sl.mode = (count <= 1) ? 2 /* MPOL_BIND */ : 3 /* MPOL_INTERLEAVE */;
+        for (size_t i = 0; i < count; ++i) {
+            const int nd = active[i].node;
+            sl.mask[nd / 64] |= 1ul << (nd % 64);
+        }
+        return sl;
+    };
+
+    if (active.size() == 1) {
+        plan.push_back(make_slice(0, map_len, 1));
+        return plan;
+    }
+
+    std::sort(active.begin(), active.end(), [](const Cand& a, const Cand& b) {
+        return a.cap != b.cap ? (a.cap > b.cap) : (a.node < b.node);
+    });
+    const uint64_t max_c = active.front().cap;
+    const uint64_t min_c = active.back().cap;
+    // Within 5% on normal RAM -> symmetric interleave across all nodes (1 single slice).
+    if (!huge1g && max_c <= min_c + (min_c / 20ull)) {
+        plan.push_back(make_slice(0, map_len, active.size()));
+        return plan;
+    }
+
+    size_t pos = 0;
+    size_t rem = map_len;
+    for (size_t k = 1; k < active.size() && rem > 0; ++k) {
+        if (active[k - 1].cap <= active[k].cap) continue;
+        const uint64_t delta_each = active[k - 1].cap - active[k].cap;
+        const uint64_t span = (delta_each > (std::numeric_limits<uint64_t>::max() / (uint64_t) k))
+                                  ? std::numeric_limits<uint64_t>::max()
+                                  : delta_each * (uint64_t) k;
+        size_t take = (span >= (uint64_t) rem) ? rem : (size_t) span;
+        if (take < rem) take = (take / al) * al;
+        if (take == 0) continue;
+        plan.push_back(make_slice(pos, take, k));
+        pos += take;
+        rem -= take;
+    }
+    if (rem > 0) {
+        plan.push_back(make_slice(pos, rem, active.size()));
+    }
+    return plan;
 }
 
 /// The calling thread, or `t`, on logical CPU `cpu` (Windows: the first 64 CPUs, processor group 0).
