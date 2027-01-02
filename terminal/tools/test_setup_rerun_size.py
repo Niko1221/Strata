@@ -110,6 +110,18 @@ class RerunKeepsOwnEnv(unittest.TestCase):
         self.assertNotIn("env STRATA_ROUTE_TAIL_SKIP", setup.carry_over({"env": {"STRATA_ROUTE_TAIL_SKIP": "0"}}, new))
         self.assertEqual(new["env"], {"STRATA_ROUTE_TAIL_SKIP": "0"})
 
+    def test_a_hipblaslt_table_the_person_set_is_kept_and_setups_own_is_refreshed(self):
+        key, new_table = "STRATA_HIPBLASLT_TUNING", "/s/tools/hip/gfx1100-hipblaslt-100500.txt"
+        for had, mine in (("/home/me/mine.txt", True), ("/home/me/gfx1100-hipblaslt-100500.txt", True),
+                          ("/s/tools/hip/gfx1100-hipblaslt-100500-rocm102.txt", True),      # in the tree, but setup never picks it
+                          ("/old/tools/hip/gfx1100-hipblaslt-100202.txt", False), ("C:\\s\\engine\\tuning\\gfx1100-hipblaslt-100500.txt", False), ("", False)):
+            for env in ({key: new_table}, {}):          # {}: this run found no table of its own
+                with self.subTest(had=had, env=env):
+                    new = {"model_name": "m", "env": dict(env)}
+                    kept = setup.carry_over({"env": {key: had}}, new)
+                    self.assertEqual(new["env"], {key: had} if mine else env)
+                    self.assertEqual(f"env {key}" in kept, mine)
+
 
 if __name__ == "__main__":
     unittest.main()
