@@ -2491,159 +2491,187 @@ __global__ void __launch_bounds__(256, 2) k_expert_iq_w1_2d_sdot4_r2(
     if (d.base == nullptr) return;
 
     __shared__ int s_ord[64];
-    __shared__ int s_tok[64];
-    __shared__ int32_t sa[2][8][68];
-    __shared__ int32_t sw[2][8][68];
-    __shared__ float s_asc[2][64];
-    __shared__ float s_wsc[2][HALF_SC ? 2 : 1][64];
-    alignas(16) __shared__ float hs[64][128];
+    // Single-pass 64x128 (4x8 per thread) with XOR-swizzled LDS & int4 reads; union with FP32 hs[64][128] preserves 0-ULP parity.
+    __shared__ union alignas(16) {
+        struct {
+            int s_tok[64];
+            alignas(16) int32_t sa[2][8][64];
+            alignas(16) int32_t sw[2][8][128];
+            float s_asc[2][64];
+            float s_wsc[2][HALF_SC ? 2 : 1][128];
+            IqLdsLut<CODE> s_lut;
+        } st;
+        alignas(16) float hs[64][128];
+    } u;
 
     const int tid = threadIdx.x;
+    u.st.s_lut.load(tid);
     const int tm = tid & 15;   // 4 tokens: tm*4 .. tm*4+3
-    const int tn = tid >> 4;   // 4 rows:   tn*4 .. tn*4+3
+    const int tn = tid >> 4;   // 8 rows:   tn*4 .. tn*4+3 and 64+tn*4 .. 64+tn*4+3
     const int rm = tid >> 2;   // 0..63
     const int rl = tid & 3;    // 0..3 (8 elements per thread)
 
     if (tid < cnt) {
         const int p = order[s0 + tid];
         s_ord[tid] = p;
-        s_tok[tid] = p / K10;
+        u.st.s_tok[tid] = p / K10;
     }
     __syncthreads();
 
     const int chunk = static_cast<int>(blockIdx.x);
-    const int base_row = chunk * 128;
+    const int r_tile = chunk * 128;
 
-    #pragma unroll 1
-    for (int npass = 0; npass < 2; ++npass) {
-        const int r_tile = base_row + npass * 64;
-        float acc[4][4];
+    float acc[4][8];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i)
         #pragma unroll
-        for (int i = 0; i < 4; ++i)
-            #pragma unroll
-            for (int j = 0; j < 4; ++j) acc[i][j] = 0.0f;
+        for (int j = 0; j < 8; ++j) acc[i][j] = 0.0f;
 
-        auto load_tile = [&](int k32, int2& xq_out, float& asc_out, int& w0_out, int& w1_out, float& ws_out) {
-            const int sbi = k32 >> 3;
-            const int ib = k32 & 7;
-            if (rm < cnt) {
-                const int tok = s_tok[rm];
-                xq_out = *reinterpret_cast<const int2*>(zq + static_cast<size_t>(tok) * 768u + k32 * 32 + rl * 8);
-                if (rl == 0) asc_out = zsc[static_cast<size_t>(tok) * 24u + k32];
-            } else {
-                xq_out = make_int2(0, 0);
-                if (rl == 0) asc_out = 0.0f;
-            }
-            const uint8_t* sb = d.base + (static_cast<size_t>(r_tile + rm) * 3u + static_cast<size_t>(sbi)) * static_cast<size_t>(SBB);
-            float wm;
-            dec8_i8<CODE>(sb, ib * 4 + rl, w0_out, w1_out, ws_out, wm);
-        };
-        auto store_tile = [&](int buf, const int2& xq_in, float asc_in, int w0_in, int w1_in, float ws_in) {
-            sa[buf][rl * 2 + 0][rm] = xq_in.x;
-            sa[buf][rl * 2 + 1][rm] = xq_in.y;
-            if (rl == 0) s_asc[buf][rm] = asc_in;
-            sw[buf][rl * 2 + 0][rm] = w0_in;
-            sw[buf][rl * 2 + 1][rm] = w1_in;
-            if constexpr (HALF_SC) {
-                if (rl == 0) s_wsc[buf][0][rm] = ws_in;
-                if (rl == 2) s_wsc[buf][1][rm] = ws_in;
-            } else {
-                if (rl == 0) s_wsc[buf][0][rm] = ws_in;
-            }
-        };
+    auto load_tile = [&](int k32, int2& xq_out, float& asc_out,
+                         int& w0a, int& w1a, float& wsa, int& w0b, int& w1b, float& wsb) {
+        const int sbi = k32 >> 3;
+        const int ib = k32 & 7;
+        if (rm < cnt) {
+            const int tok = u.st.s_tok[rm];
+            xq_out = *reinterpret_cast<const int2*>(zq + static_cast<size_t>(tok) * 768u + k32 * 32 + rl * 8);
+            if (rl == 0) asc_out = zsc[static_cast<size_t>(tok) * 24u + k32];
+        } else {
+            xq_out = make_int2(0, 0);
+            if (rl == 0) asc_out = 0.0f;
+        }
+        const uint8_t* sba = d.base + (static_cast<size_t>(r_tile + rm) * 3u + static_cast<size_t>(sbi)) * static_cast<size_t>(SBB);
+        const uint8_t* sbb = d.base + (static_cast<size_t>(r_tile + 64 + rm) * 3u + static_cast<size_t>(sbi)) * static_cast<size_t>(SBB);
+        float wm;
+        dec8_i8_lds<CODE>(sba, ib * 4 + rl, u.st.s_lut, w0a, w1a, wsa, wm);
+        dec8_i8_lds<CODE>(sbb, ib * 4 + rl, u.st.s_lut, w0b, w1b, wsb, wm);
+    };
+    auto store_tile = [&](int buf, const int2& xq_in, float asc_in,
+                          int w0a, int w1a, float wsa, int w0b, int w1b, float wsb) {
+        const int swz_rm = rm ^ (rl << 3);
+        u.st.sa[buf][rl * 2 + 0][swz_rm] = xq_in.x;
+        u.st.sa[buf][rl * 2 + 1][swz_rm] = xq_in.y;
+        if (rl == 0) u.st.s_asc[buf][rm] = asc_in;
+        u.st.sw[buf][rl * 2 + 0][swz_rm] = w0a;
+        u.st.sw[buf][rl * 2 + 1][swz_rm] = w1a;
+        u.st.sw[buf][rl * 2 + 0][64 + swz_rm] = w0b;
+        u.st.sw[buf][rl * 2 + 1][64 + swz_rm] = w1b;
+        if constexpr (HALF_SC) {
+            if (rl == 0) { u.st.s_wsc[buf][0][rm] = wsa; u.st.s_wsc[buf][0][64 + rm] = wsb; }
+            if (rl == 2) { u.st.s_wsc[buf][1][rm] = wsa; u.st.s_wsc[buf][1][64 + rm] = wsb; }
+        } else {
+            if (rl == 0) { u.st.s_wsc[buf][0][rm] = wsa; u.st.s_wsc[buf][0][64 + rm] = wsb; }
+        }
+    };
 
-        int2 nxq; float nasc = 0.0f, nws = 0.0f; int nw0 = 0, nw1 = 0;
-        load_tile(0, nxq, nasc, nw0, nw1, nws);
-        store_tile(0, nxq, nasc, nw0, nw1, nws);
-        __syncthreads();
+    int2 nxq; float nasc = 0.0f, nwsa = 0.0f, nwsb = 0.0f; int nw0a = 0, nw1a = 0, nw0b = 0, nw1b = 0;
+    load_tile(0, nxq, nasc, nw0a, nw1a, nwsa, nw0b, nw1b, nwsb);
+    store_tile(0, nxq, nasc, nw0a, nw1a, nwsa, nw0b, nw1b, nwsb);
+    __syncthreads();
 
-        int buf = 0;
-        #pragma unroll 1
-        for (int k32 = 0; k32 < 24; ++k32) {
-            const int next_buf = buf ^ 1;
-            if (k32 + 1 < 24) load_tile(k32 + 1, nxq, nasc, nw0, nw1, nws);
+    int buf = 0;
+    #pragma unroll 1
+    for (int k32 = 0; k32 < 24; ++k32) {
+        const int next_buf = buf ^ 1;
+        if (k32 + 1 < 24) load_tile(k32 + 1, nxq, nasc, nw0a, nw1a, nwsa, nw0b, nw1b, nwsb);
 
-            float asc_r[4];
-            #pragma unroll
-            for (int i = 0; i < 4; ++i) asc_r[i] = s_asc[buf][tm * 4 + i];
+        float asc_r[4];
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) asc_r[i] = u.st.s_asc[buf][tm * 4 + i];
 
-            if constexpr (HALF_SC) {
-                #pragma unroll
-                for (int hh = 0; hh < 2; ++hh) {
-                    int32_t iacc[4][4];
-                    #pragma unroll
-                    for (int i = 0; i < 4; ++i)
-                        #pragma unroll
-                        for (int j = 0; j < 4; ++j) iacc[i][j] = 0;
-                    #pragma unroll
-                    for (int k = 0; k < 4; ++k) {
-                        const int kk = hh * 4 + k;
-                        int a[4], b[4];
-                        #pragma unroll
-                        for (int i = 0; i < 4; ++i) a[i] = sa[buf][kk][tm * 4 + i];
-                        #pragma unroll
-                        for (int j = 0; j < 4; ++j) b[j] = sw[buf][kk][tn * 4 + j];
-                        #pragma unroll
-                        for (int i = 0; i < 4; ++i)
-                            #pragma unroll
-                            for (int j = 0; j < 4; ++j) iacc[i][j] = __dp4a(a[i], b[j], iacc[i][j]);
-                    }
-                    #pragma unroll
-                    for (int j = 0; j < 4; ++j) {
-                        const float ws = s_wsc[buf][hh][tn * 4 + j];
-                        #pragma unroll
-                        for (int i = 0; i < 4; ++i) acc[i][j] = fmaf(asc_r[i] * ws, static_cast<float>(iacc[i][j]), acc[i][j]);
-                    }
-                }
-            } else {
-                int32_t iacc[4][4];
+        if constexpr (HALF_SC) {
+            #pragma unroll 1
+            for (int hh = 0; hh < 2; ++hh) {
+                int32_t iacc[4][8];
                 #pragma unroll
                 for (int i = 0; i < 4; ++i)
                     #pragma unroll
-                    for (int j = 0; j < 4; ++j) iacc[i][j] = 0;
-                #pragma unroll
-                for (int k = 0; k < 8; ++k) {
-                    int a[4], b[4];
-                    #pragma unroll
-                    for (int i = 0; i < 4; ++i) a[i] = sa[buf][k][tm * 4 + i];
-                    #pragma unroll
-                    for (int j = 0; j < 4; ++j) b[j] = sw[buf][k][tn * 4 + j];
+                    for (int j = 0; j < 8; ++j) iacc[i][j] = 0;
+                __builtin_amdgcn_sched_barrier(0);
+                #pragma unroll 1
+                for (int k = 0; k < 4; ++k) {
+                    const int kk = hh * 4 + k;
+                    const int swz = (kk >> 1) << 3;
+                    const int4 av  = *reinterpret_cast<const int4*>(&u.st.sa[buf][kk][(tm * 4) ^ swz]);
+                    const int4 bv0 = *reinterpret_cast<const int4*>(&u.st.sw[buf][kk][(tn * 4) ^ swz]);
+                    const int4 bv1 = *reinterpret_cast<const int4*>(&u.st.sw[buf][kk][64 + ((tn * 4) ^ swz)]);
+                    const int a[4] = {av.x, av.y, av.z, av.w};
+                    const int b[8] = {bv0.x, bv0.y, bv0.z, bv0.w, bv1.x, bv1.y, bv1.z, bv1.w};
+                    __builtin_amdgcn_sched_barrier(0);
                     #pragma unroll
                     for (int i = 0; i < 4; ++i)
                         #pragma unroll
-                        for (int j = 0; j < 4; ++j) iacc[i][j] = __dp4a(a[i], b[j], iacc[i][j]);
+                        for (int j = 0; j < 8; ++j) iacc[i][j] = __dp4a(a[i], b[j], iacc[i][j]);
+                    __builtin_amdgcn_sched_barrier(0);
                 }
                 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
-                    const float ws = s_wsc[buf][0][tn * 4 + j];
+                    const float ws0 = u.st.s_wsc[buf][hh][tn * 4 + j];
+                    const float ws1 = u.st.s_wsc[buf][hh][64 + tn * 4 + j];
                     #pragma unroll
-                    for (int i = 0; i < 4; ++i) acc[i][j] = fmaf(asc_r[i] * ws, static_cast<float>(iacc[i][j]), acc[i][j]);
+                    for (int i = 0; i < 4; ++i) {
+                        acc[i][j]     = fmaf(asc_r[i] * ws0, static_cast<float>(iacc[i][j]), acc[i][j]);
+                        acc[i][j + 4] = fmaf(asc_r[i] * ws1, static_cast<float>(iacc[i][j + 4]), acc[i][j + 4]);
+                    }
                 }
             }
-            if (k32 + 1 < 24) {
-                store_tile(next_buf, nxq, nasc, nw0, nw1, nws);
-                __syncthreads();
-                buf = next_buf;
-            }
-        }
-
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const int m = tm * 4 + i;
-            if (m < cnt) {
+        } else {
+            int32_t iacc[4][8];
+            #pragma unroll
+            for (int i = 0; i < 4; ++i)
                 #pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    hs[m][npass * 64 + tn * 4 + j] = act_relu2(acc[i][j], clamp_scale);
+                for (int j = 0; j < 8; ++j) iacc[i][j] = 0;
+            __builtin_amdgcn_sched_barrier(0);
+            #pragma unroll 1
+            for (int k = 0; k < 8; ++k) {
+                const int swz = (k >> 1) << 3;
+                const int4 av  = *reinterpret_cast<const int4*>(&u.st.sa[buf][k][(tm * 4) ^ swz]);
+                const int4 bv0 = *reinterpret_cast<const int4*>(&u.st.sw[buf][k][(tn * 4) ^ swz]);
+                const int4 bv1 = *reinterpret_cast<const int4*>(&u.st.sw[buf][k][64 + ((tn * 4) ^ swz)]);
+                const int a[4] = {av.x, av.y, av.z, av.w};
+                const int b[8] = {bv0.x, bv0.y, bv0.z, bv0.w, bv1.x, bv1.y, bv1.z, bv1.w};
+                __builtin_amdgcn_sched_barrier(0);
+                #pragma unroll
+                for (int i = 0; i < 4; ++i)
+                    #pragma unroll
+                    for (int j = 0; j < 8; ++j) iacc[i][j] = __dp4a(a[i], b[j], iacc[i][j]);
+                __builtin_amdgcn_sched_barrier(0);
+            }
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float ws0 = u.st.s_wsc[buf][0][tn * 4 + j];
+                const float ws1 = u.st.s_wsc[buf][0][64 + tn * 4 + j];
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    acc[i][j]     = fmaf(asc_r[i] * ws0, static_cast<float>(iacc[i][j]), acc[i][j]);
+                    acc[i][j + 4] = fmaf(asc_r[i] * ws1, static_cast<float>(iacc[i][j + 4]), acc[i][j + 4]);
                 }
             }
         }
-        __syncthreads();
+        if (k32 + 1 < 24) {
+            store_tile(next_buf, nxq, nasc, nw0a, nw1a, nwsa, nw0b, nw1b, nwsb);
+            __syncthreads();
+            buf = next_buf;
+        }
     }
+
+    __syncthreads();
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int m = tm * 4 + i;
+        if (m < cnt) {
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                u.hs[m][tn * 4 + j]      = act_relu2(acc[i][j], clamp_scale);
+                u.hs[m][64 + tn * 4 + j] = act_relu2(acc[i][j + 4], clamp_scale);
+            }
+        }
+    }
+    __syncthreads();
 
     const int warp = tid >> 5, lane = tid & 31;
     for (int q = warp; q < cnt; q += 8) {
         const int p = COMPACT ? (s0 + q) : s_ord[q];
-        const float4 hv = *reinterpret_cast<const float4*>(&hs[q][lane * 4]);
+        const float4 hv = *reinterpret_cast<const float4*>(&u.hs[q][lane * 4]);
         float v[4] = {hv.x, hv.y, hv.z, hv.w};
         float sc;
         uint32_t wh, wl;
@@ -2671,28 +2699,31 @@ __global__ void __launch_bounds__(256, 2) k_expert_iq_w2_2d_sdot4_r2(
     const uint8_t* base = d.base + d.w2off;
 
     __shared__ int s_p[64];
-    __shared__ int32_t sa[2][8][68];
-    __shared__ int32_t sw[2][8][68];
+    alignas(16) __shared__ int32_t sa[2][8][64];
+    alignas(16) __shared__ int32_t sw[2][8][128];
     __shared__ float s_asc[2][64];
-    __shared__ float s_wsc[2][HALF_SC ? 2 : 1][64];
+    __shared__ float s_wsc[2][HALF_SC ? 2 : 1][128];
+    __shared__ IqLdsLut<CODE> s_lut;
 
     const int tid = threadIdx.x;
+    s_lut.load(tid);
     const int tm = tid & 15;
     const int tn = tid >> 4;
     const int rm = tid >> 2;
     const int rl = tid & 3;
-    const int r_tile = static_cast<int>(blockIdx.x) * 64;
+    const int r_tile = static_cast<int>(blockIdx.x) * 128;
 
     if (tid < cnt) s_p[tid] = COMPACT ? (s0 + tid) : order[s0 + tid];
     __syncthreads();
 
-    float acc[4][4];
+    float acc[4][8];
     #pragma unroll
     for (int i = 0; i < 4; ++i)
         #pragma unroll
-        for (int j = 0; j < 4; ++j) acc[i][j] = 0.0f;
+        for (int j = 0; j < 8; ++j) acc[i][j] = 0.0f;
 
-    auto load_tile = [&](int k32, int2& xq_out, float& asc_out, int& w0_out, int& w1_out, float& ws_out) {
+    auto load_tile = [&](int k32, int2& xq_out, float& asc_out,
+                         int& w0a, int& w1a, float& wsa, int& w0b, int& w1b, float& wsb) {
         const int sbi = k32 >> 3;
         const int ib = k32 & 7;
         if (rm < cnt) {
@@ -2703,94 +2734,116 @@ __global__ void __launch_bounds__(256, 2) k_expert_iq_w2_2d_sdot4_r2(
             xq_out = make_int2(0, 0);
             if (rl == 0) asc_out = 0.0f;
         }
-        const uint8_t* sb = base + (static_cast<size_t>(r_tile + rm) * 16u + static_cast<size_t>(sbi)) * static_cast<size_t>(SBB);
+        const uint8_t* sba = base + (static_cast<size_t>(r_tile + rm) * 16u + static_cast<size_t>(sbi)) * static_cast<size_t>(SBB);
+        const uint8_t* sbb = base + (static_cast<size_t>(r_tile + 64 + rm) * 16u + static_cast<size_t>(sbi)) * static_cast<size_t>(SBB);
         float wm;
-        dec8_i8<CODE>(sb, ib * 4 + rl, w0_out, w1_out, ws_out, wm);
+        dec8_i8_lds<CODE>(sba, ib * 4 + rl, s_lut, w0a, w1a, wsa, wm);
+        dec8_i8_lds<CODE>(sbb, ib * 4 + rl, s_lut, w0b, w1b, wsb, wm);
     };
-    auto store_tile = [&](int buf, const int2& xq_in, float asc_in, int w0_in, int w1_in, float ws_in) {
-        sa[buf][rl * 2 + 0][rm] = xq_in.x;
-        sa[buf][rl * 2 + 1][rm] = xq_in.y;
+    auto store_tile = [&](int buf, const int2& xq_in, float asc_in,
+                          int w0a, int w1a, float wsa, int w0b, int w1b, float wsb) {
+        const int swz_rm = rm ^ (rl << 3);
+        sa[buf][rl * 2 + 0][swz_rm] = xq_in.x;
+        sa[buf][rl * 2 + 1][swz_rm] = xq_in.y;
         if (rl == 0) s_asc[buf][rm] = asc_in;
-        sw[buf][rl * 2 + 0][rm] = w0_in;
-        sw[buf][rl * 2 + 1][rm] = w1_in;
+        sw[buf][rl * 2 + 0][swz_rm] = w0a;
+        sw[buf][rl * 2 + 1][swz_rm] = w1a;
+        sw[buf][rl * 2 + 0][64 + swz_rm] = w0b;
+        sw[buf][rl * 2 + 1][64 + swz_rm] = w1b;
         if constexpr (HALF_SC) {
-            if (rl == 0) s_wsc[buf][0][rm] = ws_in;
-            if (rl == 2) s_wsc[buf][1][rm] = ws_in;
+            if (rl == 0) { s_wsc[buf][0][rm] = wsa; s_wsc[buf][0][64 + rm] = wsb; }
+            if (rl == 2) { s_wsc[buf][1][rm] = wsa; s_wsc[buf][1][64 + rm] = wsb; }
         } else {
-            if (rl == 0) s_wsc[buf][0][rm] = ws_in;
+            if (rl == 0) { s_wsc[buf][0][rm] = wsa; s_wsc[buf][0][64 + rm] = wsb; }
         }
     };
 
-    int2 nxq; float nasc = 0.0f, nws = 0.0f; int nw0 = 0, nw1 = 0;
-    load_tile(0, nxq, nasc, nw0, nw1, nws);
-    store_tile(0, nxq, nasc, nw0, nw1, nws);
+    int2 nxq; float nasc = 0.0f, nwsa = 0.0f, nwsb = 0.0f; int nw0a = 0, nw1a = 0, nw0b = 0, nw1b = 0;
+    load_tile(0, nxq, nasc, nw0a, nw1a, nwsa, nw0b, nw1b, nwsb);
+    store_tile(0, nxq, nasc, nw0a, nw1a, nwsa, nw0b, nw1b, nwsb);
     __syncthreads();
 
     int buf = 0;
     #pragma unroll 1
     for (int k32 = 0; k32 < 128; ++k32) {
         const int next_buf = buf ^ 1;
-        if (k32 + 1 < 128) load_tile(k32 + 1, nxq, nasc, nw0, nw1, nws);
+        if (k32 + 1 < 128) load_tile(k32 + 1, nxq, nasc, nw0a, nw1a, nwsa, nw0b, nw1b, nwsb);
 
         float asc_r[4];
         #pragma unroll
         for (int i = 0; i < 4; ++i) asc_r[i] = s_asc[buf][tm * 4 + i];
 
         if constexpr (HALF_SC) {
-            #pragma unroll
+            #pragma unroll 1
             for (int hh = 0; hh < 2; ++hh) {
-                int32_t iacc[4][4];
+                int32_t iacc[4][8];
                 #pragma unroll
                 for (int i = 0; i < 4; ++i)
                     #pragma unroll
-                    for (int j = 0; j < 4; ++j) iacc[i][j] = 0;
-                #pragma unroll
+                    for (int j = 0; j < 8; ++j) iacc[i][j] = 0;
+                __builtin_amdgcn_sched_barrier(0);
+                #pragma unroll 1
                 for (int k = 0; k < 4; ++k) {
                     const int kk = hh * 4 + k;
-                    int a[4], b[4];
-                    #pragma unroll
-                    for (int i = 0; i < 4; ++i) a[i] = sa[buf][kk][tm * 4 + i];
-                    #pragma unroll
-                    for (int j = 0; j < 4; ++j) b[j] = sw[buf][kk][tn * 4 + j];
+                    const int swz = (kk >> 1) << 3;
+                    const int4 av  = *reinterpret_cast<const int4*>(&sa[buf][kk][(tm * 4) ^ swz]);
+                    const int4 bv0 = *reinterpret_cast<const int4*>(&sw[buf][kk][(tn * 4) ^ swz]);
+                    const int4 bv1 = *reinterpret_cast<const int4*>(&sw[buf][kk][64 + ((tn * 4) ^ swz)]);
+                    const int a[4] = {av.x, av.y, av.z, av.w};
+                    const int b[8] = {bv0.x, bv0.y, bv0.z, bv0.w, bv1.x, bv1.y, bv1.z, bv1.w};
+                    __builtin_amdgcn_sched_barrier(0);
                     #pragma unroll
                     for (int i = 0; i < 4; ++i)
                         #pragma unroll
-                        for (int j = 0; j < 4; ++j) iacc[i][j] = __dp4a(a[i], b[j], iacc[i][j]);
+                        for (int j = 0; j < 8; ++j) iacc[i][j] = __dp4a(a[i], b[j], iacc[i][j]);
+                    __builtin_amdgcn_sched_barrier(0);
                 }
                 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
-                    const float ws = s_wsc[buf][hh][tn * 4 + j];
+                    const float ws0 = s_wsc[buf][hh][tn * 4 + j];
+                    const float ws1 = s_wsc[buf][hh][64 + tn * 4 + j];
                     #pragma unroll
-                    for (int i = 0; i < 4; ++i) acc[i][j] = fmaf(asc_r[i] * ws, static_cast<float>(iacc[i][j]), acc[i][j]);
+                    for (int i = 0; i < 4; ++i) {
+                        acc[i][j]     = fmaf(asc_r[i] * ws0, static_cast<float>(iacc[i][j]), acc[i][j]);
+                        acc[i][j + 4] = fmaf(asc_r[i] * ws1, static_cast<float>(iacc[i][j + 4]), acc[i][j + 4]);
+                    }
                 }
             }
         } else {
-            int32_t iacc[4][4];
+            int32_t iacc[4][8];
             #pragma unroll
             for (int i = 0; i < 4; ++i)
                 #pragma unroll
-                for (int j = 0; j < 4; ++j) iacc[i][j] = 0;
-            #pragma unroll
+                for (int j = 0; j < 8; ++j) iacc[i][j] = 0;
+            __builtin_amdgcn_sched_barrier(0);
+            #pragma unroll 1
             for (int k = 0; k < 8; ++k) {
-                int a[4], b[4];
-                #pragma unroll
-                for (int i = 0; i < 4; ++i) a[i] = sa[buf][k][tm * 4 + i];
-                #pragma unroll
-                for (int j = 0; j < 4; ++j) b[j] = sw[buf][k][tn * 4 + j];
+                const int swz = (k >> 1) << 3;
+                const int4 av  = *reinterpret_cast<const int4*>(&sa[buf][k][(tm * 4) ^ swz]);
+                const int4 bv0 = *reinterpret_cast<const int4*>(&sw[buf][k][(tn * 4) ^ swz]);
+                const int4 bv1 = *reinterpret_cast<const int4*>(&sw[buf][k][64 + ((tn * 4) ^ swz)]);
+                const int a[4] = {av.x, av.y, av.z, av.w};
+                const int b[8] = {bv0.x, bv0.y, bv0.z, bv0.w, bv1.x, bv1.y, bv1.z, bv1.w};
+                __builtin_amdgcn_sched_barrier(0);
                 #pragma unroll
                 for (int i = 0; i < 4; ++i)
                     #pragma unroll
-                    for (int j = 0; j < 4; ++j) iacc[i][j] = __dp4a(a[i], b[j], iacc[i][j]);
+                    for (int j = 0; j < 8; ++j) iacc[i][j] = __dp4a(a[i], b[j], iacc[i][j]);
+                __builtin_amdgcn_sched_barrier(0);
             }
             #pragma unroll
             for (int j = 0; j < 4; ++j) {
-                const float ws = s_wsc[buf][0][tn * 4 + j];
+                const float ws0 = s_wsc[buf][0][tn * 4 + j];
+                const float ws1 = s_wsc[buf][0][64 + tn * 4 + j];
                 #pragma unroll
-                for (int i = 0; i < 4; ++i) acc[i][j] = fmaf(asc_r[i] * ws, static_cast<float>(iacc[i][j]), acc[i][j]);
+                for (int i = 0; i < 4; ++i) {
+                    acc[i][j]     = fmaf(asc_r[i] * ws0, static_cast<float>(iacc[i][j]), acc[i][j]);
+                    acc[i][j + 4] = fmaf(asc_r[i] * ws1, static_cast<float>(iacc[i][j + 4]), acc[i][j + 4]);
+                }
             }
         }
         if (k32 + 1 < 128) {
-            store_tile(next_buf, nxq, nasc, nw0, nw1, nws);
+            store_tile(next_buf, nxq, nasc, nw0a, nw1a, nwsa, nw0b, nw1b, nwsb);
             __syncthreads();
             buf = next_buf;
         }
@@ -2803,7 +2856,8 @@ __global__ void __launch_bounds__(256, 2) k_expert_iq_w2_2d_sdot4_r2(
             const int p_dst = s_p[m];
             #pragma unroll
             for (int j = 0; j < 4; ++j) {
-                y[static_cast<size_t>(p_dst) * ROWS + r_tile + tn * 4 + j] = acc[i][j];
+                y[static_cast<size_t>(p_dst) * ROWS + r_tile + tn * 4 + j]      = acc[i][j];
+                y[static_cast<size_t>(p_dst) * ROWS + r_tile + 64 + tn * 4 + j] = acc[i][j + 4];
             }
         }
     }
@@ -2876,7 +2930,7 @@ inline void launch_w2_r2_bkt(const ExpDesc* tab, const int* order, const int* b_
     const int g0 = std::min(512, np);
     const int g1 = np / 9 + 1;
     k_expert_iq_w2_r2_hip<CODE><<<dim3(768 / 16, g0), 256, 0, st>>>(tab, order, b_e, b_s, b_c, ng + 0, aq, as, y);
-    if (np > 8) k_expert_iq_w2_2d_sdot4_r2<CODE, false><<<dim3(768 / 64, g1), 256, 0, st>>>(tab, order, b_e + stride, b_s + stride, b_c + stride, ng + 1, aq, as, y);
+    if (np > 8) k_expert_iq_w2_2d_sdot4_r2<CODE, false><<<dim3(768 / 128, g1), 256, 0, st>>>(tab, order, b_e + stride, b_s + stride, b_c + stride, ng + 1, aq, as, y);
 }
 
 #include "ncx_hip_iq_wmma_gfx12.cuh"
