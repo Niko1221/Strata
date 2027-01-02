@@ -22,6 +22,19 @@
 #elif defined(__AVX2__)
 #include <immintrin.h>
 #define STRATA_NC_AVX2 1
+#if defined(_MSC_VER)
+#include <intrin.h>
+#elif defined(__x86_64__) || defined(__i386__)
+#include <cpuid.h>
+#endif
+#if (defined(_MSC_VER) && _MSC_VER >= 1930) || (defined(__clang__) && __clang_major__ >= 12) || \
+    (!defined(__clang__) && defined(__GNUC__) && __GNUC__ >= 11)
+#define STRATA_NC_HAVE_AVXVNNI 1
+#endif
+#if (defined(_MSC_VER) && _MSC_VER >= 1938) || (defined(__clang__) && __clang_major__ >= 16) || \
+    (!defined(__clang__) && defined(__GNUC__) && __GNUC__ >= 13)
+#define STRATA_NC_HAVE_AVXVNNI_INT8 1
+#endif
 #elif defined(__aarch64__) || defined(__ARM_NEON)
 #include <arm_neon.h>
 #define STRATA_NC_NEON 1
@@ -774,6 +787,277 @@ void gemm_sk_tile(
     }
 }
 
+#if defined(STRATA_NC_AVX2) && defined(STRATA_NC_HAVE_AVXVNNI)
+// Runtime probe: 0 = AVX2 only, 1 = VEX AVX-VNNI (leaf 7.1 EAX[4]), 2 = + AVX-VNNI-INT8 (EDX[4])
+int nc_pack_vnni_tier() noexcept {
+    static const int tier = []() -> int {
+        const char* no_vnni = std::getenv("STRATA_NO_AVXVNNI");
+        if (no_vnni && no_vnni[0] == '1') return 0;
+        const char* force_isa = std::getenv("STRATA_FORCE_ISA");
+        if (force_isa && std::strcmp(force_isa, "avx2") == 0) return 0;
+        unsigned r[4] = {0, 0, 0, 0};
+        auto cpuid = [&](unsigned leaf, unsigned sub) {
+#if defined(_MSC_VER)
+            int x[4];
+            __cpuidex(x, static_cast<int>(leaf), static_cast<int>(sub));
+            for (int i = 0; i < 4; ++i) r[i] = static_cast<unsigned>(x[i]);
+#else
+            __cpuid_count(leaf, sub, r[0], r[1], r[2], r[3]);
+#endif
+        };
+        cpuid(0, 0);
+        if (r[0] < 7) return 0;
+        cpuid(1, 0);
+        if (!((r[2] >> 27) & 1u) || !((r[2] >> 12) & 1u) || !((r[2] >> 29) & 1u)) return 0;
+#if defined(_MSC_VER)
+        const unsigned long long xcr0 = _xgetbv(0);
+#else
+        unsigned lo = 0, hi = 0;
+        __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
+        const unsigned long long xcr0 = (static_cast<unsigned long long>(hi) << 32) | lo;
+#endif
+        if ((xcr0 & 0x6u) != 0x6u) return 0;
+        cpuid(7, 0);
+        if (!((r[1] >> 5) & 1u) || r[0] < 1) return 0;
+        cpuid(7, 1);
+        if (!((r[0] >> 4) & 1u)) return 0;
+        if (force_isa && std::strcmp(force_isa, "avxvnni") == 0) return 1;
+#if defined(STRATA_NC_HAVE_AVXVNNI_INT8)
+        if ((r[3] >> 4) & 1u) return 2;
+#endif
+        return 1;
+    }();
+    return tier;
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+#define STRATA_NC_VNNI_FN __attribute__((target("avxvnni")))
+#define STRATA_NC_VNNI_I8_FN __attribute__((target("avxvnni,avxvnniint8")))
+#else
+#define STRATA_NC_VNNI_FN
+#define STRATA_NC_VNNI_I8_FN
+#endif
+
+STRATA_NC_VNNI_FN void gemm_mxfp4_tile_avxvnni(
+    const uint8_t* weight_plane, const uint8_t* scale_plane,
+    const BlockQ8_1_G32* const x_rows[kTileBatchM], const uint8_t* tile128_nz,
+    uint32_t m_tile, uint32_t N_out, uint32_t K_in, float* y_out_base, uint32_t y_stride
+) noexcept {
+    const uint32_t k_blk = K_in / kMxfp4BlockWeights;
+    const uint32_t k_half = K_in / 2u;
+    const __m128i lut128 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kMxfp4DoubledInt8Lut));
+    const __m256i lut256 = _mm256_broadcastsi128_si256(lut128);
+    const __m128i mask0f = _mm_set1_epi8(0x0F);
+    const __m256i bias12 = _mm256_set1_epi8(12);
+    for (uint32_t r = 0; r < N_out; ++r) {
+        const uint8_t* w_row = weight_plane + static_cast<size_t>(r) * k_half;
+        const uint8_t* s_row = scale_plane + static_cast<size_t>(r) * k_blk;
+        float acc[kTileBatchM]{};
+        for (uint32_t b = 0; b < k_blk; ++b) {
+            if (tile128_nz && tile128_nz[b >> 2] == 0u) continue;
+            const float half_sc = std::ldexp(1.0f, static_cast<int>(s_row[b]) - 128);
+            const __m128i raw16 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(w_row + static_cast<size_t>(b) * 16u));
+            const __m128i lo = _mm_and_si128(raw16, mask0f);
+            const __m128i hi = _mm_and_si128(_mm_srli_epi16(raw16, 4), mask0f);
+            const __m256i idx = _mm256_set_m128i(_mm_unpackhi_epi8(lo, hi), _mm_unpacklo_epi8(lo, hi));
+            const __m256i w_u8 = _mm256_add_epi8(_mm256_shuffle_epi8(lut256, idx), bias12);
+            for (uint32_t t = 0; t < m_tile; ++t) {
+                const BlockQ8_1_G32& xb = x_rows[t][b];
+                if (xb.d == 0.0f) continue;
+                const __m256i x256 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xb.qs));
+                const __m256i dp = _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), w_u8, x256);
+                const int32_t isum = hsum256_epi32(dp) - 12 * static_cast<int32_t>(xb.sum_q);
+                acc[t] += (half_sc * xb.d) * static_cast<float>(isum);
+            }
+        }
+        for (uint32_t t = 0; t < m_tile; ++t) y_out_base[static_cast<size_t>(t) * y_stride + r] = acc[t];
+    }
+}
+
+#if defined(STRATA_NC_HAVE_AVXVNNI_INT8)
+STRATA_NC_VNNI_I8_FN void gemm_mxfp4_tile_avxvnni_i8(
+    const uint8_t* weight_plane, const uint8_t* scale_plane,
+    const BlockQ8_1_G32* const x_rows[kTileBatchM], const uint8_t* tile128_nz,
+    uint32_t m_tile, uint32_t N_out, uint32_t K_in, float* y_out_base, uint32_t y_stride
+) noexcept {
+    const uint32_t k_blk = K_in / kMxfp4BlockWeights;
+    const uint32_t k_half = K_in / 2u;
+    const __m128i lut128 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kMxfp4DoubledInt8Lut));
+    const __m256i lut256 = _mm256_broadcastsi128_si256(lut128);
+    const __m128i mask0f = _mm_set1_epi8(0x0F);
+    for (uint32_t r = 0; r < N_out; ++r) {
+        const uint8_t* w_row = weight_plane + static_cast<size_t>(r) * k_half;
+        const uint8_t* s_row = scale_plane + static_cast<size_t>(r) * k_blk;
+        float acc[kTileBatchM]{};
+        for (uint32_t b = 0; b < k_blk; ++b) {
+            if (tile128_nz && tile128_nz[b >> 2] == 0u) continue;
+            const float half_sc = std::ldexp(1.0f, static_cast<int>(s_row[b]) - 128);
+            const __m128i raw16 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(w_row + static_cast<size_t>(b) * 16u));
+            const __m128i lo = _mm_and_si128(raw16, mask0f);
+            const __m128i hi = _mm_and_si128(_mm_srli_epi16(raw16, 4), mask0f);
+            const __m256i idx = _mm256_set_m128i(_mm_unpackhi_epi8(lo, hi), _mm_unpacklo_epi8(lo, hi));
+            const __m256i w2x = _mm256_shuffle_epi8(lut256, idx);
+            for (uint32_t t = 0; t < m_tile; ++t) {
+                const BlockQ8_1_G32& xb = x_rows[t][b];
+                if (xb.d == 0.0f) continue;
+                const __m256i x256 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xb.qs));
+                const __m256i dp = _mm256_dpbssd_epi32(_mm256_setzero_si256(), w2x, x256);
+                acc[t] += (half_sc * xb.d) * static_cast<float>(hsum256_epi32(dp));
+            }
+        }
+        for (uint32_t t = 0; t < m_tile; ++t) y_out_base[static_cast<size_t>(t) * y_stride + r] = acc[t];
+    }
+}
+
+STRATA_NC_VNNI_I8_FN void gemm_sk_s8k_tile_avxvnni_i8(
+    const uint8_t* weight_bytes,
+    const BlockQ8_1_G64* const x_rows[kTileBatchM], const uint8_t* half_sb_nz,
+    uint32_t m_tile, uint32_t N_out, uint32_t K_in,
+    float* y_out_base, uint32_t y_stride
+) noexcept {
+    const uint32_t n_sb = K_in / kSuperblockWeights;
+    const uint32_t sb_bytes = codec_bytes_per_256(CODEC_S8_K);
+    const size_t row_bytes = static_cast<size_t>(n_sb) * sb_bytes;
+    for (uint32_t r = 0; r < N_out; ++r) {
+        const uint8_t* row_ptr = weight_bytes + static_cast<size_t>(r) * row_bytes;
+        float acc[kTileBatchM]{};
+        for (uint32_t sb = 0; sb < n_sb; ++sb) {
+            if (half_sb_nz && half_sb_nz[2u * sb + 0u] == 0u && half_sb_nz[2u * sb + 1u] == 0u) continue;
+            const uint8_t* bp = row_ptr + static_cast<size_t>(sb) * sb_bytes;
+            uint16_t d_bits = 0;
+            std::memcpy(&d_bits, bp, sizeof(uint16_t));
+            const float d_eff = fp16_to_fp32(d_bits);
+            const uint8_t* pl = bp + 6u;
+            for (int g = 0; g < 4; ++g) {
+                if (half_sb_nz && half_sb_nz[2u * sb + static_cast<uint32_t>(g >> 1)] == 0u) continue;
+                const float eff = d_eff * (static_cast<float>(bp[2 + g]) / 255.0f);
+                const uint32_t xb_idx = sb * 4u + static_cast<uint32_t>(g);
+                const int8_t* wg = reinterpret_cast<const int8_t*>(pl + g * 64);
+                const __m256i w0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(wg + 0));
+                const __m256i w1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(wg + 32));
+                for (uint32_t t = 0; t < m_tile; ++t) {
+                    const BlockQ8_1_G64& xb = x_rows[t][xb_idx];
+                    if (xb.d == 0.0f) continue;
+                    const __m256i x0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xb.qs + 0));
+                    const __m256i x1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xb.qs + 32));
+                    __m256i dp = _mm256_dpbssd_epi32(_mm256_setzero_si256(), w0, x0);
+                    dp = _mm256_dpbssd_epi32(dp, w1, x1);
+                    acc[t] += (eff * xb.d) * static_cast<float>(hsum256_epi32(dp));
+                }
+            }
+        }
+        for (uint32_t t = 0; t < m_tile; ++t) y_out_base[static_cast<size_t>(t) * y_stride + r] = acc[t];
+    }
+}
+#endif
+
+STRATA_NC_VNNI_FN void gemm_sk_tile_avxvnni(
+    const uint8_t* weight_bytes, uint8_t code_id,
+    const BlockQ8_1_G64* const x_rows[kTileBatchM], const uint8_t* half_sb_nz,
+    uint32_t m_tile, uint32_t N_out, uint32_t K_in, const uint8_t e8p_tab[256][8],
+    float* y_out_base, uint32_t y_stride
+) noexcept {
+    const uint32_t n_sb = K_in / kSuperblockWeights;
+    const uint32_t sb_bytes = codec_bytes_per_256(code_id);
+    const size_t row_bytes = static_cast<size_t>(n_sb) * sb_bytes;
+    float half = 0.0f;
+    switch (code_id) {
+        case CODEC_S2_K: half = 1.5f; break;
+        case CODEC_S3_K: half = 3.5f; break;
+        case CODEC_S4_K: half = 7.5f; break;
+        case CODEC_S5_K: half = 15.5f; break;
+        case CODEC_S6_K: half = 31.5f; break;
+        default: half = 0.0f; break;
+    }
+    const __m256i bias80 = _mm256_set1_epi8(static_cast<char>(0x80));
+    const __m256i bias4 = _mm256_set1_epi8(4);
+    for (uint32_t r = 0; r < N_out; ++r) {
+        const uint8_t* row_ptr = weight_bytes + static_cast<size_t>(r) * row_bytes;
+        float acc[kTileBatchM]{};
+        for (uint32_t sb = 0; sb < n_sb; ++sb) {
+            if (half_sb_nz && half_sb_nz[2u * sb + 0u] == 0u && half_sb_nz[2u * sb + 1u] == 0u) continue;
+            const uint8_t* bp = row_ptr + static_cast<size_t>(sb) * sb_bytes;
+            uint16_t d_bits = 0;
+            std::memcpy(&d_bits, bp, sizeof(uint16_t));
+            const float d_eff = fp16_to_fp32(d_bits);
+            const uint8_t* pl = bp + 6u;
+            for (int g = 0; g < 4; ++g) {
+                if (half_sb_nz && half_sb_nz[2u * sb + static_cast<uint32_t>(g >> 1)] == 0u) continue;
+                const float eff = d_eff * (static_cast<float>(bp[2 + g]) / 255.0f);
+                const uint32_t xb_idx = sb * 4u + static_cast<uint32_t>(g);
+                if (code_id == CODEC_S8_K) {
+                    const int8_t* wg = reinterpret_cast<const int8_t*>(pl + g * 64);
+                    const __m256i wu0 = _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(wg + 0)), bias80);
+                    const __m256i wu1 = _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(wg + 32)), bias80);
+                    for (uint32_t t = 0; t < m_tile; ++t) {
+                        const BlockQ8_1_G64& xb = x_rows[t][xb_idx];
+                        if (xb.d == 0.0f) continue;
+                        const __m256i x0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xb.qs + 0));
+                        const __m256i x1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xb.qs + 32));
+                        __m256i dp = _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), wu0, x0);
+                        dp = _mm256_dpbusd_avx_epi32(dp, wu1, x1);
+                        const int32_t isum = hsum256_epi32(dp) - 128 * static_cast<int32_t>(xb.sum_q);
+                        acc[t] += (eff * xb.d) * static_cast<float>(isum);
+                    }
+                } else if (code_id == CODEC_S2_E8P) {
+                    alignas(64) int8_t w_s8[64];
+                    unpack_e8p_subgroup_s8(pl, g, e8p_tab, w_s8);
+                    const __m256i wu0 = _mm256_add_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(w_s8 + 0)), bias4);
+                    const __m256i wu1 = _mm256_add_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(w_s8 + 32)), bias4);
+                    for (uint32_t t = 0; t < m_tile; ++t) {
+                        const BlockQ8_1_G64& xb = x_rows[t][xb_idx];
+                        if (xb.d == 0.0f) continue;
+                        const __m256i x0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xb.qs + 0));
+                        const __m256i x1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xb.qs + 32));
+                        __m256i dp = _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), wu0, x0);
+                        dp = _mm256_dpbusd_avx_epi32(dp, wu1, x1);
+                        const int32_t isum = hsum256_epi32(dp) - 4 * static_cast<int32_t>(xb.sum_q);
+                        acc[t] += (eff * xb.d) * static_cast<float>(isum);
+                    }
+                } else {
+                    __m256i q0{}, q1{};
+                    if (code_id == CODEC_S2_K) {
+                        avx2_unpack_2bit_16(pl + g * 16, q0, q1);
+                    } else if (code_id == CODEC_S3_K) {
+                        __m256i f0{}, f1{};
+                        avx2_unpack_2bit_16(pl + g * 16, q0, q1);
+                        avx2_unpack_flag_bytes_8(pl + 64 + g * 8, 4, f0, f1);
+                        q0 = _mm256_or_si256(q0, f0);
+                        q1 = _mm256_or_si256(q1, f1);
+                    } else if (code_id == CODEC_S4_K) {
+                        avx2_unpack_nibbles_32(pl + g * 32, q0, q1);
+                    } else if (code_id == CODEC_S5_K) {
+                        __m256i f0{}, f1{};
+                        avx2_unpack_nibbles_32(pl + g * 32, q0, q1);
+                        avx2_unpack_flag_bytes_8(pl + 128 + g * 8, 16, f0, f1);
+                        q0 = _mm256_or_si256(q0, f0);
+                        q1 = _mm256_or_si256(q1, f1);
+                    } else {
+                        __m256i h0{}, h1{};
+                        avx2_unpack_nibbles_32(pl + g * 32, q0, q1);
+                        avx2_unpack_2bit_16(pl + 128 + g * 16, h0, h1);
+                        q0 = _mm256_or_si256(q0, _mm256_slli_epi16(h0, 4));
+                        q1 = _mm256_or_si256(q1, _mm256_slli_epi16(h1, 4));
+                    }
+                    for (uint32_t t = 0; t < m_tile; ++t) {
+                        const BlockQ8_1_G64& xb = x_rows[t][xb_idx];
+                        if (xb.d == 0.0f) continue;
+                        const __m256i x0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xb.qs + 0));
+                        const __m256i x1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xb.qs + 32));
+                        __m256i dp = _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), q0, x0);
+                        dp = _mm256_dpbusd_avx_epi32(dp, q1, x1);
+                        acc[t] += (eff * xb.d) * (static_cast<float>(hsum256_epi32(dp)) - half * xb.sum_q);
+                    }
+                }
+            }
+        }
+        for (uint32_t t = 0; t < m_tile; ++t) y_out_base[static_cast<size_t>(t) * y_stride + r] = acc[t];
+    }
+}
+#undef STRATA_NC_VNNI_FN
+#undef STRATA_NC_VNNI_I8_FN
+#endif
+
 bool cpu_gemm_quant_impl(
     const uint8_t* weight_bytes,
     uint8_t        code_id,
@@ -891,6 +1175,23 @@ bool cpu_gemm_quant_impl(
                     tile128_nz[kt] = nz;
                 }
             }
+#if defined(STRATA_NC_AVX2) && defined(STRATA_NC_HAVE_AVXVNNI)
+            const int vtier = nc_pack_vnni_tier();
+#if defined(STRATA_NC_HAVE_AVXVNNI_INT8)
+            if (vtier >= 2) {
+                gemm_mxfp4_tile_avxvnni_i8(
+                    weight_plane, scale_plane, x_rows,
+                    tile128_nz.empty() ? nullptr : tile128_nz.data(),
+                    m_tile, N_out, K_in, y_out + static_cast<size_t>(t0) * N_out, N_out);
+            } else
+#endif
+            if (vtier >= 1) {
+                gemm_mxfp4_tile_avxvnni(
+                    weight_plane, scale_plane, x_rows,
+                    tile128_nz.empty() ? nullptr : tile128_nz.data(),
+                    m_tile, N_out, K_in, y_out + static_cast<size_t>(t0) * N_out, N_out);
+            } else
+#endif
             gemm_mxfp4_tile(
                 weight_plane,
                 scale_plane,
@@ -953,6 +1254,23 @@ bool cpu_gemm_quant_impl(
                 half_sb_nz[2u * sb + 1u] = nz1;
             }
         }
+#if defined(STRATA_NC_AVX2) && defined(STRATA_NC_HAVE_AVXVNNI)
+        const int vtier = nc_pack_vnni_tier();
+#if defined(STRATA_NC_HAVE_AVXVNNI_INT8)
+        if (vtier >= 2 && code_id == CODEC_S8_K) {
+            gemm_sk_s8k_tile_avxvnni_i8(
+                weight_bytes, x_rows,
+                half_sb_nz.empty() ? nullptr : half_sb_nz.data(),
+                m_tile, N_out, K_in, y_out + static_cast<size_t>(t0) * N_out, N_out);
+        } else
+#endif
+        if (vtier >= 1) {
+            gemm_sk_tile_avxvnni(
+                weight_bytes, code_id, x_rows,
+                half_sb_nz.empty() ? nullptr : half_sb_nz.data(),
+                m_tile, N_out, K_in, tab, y_out + static_cast<size_t>(t0) * N_out, N_out);
+        } else
+#endif
         gemm_sk_tile(
             weight_bytes,
             code_id,
