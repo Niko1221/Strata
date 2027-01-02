@@ -5,9 +5,15 @@ Runs offline on CPU using the Python standard library only. Scans C/C++/CUDA
 source files, directories, or unified `.patch`/`.diff` files and flags
 Linux/5090-only assumptions before a change reaches CI or community hardware.
 
+From the candidate root, compare the same relative directories in two checkouts:
+  python3 tools/validators/msvc_wddm_portability.py --baseline ../main engine/src engine/include --strict
+Both trees use this scanner. Only added findings affect comparison status. Omit
+--baseline to audit every finding, including existing platform-specific code.
+
 Exit codes:
   0  no errors (and no warnings when --strict is set)
   1  portability findings detected
+  2  invalid arguments or comparison inputs
 """
 
 from __future__ import annotations
@@ -16,6 +22,7 @@ import argparse
 import json
 import re
 import sys
+from collections import Counter
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Iterable
@@ -403,6 +410,71 @@ def run_validator(targets: list[Path], *, strict: bool = False) -> tuple[int, di
         lines_scanned += len(numbered)
         all_findings.extend(scan_unit(label, numbered, full_ctx, context))
 
+    return _report(all_findings, len(units), lines_scanned, strict)
+
+
+def _scan_tree(root: Path, targets: list[Path]) -> tuple[int, int, list[tuple[Finding, str]]]:
+    """Preserve full source lines for matching. Diagnostic snippets can be truncated."""
+    rows: list[tuple[Finding, str]] = []
+    files = lines = 0
+    for target in targets:
+        directory = root / target
+        previous_lines = lines
+        for label, numbered, text, _ in _collect_source_units([directory]):
+            name = Path(label).relative_to(root).as_posix()
+            files += 1
+            lines += len(numbered)
+            for finding in scan_unit(name, numbered, text):
+                rows.append((finding, numbered[finding.line - 1][1].strip()))
+        if previous_lines == lines:
+            raise ValueError(f"No supported source lines in {directory}")
+    return files, lines, rows
+
+
+def _compare_trees(baseline: Path, targets: list[Path], strict: bool) -> tuple[int, dict[str, object]]:
+    """Match occurrences within each file before applying the display limit."""
+    baseline = baseline.resolve()
+    candidate = Path.cwd()
+    directories: set[Path] = set()
+    for target in targets:
+        if target.anchor or ".." in target.parts:
+            raise ValueError("Comparison requires relative directory paths without '..'")
+        if any(target.is_relative_to(d) or d.is_relative_to(target) for d in directories):
+            raise ValueError(f"Overlapping comparison target {target}")
+        directories.add(target)
+        before, after = baseline / target, candidate / target
+        if not before.is_dir() or not after.is_dir() or before.samefile(after):
+            raise ValueError(f"Expected distinct directories on both sides for {target}")
+
+    _, _, old = _scan_tree(baseline, targets)
+    files, lines, current = _scan_tree(candidate, targets)
+    remaining = Counter((f.file, f.rule, f.severity, text) for f, text in old)
+    added: list[Finding] = []
+    for f, text in current:
+        key = (f.file, f.rule, f.severity, text)
+        if remaining[key]:
+            remaining[key] -= 1
+        else:
+            added.append(f)
+
+    status, report = _report(added, files, lines, strict)
+    before_counts = Counter(f.severity for f, _ in old)
+    after_counts = Counter(f.severity for f, _ in current)
+    new_counts = Counter(f.severity for f in added)
+    inherited = after_counts - new_counts
+    groups = {
+        "baseline": before_counts,
+        "candidate": after_counts,
+        "inherited": inherited,
+        "added": new_counts,
+        "resolved": before_counts - inherited,
+    }
+    report["comparison"] = {
+        group: {"error": counts["error"], "warning": counts["warning"]} for group, counts in groups.items()
+    }
+    return status, report
+
+def _report(all_findings: list[Finding], files: int, lines_scanned: int, strict: bool) -> tuple[int, dict[str, object]]:
     errors = [f for f in all_findings if f.severity == "error"]
     warnings = [f for f in all_findings if f.severity == "warning"]
     failed = len(errors) > 0 or (strict and len(warnings) > 0)
@@ -414,7 +486,7 @@ def run_validator(targets: list[Path], *, strict: bool = False) -> tuple[int, di
     primary_failure = errors[0].rule if errors else (warnings[0].rule if (strict and warnings) else None)
 
     metrics = {
-        "files_scanned": float(len(units)),
+        "files_scanned": float(files),
         "lines_scanned": float(lines_scanned),
         "error_count": float(len(errors)),
         "warning_count": float(len(warnings)),
@@ -438,9 +510,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("targets", nargs="+", help="Source files, directories, or .patch/.diff files to scan.")
     parser.add_argument("--strict", action="store_true", help="Treat warnings as failures.")
     parser.add_argument("--json", action="store_true", help="Print full JSON report instead of concise lines.")
+    parser.add_argument("--baseline", type=Path, help="Compare relative directories against a separate source tree.")
     args = parser.parse_args(argv)
 
-    exit_code, payload = run_validator([Path(t) for t in args.targets], strict=args.strict)
+    targets = [Path(t) for t in args.targets]
+    if args.baseline is None:
+        exit_code, payload = run_validator(targets, strict=args.strict)
+    else:
+        try:
+            exit_code, payload = _compare_trees(args.baseline, targets, args.strict)
+        except (ValueError, OSError) as exc:
+            parser.error(str(exc))
     if args.json:
         print(json.dumps(payload, indent=2))
     else:
@@ -448,6 +528,10 @@ def main(argv: list[str] | None = None) -> int:
         assert isinstance(findings, list)
         m = payload["metrics"]
         assert isinstance(m, dict)
+        if "comparison" in payload:
+            print("Comparison (errors/warnings). Status and diagnostics cover added findings only.")
+            for group, counts in payload["comparison"].items():
+                print(f"  {group}: {counts['error']}/{counts['warning']}")
         for item in findings:
             print(
                 f"[{item['severity'].upper()}] {item['rule']} {item['file']}:{item['line']}: "
