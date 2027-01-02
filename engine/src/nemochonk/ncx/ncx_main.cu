@@ -1449,8 +1449,8 @@ struct Engine {
                               std::string& err, const std::function<bool()>& cancel_fn = {}, VisionElasticScope* batch_scope = nullptr);
     int cpu_threads = -1, cpu_admit = 3;
     static constexpr int CPU_SHORT_MAX_T = 128;
-    static constexpr size_t CPU_SHORT_MAX_JOBS = 512;
-    int cpu_short_max_t = [] { const char* v = std::getenv("NCX_CPU_SHORT_T"); return v ? std::max(0, std::min(256, std::atoi(v))) : CPU_SHORT_MAX_T; }();
+    static constexpr size_t CPU_SHORT_JOBS_PER_TOKEN = 4;  // room for 4 of the 10 experts of each token
+    int cpu_short_max_t = [] { const char* v = std::getenv("NCX_CPU_SHORT_T"); return v ? std::max(0, std::min(4096, std::atoi(v))) : CPU_SHORT_MAX_T; }();
     size_t cpu_jobs_cap = 8 * TOPK;
     double cpu_short_job_s = 0.0;      // measured amortized CPU wall seconds per 1-token expert in batch mode
     double cpu_short_ref_bytes = 0.0;  // mean slab bytes of the short-prefill calibration batch
@@ -5093,7 +5093,7 @@ void Engine::setup_experts() {
                 ? (size_t)std::max<int>((int)cpu_t, std::min(Tmax, cpu_short_max_t))
                 : cpu_t;
             cpu_jobs_cap = (cpu_t_alloc > 8)
-                ? std::max<size_t>(cpu_t * TOPK, (size_t)std::min<int>((int)cpu_t_alloc * TOPK, (cpu_short_max_t > 128) ? 1024 : (int)CPU_SHORT_MAX_JOBS))
+                ? std::max<size_t>(cpu_t * TOPK, std::min<size_t>(cpu_t_alloc * TOPK, CPU_SHORT_JOBS_PER_TOKEN * (size_t)cpu_short_max_t))
                 : (cpu_t * TOPK);
             cpool.reset(new ncx::NcxCpuExpertPool(thr, pack.e8p));
             h_zf.assign(cpu_t_alloc * LAT, 0.f);
