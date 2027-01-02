@@ -25,6 +25,10 @@ inline float sb_scale(const uint8_t* sb, int j) {
     return D * ((float)sb[2 + j] * (1.0f / 255.0f));
 }
 
+inline float sb_d(const uint8_t* sb) {
+    return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(sb[0] | (sb[1] << 8)))) * (1.0f / 255.0f);
+}
+
 // R rows at once (x loaded once per group for all rows); the 16 (idx, sign) bytes of a 64-weight sub-block come in as
 // two u64 and are split with shifts instead of 16 byte loads
 template <int R>
@@ -176,8 +180,9 @@ void rows_dot_avx2(const Tables& T, int code, const uint8_t* base, int rows, int
 // ---------------- clamped relu^2 + FWHT128 on 16 ymm ----------------
 namespace {
 // rational tanh approximation (the float coefficients of Eigen's generic_fast_tanh_float), clamp at +-7.9053
+// Operand order (x second) preserves NaN through x86 vmaxps/vminps.
 inline __m256 tanh8(__m256 x) {
-    x = _mm256_max_ps(_mm256_min_ps(x, _mm256_set1_ps(7.90531110763549805f)), _mm256_set1_ps(-7.90531110763549805f));
+    x = _mm256_max_ps(_mm256_set1_ps(-7.90531110763549805f), _mm256_min_ps(_mm256_set1_ps(7.90531110763549805f), x));
     const __m256 x2 = _mm256_mul_ps(x, x);
     __m256 p = _mm256_fmadd_ps(x2, _mm256_set1_ps(-2.76076847742355e-16f), _mm256_set1_ps(2.00018790482477e-13f));
     p = _mm256_fmadd_ps(p, x2, _mm256_set1_ps(-8.60467152213735e-11f));
@@ -210,14 +215,15 @@ void post128_avx2(float* h, int mode) {
         }
     }
     if (mode & 2) {
-        const __m256i iota = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
-        for (int len = 1; len < 8; len <<= 1) {
-            const __m256i idx = _mm256_xor_si256(iota, _mm256_set1_epi32(len));
-            const __m256 hi = _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(iota, _mm256_set1_epi32(len)), _mm256_set1_epi32(len)));
-            for (int i = 0; i < 16; ++i) {
-                const __m256 p = _mm256_permutevar8x32_ps(v[i], idx);
-                v[i] = _mm256_blendv_ps(_mm256_add_ps(v[i], p), _mm256_sub_ps(p, v[i]), hi);  // lanes with the bit: partner - self
-            }
+        const __m256 sgn1 = _mm256_setr_ps(0.f, -0.f, 0.f, -0.f, 0.f, -0.f, 0.f, -0.f);
+        const __m256 sgn2 = _mm256_setr_ps(0.f, 0.f, -0.f, -0.f, 0.f, 0.f, -0.f, -0.f);
+        const __m256 sgn4 = _mm256_setr_ps(0.f, 0.f, 0.f, 0.f, -0.f, -0.f, -0.f, -0.f);
+        for (int i = 0; i < 16; ++i) {
+            __m256 x = v[i];
+            x = _mm256_add_ps(_mm256_shuffle_ps(x, x, 0xB1), _mm256_xor_ps(x, sgn1));
+            x = _mm256_add_ps(_mm256_shuffle_ps(x, x, 0x4E), _mm256_xor_ps(x, sgn2));
+            x = _mm256_add_ps(_mm256_permute2f128_ps(x, x, 0x01), _mm256_xor_ps(x, sgn4));
+            v[i] = x;
         }
         for (int d = 1; d < 16; d <<= 1)
             for (int i = 0; i < 16; ++i)
@@ -244,18 +250,20 @@ void rows_e8p_m(const Tables& T, const uint8_t* base, size_t rowb, int s0, int n
         for (int m = 0; m < M; ++m) acc[m] = _mm256_setzero_ps();
         for (int s = s0; s < nsb; ++s) {
             const uint8_t* sb = rowp + (size_t)s * 70;
-            const uint8_t* q = sb + 6;
+            const float d = sb_d(sb);
             for (int j = 0; j < 4; ++j) {
+                uint64_t qw[2];
+                std::memcpy(qw, sb + 6 + 16 * j, 16);
                 __m256 blk[M];
                 for (int m = 0; m < M; ++m) blk[m] = _mm256_setzero_ps();
                 for (int u = 0; u < 8; ++u) {
-                    const int g = 8 * j + u;
-                    const __m256 w = _mm256_xor_ps(_mm256_load_ps(T.e8p_mag[q[2 * g]]),
-                                                   _mm256_castsi256_ps(_mm256_load_si256((const __m256i*)T.sign8[q[2 * g + 1]])));
-                    const int off = s * 256 + 8 * g;
+                    const uint32_t pr = (uint32_t)(qw[u >> 2] >> (16 * (u & 3)));
+                    const __m256 w = _mm256_xor_ps(_mm256_load_ps(T.e8p_mag[pr & 0xFFu]),
+                                                   _mm256_castsi256_ps(_mm256_load_si256((const __m256i*)T.sign8[(pr >> 8) & 0xFFu])));
+                    const int off = s * 256 + 64 * j + 8 * u;
                     for (int m = 0; m < M; ++m) blk[m] = _mm256_fmadd_ps(w, _mm256_loadu_ps(xs[m] + off), blk[m]);
                 }
-                const __m256 sc = _mm256_set1_ps(sb_scale(sb, j));
+                const __m256 sc = _mm256_set1_ps(d * (float)sb[2 + j]);
                 for (int m = 0; m < M; ++m) acc[m] = _mm256_fmadd_ps(blk[m], sc, acc[m]);
             }
         }
@@ -272,6 +280,7 @@ void rows_s3_m(const Tables& T, const uint8_t* base, size_t rowb, int s0, int ns
         for (int m = 0; m < M; ++m) acc[m] = _mm256_setzero_ps();
         for (int s = s0; s < nsb; ++s) {
             const uint8_t* sb = rowp + (size_t)s * 102;
+            const float d = sb_d(sb);
             const uint8_t* lo = sb + 6;
             const uint8_t* hi = sb + 70;
             for (int j = 0; j < 4; ++j) {
@@ -284,7 +293,7 @@ void rows_s3_m(const Tables& T, const uint8_t* base, size_t rowb, int s0, int ns
                     const int off = s * 256 + 8 * g;
                     for (int m = 0; m < M; ++m) blk[m] = _mm256_fmadd_ps(w, _mm256_loadu_ps(xs[m] + off), blk[m]);
                 }
-                const __m256 sc = _mm256_set1_ps(sb_scale(sb, j));
+                const __m256 sc = _mm256_set1_ps(d * (float)sb[2 + j]);
                 for (int m = 0; m < M; ++m) acc[m] = _mm256_fmadd_ps(blk[m], sc, acc[m]);
             }
         }
