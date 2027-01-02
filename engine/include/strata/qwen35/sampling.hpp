@@ -47,7 +47,7 @@ inline std::vector<int32_t> penalty_history_start(const std::vector<int32_t>& pr
     return std::vector<int32_t>(1, prompt.back());
 }
 
-/// A sampled request that drafts (the rule is from the storm-ace fork, f74984a171): the sampled token for a row a draft proposed `draft` for (speculative
+/// A sampled request that drafts (adapted from storm-ace/Strata f74984a171, MIT: most of sample_spec() and the Judge interface of spec_step() are storm-ace's): the sampled token for a row a draft proposed `draft` for (speculative
 /// sampling with a one-token draft): the draft is kept with the probability p(draft) of the distribution `sample` draws
 /// from, else the token is drawn from that distribution without the draft.  The result has exactly `sample`'s
 /// distribution (not its random stream); it returns `draft` when kept.
