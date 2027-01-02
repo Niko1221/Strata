@@ -5,6 +5,7 @@
 #include <cuda_fp16.h>
 #include <cstdint>
 #include <atomic>
+#include "strata/kernels/dp4a.hpp"   // STRATA_DP4A: __dp4a from sm_61 on, the same dot in registers below
 #if !defined(STRATA_USE_HIP)
 #include <mma.h>
 #endif
@@ -123,8 +124,8 @@ __device__ __forceinline__ void row_dot(const uint8_t* rowp, int nsb, const void
             if (Q8) {
                 const Q8Blk& xb = aq[static_cast<size_t>(t0 + t) * (K >> 6) + sb * 4 + g];
                 const int x0 = *reinterpret_cast<const int*>(xb.qs + in_g), x1 = *reinterpret_cast<const int*>(xb.qs + in_g + 4);
-                int isum = __dp4a(static_cast<int>(w[0]), x0, 0);
-                isum = __dp4a(static_cast<int>(w[1]), x1, isum);
+                int isum = STRATA_DP4A(static_cast<int>(w[0]), x0, 0);
+                isum = STRATA_DP4A(static_cast<int>(w[1]), x1, isum);
                 if (CODE == 8) acc[t] += eff * xb.d * static_cast<float>(isum);
                 else acc[t] += eff * (xb.d * static_cast<float>(isum) - Sk<CODE>::kHalf * xb.s * 0.125f);
             } else {
