@@ -168,6 +168,11 @@ const store = {
 // draws it; only an engine that does not report its expert count falls back to the cache's share of the card's memory.
 function expertsInVramPct(eng, hw) {
   if (eng.expert_slots > 0 && eng.experts > 0) return Math.min(100, (100 * eng.expert_slots) / eng.experts);
+  // Older ds4 builds report the two placement counts without a total. ram_experts is part of cpu_experts.
+  if (eng.engine_kind === "ds4" && eng.experts == null && eng.expert_slots > 0 &&
+      Number.isInteger(eng.cpu_experts) && eng.cpu_experts >= 0) {
+    return (100 * eng.expert_slots) / (eng.expert_slots + eng.cpu_experts);
+  }
   const cacheBytes = (eng.expert_cache_mib || 0) * 1048576;
   return hw.gpu_mem_total ? Math.min(100, (100 * cacheBytes) / hw.gpu_mem_total) : 0;
 }
@@ -1250,8 +1255,8 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
 
   // context fill (#4636): the running request in its parts, else the last one
   renderContext(live, eng, last, on);
-  const cacheBytes = (eng.expert_cache_mib || 0) * 1048576;
-  $("slots-text").textContent = eng.expert_slots ? `${fmt(eng.expert_slots)} · ${gb(cacheBytes)} GB` : "–";
+  const cacheSize = eng.expert_cache_mib == null ? "" : ` · ${gb(eng.expert_cache_mib * 1048576)} GB`;
+  $("slots-text").textContent = eng.expert_slots ? `${fmt(eng.expert_slots)}${cacheSize}` : "–";
   $("slots-bar").style.width = `${expertsInVramPct(eng, hw)}%`;
   $("ram-text").textContent = hw.ram_total ? `${gb(hw.ram_used)} / ${gb(hw.ram_total, 0)} GB` : "–";
   const ramPct = percent(hw.ram_used, hw.ram_total) ?? 0;

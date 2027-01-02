@@ -443,6 +443,45 @@ class ExpertsInVramBar(unittest.TestCase):
         self.assertIn('$("slots-bar").style.width = `${expertsInVramPct(eng, hw)}%`;', js)
         return fn.group(0)
 
+    def test_missing_expert_cache_size(self):
+        import shutil
+        import subprocess
+        from serve.server import StrataEngine
+
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node is not installed")
+        engine = StrataEngine.__new__(StrataEngine)
+        engine.info = {}
+        engine._update_info("INFO expert_slots=2247 engine_kind=ds4 cpu_experts=13113 ram_experts=13113 engine=ds4-0.1")
+        js = (Path(__file__).parent / "web" / "app.js").read_text(encoding="utf-8")
+        formats = js[js.index("const numberFormats"):js.index("\n", js.index("const gb ="))]
+        row = js[js.index("\n", js.index("  renderContext(live, eng, last, on);")):js.index('  $("ram-text").textContent')]
+        script = formats + "\n" + self.source() + """
+const hw = {gpu_mem_used: 40544940032};
+const slots = {}, bar = {style: {}};
+const $ = id => id === "slots-text" ? slots : bar;
+function render(eng) {
+""" + row + """
+  return [slots.textContent, bar.style.width];
+}
+const info = """ + json.dumps(engine.info) + """;
+console.log(JSON.stringify([render(info), render({...info, expert_cache_mib: 0}),
+                            render({...info, expert_cache_mib: 1536, experts: 4494}),
+                            render({...info, cpu_experts: 0})]));
+"""
+        out = subprocess.run([node, "-e", script], capture_output=True, encoding="utf-8", timeout=60)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        missing, zero, known, resident = json.loads(out.stdout)
+        self.assertNotIn("GB", missing[0])
+        self.assertEqual("".join(c for c in missing[0] if c.isdecimal()), "2247")
+        self.assertAlmostEqual(float(missing[1][:-1]), 14.63, places=2)
+        self.assertTrue(zero[0].endswith(" GB"))
+        self.assertEqual("".join(c for c in zero[0] if c.isdecimal()), "224700")
+        self.assertEqual("".join(c for c in known[0] if c.isdecimal()), "224715")
+        self.assertEqual(known[1], "50%")
+        self.assertEqual(resident[1], "100%")
+
     def test_the_bar_counts_experts(self):
         import shutil
         import subprocess
