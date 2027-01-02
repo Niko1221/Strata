@@ -297,14 +297,9 @@ if(STRATA_BUILD_CONVERSATION_TESTS)
   # the incremental-save watermark: pure host bookkeeping on SessionState, no device
   # (0248 view ruling, WATERMARK): the test includes session.hpp for the doorbell fields (kv_first_dirty,
   # session_gate_watermark), and session.hpp unconditionally includes <cuda_runtime.h> - the test therefore
-  # cannot compile in a CPU-only build, and session.hpp is upstream-owned.  The registration is confined to
-  # the device flavors, where the hip_compat shim resolves the include: the HIP-side gate runs the test with
-  # its fork-era coverage.  The test itself is untouched.
-  if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
-    add_executable(session_watermark_test src/core/session_watermark_test.cpp)
-    target_include_directories(session_watermark_test PRIVATE include)
-    add_test(NAME session_watermark_test COMMAND session_watermark_test)
-  endif()
+  # cannot compile in a CPU-only build, and session.hpp is upstream-owned.  The registration moved to the
+  # GPU-side conversation-tests block in cmake/strata_gpu_engine.cmake, where linking strata_engine provides
+  # the hip_compat wiring this include needs; the CPU block cannot supply it.  The test itself is untouched.
   if(STRATA_WITH_LOOP_BUILD)
     add_executable(loop_adapter_test src/kernels/loop_adapter_test.cpp src/core/conversation_file.cpp)
     target_include_directories(loop_adapter_test PRIVATE include)

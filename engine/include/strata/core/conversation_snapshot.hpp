@@ -44,6 +44,12 @@ bool conversation_kv_verify(const ConversationKv& image, const QsaState& state, 
                             int64_t upto, bool include_index, uint64_t& fingerprint, std::string& error);
 // Disk save without a host copy: the layer's authoritative K/V as a streamed source (same bytes and metadata as
 // conversation_kv_save).  Caller synchronizes the device first and keeps the state untouched while it is read.
+// (0248 view ruling: upstream #11316's conversation_kv_source carries no `device` parameter - a state read
+// rides the residency of the state it was captured from, which the staged capture already respects.  The
+// STAGING view's replay had carried a fork-era trailing `int device = 0` declaration beside the replayed
+// 6-argument definition - a hybrid binding every call to an undefined 7-argument symbol; this chain's
+// header never carried that hybrid (its declaration is the clean 6-argument form), and the ruling stands:
+// no defaulted trailing device parameter here.)
 bool conversation_kv_source(SessionKvSource& source, const QsaState& state, const ModelGeometry& g,
                             int64_t upto, bool include_index, std::string& error);
 // The bytes of each K/V part (k, v, k_scale, v_scale, pooled) a snapshot of `upto` tokens holds: no state read.
