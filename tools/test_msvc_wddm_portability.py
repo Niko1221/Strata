@@ -48,6 +48,27 @@ class PortabilityValidatorTests(unittest.TestCase):
                 self.assertEqual(_rules(f"#if OTHER || !defined(_WIN32)\n{statement}"), [(rule, 2)])
                 self.assertEqual(_rules(f"#if !defined(_WIN32) && (A || B)\n{statement}"), [])
 
+    def test_local_device_switch_tracks_value_separately_from_defined(self) -> None:
+        switch = ("#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200) && TOOLKIT\n"
+                  "#define DEVICE 1\n#else\n#define DEVICE 0\n#endif\n")
+        probe = 'asm("tcgen05.mma");'
+        for condition, present in (("DEVICE", False), ("defined(DEVICE)", True),
+                                   ("!DEVICE", True), ("DEVICE || EXTRA", True)):
+            with self.subTest(condition=condition):
+                src = switch + f"#if {condition}\n{probe}\n#endif"
+                self.assertEqual(_rules(src), [("cuda_unguarded_arch_ptx", 7)] if present else [])
+        self.assertEqual(_rules(switch.replace(">= 1200", "< 1200") +
+                                f"#if DEVICE\n{probe}\n#endif"), [("cuda_unguarded_arch_ptx", 7)])
+
+    def test_unknown_macro_changes_keep_diagnostics(self) -> None:
+        src = '#define FAST 0\n{}\n#if FAST\nasm("tcgen05.mma");\n#endif'
+        for change in ("#undef FAST\n#define FAST 1", "#define FAST FEATURE",
+                       "#if OPTION\n#define FAST 1\n#endif", '#include "options.h"',
+                       '#pragma pop_macro("FAST")', "#define FAST 0 \\\n || 1"):
+            with self.subTest(change=change):
+                self.assertEqual(_rules(src.format(change)), [("cuda_unguarded_arch_ptx", 4 + change.count("\n"))])
+        self.assertEqual(_rules(src.format("#if 0\n#define FAST 1\n#endif")), [])
+
     def test_nested_guards_and_continuations(self) -> None:
         src = """#if defined(_WIN32)
 # if defined(__linux__) || \\

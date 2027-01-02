@@ -151,6 +151,8 @@ _HIP = {"__HIPCC__": True, "STRATA_USE_HIP": True, "__CUDACC__": False}
 _OLDER_CUDA = {"__CUDA_ARCH__": True, "__CUDACC__": True, "__HIPCC__": False,
                "__CUDA_ARCH_FEAT_SM120_ALL": False, "__CUDA_ARCH_FEAT_SM121_ALL": False}
 _BRANCH = re.compile(r"^\s*#\s*(ifdef|ifndef|if|elif|else|endif)\b(.*)")
+_MACRO = re.compile(r"^\s*#\s*(define|undef)\s+(\w+)(.*)")
+_MAY_CHANGE_MACROS = re.compile(r"^\s*#\s*(?:include|include_next|import|pragma\s+pop_macro)\b")
 _DEFINED = re.compile(r"defined\s*(?:\(\s*(\w+)\s*\)|\s+(\w+))")
 _TOKENS = re.compile(
     r'//[^\n]*|/\*.*?(?:\*/|\Z)|R"(?P<sep>[^\s()\\]{0,16})\(.*?\)(?P=sep)"'
@@ -175,7 +177,7 @@ def _mask(source: str, cuda: bool) -> tuple[list[str], set[int]]:
     return code.split("\n"), asm_lines
 
 
-def _condition(expr: str, target: dict[str, bool], depth: int = 0) -> bool | None:
+def _condition(expr: str, target: dict[str, bool], literals: dict[str, bool], depth: int = 0) -> bool | None:
     """Three-valued evaluation of simple project guards. Unsupported expressions stay unknown."""
     expr = expr.strip()
     if depth > 32 or not expr or "?" in expr:
@@ -183,10 +185,11 @@ def _condition(expr: str, target: dict[str, bool], depth: int = 0) -> bool | Non
     if expr in ("0", "1"):
         return expr == "1"
     if expr.isidentifier():
-        return target.get(expr)
+        return literals.get(expr, target.get(expr))
     defined = _DEFINED.fullmatch(expr)
     if defined:
-        return target.get(defined[1] or defined[2])
+        name = defined[1] or defined[2]
+        return name in literals or target.get(name)
     if target is _OLDER_CUDA:
         match = re.fullmatch(r"__CUDA_ARCH__\s*(>=|==|<|!=)\s*(?:1200|1210)", expr)
         if match:
@@ -204,14 +207,14 @@ def _condition(expr: str, target: dict[str, bool], depth: int = 0) -> bool | Non
             if token[0] == "||":
                 break
     if split >= 0:
-        a = _condition(expr[:split], target, depth + 1)
-        b = _condition(expr[split + 2:], target, depth + 1)
+        a = _condition(expr[:split], target, literals, depth + 1)
+        b = _condition(expr[split + 2:], target, literals, depth + 1)
         decisive = expr[split:split + 2] == "||"
         return decisive if decisive in (a, b) else (None if None in (a, b) else not decisive)
     if expr.startswith("(") and expr.endswith(")"):
-        return _condition(expr[1:-1], target, depth + 1)
+        return _condition(expr[1:-1], target, literals, depth + 1)
     if expr.startswith("!"):
-        inner = _condition(expr[1:], target, depth + 1)
+        inner = _condition(expr[1:], target, literals, depth + 1)
         return None if inner is None else not inner
     return None
 
@@ -221,8 +224,22 @@ def _branches(code: list[str], target: dict[str, bool]) -> list[bool | None]:
     active: bool | None = True
     pending: list[tuple[bool | None, bool | None]] = []
     states: list[bool | None] = []
+    literals: dict[str, bool] = {}
     for i, line in enumerate(code):
-        if "#" in line and (directive := _BRANCH.match(line)):
+        if "#" not in line or (i and code[i - 1].endswith("\\")):
+            states.append(active)
+            continue
+        # A possible mutation invalidates the fact. Never guess the value
+        # of an external switch or treat a defined zero as undefined.
+        if active is not False and (macro := _MACRO.match(line)):
+            op, name, body = macro.groups()
+            if active is True and op == "define" and body.strip() in ("0", "1"):
+                literals[name] = body.strip() == "1"
+            else:
+                literals.pop(name, None)
+        elif active is not False and _MAY_CHANGE_MACROS.match(line):
+            literals.clear()
+        elif directive := _BRANCH.match(line):
             kind, expr = directive.groups()
             if kind == "endif":
                 active = pending.pop()[0] if pending else True
@@ -236,7 +253,7 @@ def _branches(code: list[str], target: dict[str, bool]) -> list[bool | None]:
                     expr = expr[:-1] + code[i]
                 if kind in ("ifdef", "ifndef"):
                     expr = ("!" if kind == "ifndef" else "") + "defined(" + expr.strip() + ")"
-                value = _condition(expr, target) if kind != "else" else True
+                value = _condition(expr, target, literals) if kind != "else" else True
                 active = False if value is False else eligible and value
                 remaining = False if value is True else eligible if value is False else eligible and None
                 pending.append((parent, remaining))
