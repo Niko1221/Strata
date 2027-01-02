@@ -78,22 +78,14 @@ inline std::vector<std::pair<std::string, std::string>> gfx103_discrete_exact_en
         // #12358 / #12488: single-pass 0-ULP wide MMVQ (T=9..16, groups=1) prevents Win11 gfx1030
         // split_wide_lookup (groups=2) 122 s warmup deadlock and improves edit throughput (+22%).
         {"STRATA_MMVQ_WIDE_EXACT", "1"},
-#else
-        {"STRATA_PCIE_SIDE", "1"},
 #endif
-        // STRATA_VERIFY_ASYNC_LAUNCH and GPU_ENABLE_PAL_SDMA stay opt-in: enabling them by default
-        // caused a -22%..-29% MTP decode regression on discrete RDNA2 (#10752, #10720).
-        // STRATA_PCIE_SIDE runs the PCIe expert share beside the VRAM-hit experts instead of serially
-        // after them: +5-6% decode TG on Linux gfx1030, but regresses Windows WDDM RDNA2 decode
-        // by -19%..-26% (+44.2 MiB DXGI shared excess, #12248), so gate it to Linux on Q4-Lite.
+        // STRATA_VERIFY_ASYNC_LAUNCH, GPU_ENABLE_PAL_SDMA and STRATA_PCIE_SIDE stay opt-in: enabling
+        // them by default caused -22%..-29% MTP decode (#10752, #10720), -19%..-26% Windows WDDM
+        // RDNA2 decode (#12248), and -12% Linux RDNA2 decode in long sessions (87-245K ctx, paired
+        // frozen-session replays; short/warm regimes measure neutral). Side-stream scheduling only
+        // pays its per-round sync cost back when the PCIe share can overlap useful work.
     };
-#if defined(STRATA_Q4_LITE)
-    if (!windows) {
-        t.push_back({"STRATA_PCIE_SIDE", "1"});
-    }
-#else
     (void) windows;
-#endif
     if (strata::kernels::gfx_arch_is(gcn_arch, "gfx1030")) {
         t.push_back({"STRATA_Q8_PACKED", "1"});
         t.push_back({"STRATA_Q6_PACKED", "1"});
