@@ -171,5 +171,73 @@ __atomic_load_n(p, order);"""
             self.assertEqual(payload["metrics"]["error_count"], 0.0)
 
 
+class BaselineTests(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.enterContext(contextlib.chdir(tmp.name))
+        self.base = Path("main/src")
+        self.src = Path("src")
+        self.base.mkdir(parents=True)
+        self.src.mkdir()
+
+    def compare(self, *args: str) -> tuple[int, dict]:
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = portability_main(["--baseline", "main", "src", "--json", *args])
+        return rc, json.loads(buf.getvalue())
+
+    def test_shift_and_duplicate_past_display_limit(self) -> None:
+        issue = "#include <unistd.h>\n"
+        (self.base / "a.cpp").write_text(issue * 60)
+        (self.src / "a.cpp").write_text("\n" + issue * 60)
+        rc, result = self.compare("--strict")
+        self.assertEqual(rc, 0)
+        self.assertEqual(result["comparison"]["inherited"]["error"], 60)
+        self.assertEqual(run_validator([self.src])[1]["metrics"]["error_count"], 60)
+        (self.src / "a.cpp").write_text("\n" + issue * 61)
+        rc, result = self.compare()
+        self.assertEqual(rc, 1)
+        self.assertEqual(result["metrics"]["error_count"], 1)
+        self.assertEqual(result["findings"][0]["line"], 62)
+
+    def test_removals_cannot_cancel_different_files_or_truncated_lines(self) -> None:
+        line = " " + "int n = " + "1 + " * 35
+        old = line + "__builtin_clz(x);\n"
+        (self.base / "a.cpp").write_text(old + "#include <unistd.h>\n")
+        (self.src / "a.cpp").write_text(line + "__builtin_ctz(x);\n")
+        (self.src / "b.cpp").write_text("#include <unistd.h>\n")
+        rc, result = self.compare()
+        self.assertEqual(rc, 1)
+        self.assertEqual(result["comparison"]["resolved"]["error"], 2)
+        self.assertEqual(result["comparison"]["added"]["error"], 2)
+
+    def test_removing_guard_and_strict_warning(self) -> None:
+        issue = "#include <unistd.h>\n"
+        (self.base / "a.cpp").write_text("#ifndef _WIN32\n" + issue + "#endif\n")
+        (self.src / "a.cpp").write_text(issue)
+        self.assertEqual(self.compare()[0], 1)
+        (self.src / "a.cpp").write_text("for (int n : {1, 2}) {}\n")
+        self.assertEqual(self.compare()[0], 0)
+        self.assertEqual(self.compare("--strict")[0], 1)
+
+    def test_overlapping_targets_rejected(self) -> None:
+        for tree in self.base, self.src:
+            (tree / "nested").mkdir()
+            (tree / "nested/a.cpp").write_text("int x;\n")
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as exc:
+            self.compare("src/nested")
+        self.assertEqual(exc.exception.code, 2)
+
+    def test_invalid_comparison_never_passes(self) -> None:
+        (self.src / "a.cpp").write_text("int x;\n")
+        for root, target in [("missing", "src"), ("main", "src"), (".", "src"),
+                             ("main", "../src"), ("main", "src/a.cpp"), ("main", "a.diff")]:
+            with self.subTest(root=root, target=target), contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as exc:
+                    portability_main(["--baseline", root, target])
+                self.assertEqual(exc.exception.code, 2)
+
+
 if __name__ == "__main__":
     unittest.main()
