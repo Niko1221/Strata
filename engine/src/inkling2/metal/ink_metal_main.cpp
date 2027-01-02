@@ -24,7 +24,7 @@
 #endif
 
 #ifndef INK_VERSION
-#define INK_VERSION "0.1.83"
+#define INK_VERSION "0.1.101"
 #endif
 
 namespace ink_metal {
@@ -50,6 +50,7 @@ bool InkMetalRunner::compile_shaders(const std::string& kernel_dir, std::string&
     const std::string iq_src = find_emb("ink_metal_iq_grids.metal");
     if (!compile_one("ink_metal_codecs.metal", lib_codecs, iq_src)) return false;
     if (!compile_one("ink_metal_ops.metal", lib_ops)) return false;
+    ops_src_text = find_emb("ink_metal_ops.metal");
     if (!compile_one("ink_metal_dspark.metal", lib_dspark)) return false;
     if (!compile_one("ink_metal_vision.metal", lib_vis)) return false;
     {
@@ -86,6 +87,11 @@ bool InkMetalRunner::compile_shaders(const std::string& kernel_dir, std::string&
         if (lib_codecs < 0) { err = "MSL compile failed (" + cp + "): " + why; return false; }
     }
     if (!compile_file("ink_metal_ops.metal", lib_ops)) return false;
+    {
+        std::string op = kernel_dir.empty() ? "ink_metal_ops.metal" : (kernel_dir + "/ink_metal_ops.metal");
+        FILE* fo = std::fopen(op.c_str(), "rb");
+        if (fo) { char b[65536]; size_t n; while ((n = std::fread(b, 1, sizeof b, fo)) > 0) ops_src_text.append(b, n); std::fclose(fo); }
+    }
     if (!compile_file("ink_metal_dspark.metal", lib_dspark)) return false;
     if (!compile_file("ink_metal_vision.metal", lib_vis)) return false;
     {

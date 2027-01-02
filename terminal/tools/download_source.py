@@ -235,6 +235,22 @@ def rewrite_update_url(url: str, mirror_base: str) -> str | None:
     return cand if p.scheme in ("http", "https") and p.netloc else None
 
 
+_PINNED_OFFICIAL_RELEASE_RE = __import__("re").compile(
+    r"^https?://(?:www\.)?github\.com/niko1221/strata/releases/download/[^/]+/strata-feed[^/]*\.json$",
+    __import__("re").IGNORECASE,
+)
+
+
+def is_pinned_official_release_feed(url: str | None) -> bool:
+    """True when `url` points at a version-specific GitHub release feed of Niko1221/Strata
+    (`.../releases/download/<tag>/strata-feed*.json`). Remembered state MUST NEVER trap automatic
+    checks on an older release tag (#12388); explicit `--feed`, `STRATA_UPDATE_FEED`, custom
+    Settings feed URLs, and non-GitHub mirrors remain honored."""
+    if not isinstance(url, str):
+        return False
+    return bool(_PINNED_OFFICIAL_RELEASE_RE.match(url.strip()))
+
+
 def _is_remote_http(url: str) -> bool:
     try:
         p = urllib.parse.urlparse(url)
@@ -267,6 +283,12 @@ def update_feed_plan(official_feed: str, home: "str | os.PathLike[str] | None" =
             if rw and rw != target_url and rw not in out:
                 out.append(rw)
         return out
+
+    # #12388: Never let a remembered version-specific GitHub release URL (`.../releases/download/v.../strata-feed*.json`)
+    # trap automatic update checks on an old release forever. Explicit `--feed`, `STRATA_UPDATE_FEED`, saved
+    # `update_feed_url`, custom feeds, and mirrors are untouched.
+    if is_pinned_official_release_feed(remembered):
+        remembered = None
 
     # Explicit --feed or STRATA_UPDATE_FEED always sets primary.
     direct = (feed_override or "").strip() or env_feed

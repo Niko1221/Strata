@@ -930,6 +930,7 @@ struct SuffixPeekResult {
     int width = 0;                     // recommended block width W in {0, 1, 2, 4, 8, 16, 32, 64}
     bool from_cursor = false;          // true when served from locked O(1) cursor
     bool from_gen = false;             // true when matched in Table B (generated output)
+    int source = 0;                    // kSource* origin (raw SAM, cursor, or shadow view)
 
     bool has_draft() const noexcept {
         return draft_len >= 1 && static_cast<int>(draft_tokens.size()) == draft_len;
@@ -1102,6 +1103,7 @@ public:
         res.tentative_cursor = best_end;
         res.from_cursor = from_cur;
         res.from_gen = from_gen;
+        res.source = from_cur ? kSourceRawSam : kSourceRawSam;
         if (res.can_wide64() && max_width >= 64) {
             res.width = 64;
         } else if (res.can_wide32() && max_width >= 32) {
@@ -1124,17 +1126,90 @@ public:
         return peek_result(max_width);
     }
 
+    // Shadow-aware lookup: checks locked shadow cursor, raw SAM/Table B, and (when ShadowCodec
+    // is bound and raw match is absent or < 12 tokens) lazy JSON/Diff/Line-number shadow views.
+    SuffixPeekResult peek_with_shadow(int32_t anchor_tok, int max_width) {
+        if (hist_.empty() || hist_.back() != anchor_tok || max_width < 2) return SuffixPeekResult{};
+        auto fill_from_buf = [&](const std::vector<int32_t>& buf, int end_pos, int match_len,
+                                 int src, bool from_cur, bool from_gen) -> SuffixPeekResult {
+            SuffixPeekResult out;
+            const int cap_draft = std::min(std::max(0, max_width - 1), kMaxDraft);
+            const bool is_raw = (src == kSourceRawSam);
+            const int lim = is_raw ? (static_cast<int>(buf.size()) - 1) : static_cast<int>(buf.size());
+            int avail = 0;
+            while (avail < cap_draft && end_pos + 1 + avail < lim) {
+                const int32_t t = buf[static_cast<size_t>(end_pos + 1 + avail)];
+                if (!is_raw && t == kShadowSentinel) break;
+                ++avail;
+            }
+            if (avail < 1) return out;
+            out.matched_ctx_len = match_len;
+            out.draft_len = avail;
+            out.tentative_cursor = end_pos;
+            out.from_cursor = from_cur;
+            out.from_gen = from_gen;
+            out.source = src;
+            out.width = (out.can_wide64() && max_width >= 64) ? 64
+                      : (out.can_wide32() && max_width >= 32) ? 32
+                      : adaptive_width(1 + avail, max_width);
+            out.draft_tokens.resize(static_cast<size_t>(avail));
+            for (int i = 0; i < avail; ++i)
+                out.draft_tokens[static_cast<size_t>(i)] = buf[static_cast<size_t>(end_pos + 1 + i)];
+            return out;
+        };
+
+        if (cursor_locked_ && cursor_src_ >= kSourceJsonShadow && cursor_pos_ >= 0) {
+            if (const auto* sb = buffer_for_source(cursor_src_);
+                sb && static_cast<size_t>(cursor_pos_) < sb->size() &&
+                (*sb)[static_cast<size_t>(cursor_pos_)] == anchor_tok) {
+                auto r = fill_from_buf(*sb, cursor_pos_, kMinMatch, cursor_src_, true, false);
+                if (r.has_draft()) return r;
+            }
+        }
+
+        SuffixPeekResult res = peek_result(anchor_tok, max_width);
+        if (shadow_ready() && (!res.has_draft() || res.matched_ctx_len < 12)) {
+            scan_reply_cues();
+            int best_src = kSourceNone, best_end = -1;
+            int best_len = res.has_draft() ? res.matched_ctx_len : 0;
+            auto consider = [&](detail::ShadowView& view, int src) {
+                if (!view.built || view.tokens.size() < static_cast<size_t>(kMinMatch) + 1) return;
+                const auto sm = view.sam.match_external(hist_, view.tokens, kMinMatch, 1, kShadowSentinel);
+                if (sm.end_pos >= 0 && sm.match_len > best_len && (miss_cooldown_ == 0 || sm.match_len >= 5)) {
+                    best_src = src;
+                    best_end = sm.end_pos;
+                    best_len = sm.match_len;
+                }
+            };
+            if (json_cue_.triggered) { ensure_json_view(); consider(json_view_, kSourceJsonShadow); }
+            if (diff_cue_.triggered) { ensure_diff_view(); consider(diff_view_, kSourceDiffShadow); }
+            if (ensure_line_checked()) { ensure_line_view(); consider(line_view_, kSourceLineShadow); }
+            if (best_src != kSourceNone) {
+                if (const auto* sb = buffer_for_source(best_src)) {
+                    auto sr = fill_from_buf(*sb, best_end, best_len, best_src, false, false);
+                    if (sr.has_draft()) return sr;
+                }
+            }
+        }
+        return res;
+    }
+
     // Commit n_committed newly verified tokens into generated output (raw SAM + Table B 3-gram)
-    // and update cursor state.
-    void commit(int n_committed, const int32_t* committed_ids, int next_cursor = -1) {
+    // and update cursor state (for raw SAM or active shadow view).
+    void commit(int n_committed, const int32_t* committed_ids, int next_cursor = -1,
+                int next_src = kSourceRawSam) {
         if (committed_ids && n_committed > 0) {
             append_raw_and_gen3(committed_ids, static_cast<size_t>(n_committed));
         }
         const int n = static_cast<int>(hist_.size());
-        if (next_cursor >= 0 && next_cursor < n - 1 &&
-            hist_[static_cast<size_t>(next_cursor)] == hist_[static_cast<size_t>(n - 1)]) {
+        const auto* src_buf = buffer_for_source(next_src);
+        const bool is_raw = (next_src == kSourceRawSam);
+        const int buf_lim = src_buf ? (is_raw ? (n - 1) : static_cast<int>(src_buf->size())) : 0;
+        if (src_buf && next_cursor >= 0 && next_cursor < buf_lim && n > 0 &&
+            (*src_buf)[static_cast<size_t>(next_cursor)] == hist_[static_cast<size_t>(n - 1)] &&
+            (is_raw || (*src_buf)[static_cast<size_t>(next_cursor)] != kShadowSentinel)) {
             cursor_pos_ = next_cursor;
-            cursor_src_ = kSourceRawSam;
+            cursor_src_ = next_src;
             cursor_locked_ = true;
         } else {
             cursor_pos_ = -1;

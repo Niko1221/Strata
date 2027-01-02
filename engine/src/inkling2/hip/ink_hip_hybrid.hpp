@@ -364,8 +364,15 @@ public:
         is_uma_ = is_uma;
         slot_stride_ = (max_exp_bytes + 63u) & ~size_t(63u);
 
-        if (hipStreamCreateWithFlags(&dma_stream_, hipStreamNonBlocking) != hipSuccess) {
-            err = "hybrid: failed to create dma_stream";
+        if (hipStreamCreateWithFlags(&dma_stream_, hipStreamNonBlocking) != hipSuccess ||
+            hipStreamCreateWithFlags(&d2h_stream_, hipStreamNonBlocking) != hipSuccess ||
+            hipEventCreateWithFlags(&ev_route_done_, hipEventDisableTiming) != hipSuccess ||
+            hipEventCreateWithFlags(&ev_d2h_done_, hipEventDisableTiming) != hipSuccess ||
+            hipEventCreateWithFlags(&ev_step_exps_, hipEventDisableTiming) != hipSuccess ||
+            hipEventCreateWithFlags(&ev_hy_copied_[0], hipEventDisableTiming) != hipSuccess ||
+            hipEventCreateWithFlags(&ev_hy_copied_[1], hipEventDisableTiming) != hipSuccess) {
+            err = "hybrid: failed to create dma/d2h streams";
+            release();
             return false;
         }
         // Double-buffered GPU staging for chunked prefill Matrix-Core expert streaming!
@@ -412,7 +419,8 @@ public:
         const int nd = std::max(D, 2304);
         const unsigned flags = hipHostMallocCoherent | hipHostMallocMapped;
         if (hipHostMalloc(&h_x_,     static_cast<size_t>(nb) * nd * sizeof(float), flags) != hipSuccess ||
-            hipHostMalloc(&h_y_,     static_cast<size_t>(nb) * nd * sizeof(float), flags) != hipSuccess ||
+            hipHostMalloc(&h_y_[0],  static_cast<size_t>(nb) * nd * sizeof(float), flags) != hipSuccess ||
+            hipHostMalloc(&h_y_[1],  static_cast<size_t>(nb) * nd * sizeof(float), flags) != hipSuccess ||
             hipHostMalloc(&h_ids_,   static_cast<size_t>(nb) * top_k * sizeof(int32_t), flags) != hipSuccess ||
             hipHostMalloc(&h_ws_,    static_cast<size_t>(nb) * top_k * sizeof(float), flags) != hipSuccess ||
             hipHostMalloc(&h_step_exps_, 128u * sizeof(GpuExpertDesc), flags) != hipSuccess ||
@@ -555,13 +563,45 @@ public:
     uint64_t prefetches_issued() const noexcept { return prefetches_issued_; }
 
     float* h_x() noexcept { return static_cast<float*>(h_x_); }
-    float* h_y() noexcept { return static_cast<float*>(h_y_); }
+    float* h_y(int idx = 0) noexcept { return static_cast<float*>(h_y_[idx & 1]); }
     int32_t* h_ids() noexcept { return static_cast<int32_t*>(h_ids_); }
     float* h_ws() noexcept { return static_cast<float*>(h_ws_); }
     float* d_cpu_y() noexcept { return reinterpret_cast<float*>(d_cpu_y_.dev_ptr); }
     GpuExpertDesc* h_step_exps() noexcept { return static_cast<GpuExpertDesc*>(h_step_exps_); }
     GpuExpertDesc* d_step_exps() noexcept { return reinterpret_cast<GpuExpertDesc*>(d_step_exps_.dev_ptr); }
     hipStream_t dma_stream() noexcept { return dma_stream_; }
+    hipStream_t d2h_stream() noexcept { return d2h_stream_; }
+    hipEvent_t ev_route_done() noexcept { return ev_route_done_; }
+    hipEvent_t ev_d2h_done() noexcept { return ev_d2h_done_; }
+    hipEvent_t ev_hy_copied(int idx) noexcept { return ev_hy_copied_[idx & 1]; }
+    void wait_step_exps_ready() noexcept {
+        if (step_exps_used_ && ev_step_exps_) {
+            (void)hipEventSynchronize(ev_step_exps_);
+            step_exps_used_ = false;
+        }
+    }
+    void mark_step_exps_copied(hipStream_t st) noexcept {
+        if (ev_step_exps_) {
+            (void)hipEventRecord(ev_step_exps_, st);
+            step_exps_used_ = true;
+        }
+    }
+    int next_hy_slot() noexcept {
+        const int s = hy_cur_;
+        hy_cur_ ^= 1;
+        if (hy_used_[s] && ev_hy_copied_[s]) {
+            (void)hipEventSynchronize(ev_hy_copied_[s]);
+            hy_used_[s] = false;
+        }
+        return s;
+    }
+    void mark_hy_copied(int s, hipStream_t st) noexcept {
+        const int i = s & 1;
+        if (ev_hy_copied_[i]) {
+            (void)hipEventRecord(ev_hy_copied_[i], st);
+            hy_used_[i] = true;
+        }
+    }
     HybridCpuExpertPool& pool() noexcept { return cpu_pool_; }
 
     void release() {
@@ -570,6 +610,19 @@ public:
             (void)hipStreamSynchronize(dma_stream_);
             (void)hipStreamDestroy(dma_stream_);
             dma_stream_ = nullptr;
+        }
+        if (d2h_stream_) {
+            (void)hipStreamSynchronize(d2h_stream_);
+            (void)hipStreamDestroy(d2h_stream_);
+            d2h_stream_ = nullptr;
+        }
+        if (ev_route_done_) { (void)hipEventDestroy(ev_route_done_); ev_route_done_ = nullptr; }
+        if (ev_d2h_done_)   { (void)hipEventDestroy(ev_d2h_done_);   ev_d2h_done_ = nullptr; }
+        if (ev_step_exps_)  { (void)hipEventDestroy(ev_step_exps_);  ev_step_exps_ = nullptr; }
+        step_exps_used_ = false;
+        for (int i = 0; i < 2; ++i) {
+            if (ev_hy_copied_[i]) { (void)hipEventDestroy(ev_hy_copied_[i]); ev_hy_copied_[i] = nullptr; }
+            hy_used_[i] = false;
         }
         for (int i = 0; i < 2; ++i) {
             if (stage_ev_[i]) { (void)hipEventDestroy(stage_ev_[i]); stage_ev_[i] = nullptr; }
@@ -590,10 +643,11 @@ public:
 
 private:
     void free_doorbell() {
-        if (h_x_)   { (void)hipHostFree(h_x_);   h_x_ = nullptr; }
-        if (h_y_)   { (void)hipHostFree(h_y_);   h_y_ = nullptr; }
-        if (h_ids_) { (void)hipHostFree(h_ids_); h_ids_ = nullptr; }
-        if (h_ws_)  { (void)hipHostFree(h_ws_);  h_ws_ = nullptr; }
+        if (h_x_)    { (void)hipHostFree(h_x_);    h_x_ = nullptr; }
+        if (h_y_[0]) { (void)hipHostFree(h_y_[0]); h_y_[0] = nullptr; }
+        if (h_y_[1]) { (void)hipHostFree(h_y_[1]); h_y_[1] = nullptr; }
+        if (h_ids_)  { (void)hipHostFree(h_ids_);  h_ids_ = nullptr; }
+        if (h_ws_)   { (void)hipHostFree(h_ws_);   h_ws_ = nullptr; }
         if (h_step_exps_) { (void)hipHostFree(h_step_exps_); h_step_exps_ = nullptr; }
         strata::hip_uma::free_gpu_buffer(d_step_exps_);
         strata::hip_uma::free_gpu_buffer(d_cpu_y_);
@@ -604,6 +658,14 @@ private:
     bool is_uma_ = false;
     size_t slot_stride_ = 0;
     hipStream_t dma_stream_ = nullptr;
+    hipStream_t d2h_stream_ = nullptr;
+    hipEvent_t ev_route_done_ = nullptr;
+    hipEvent_t ev_d2h_done_ = nullptr;
+    hipEvent_t ev_step_exps_ = nullptr;
+    bool step_exps_used_ = false;
+    hipEvent_t ev_hy_copied_[2]{};
+    bool hy_used_[2]{false, false};
+    int hy_cur_ = 0;
     strata::hip_uma::GpuBuffer d_stage_[2];
     hipEvent_t stage_ev_[2]{};
     hipEvent_t compute_ev_[2]{};
@@ -617,7 +679,7 @@ private:
 
     int db_cap_B_ = 0, db_cap_D_ = 0;
     void* h_x_ = nullptr;
-    void* h_y_ = nullptr;
+    void* h_y_[2]{nullptr, nullptr};
     void* h_ids_ = nullptr;
     void* h_ws_ = nullptr;
     void* h_step_exps_ = nullptr;

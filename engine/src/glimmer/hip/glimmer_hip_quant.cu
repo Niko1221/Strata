@@ -4390,6 +4390,63 @@ k_dequant_q8_0(const uint8_t* __restrict__ src, DstT* __restrict__ dst, int64_t 
     dst[b * 32 + lane] = cvt_f32_dst<DstT>(d * (float)q, fp8_scale);
 }
 
+// Vectorized 128-bit coalesced global store for 8-element aligned BF16/FP16/FP8/F32 tiles.
+template <typename DstT>
+__device__ __forceinline__ void kq_store8_f32(DstT* y, const float (&vals)[8], float fp8_scale) {
+    if constexpr (std::is_same<DstT, __nv_bfloat16>::value) {
+        __nv_bfloat16 b[8];
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) b[k] = kq_f32_to_bf16(vals[k]);
+        uint4 v;
+        memcpy(&v, b, sizeof(v));
+        *reinterpret_cast<uint4*>(y) = v;
+    } else if constexpr (std::is_same<DstT, __half>::value) {
+        __half2 h[4];
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) h[k] = __floats2half2_rn(vals[2 * k], vals[2 * k + 1]);
+        uint4 v;
+        memcpy(&v, h, sizeof(v));
+        *reinterpret_cast<uint4*>(y) = v;
+    } else if constexpr (std::is_same<DstT, uint8_t>::value) {
+        uint32_t lo = 0u, hi = 0u;
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            lo |= static_cast<uint32_t>(hip_f32_to_fp8_e4m3fn(vals[k]     * fp8_scale)) << (8 * k);
+            hi |= static_cast<uint32_t>(hip_f32_to_fp8_e4m3fn(vals[k + 4] * fp8_scale)) << (8 * k);
+        }
+        *reinterpret_cast<uint2*>(y) = make_uint2(lo, hi);
+    } else {
+        *reinterpret_cast<float4*>(y)     = make_float4(vals[0], vals[1], vals[2], vals[3]);
+        *reinterpret_cast<float4*>(y + 4) = make_float4(vals[4], vals[5], vals[6], vals[7]);
+    }
+}
+
+template <typename DstT>
+__device__ __forceinline__ void kq_store8_signed(DstT* y, uint32_t g0, uint32_t g1, uint8_t signs8, float scale, float fp8_scale) {
+    float vals[8];
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        int v0 = (int)((g0 >> (8 * k)) & 0xFFu);
+        if (signs8 & (1u << k)) v0 = -v0;
+        vals[k] = scale * (float)v0;
+        int v1 = (int)((g1 >> (8 * k)) & 0xFFu);
+        if (signs8 & (1u << (k + 4))) v1 = -v1;
+        vals[k + 4] = scale * (float)v1;
+    }
+    kq_store8_f32(y, vals, fp8_scale);
+}
+
+template <typename DstT>
+__device__ __forceinline__ void kq_store8_i8x2(DstT* y, int w0, int w1, float scale, float fp8_scale) {
+    float vals[8];
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        vals[k]     = scale * (float)(int8_t)((w0 >> (8 * k)) & 0xFF);
+        vals[k + 4] = scale * (float)(int8_t)((w1 >> (8 * k)) & 0xFF);
+    }
+    kq_store8_f32(y, vals, fp8_scale);
+}
+
 template <typename DstT>
 __device__ __forceinline__ void kq_store4_signed(DstT* y, uint32_t g, uint8_t signs4, float scale, float fp8_scale) {
     if constexpr (std::is_same<DstT, uint8_t>::value) {
@@ -4431,8 +4488,7 @@ k_dequant_iq2xs(const uint8_t* __restrict__ src, DstT* __restrict__ dst, int64_t
     const uint64_t grid = iq::c_iq2xs_grid[q16 & 511u];
     const uint8_t signs = iq::c_ksigns_iq2xs[q16 >> 9];
     DstT* y = dst + sb * 256 + q_off;
-    kq_store4_signed(y, (uint32_t)grid, signs & 0xFu, scale, fp8_scale);
-    kq_store4_signed(y + 4, (uint32_t)(grid >> 32), (signs >> 4) & 0xFu, scale, fp8_scale);
+    kq_store8_signed(y, (uint32_t)grid, (uint32_t)(grid >> 32), signs, scale, fp8_scale);
 }
 
 template <typename DstT>
@@ -4455,8 +4511,7 @@ k_dequant_iq2s(const uint8_t* __restrict__ src, DstT* __restrict__ dst, int64_t 
     const uint8_t scb = __ldg(p + 74u + (size_t)ib32);
     const float scale = d * (0.5f + (float)((l < 2) ? (scb & 0xFu) : (scb >> 4))) * 0.25f;
     DstT* y = dst + sb * 256 + q_off;
-    kq_store4_signed(y, (uint32_t)grid, sbyte & 0xFu, scale, fp8_scale);
-    kq_store4_signed(y + 4, (uint32_t)(grid >> 32), (sbyte >> 4) & 0xFu, scale, fp8_scale);
+    kq_store8_signed(y, (uint32_t)grid, (uint32_t)(grid >> 32), sbyte, scale, fp8_scale);
 }
 
 template <typename DstT>
@@ -4477,8 +4532,7 @@ k_dequant_iq3xxs(const uint8_t* __restrict__ src, DstT* __restrict__ dst, int64_
     const float scale = d * (0.5f + (float)(aux1 >> 28)) * 0.5f;
     const uint8_t signs = iq::c_ksigns_iq2xs[(aux1 >> (7 * l)) & 127u];
     DstT* y = dst + sb * 256 + q_off;
-    kq_store4_signed(y, g0, signs & 0xFu, scale, fp8_scale);
-    kq_store4_signed(y + 4, g1, (signs >> 4) & 0xFu, scale, fp8_scale);
+    kq_store8_signed(y, g0, g1, signs, scale, fp8_scale);
 }
 
 template <typename DstT>
@@ -4503,8 +4557,7 @@ k_dequant_iq3s(const uint8_t* __restrict__ src, DstT* __restrict__ dst, int64_t 
     const uint8_t sc4 = (ib32 & 1) ? (scb >> 4) : (scb & 0xFu);
     const float scale = d * (1.0f + 2.0f * (float)sc4);
     DstT* y = dst + sb * 256 + q_off;
-    kq_store4_signed(y, g0, sbyte & 0xFu, scale, fp8_scale);
-    kq_store4_signed(y + 4, g1, (sbyte >> 4) & 0xFu, scale, fp8_scale);
+    kq_store8_signed(y, g0, g1, sbyte, scale, fp8_scale);
 }
 
 template <typename DstT>
@@ -4568,11 +4621,13 @@ k_dequant_q2k(const uint8_t* __restrict__ src, DstT* __restrict__ dst, int64_t n
     const float ml = dmin * (float)(scb >> 4);
     const uint8_t* qp = p + 16u + (size_t)(32 * n + hf * 16 + sub8 * 8);
     DstT* y = dst + sb * 256 + q_off;
+    float vals[8];
     #pragma unroll
     for (int k = 0; k < 8; ++k) {
         const uint8_t q = (__ldg(qp + k) >> shift) & 3u;
-        y[k] = cvt_f32_dst<DstT>(fmaf(dl, (float)q, -ml), fp8_scale);
+        vals[k] = fmaf(dl, (float)q, -ml);
     }
+    kq_store8_f32(y, vals, fp8_scale);
 }
 
 template <typename DstT>
@@ -4593,8 +4648,7 @@ k_dequant_iq2xxs(const uint8_t* __restrict__ src, DstT* __restrict__ dst, int64_
     const uint64_t grid = iq::c_iq2xxs_grid[(aux0 >> (8 * l)) & 0xFFu];
     const uint8_t signs = iq::c_ksigns_iq2xs[(aux1 >> (7 * l)) & 127u];
     DstT* y = dst + sb * 256 + q_off;
-    kq_store4_signed(y, (uint32_t)grid, signs & 0xFu, scale, fp8_scale);
-    kq_store4_signed(y + 4, (uint32_t)(grid >> 32), (signs >> 4) & 0xFu, scale, fp8_scale);
+    kq_store8_signed(y, (uint32_t)grid, (uint32_t)(grid >> 32), signs, scale, fp8_scale);
 }
 
 template <typename DstT>
@@ -4617,12 +4671,14 @@ k_dequant_iq4xs(const uint8_t* __restrict__ src, DstT* __restrict__ dst, int64_t
     const float scale = d * (float)(ls - 32);
     const uint8_t* qp = p + 8u + (size_t)(ib * 16 + sub8 * 8);
     DstT* y = dst + sb * 256 + q_off;
+    float vals[8];
     #pragma unroll
     for (int k = 0; k < 8; ++k) {
         const uint8_t b = __ldg(qp + k);
         const int8_t v = iq::c_kvalues_iq4nl[hi_nib ? (b >> 4) : (b & 15u)];
-        y[k] = cvt_f32_dst<DstT>(scale * (float)v, fp8_scale);
+        vals[k] = scale * (float)v;
     }
+    kq_store8_f32(y, vals, fp8_scale);
 }
 
 template <typename DstT>
@@ -4643,11 +4699,13 @@ k_dequant_iq1s(const uint8_t* __restrict__ src, DstT* __restrict__ dst, int64_t 
     const uint32_t gidx = (uint32_t)__ldg(p + 2u + (size_t)(ib32 * 4 + l)) | (((uint32_t)(qhv >> (3 * l)) & 7u) << 8);
     const uint64_t gp = iq::c_iq1s_grid[gidx];
     DstT* y = dst + sb * 256 + q_off;
+    float vals[8];
     #pragma unroll
     for (int k = 0; k < 8; ++k) {
         const int8_t qv = (int8_t)((gp >> (8 * k)) & 0xFFu);
-        y[k] = cvt_f32_dst<DstT>(dl * ((float)qv + delta), fp8_scale);
+        vals[k] = dl * ((float)qv + delta);
     }
+    kq_store8_f32(y, vals, fp8_scale);
 }
 
 template <typename DstT>
@@ -4679,11 +4737,13 @@ k_dequant_iq1m(const uint8_t* __restrict__ src, DstT* __restrict__ dst, int64_t 
     const float delta = (qhb & ((l & 1) ? 0x80u : 0x08u)) ? -0.125f : 0.125f;
     const uint64_t gp = iq::c_iq1s_grid[gidx];
     DstT* y = dst + sb * 256 + q_off;
+    float vals[8];
     #pragma unroll
     for (int k = 0; k < 8; ++k) {
         const int8_t qv = (int8_t)((gp >> (8 * k)) & 0xFFu);
-        y[k] = cvt_f32_dst<DstT>(dl * ((float)qv + delta), fp8_scale);
+        vals[k] = dl * ((float)qv + delta);
     }
+    kq_store8_f32(y, vals, fp8_scale);
 }
 
 template <typename DstT>
@@ -4706,11 +4766,7 @@ k_dequant_rp_q2(const uint8_t* __restrict__ src, DstT* __restrict__ dst, int64_t
     const int w0 = hip_dev::rp_q2_unpack4(b0, neg);
     const int w1 = hip_dev::rp_q2_unpack4(b1, neg);
     DstT* y = dst + sb * 256 + (ib << 5) + (l << 3);
-    #pragma unroll
-    for (int k = 0; k < 4; ++k) {
-        y[k]     = cvt_f32_dst<DstT>(dl * (float)(int8_t)((w0 >> (8 * k)) & 0xFF), fp8_scale);
-        y[k + 4] = cvt_f32_dst<DstT>(dl * (float)(int8_t)((w1 >> (8 * k)) & 0xFF), fp8_scale);
-    }
+    kq_store8_i8x2(y, w0, w1, dl, fp8_scale);
 }
 
 template <typename DstT>
@@ -4744,11 +4800,7 @@ k_dequant_rp_q3(const uint8_t* __restrict__ src, DstT* __restrict__ dst, int64_t
         w1 = hip_dev::rp_q3_unpack4(((u2 >> 6) & 0x03030303u) | ((u1 >> 5) & 0x04040404u));
     }
     DstT* y = dst + sb * 256 + (ib << 5) + (l << 3);
-    #pragma unroll
-    for (int k = 0; k < 4; ++k) {
-        y[k]     = cvt_f32_dst<DstT>(dl * (float)(int8_t)((w0 >> (8 * k)) & 0xFF), fp8_scale);
-        y[k + 4] = cvt_f32_dst<DstT>(dl * (float)(int8_t)((w1 >> (8 * k)) & 0xFF), fp8_scale);
-    }
+    kq_store8_i8x2(y, w0, w1, dl, fp8_scale);
 }
 
 template <typename DstT>
@@ -4767,12 +4819,14 @@ k_dequant_rp_q4_iq3s(const uint8_t* __restrict__ src, DstT* __restrict__ dst, in
     const float dl = d * (float)(1 + 2 * (int)((sc8 >> (4 * ib)) & 0x0Fu));
     const uint8_t* qp = p + ib * 16 + sub8 * 8;
     DstT* y = dst + sb * 256 + (ib << 5) + (hi_nib << 4) + (sub8 << 3);
+    float vals[8];
     #pragma unroll
     for (int k = 0; k < 8; ++k) {
         const uint8_t b = __ldg(qp + k);
         const int q = hi_nib ? (b >> 4) : (b & 0x0Fu);
-        y[k] = cvt_f32_dst<DstT>(dl * (float)(2 * q - 15), fp8_scale);
+        vals[k] = dl * (float)(2 * q - 15);
     }
+    kq_store8_f32(y, vals, fp8_scale);
 }
 
 template <typename DstT>
@@ -4795,11 +4849,7 @@ k_dequant_rp_q4_iq3xxs(const uint8_t* __restrict__ src, DstT* __restrict__ dst, 
     const int w0 = hi_nib ? v0.y : v0.x;
     const int w1 = hi_nib ? v1.y : v1.x;
     DstT* y = dst + sb * 256 + (ib << 5) + (hi_nib << 4) + (sub8 << 3);
-    #pragma unroll
-    for (int k = 0; k < 4; ++k) {
-        y[k]     = cvt_f32_dst<DstT>(dl * (float)(int8_t)((w0 >> (8 * k)) & 0xFF), fp8_scale);
-        y[k + 4] = cvt_f32_dst<DstT>(dl * (float)(int8_t)((w1 >> (8 * k)) & 0xFF), fp8_scale);
-    }
+    kq_store8_i8x2(y, w0, w1, dl, fp8_scale);
 }
 
 // ---- GPU Load-Time 100% Lossless IQ* -> Zero-LUT Repacker Kernels (1 thread / 256-elem superblock) ----

@@ -1,6 +1,7 @@
 import { tr } from '../lib/i18n';
 import { useEffect, useRef, type PointerEvent, type RefObject } from 'react';
 import { DEFAULT_PREVIEW_FRACTION, pointerPreviewFraction, previewWidth } from '../lib/preview-layout';
+import { clientXInRectSpace } from '../lib/overlay-place';
 export function PreviewResizeHandle({ container, total, fraction, onChange, controls }: {
     container: RefObject<HTMLDivElement | null>;
     total: number;
@@ -15,7 +16,7 @@ export function PreviewResizeHandle({ container, total, fraction, onChange, cont
     function startDrag(e: PointerEvent<HTMLDivElement>) {
         if (e.button !== 0) return;
         e.preventDefault();
-        pointer.current = { id: e.pointerId, offset: e.clientX - e.currentTarget.getBoundingClientRect().left };
+        pointer.current = { id: e.pointerId, offset: clientXInRectSpace(e.clientX) - e.currentTarget.getBoundingClientRect().left };
         e.currentTarget.setPointerCapture(e.pointerId);
         document.documentElement.setAttribute('data-preview-resizing', 'true');
     }
@@ -23,7 +24,7 @@ export function PreviewResizeHandle({ container, total, fraction, onChange, cont
         const drag = pointer.current;
         if (drag?.id !== e.pointerId || !container.current) return;
         const box = container.current.getBoundingClientRect();
-        onChange(pointerPreviewFraction(box.width, box.right, e.clientX - drag.offset));
+        onChange(pointerPreviewFraction(box.width, box.right, clientXInRectSpace(e.clientX) - drag.offset));
     }
     return <div className="preview-resize-handle" role="separator" tabIndex={0} aria-label={tr("Resize preview sidebar")} aria-orientation="vertical" aria-controls={controls} aria-valuemin={min} aria-valuemax={max} aria-valuenow={width} aria-valuetext={`Preview width ${width} pixels`} title={tr("Drag to resize · arrow keys adjust · double-click to reset")} style={{ right: width }} onPointerDown={startDrag} onPointerMove={moveDrag} onPointerUp={e => { if (pointer.current?.id === e.pointerId) {
         if (e.currentTarget.hasPointerCapture(e.pointerId))

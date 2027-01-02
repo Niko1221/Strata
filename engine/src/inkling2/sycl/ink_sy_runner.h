@@ -139,6 +139,7 @@ struct InkSyRunner {
     int* b_slot_tok_off = nullptr;
     int* b_slot_tok_cnt = nullptr;
     int* b_slot_tok_idx = nullptr;
+    int* b_meta_pack = nullptr;       // coalesced metadata upload buffer (7 BCS H2D -> 1 for M=2..64, 0 for M=1!)
 
     float* b_cur = nullptr;
     float* b_res = nullptr;
@@ -343,6 +344,7 @@ struct InkSyRunner {
 
         dfree(b_slot_ids); dfree(b_pos); dfree(b_tok_ids); dfree(b_is_img); dfree(b_img_emb);
         dfree(b_active_slots); dfree(b_slot_tok_off); dfree(b_slot_tok_cnt); dfree(b_slot_tok_idx);
+        dfree(b_meta_pack); b_meta_pack = nullptr;
         dfree(b_cur); dfree(b_res); dfree(b_blocks); dfree(b_prelude); dfree(b_bank_blk); dfree(b_bank_out);
         dfree(b_msgs); dfree(b_in3); dfree(b_cat); dfree(b_ctrl_gate);
         dfree(b_q); dfree(b_k_raw); dfree(b_v_raw); dfree(b_k); dfree(b_v); dfree(b_r);
@@ -490,6 +492,7 @@ struct InkSyRunner {
         b_is_img = dalloc<uint8_t>(MB); b_img_emb = dalloc<float>(MB * D);
         b_active_slots = dalloc<int>(max_slots); b_slot_tok_off = dalloc<int>(max_slots);
         b_slot_tok_cnt = dalloc<int>(max_slots); b_slot_tok_idx = dalloc<int>(MB);
+        b_meta_pack = dalloc<int>(4 * MB + 3 * (size_t)max_slots + 16);
 
         b_cur = dalloc<float>(MB * D); b_res = dalloc<float>(MB * D);
         b_blocks = dalloc<float>(6 * MB * D); b_prelude = dalloc<float>(MB * D);
@@ -678,9 +681,14 @@ struct InkSyRunner {
             bd_part_v = dalloc<float>(256); bd_part_i = dalloc<int>(256); bd_tok_chain = dalloc<int>(8);
         }
 
+        // Pre-upload static IQ grid LUT before any SYCL command-graph recording starts so first-use
+        // inside graph capture (S_K / GGUF_RAW + DFlash 2) never triggers Q().memcpy().wait()!
+        (void)iq_grid_table_dev();
         wait();
         hybrid.init(m);
-        fprintf(stderr, "[ink_sycl] runner ready: slots=%d ctx=%d batch=%d dflash2=%d dspark=%d kv=%s sc=%s hybrid=%d | KV=%.1f MiB SC=%.1f MiB DevAlloc=%.2f GiB\n",
+        fprintf(stderr, "[ink_sycl] runner ready: arch=%s b70_k=%d d2d_kern=%d meta_kern=1 slots=%d ctx=%d batch=%d dflash2=%d dspark=%d kv=%s sc=%s hybrid=%d | KV=%.1f MiB SC=%.1f MiB DevAlloc=%.2f GiB\n",
+                is_bmg_gpu() ? "Battlemage/Xe2" : "Alchemist/Xe",
+                (int)b70_kernels_enabled(), (int)d2d_kernel_mode(),
                 max_slots, max_ctx, max_batch, (int)use_dflash2, (int)use_dspark,
                 use_fp8_kv ? "hybrid-fp8" : "fp16", use_bf16_sc ? "bf16" : "f32", (int)hybrid.active,
                 kv_tot / (1024.0 * 1024.0), sc_tot / (1024.0 * 1024.0),
@@ -1004,13 +1012,59 @@ struct InkSyRunner {
         const int swa_chunk_pos0 = (single_contig && M > swa_safe_cap) ? positions[0] : -1;
 
         if (!record_only) {
-            h2d(b_tok_ids, st_tok, (size_t)M * 4);
-            h2d(b_slot_ids, st_slt, (size_t)M * 4);
-            h2d(b_pos, st_pos, (size_t)M * 4);
-            h2d(b_active_slots, st_as, (size_t)n_active_slots * 4);
-            h2d(b_slot_tok_off, st_off, (size_t)n_active_slots * 4);
-            h2d(b_slot_tok_cnt, st_cnt, (size_t)n_active_slots * 4);
-            h2d(b_slot_tok_idx, st_idx, (size_t)M * 4);
+            // Eliminate BCS copy-engine stalls during decode (#12567):
+            // - M == 1: pass (tok, slot, pos) by value into a 1-WG SG16 kernel (0 BCS H2D calls per decode token!)
+            // - 2 <= M <= 64: coalesce all 7 arrays into 1 H2D + 1 tiny scatter kernel (7 BCS calls -> 1!)
+            if (M == 1 && n_active_slots == 1) {
+                const int t0 = st_tok[0], s0 = st_slt[0], p0 = st_pos[0];
+                int* dt = b_tok_ids; int* ds = b_slot_ids; int* dp = b_pos;
+                int* da = b_active_slots; int* doff = b_slot_tok_off; int* dcnt = b_slot_tok_cnt; int* didx = b_slot_tok_idx;
+                Q().parallel_for(NR(1, 16), [=](sycl::nd_item<1> it) INK_REQD_SG16 {
+                    if (it.get_local_id(0) == 0) {
+                        dt[0] = t0; ds[0] = s0; dp[0] = p0;
+                        da[0] = s0; doff[0] = 0; dcnt[0] = 1; didx[0] = 0;
+                    }
+                });
+            } else if (M <= 64 && b_meta_pack != nullptr) {
+                const int nas = n_active_slots;
+                const int tot = 4 * M + 3 * nas;
+                // Pack contiguously into scratch tail of h_meta_stage? st_* already live inside h_meta_stage,
+                // so assemble into a tiny stack buffer (<= 64*4 + 64*3 = 448 ints = 1.75 KiB) for 1 single H2D!
+                int pack[4 * 64 + 3 * 64];
+                std::memcpy(pack,                   st_tok, (size_t)M * 4);
+                std::memcpy(pack + M,               st_slt, (size_t)M * 4);
+                std::memcpy(pack + 2 * M,           st_pos, (size_t)M * 4);
+                std::memcpy(pack + 3 * M,           st_idx, (size_t)M * 4);
+                std::memcpy(pack + 4 * M,           st_as,  (size_t)nas * 4);
+                std::memcpy(pack + 4 * M + nas,     st_off, (size_t)nas * 4);
+                std::memcpy(pack + 4 * M + 2 * nas, st_cnt, (size_t)nas * 4);
+                h2d(b_meta_pack, pack, (size_t)tot * 4);
+                const int* src = b_meta_pack;
+                int* dt = b_tok_ids; int* ds = b_slot_ids; int* dp = b_pos; int* didx = b_slot_tok_idx;
+                int* da = b_active_slots; int* doff = b_slot_tok_off; int* dcnt = b_slot_tok_cnt;
+                Q().parallel_for(NR((size_t)((tot + 63) / 64), 64), [=](sycl::nd_item<1> it) INK_REQD_SG16 {
+                    const int i = (int)it.get_global_id(0);
+                    if (i < M) {
+                        dt[i]   = src[i];
+                        ds[i]   = src[M + i];
+                        dp[i]   = src[2 * M + i];
+                        didx[i] = src[3 * M + i];
+                    }
+                    if (i < nas) {
+                        da[i]   = src[4 * M + i];
+                        doff[i] = src[4 * M + nas + i];
+                        dcnt[i] = src[4 * M + 2 * nas + i];
+                    }
+                });
+            } else {
+                h2d(b_tok_ids, st_tok, (size_t)M * 4);
+                h2d(b_slot_ids, st_slt, (size_t)M * 4);
+                h2d(b_pos, st_pos, (size_t)M * 4);
+                h2d(b_active_slots, st_as, (size_t)n_active_slots * 4);
+                h2d(b_slot_tok_off, st_off, (size_t)n_active_slots * 4);
+                h2d(b_slot_tok_cnt, st_cnt, (size_t)n_active_slots * 4);
+                h2d(b_slot_tok_idx, st_idx, (size_t)M * 4);
+            }
             if (tree_mode) {
                 *h_tree_meta_stage = *h_tree_meta;
                 h2d(b_tree_meta, h_tree_meta_stage, sizeof(InkSyTreeMeta));

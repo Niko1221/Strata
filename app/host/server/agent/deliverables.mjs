@@ -124,13 +124,25 @@ export class DeliverableTracker {
   #walk(fn, maxFiles = Infinity) {
     if (!this.root) return;
     const t0 = this.now(); let count = 0;
+    const outOfBudget = () => {
+      if (count < maxFiles && this.now() - t0 <= BUDGET_MS) return false;
+      this.truncated = true;
+      if (this.#snapshotting) this.snapshotTruncated = true;
+      return true;
+    };
     const walk = dir => {
       let entries; try { entries = readdirSync(dir, { withFileTypes: true }); } catch { if (this.#snapshotting) this.snapshotTruncated = true; return; }
+      // Check files here before a large subtree can exhaust the shared budget (#11915).
+      const folders = [];
       for (const e of entries) {
-        if (count >= maxFiles || this.now() - t0 > BUDGET_MS) { this.truncated = true; if (this.#snapshotting) this.snapshotTruncated = true; return; }
+        if (outOfBudget()) return;
         const full = join(dir, e.name);
-        if (e.isDirectory()) { if (!SKIP_DIR.test(e.name) && !this.#excluded(full)) walk(full); }
+        if (e.isDirectory()) { if (!SKIP_DIR.test(e.name) && !this.#excluded(full)) folders.push(full); }
         else if (e.isFile()) { count += 1; fn(full); }
+      }
+      for (const folder of folders) {
+        if (outOfBudget()) return;
+        walk(folder);
       }
     };
     walk(this.root);
