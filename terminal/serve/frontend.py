@@ -1516,6 +1516,23 @@ FUNC_END = "</function>"
 # #3441: the opener a model writes when it drifts by a token inside the envelope the template documents:
 # `<=NAME>` (the word `function` dropped), `<function:NAME>`, `<function =NAME>`, or the bare `<NAME>`
 _LOOSE_OPEN = re.compile(r"<\s*(?:function\s*[=:]\s*|=\s*)?([A-Za-z0-9_.\-]+)\s*>")
+
+
+# #7403: a `<function=NAME>` that a low-bit quant stuttered (`bash,`, `bash=command`, `ggrep_text`, `p_present_files`)
+# resolves to the declared tool it repairs; a name that is not declared is returned as it is, never invented.
+def _declared_name(name: str, schemas: dict | None) -> str:
+    if not schemas or name in schemas:
+        return name
+    cand = re.split(r"[,;:\s=]", name, maxsplit=1)[0].strip()
+    if cand in schemas:
+        return cand
+    if len(name) >= 3 and name[0] == name[1] and name[1:] in schemas:
+        return name[1:]
+    if len(name) >= 4 and name[1] == "_" and name[0] == name[2] and name[2:] in schemas:
+        return name[2:]
+    return name
+
+
 # A live Pi turn omitted only the opening angle bracket: `function=write>`.
 # Recovery accepts it only immediately inside an explicit wrapper and only for
 # a declared tool; the ordinary content path never scans for this spelling.
@@ -2982,7 +2999,7 @@ class OutputParser:
         none declared, only where `declared_only` is off."""
         if not self.schemas:
             return not self.declared_only
-        return name in self.schemas or name in self.aliases or self.deferred
+        return name in self.schemas or name in self.aliases or self.deferred or (self.recover and _declared_name(name, self.schemas) in self.schemas)
 
     def _loose_open(self, after: str):
         """#3441: `after` (text after a `<tool_call>`, whitespace dropped) opens a call in a drifted form that names a
@@ -3477,6 +3494,8 @@ class OutputParser:
                 raw_name = rest[a + 10:b]
                 name = raw_name.strip()
                 name = self.aliases.get(name, name)
+                if self.recover:
+                    name = _declared_name(name, self.schemas)
                 if raw_name != raw_name.strip() and name not in self.schemas:
                     return out
                 self.scall = ToolCall(name=name, arguments={})
@@ -4450,6 +4469,8 @@ class OutputParser:
         raw_name = body.strip()[len(FUNC_START):].split(">", 1)[0]
         name = raw_name.strip()
         name = self.aliases.get(name, name)
+        if self.recover:
+            name = _declared_name(name, self.schemas)
         bare, self.bare = self.bare, False
         opener, self._call_open = self._call_open, CALL_START
         try:
