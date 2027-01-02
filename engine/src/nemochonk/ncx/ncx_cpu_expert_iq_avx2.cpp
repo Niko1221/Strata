@@ -10,6 +10,13 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
+#if defined(_MSC_VER)
+#include <intrin.h>
+#elif defined(__x86_64__) || defined(__i386__)
+#include <cpuid.h>
+#endif
 
 namespace ncx::cpux {
 namespace {
@@ -620,6 +627,145 @@ NCX_IQ_FN void dispatch_iq_m_avx2(int code, const uint8_t* base, int nsb, int r0
 #define NCX_IQ_VNNI_PASS 1
 #include "ncx_cpu_expert_iq_avx2.cpp"
 #undef NCX_IQ_VNNI_PASS
+
+#if (defined(_MSC_VER) && _MSC_VER >= 1938) || (defined(__clang__) && __clang_major__ >= 16) || \
+    (!defined(__clang__) && defined(__GNUC__) && __GNUC__ >= 13)
+#define NCX_IQ_HAVE_VNNI_INT8 1
+namespace {
+namespace iq_vnni_int8 {
+#if defined(__GNUC__) || defined(__clang__)
+#define NCX_IQ_I8_FN __attribute__((target("avxvnni,avxvnniint8")))
+#else
+#define NCX_IQ_I8_FN
+#endif
+
+static bool cpu_avxvnni_int8_ok() {
+    static const bool ok = [] {
+        const char* no_vnni = std::getenv("STRATA_NO_AVXVNNI");
+        if (no_vnni && no_vnni[0] == '1') return false;
+        const char* force_isa = std::getenv("STRATA_FORCE_ISA");
+        if (force_isa && (std::strcmp(force_isa, "avx2") == 0 || std::strcmp(force_isa, "avxvnni") == 0)) return false;
+        unsigned r[4] = {0, 0, 0, 0};
+        auto cpuid = [&](unsigned leaf, unsigned sub) {
+#if defined(_MSC_VER)
+            int x[4];
+            __cpuidex(x, (int)leaf, (int)sub);
+            for (int i = 0; i < 4; ++i) r[i] = (unsigned)x[i];
+#else
+            __cpuid_count(leaf, sub, r[0], r[1], r[2], r[3]);
+#endif
+        };
+        cpuid(0, 0);
+        if (r[0] < 7) return false;
+        cpuid(1, 0);
+        if (!((r[2] >> 27) & 1u) || !((r[2] >> 12) & 1u) || !((r[2] >> 29) & 1u)) return false;
+#if defined(_MSC_VER)
+        const unsigned long long xcr0 = _xgetbv(0);
+#else
+        unsigned lo = 0, hi = 0;
+        __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
+        const unsigned long long xcr0 = ((unsigned long long)hi << 32) | lo;
+#endif
+        if ((xcr0 & 0x6u) != 0x6u) return false;
+        cpuid(7, 0);
+        if (!((r[1] >> 5) & 1u) || r[0] < 1) return false;
+        cpuid(7, 1);
+        return (((r[0] >> 4) & 1u) != 0) && (((r[3] >> 4) & 1u) != 0);
+    }();
+    return ok;
+}
+
+template <int M>
+NCX_IQ_I8_FN void rows_q80_m(const uint8_t* base, int nsb, int r0, int nrows, const Q8KBlk* const* qx, float* const* outs) {
+    const size_t rowb = static_cast<size_t>(nsb) * 272u;
+    for (int i = 0; i < nrows; ++i) {
+        const uint8_t* rowp = base + static_cast<size_t>(r0 + i) * rowb;
+        __m256 accf[M];
+        for (int m = 0; m < M; ++m) accf[m] = _mm256_setzero_ps();
+        for (int s = 0; s < nsb; ++s) {
+            uint8_t any_nz = 0;
+            for (int m = 0; m < M; ++m) any_nz |= qx[m][s].nz32;
+            if (!any_nz) continue;
+            const uint8_t* sb = rowp + static_cast<size_t>(s) * 272u;
+            for (int ib = 0; ib < 8; ++ib) {
+                const uint8_t bit = static_cast<uint8_t>(1u << ib);
+                if (!(any_nz & bit)) continue;
+                const uint8_t* blk = sb + ib * 34;
+                const float dw = h2f_avx2(iq_u16(blk));
+                const __m256i wv = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(blk + 2));
+                for (int m = 0; m < M; ++m) {
+                    if (!(qx[m][s].nz32 & bit)) continue;
+                    const __m256i xv = _mm256_load_si256(reinterpret_cast<const __m256i*>(qx[m][s].qs + ib * 32));
+                    const __m256i dp = _mm256_dpbssd_epi32(_mm256_setzero_si256(), wv, xv);
+                    accf[m] = _mm256_fmadd_ps(_mm256_set1_ps(dw * qx[m][s].d), _mm256_cvtepi32_ps(dp), accf[m]);
+                }
+            }
+        }
+        for (int m = 0; m < M; ++m) outs[m][i] = hsum8_ps(accf[m]);
+    }
+}
+
+NCX_IQ_I8_FN static inline void dec_iq4xs_q4(const uint8_t* sb, int ib, __m256i lut, __m128i m0f, __m256i& q4, __m256i& sc32) {
+    const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sb + 8 + ib * 16));
+    const __m128i lo = _mm_and_si128(raw, m0f);
+    const __m128i hi = _mm_and_si128(_mm_srli_epi16(raw, 4), m0f);
+    const __m256i nib = _mm256_inserti128_si256(_mm256_castsi128_si256(lo), hi, 1);
+    q4 = _mm256_shuffle_epi8(lut, nib);
+    const uint8_t scl = sb[4 + (ib >> 1)];
+    const uint16_t sch = iq_u16(sb + 2);
+    const int ls = static_cast<int>(((scl >> (4 * (ib & 1))) & 0x0Fu) | (((sch >> (2 * ib)) & 3u) << 4)) - 32;
+    sc32 = _mm256_set1_epi32(ls);
+}
+
+NCX_IQ_I8_FN void rows_iq4xs_r2(const uint8_t* base, int nsb, int r0, int nrows, const Q8KBlk* qx0, float* out0) {
+    const size_t rowb = static_cast<size_t>(nsb) * 136u;
+    const __m128i m0f = _mm_set1_epi8(0x0F);
+    const __m256i lut = _mm256_broadcastsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i*>(iqtab::kvalues_iq4nl)));
+    int i = 0;
+    for (; i + 1 < nrows; i += 2) {
+        const uint8_t* rowp0 = base + static_cast<size_t>(r0 + i) * rowb;
+        const uint8_t* rowp1 = rowp0 + rowb;
+        __m256 accf0 = _mm256_setzero_ps(), accf1 = _mm256_setzero_ps();
+        for (int s = 0; s < nsb; ++s) {
+            const uint8_t nz = qx0[s].nz32;
+            if (!nz) continue;
+            const uint8_t* sb0 = rowp0 + static_cast<size_t>(s) * 136u;
+            const uint8_t* sb1 = rowp1 + static_cast<size_t>(s) * 136u;
+            _mm_prefetch(reinterpret_cast<const char*>(sb0 + 2048), _MM_HINT_T0);
+            _mm_prefetch(reinterpret_cast<const char*>(sb1 + 2048), _MM_HINT_T0);
+            __m256i acci0 = _mm256_setzero_si256(), acci1 = _mm256_setzero_si256();
+            for (int ib = 0; ib < 8; ++ib) {
+                if (!(nz & static_cast<uint8_t>(1u << ib))) continue;
+                const __m256i xv = _mm256_load_si256(reinterpret_cast<const __m256i*>(qx0[s].qs + ib * 32));
+                __m256i q40, sc0, q41, sc1;
+                dec_iq4xs_q4(sb0, ib, lut, m0f, q40, sc0);
+                dec_iq4xs_q4(sb1, ib, lut, m0f, q41, sc1);
+                acci0 = _mm256_add_epi32(acci0, _mm256_mullo_epi32(_mm256_dpbssd_epi32(_mm256_setzero_si256(), q40, xv), sc0));
+                acci1 = _mm256_add_epi32(acci1, _mm256_mullo_epi32(_mm256_dpbssd_epi32(_mm256_setzero_si256(), q41, xv), sc1));
+            }
+            const float xd = qx0[s].d;
+            accf0 = _mm256_fmadd_ps(_mm256_set1_ps(h2f_avx2(iq_u16(sb0)) * xd), _mm256_cvtepi32_ps(acci0), accf0);
+            accf1 = _mm256_fmadd_ps(_mm256_set1_ps(h2f_avx2(iq_u16(sb1)) * xd), _mm256_cvtepi32_ps(acci1), accf1);
+        }
+        out0[i + 0] = hsum8_ps(accf0);
+        out0[i + 1] = hsum8_ps(accf1);
+    }
+    if (i < nrows) {
+        const Q8KBlk* qp[1] = {qx0};
+        float* op[1] = {out0 + i};
+        iq_vnni::rows_iq_std_m_avx2<DC_IQ4_XS, 1>(base, nsb, r0 + i, 1, qp, op);
+    }
+}
+
+template <int M>
+NCX_IQ_I8_FN void dispatch_q80(const uint8_t* base, int nsb, int r0, int nrows, const Q8KBlk* const* qx, float* const* outs) {
+    rows_q80_m<M>(base, nsb, r0, nrows, qx, outs);
+}
+
+#undef NCX_IQ_I8_FN
+}  // namespace iq_vnni_int8
+}  // namespace
+#endif
 #endif
 
 void quantize_q8k_avx2_buf(const float* x, int nsb, Q8KBlk* out) {
@@ -665,10 +811,28 @@ void rows_dot_iq_m_avx2(int code, const uint8_t* base, int K, int r0, int nrows,
 #if defined(NCX_CPUX_HAVE_AVXVNNI)
 void rows_dot_iq_q8k_avxvnni(int code, const uint8_t* base, int nsb, int r0, int nrows, const Q8KBlk* const* qx, int M, float* const* outs) {
     if (nsb <= 0 || nsb > 32) return;
+#if defined(NCX_IQ_HAVE_VNNI_INT8)
+    const bool use_i8 = (code == DC_Q8_0 || code == DC_IQ4_XS) && iq_vnni_int8::cpu_avxvnni_int8_ok();
+#endif
     for (int m0 = 0; m0 < M; m0 += 4) {
         const int mc = std::min(4, M - m0);
         const Q8KBlk* qp[4]; float* op[4];
         for (int k = 0; k < mc; ++k) { qp[k] = qx[m0 + k]; op[k] = outs[m0 + k]; }
+#if defined(NCX_IQ_HAVE_VNNI_INT8)
+        if (use_i8 && (code == DC_Q8_0 || mc == 1)) {
+            if (code == DC_IQ4_XS) {
+                iq_vnni_int8::rows_iq4xs_r2(base, nsb, r0, nrows, qp[0], op[0]);
+            } else {
+                switch (mc) {
+                    case 1: iq_vnni_int8::dispatch_q80<1>(base, nsb, r0, nrows, qp, op); break;
+                    case 2: iq_vnni_int8::dispatch_q80<2>(base, nsb, r0, nrows, qp, op); break;
+                    case 3: iq_vnni_int8::dispatch_q80<3>(base, nsb, r0, nrows, qp, op); break;
+                    default: iq_vnni_int8::dispatch_q80<4>(base, nsb, r0, nrows, qp, op); break;
+                }
+            }
+            continue;
+        }
+#endif
         switch (mc) {
             case 1: iq_vnni::dispatch_iq_m_avx2<1>(code, base, nsb, r0, nrows, qp, op); break;
             case 2: iq_vnni::dispatch_iq_m_avx2<2>(code, base, nsb, r0, nrows, qp, op); break;
@@ -684,6 +848,13 @@ void rows_dot_iq_avxvnni(int code, const uint8_t* base, int K, int r0, int nrows
     alignas(64) Q8KBlk qx[32];
     quantize_q8k_avx2(x, nsb, qx);
     const Q8KBlk* qp[1] = {qx}; float* op[1] = {out};
+#if defined(NCX_IQ_HAVE_VNNI_INT8)
+    if ((code == DC_Q8_0 || code == DC_IQ4_XS) && iq_vnni_int8::cpu_avxvnni_int8_ok()) {
+        if (code == DC_IQ4_XS) iq_vnni_int8::rows_iq4xs_r2(base, nsb, r0, nrows, qp[0], op[0]);
+        else iq_vnni_int8::dispatch_q80<1>(base, nsb, r0, nrows, qp, op);
+        return;
+    }
+#endif
     iq_vnni::dispatch_iq_m_avx2<1>(code, base, nsb, r0, nrows, qp, op);
 }
 
