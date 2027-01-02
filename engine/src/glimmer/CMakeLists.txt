@@ -485,6 +485,9 @@ if(STRATA_ENABLE_HIP)
     hip/glimmer_hip_engine.cu
     hip/glimmer_hip_quant.cu
     hip/glimmer_vision_hip.cu
+    # Host-only: session-hash / identity primitives for --conversation-spill-persist
+    # (hip/glimmer_conversation_spill.hpp); the payload format itself is glimmer-specific.
+    ${_glimmer_engine_root}/src/core/conversation_file.cpp
   )
   set_source_files_properties(${_glimmer_gpu_srcs} PROPERTIES LANGUAGE HIP)
 else()
@@ -626,6 +629,19 @@ if(STRATA_BUILD_TESTS)
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
   )
   add_test(NAME glimmer_planner_test COMMAND glimmer_planner_test)
+
+  # HIP-only conversation-spill file format (hip/glimmer_conversation_spill.hpp): host-only,
+  # reuses the main engine's session-hash/identity primitives.
+  add_executable(glimmer_conversation_spill_test
+    tests/glimmer_conversation_spill_test.cpp
+    ${_glimmer_engine_root}/src/core/conversation_file.cpp
+  )
+  target_include_directories(glimmer_conversation_spill_test PRIVATE ${_glimmer_includes})
+  target_compile_features(glimmer_conversation_spill_test PRIVATE cxx_std_20)
+  set_target_properties(glimmer_conversation_spill_test PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
+  )
+  add_test(NAME glimmer_conversation_spill_test COMMAND glimmer_conversation_spill_test)
 endif()
 
 if(STRATA_BUILD_TESTS AND NOT STRATA_ENABLE_HIP)

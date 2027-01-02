@@ -125,6 +125,8 @@ struct GlimmerEngineOptions {
     int control_vector_last = 0;            // 0 = default last layer
     int control_vector_single = -1;         // --cvec-dir single:L source layer; -1 = per-layer
     int cvec_mode = 1;                      // 0 = project, 1 = add (default)
+    std::string conversation_spill_dir;      // --conversation-spill-dir: root for the solo conversation KV disk save (HIP only)
+    bool conversation_spill_persist = false; // --conversation-spill-persist: save the solo KV cache to disk on shutdown and adopt it at start (HIP only)
     int slot_cache_mib = 0;                 // Host-RAM conversation slot KV cache budget in MiB (0 = off; #11341/#11286)
     int tp_mode = -1;                       // Dual-GPU mode: -1 = auto, 0 = layer-split, 1 = 2-GPU tensor parallel
     int vram_reserve_mib = 0;               // 0 = auto safety reserve, >0 = user VRAM work-reserve floor in MiB (#12760)
@@ -161,6 +163,9 @@ struct EngineRuntimeInfo {
     bool kv_headmajor_fp16 = false;
     int slot_cache_mib = 0;
     uint64_t vram_reserve_bytes = 0;
+    bool conversation_spill_persist = false;
+    std::string conversation_spill_dir;   // resolved fp-<fingerprint> folder, empty when not persisted
+    bool conversation_spill_restored = false;
     uint64_t kv_tier2_ssd_bytes = 0;
     std::string kv_spill_dir;
     size_t vram_bytes[8] = {};
@@ -224,6 +229,12 @@ public:
 #if !defined(STRATA_GLIMMER_SYCL) && !defined(STRATA_GLIMMER_HIP) && !defined(STRATA_GLIMMER_METAL)
     const std::string& last_lp_line() const;
 #endif
+
+    // HIP only: write the live solo conversation KV cache to --conversation-spill-dir
+    // (fp-<model fingerprint>/conv.bin) when --conversation-spill-persist is set.
+    // Called on a graceful shutdown (QUIT / EOF); a failed or refused save leaves
+    // any previous file untouched.  Returns true when a file was written.
+    bool save_conversation_spill_on_shutdown();
 
 #if !defined(STRATA_GLIMMER_SYCL)
     // Match longest cached prefix against expanded text/multimodal token IDs (read-only query).
