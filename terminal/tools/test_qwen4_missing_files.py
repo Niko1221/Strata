@@ -127,6 +127,50 @@ class DraftLayer(unittest.TestCase):
             self.assertIsNotNone(F.mtp_files_missing(root / "nope", gguf=True))
             self.assertIsNotNone(F.mtp_files_missing(root / "nope", metal=True))
 
+    def test_main_mtp_resolves_relative_and_repairs_cross_os_strata_file(self):
+        """#13252: relative strata_file resolves against rt_dir, and stale cross-OS absolute paths self-heal."""
+        from strata_control import drafting
+
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            strata = root / "Qwen4-35B-A3B-MTP.strata"
+            strata.write_bytes(b"s")
+            rt = root / "main" / "compact" / "mtp" / "rt"
+            rt.mkdir(parents=True)
+            for req in ("dense.bin", "dense.txt"):
+                (rt / req).write_bytes(b"x")
+
+            # Relative strata_file resolves against rt_dir even from an unrelated CWD
+            (rt / "experts.txt").write_text("format q4s\nstrata_file ../../../../Qwen4-35B-A3B-MTP.strata\n", encoding="utf-8")
+            self.assertIsNone(F.mtp_files_missing(rt, main=True))
+
+            # Stale container/Windows absolute path fails direct check, then self-heals to relative POSIX path on start
+            for foreign in ("/data/models/qwen4-35b-a3b/Qwen4-35B-A3B-MTP.strata", r"D:\models\qwen4-35b-a3b\Qwen4-35B-A3B-MTP.strata"):
+                (rt / "experts.txt").write_text(f"format q4s\nstrata_file {foreign}\n", encoding="utf-8")
+                self.assertEqual(F.mtp_files_missing(rt, main=True), "Qwen4-35B-A3B-MTP.strata")
+                pack = root / "main" / "compact" / "pack"
+                pack.mkdir(exist_ok=True)
+                trunk = root / "main" / "compact" / "compact.gguf"
+                ple = root / "ple.gguf"
+                prof = root / "main" / "compact" / "profile.json"
+                for f in (trunk, ple, prof):
+                    f.write_bytes(b"x")
+                args = ["--pack", str(pack), "--native", str(trunk), "--ple-gguf", str(ple), "--expert-profile", str(prof), "--spec", "2"]
+                cfg = {"exe": F.exe_reference("Compact"), "model_name": F.model_key("Compact"), "backend": "cuda", "args": list(args), F.MTP_CONFIG_KEY: str(rt), F.MTP_MODE_KEY: "auto"}
+                out, said = run(cfg, args)
+                self.assertIn("--mtp", out)
+                self.assertNotIn("draft layer is not complete", said)
+                repaired = (rt / "experts.txt").read_text(encoding="utf-8")
+                self.assertIn("strata_file ../../../../Qwen4-35B-A3B-MTP.strata", repaired)
+
+            # When MTP.strata is genuinely missing, drop is recorded via drafting.remember_note
+            strata.unlink()
+            drafting.take_note()
+            out, said = run(cfg, args)
+            self.assertNotIn("--mtp", out)
+            self.assertIn("the draft layer is not complete on this computer", said)
+            self.assertEqual(drafting.take_note(), K.MISSING_MTP_NOTE)
+
 
 class PictureReader(unittest.TestCase):
     def test_a_missing_picture_file_starts_the_model_without_the_reader(self):

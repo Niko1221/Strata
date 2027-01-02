@@ -396,7 +396,7 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
     if not mtp and main_conv and not draft_layer_off(cfg) and not df2_active and "--pack" in args[:-1]:
         # #10362: recover existing main/<tier>/mtp/rt runtime on disk if an upgraded/Docker config omitted qwen4_mtp
         cand = Path(str(args[args.index("--pack") + 1])).parent / "mtp" / "rt"
-        if cand.is_dir() and qwen4_family.mtp_files_missing(cand, main=True) is None:
+        if cand.is_dir() and (qwen4_family.mtp_files_missing(cand, main=True) is None or (qwen4_family.repair_mtp_experts_path(cand) and qwen4_family.mtp_files_missing(cand, main=True) is None)):
             mtp = str(cand)
     if draft_layer_off(cfg):                                            # the draft layer is OFF (the app's switch "mtp": false, or the mode word): authoritative over a sidecar key or flags an earlier On left behind
         mtp = None
@@ -410,9 +410,14 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
         mtp = None
     if mtp and str(cfg.get(qwen4_family.MTP_MODE_KEY) or "auto").lower() != "off":
         gone = qwen4_family.mtp_files_missing(mtp, gguf=qwen4_family.is_gguf_build(build), metal=metal or be == "metal", main=main_conv)       # the Metal engine reads mtp-q2_0.gguf beside the runtime folder; main-route tiers read <rt>/{dense.bin,dense.txt,experts.txt} + strata_file
+        if gone and main_conv and qwen4_family.repair_mtp_experts_path(mtp):
+            gone = qwen4_family.mtp_files_missing(mtp, gguf=qwen4_family.is_gguf_build(build), metal=metal or be == "metal", main=main_conv)
         if gone:                                                        # a derived file setup marked done is not there any more (deleted, cleaned, moved): the optional layer is left out, the model starts
             if announce:
-                print(f"[strata] Qwen4-35B-A3B: {MAC_NO_DRAFT_NOTE if be == 'metal' else MISSING_MTP_NOTE}", flush=True)
+                msg = MAC_NO_DRAFT_NOTE if be == "metal" else MISSING_MTP_NOTE
+                print(f"[strata] Qwen4-35B-A3B: {msg}", flush=True)
+                from strata_control import drafting
+                drafting.remember_note(msg)
             mtp = None
             if any(f in args for f in ("--mtp", "--spec-min-p", "--batch-mtp")):
                 args = _without(args, ("--mtp", "--spec", "--spec-long-ctx", "--spec-min-p", "--batch-mtp")) + qwen4_family.GGUF_PLAIN_SPEC

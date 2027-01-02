@@ -15766,7 +15766,10 @@ def qwen4_convert_tier_draft(paths: dict, strata: Path, *, main: bool) -> None:
             out = stage / paths["mtp_gguf"].name
             required = [out]
             rt.mkdir()
-        run([sys.executable, str(tool), "--strata", str(strata), "--out", str(out)])
+        cmd = [sys.executable, str(tool), "--strata", str(strata), "--out", str(out)]
+        if main:
+            cmd += ["--relative-experts", "--relative-base", str(paths["mtp_rt"])]
+        run(cmd)
         if not all(p.is_file() and p.stat().st_size for p in required):
             raise OSError("incomplete draft conversion")
         marker = stage / qwen4_family.METAL_MTP_SOURCE_FILE
@@ -16063,6 +16066,28 @@ def qwen4_gguf_names_this_strata(gguf: Path, strata: Path) -> bool:
         return True
 
 
+def qwen4_mtp_experts_names_this_strata(rt: Path, strata: Path) -> bool:
+    """True when `<rt>/experts.txt` names `strata` (relative to `rt` since #13252, or absolute in older conversions)."""
+    exp = Path(rt) / "experts.txt"
+    if not exp.is_file():
+        return False
+    try:
+        ref = None
+        for line in exp.read_text(encoding="utf-8").splitlines():
+            parts = line.strip().split(None, 1)
+            if len(parts) == 2 and parts[0] == "strata_file":
+                ref = parts[1].strip()
+                break
+        if not ref:
+            return True
+        resolved = qwen4_family.resolve_mtp_strata_file(Path(rt), ref)
+        if resolved is None:
+            return False
+        return os.path.normcase(os.path.abspath(str(resolved))) == os.path.normcase(os.path.abspath(str(strata)))
+    except OSError:
+        return False
+
+
 def qwen4_main_prepare(
     paths: dict,
     strata: Path,
@@ -16129,7 +16154,7 @@ def qwen4_main_prepare(
     if mtp_strata is not None:
         try:
             rt = paths["mtp_rt"]
-            if not (qwen4_draft_fresh(paths, rt / "dense.bin", mtp_strata) and (rt / "dense.txt").is_file() and (rt / "experts.txt").is_file()):
+            if not (qwen4_draft_fresh(paths, rt / "dense.bin", mtp_strata) and (rt / "dense.txt").is_file() and (rt / "experts.txt").is_file() and qwen4_mtp_experts_names_this_strata(rt, mtp_strata)):
                 say("  Converting the draft layer for the main engine ...")
                 qwen4_convert_tier_draft(paths, mtp_strata, main=True)
             mtp_ok = all((rt / name).is_file() for name in ("dense.bin", "dense.txt", "experts.txt"))
@@ -16154,8 +16179,9 @@ def qwen4_saved_main_draft(folder: Path, build: str) -> Path | None:
             if record.name == "experts.txt":
                 fields = (line.split(None, 1) for line in value.splitlines())
                 value = next((parts[1] for parts in fields if len(parts) == 2 and parts[0] == "strata_file"), "")
-            source = Path(value.strip())
-            if source.name == qwen4_family.MTP_FILE and qwen4_family.find_mtp(source) == source:
+            val = value.strip()
+            source = qwen4_family.resolve_mtp_strata_file(rt, val) if record.name == "experts.txt" else Path(val)
+            if source is not None and source.name == qwen4_family.MTP_FILE and qwen4_family.find_mtp(source) == source:
                 return source
         except (OSError, ValueError):
             continue
