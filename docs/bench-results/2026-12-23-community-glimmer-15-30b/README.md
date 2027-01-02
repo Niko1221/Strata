@@ -78,6 +78,44 @@ build kills one monster, then pathfinds into a wall and stalls while monsters be
 never re-arm. The builds are visually dark, though that is partly a TN panel's black crush rather than the
 render — palette audits land all of these in the same low-luminance range.
 
+## Re-check on the v0.2.49 baseline — engine 0.1.101, zero-env (2027-01-02)
+
+Asked for on #11293: after Strata v0.2.49 landed `strata-glimmer` 0.1.101 and Control 0.1.101, both rigs were
+re-run on the new baseline with **no environment variables set** — every JSON records
+`client_env_strata_vars: []` — at temperature 0 and temperature 1. Same cache-proof nonce prompts, 2 reps per
+length, `max_tokens` 400. The new harness `bench_context_sweep_v0249.py` takes the endpoint and temperature as
+command-line arguments instead of environment variables, so the zero-env claim is checkable from the command line.
+
+**Rig 1 — RTX 5060 Ti 16 GB (CUDA 13), engine 0.1.101, Control 0.1.101** (`results-moongate-strata-01101-t0/t1.json`):
+
+| Prompt | t0 prefill | t0 decode | t1 prefill | t1 decode |
+|---:|---:|---:|---:|---:|
+| 28,245 | 2,930.6 | 324.6 | 2,941.6 | 61.2 |
+| 56,569 | 2,582.4 | 282.9 | 2,581.1 | 50.1 |
+| 85,212 | 2,299.1 | 249.9 | 2,298.1 | 46.5 |
+| 106,746 | 2,121.8 | 222.1 | 2,127.0 | 48.6 |
+
+Prefill is **+19.6–20.3%** over the 0.1.93 row above at every length. Temp-0 decode is 7–8% below 0.1.93 at
+≤85K and above it at 107K, where the 0.1.93 median (148.3) carried a collapsed rep. Temp-1 prefill matches
+temp-0 within ±0.4% — prefill is temperature-invariant.
+
+**Rig 2 — RX 9070 XT 16 GB (gfx1201, HIP), engine 0.1.101, Control 0.1.101** (`results-rx9070xt-strata-01101-t0/t1.json`):
+
+| Prompt | t0 prefill | t0 decode | t1 prefill | t1 decode |
+|---:|---:|---:|---:|---:|
+| 28,033 | 1,071.1 | 319.8 | 1,086.6 | 75.8 |
+| 56,640 | 1,015.7 | 244.7 | 1,009.4 | 70.8 |
+| 85,132 | 942.8 | 197.6 | 943.2 | 57.7 |
+| 106,579 | 902.3 | 170.7 | 900.3 | 55.0 |
+
+HIP prefill improves over 0.1.93 by **+4.8% at 28K rising to +16.5% at 107K**; temp-0 decode improves at every
+length (+21% to +46%, and +130% at 85K where the 0.1.93 median carried a collapsed rep).
+
+**Temperature-1 caveat:** at temp 1 the sampled tokens diverge from the MTP drafter, draft acceptance collapses
+and decode drops to base speed (CUDA 61.2 vs 324.6 tok/s at 28K; HIP 75.8 vs 319.8), and generations end early
+on most cells. Temp-1 decode is therefore **not comparable** to temp-0 decode; prefill is the temperature-
+invariant A/B metric.
+
 ## Notes
 
 - Two repetitions per length, one prompt per cell; medians carry min–max so variance is visible.

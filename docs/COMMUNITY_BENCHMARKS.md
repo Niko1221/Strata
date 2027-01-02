@@ -20,6 +20,11 @@ and their limits. Report what you actually measured and label estimates separate
 
 ## Community reports
 
+- [2027-01-02: NVIDIA RTX 5060 Ti 16 GB (sm_120) and AMD RX 9070 XT 16 GB (gfx1201), Windows 11](bench-results/2026-12-23-community-glimmer-15-30b/README.md):
+  v0.2.49 re-check of the Glimmer ladders below on engine `0.1.101` / Control `0.1.101`, zero environment variables,
+  temperature 0 and 1: CUDA prefill **+19.6–20.3%** over the 0.1.93 row (2,930.6 / 2,582.4 / 2,299.1 / 2,121.8 tok/s),
+  HIP prefill +4.8% at 28K rising to +16.5% at 107K; temp-1 decode collapses with MTP draft acceptance and is not
+  comparable to temp-0.
 - [2026-12-30: AMD Radeon RX 9070 XT 16 GB (gfx1201), Windows 11, Ryzen 7 9800X3D, 32 GB DDR5-6000](bench-results/2026-12-30-community-rx-9070-xt-win-qwen4-35b-a3b-ud-iq4-xs/README.md):
   Terminal `0.2.46` (engine `0.1.98`), `Qwen4-35B-A3B` `UD-IQ4_XS` at 131,072-token context, `--kv int8`;
   `tools/strata_bench.py --long`: chat decode 104.9 tok/s, 4K / 16K / 32K prefill 2,651.9 / 2,974.9 / 2,961.7 tok/s
