@@ -38,6 +38,23 @@ type Review =
   | { action: 'use' | 'remove' | 'compare'; engine: InstalledEngine; group: EngineGroup; policy?: 'keep' | 'follow' }
   | { action: 'stage'; offer: EngineOffer; group: EngineGroup };
 
+type UpdateQueueItem = { group: EngineGroup; offer: EngineOffer };
+
+function updateAllTargets(groups: EngineGroup[], offers: EngineOffer[]): UpdateQueueItem[] {
+  const items: UpdateQueueItem[] = [];
+  for (const group of groups) {
+    const familyOffers = offers.filter(o =>
+      o.family === group.family &&
+      o.installable !== false &&
+      (o.repair || !group.engines.some(e => e.identity === o.identity || e.version === o.version))
+    );
+    if (!familyOffers.length) continue;
+    const latest = [...familyOffers].sort((a, b) => (versionLess(a.version, b.version) ? 1 : versionLess(b.version, a.version) ? -1 : 0))[0];
+    items.push({ group, offer: latest });
+  }
+  return items;
+}
+
 function EngineVersion({ version, badge }: { version: string; badge?: 'stable' | 'new' | 'active' }) {
   return <span className="engine-version">
     {version}
@@ -101,6 +118,7 @@ export function SettingsEngine() {
   const [error, setError] = useState<{ message: string; detail?: string } | null>(null);
   const [said, setSaid] = useState('');
   const [activateAfter, setActivateAfter] = useState<{ family: string; version: string; identity: string; jobId?: string } | null>(null);
+  const [updateAllQueue, setUpdateAllQueue] = useState<{ items: UpdateQueueItem[]; index: number; failed: string[] } | null>(null);
   const autoChecked = useRef(false);
 
   const versions = useInstalledVersions();
@@ -152,6 +170,20 @@ export function SettingsEngine() {
         setError({ message: tracked.error || tracked.summary || tr('Engine download failed.'), detail: tracked.details });
       }
       setActivateAfter(null);
+      if (updateAllQueue) {
+        const failedItem = updateAllQueue.items[updateAllQueue.index];
+        const nextFailed = failedItem ? [...updateAllQueue.failed, title(failedItem.group)] : updateAllQueue.failed;
+        const nextIndex = updateAllQueue.index + 1;
+        if (nextIndex < updateAllQueue.items.length) {
+          const next = updateAllQueue.items[nextIndex];
+          setUpdateAllQueue({ items: updateAllQueue.items, index: nextIndex, failed: nextFailed });
+          setSaid(tr('Updating engines ({0}/{1}): {2} {3}…', [String(nextIndex + 1), String(updateAllQueue.items.length), title(next.group), next.offer.version]));
+          void downloadInline(next.group, next.offer);
+        } else {
+          setUpdateAllQueue(null);
+          setSaid(tr('Finished with {0} failure(s): {1}', [String(nextFailed.length), nextFailed.join(', ')]));
+        }
+      }
       return;
     }
     if (!list?.available) return;
@@ -169,7 +201,22 @@ export function SettingsEngine() {
     setActivateAfter(null);
     if (installed.active || !installed.fits || !canUseEngine(installed)) return;
     void activateInline(targetGroup!, installed, 'follow');
-  }, [activateAfter, jobsActive, list, job?.state, job?.id]);
+    if (updateAllQueue) {
+      const nextIndex = updateAllQueue.index + 1;
+      if (nextIndex < updateAllQueue.items.length) {
+        const next = updateAllQueue.items[nextIndex];
+        setUpdateAllQueue({ items: updateAllQueue.items, index: nextIndex, failed: updateAllQueue.failed });
+        setSaid(tr('Updating engines ({0}/{1}): {2} {3}…', [String(nextIndex + 1), String(updateAllQueue.items.length), title(next.group), next.offer.version]));
+        void downloadInline(next.group, next.offer);
+      } else {
+        const failed = updateAllQueue.failed;
+        setUpdateAllQueue(null);
+        setSaid(failed.length
+          ? tr('Finished with {0} failure(s): {1}', [String(failed.length), failed.join(', ')])
+          : tr('All engines updated.'));
+      }
+    }
+  }, [activateAfter, jobsActive, list, job?.state, job?.id, updateAllQueue]);
 
   const picked = review && review.action !== 'stage' ? review.engine : null;
   const needNewer = picked && review?.action === 'use' ? modelsNeedingNewer(native, picked) : [];
@@ -450,6 +497,19 @@ export function SettingsEngine() {
     </li>;
   }
 
+  async function startUpdateAll() {
+    if (pending || jobsActive || updateAllQueue) return;
+    const items = updateAllTargets(groups, list?.offers ?? []);
+    if (!items.length) return;
+    if (busy || running) {
+      setError({ message: tr('Unload models and wait for active work to finish first.') });
+      return;
+    }
+    setUpdateAllQueue({ items, index: 0, failed: [] });
+    setSaid(tr('Updating engines (1/{0}): {1} {2}…', [String(items.length), title(items[0].group), items[0].offer.version]));
+    await downloadInline(items[0].group, items[0].offer);
+  }
+
   return <div className="models-content engine-list">
     <div className="section-toolbar">
       <h2 className="h3">{tr('Engines')}</h2>
@@ -457,6 +517,12 @@ export function SettingsEngine() {
         <Btn size="sm" icon="refresh" className={refreshing ? 'engine-btn--spinning' : undefined} aria-busy={refreshing || undefined} disabled={pending} onClick={() => void refreshInline()}>
           {tr('Refresh')}
         </Btn>
+        {list?.available && (() => {
+          const queueCount = updateAllTargets(groups, list?.offers ?? []).length;
+          return queueCount > 0 && <Btn size="sm" icon="download" disabled={disabled || !!updateAllQueue} aria-busy={!!updateAllQueue || undefined} onClick={() => void startUpdateAll()}>
+            {updateAllQueue ? tr('Updating ({0}/{1})…', [String(updateAllQueue.index + 1), String(updateAllQueue.items.length)]) : tr('Update all ({0})', [String(queueCount)])}
+          </Btn>;
+        })()}
         {list?.available && <Btn size="sm" icon="refresh" className={checking ? 'engine-btn--spinning' : undefined} aria-busy={checking || undefined} disabled={disabled} onClick={() => void checkInline()}>
           {checking ? tr('Checking…') : tr('Check for updates')}
         </Btn>}
