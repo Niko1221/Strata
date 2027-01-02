@@ -427,6 +427,15 @@ bool conversation_rewritten_tail_held(const E& e, const std::vector<int32_t>& id
     return false;
 }
 
+/// How many tokens two token lists share from the start.
+template<class A, class B>
+int64_t common_tokens(const std::vector<A>& a, const std::vector<B>& b) {
+    const size_t n = std::min(a.size(), b.size());
+    size_t i = 0;
+    while (i < n && (int64_t) a[i] == (int64_t) b[i]) ++i;
+    return (int64_t) i;
+}
+
 class ConversationCache {
 public:
     struct Match {
@@ -566,6 +575,24 @@ public:
             };
             consider(e.live, true);
             for (const auto& c : e.checkpoints) consider(c, false);
+        }
+        return best;
+    }
+
+    /// How many tokens `prompt` shares from the start with the parked conversation nearest to it, whether or not a state is
+    /// kept there.  Read-only; no LRU effect.
+    template<class Token>
+#ifdef STRATA_WITH_LOOP
+    int64_t longest_shared(const std::vector<Token>& prompt, bool cvec, uint64_t loop_key = 0) const {
+#else
+    int64_t longest_shared(const std::vector<Token>& prompt, bool cvec) const {
+#endif
+        int64_t best = 0;
+        for (const auto& e : entries_) {
+#ifdef STRATA_WITH_LOOP
+            if (e.loop_key != loop_key) continue;
+#endif
+            if (e.cvec == cvec) best = std::max(best, common_tokens(prompt, e.live.ids));
         }
         return best;
     }

@@ -18010,6 +18010,38 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_FORK_CKPT",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 33071,
+     "backend": "cuda-hip",
+     "fn": "value"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1410",
+    "docs/HOW_IT_WORKS.md:70",
+    "docs/PROMPT_CACHE_TAIL.md:41"
+   ],
+   "status": "opt-in",
+   "owner": "program",
+   "note": "N = the fewest tokens between two checkpoints: when a prompt leaves a kept conversation, the read also saves a checkpoint at that point, so that the next prompt with the same start does not read it again. Text prompts, one GPU, --prompt-cache 3 or more. 0 or unset: off. The extra stop can change the last bits.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_FS_ADMIT",
    "backends": [
     "cuda-hip"
