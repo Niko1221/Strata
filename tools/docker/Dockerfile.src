@@ -15,6 +15,11 @@
 #              --build-arg CUDA_ARCHITECTURES="60;61;70;75;80;86;89" .   # GTX 10 / P100 / V100 (driver 575+): the picture reader is built
 #              for the same architectures as the engine (checked on a Tesla P40 sm_61, a Tesla P100 sm_60 and a Tesla V100 sm_70);
 #              --build-arg BUILD_VISION=0 leaves it out
+#   docker build -t strata:sm75-noavx --build-arg STRATA_COMMIT=$(git rev-parse HEAD) -f tools/docker/Dockerfile.src \
+#              --build-arg CUDA_ARCHITECTURES=75 --build-arg ISA_FLOOR=avx --build-arg VISION_ISA_FLOOR=avx_f16c .
+#              # a CPU without AVX2 (Sandy/Ivy Bridge, older): the floor replaces PORTABLE (they exclude each other), the engine
+#              # and the picture reader are both built for it, and the build must run ON the machine it will run on (experimental,
+#              # docs/INSTALL.md "Older CPUs"); avx_f16c where the CPU has F16C
 #   docker run --rm --gpus all -p 127.0.0.1:8080:8080 --ulimit memlock=-1 --shm-size 2g --stop-timeout 120 \
 #              -v strata-data:/data -e MODEL=IQ3_XXS -e API_KEY=change-me-please-123 strata:src
 #
@@ -42,6 +47,12 @@ ARG BUILD_HY4=1
 ARG BUILD_INKLING=1
 # Ling-3.2-Air (strata-ling32): off until it is released; it is built for the architectures of CUDA_ARCHITECTURES that are 75 or newer (Turing runs the SIMT kernels; the tensor-core paths are sm_80+)
 ARG BUILD_LING32=0
+# ISA_FLOOR: empty (the default AVX2 baseline), "avx" (Sandy/Ivy Bridge) or "none" (SSE4.2).
+# An older-CPU build: STRATA_PORTABLE is replaced by STRATA_ISA_FLOOR (they exclude each other),
+# and the picture reader is built for the same floor. Build it ON the machine it will run on.
+# strata-vision also accepts "avx_f16c" (Ivy Bridge); pass it via VISION_ISA_FLOOR when the CPU has F16C.
+ARG ISA_FLOOR=
+ARG VISION_ISA_FLOOR=
 ARG ENGINE_VERSION=
 RUN python3 -m venv /venv && /venv/bin/pip install --no-cache-dir -r terminal/requirements.txt -r terminal/requirements-build.txt
 # ggml comes from the vendored engine/third_party/strata-ggml; strata-vision is Strata's own reader (terminal/tools/vision/own): nothing is downloaded
@@ -50,11 +61,13 @@ RUN set -e; \
     last=$(echo "$CUDA_ARCHITECTURES" | tr ';,' '  ' | awk '{print $NF}'); \
     sm60=OFF; for a in $(echo "$CUDA_ARCHITECTURES" | tr ';,' '  '); do if [ "$a" -lt 75 ]; then sm60=ON; fi; done; \
     hy4=OFF; [ "$BUILD_HY4" = "1" ] && hy4=ON || true; \
+    port="-DSTRATA_PORTABLE=ON"; floor=""; if [ -n "$ISA_FLOOR" ]; then port="-DSTRATA_PORTABLE=OFF -DSTRATA_ISA_FLOOR=$ISA_FLOOR"; fi; \
+    vport="-DSTRATA_PORTABLE=ON"; vfloor=""; if [ -n "${VISION_ISA_FLOOR:-$ISA_FLOOR}" ]; then vport="-DSTRATA_PORTABLE=OFF -DSTRATA_ISA_FLOOR=${VISION_ISA_FLOOR:-$ISA_FLOOR}"; fi; \
     ink=OFF; [ "$BUILD_INKLING" = "1" ] && ink=ON || true; \
     ling=OFF; lingarch=""; if [ "$BUILD_LING32" = "1" ]; then ling=ON; for a in $(echo "$CUDA_ARCHITECTURES" | tr ';,' '  '); do if [ "$a" -ge 75 ]; then lingarch="$lingarch;${a}-real"; fi; done; lingarch="${lingarch#;};$last-virtual"; fi; \
     /venv/bin/cmake -G Ninja -S engine -B build -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=ON -DSTRATA_BUILD_TESTS=OFF \
         -DSTRATA_EXPERIMENTAL_SM60=$sm60 -DSTRATA_BUILD_HY4=$hy4 -DSTRATA_BUILD_INKLING=$ink -DSTRATA_BUILD_LING32=$ling -DLING32_CUDA=$ling "-DLING32_CUDA_ARCH=${lingarch:-86}" \
-        -DSTRATA_NATIVE_EXPERTS=ON -DSTRATA_PORTABLE=ON -DSTRATA_Q6K_EXPERTS=ON -DSTRATA_BUILD_HY4_FLASH=ON \
+        $port -DSTRATA_NATIVE_EXPERTS=ON -DSTRATA_Q6K_EXPERTS=ON -DSTRATA_BUILD_HY4_FLASH=ON \
         -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON -DCMAKE_INSTALL_RPATH='$ORIGIN' \
         "-DCMAKE_CUDA_ARCHITECTURES=${real};${last}-virtual"; \
     . tools/packaging/engine_targets.sh; targets=$(engine_targets /venv/bin/cmake build); \
@@ -64,7 +77,7 @@ RUN set -e; \
     /venv/bin/cmake --build build --target $targets -j "$(nproc)"; \
     if [ "$BUILD_VISION" = "1" ]; then \
       /venv/bin/cmake -G Ninja -S terminal/tools/vision -B build-vision -DCMAKE_BUILD_TYPE=Release \
-          -DSTRATA_VISION_CUDA=ON -DSTRATA_PORTABLE=ON "-DCMAKE_CUDA_ARCHITECTURES=${real};${last}-virtual"; \
+          -DSTRATA_VISION_CUDA=ON $vport "-DCMAKE_CUDA_ARCHITECTURES=${real};${last}-virtual"; \
       /venv/bin/cmake --build build-vision --target strata-vision -j "$(nproc)"; \
     fi
 RUN set -e; \
