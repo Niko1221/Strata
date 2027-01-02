@@ -69,6 +69,8 @@ struct NcxBatch {
         slots[i].reading = false;
         slots[i].prompt_len = 0;
         slots[i].last_used = 0;
+        e.slot_exp_hits[i] = 0;
+        e.slot_exp_lookups[i] = 0;
         e.trim_slot(i, 0, restore);
     }
 
@@ -98,7 +100,15 @@ struct NcxBatch {
         --running;
         if (!s.cache || std::strcmp(reason, "cancel") == 0 || std::strcmp(reason, "context_memory") == 0)
             discard(i);
-        std::printf("BDONE %d %d %s %.2f\n", i, s.emitted, reason, (now_s() - s.start) * 1000.);
+        const uint64_t dh = e.slot_exp_hits[i];
+        const uint64_t dl = e.slot_exp_lookups[i];
+        e.slot_exp_hits[i] = 0;
+        e.slot_exp_lookups[i] = 0;
+        if (dl > 0)
+            std::printf("BDONE %d %d %s %.2f experts=%llu:%llu\n", i, s.emitted, reason,
+                        (now_s() - s.start) * 1000., (unsigned long long)dh, (unsigned long long)dl);
+        else
+            std::printf("BDONE %d %d %s %.2f\n", i, s.emitted, reason, (now_s() - s.start) * 1000.);
     }
 
     // Compact active slots into projection rows. No dummy tokens, even
@@ -226,6 +236,8 @@ struct NcxBatch {
         s.admission = seq;
         s.limit = limit;
         s.emitted = 0;
+        e.slot_exp_hits[i] = 0;
+        e.slot_exp_lookups[i] = 0;
         s.temperature = std::isfinite(temp) ? temp : 0.f;
         s.top_p = top_p;
         s.min_p = min_p;

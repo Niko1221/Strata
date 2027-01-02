@@ -1327,6 +1327,37 @@ class BatchDraftCounters(FakeEngineCase):
         self.assertFalse(last.get("drafts_offered"))
 
 
+class BatchExpertCounters(unittest.TestCase):
+    """#13141: ncx --parallel emits experts=<hits>:<lookups> on BDONE so decode lookups combine with prefill DONE."""
+
+    def _engine(self):
+        e = StrataEngine.__new__(StrataEngine)
+        e.last = None
+        return e
+
+    def test_bdone_experts_combines_with_prefill_done(self):
+        e = self._engine()
+        StrataEngine._parse_done(e, "DONE 1 800 2.25 0.00 continue 0 0 0 6 10")
+        StrataEngine._apply_bdone(e, "BDONE 0 91 length 256.75 experts=900:920".split())
+        self.assertEqual(e.last["hits"], 906)
+        self.assertEqual(e.last["lookups"], 930)
+        self.assertEqual(round(e.last["hits"] / e.last["lookups"], 3), 0.974)
+
+    def test_bdone_without_experts_keeps_prefill_counters(self):
+        e = self._engine()
+        StrataEngine._parse_done(e, "DONE 1 800 2.25 0.00 continue 0 0 0 6 10")
+        StrataEngine._apply_bdone(e, "BDONE 0 91 length 256.75".split())
+        self.assertEqual(e.last["hits"], 6)
+        self.assertEqual(e.last["lookups"], 10)
+
+    def test_bdone_malformed_experts_is_ignored(self):
+        for bad in ("experts=bad", "experts=10:bad", "experts=bad:10", "experts="):
+            e = self._engine()
+            StrataEngine._parse_done(e, "DONE 1 800 2.25 0.00 continue 0 0 0 6 10")
+            StrataEngine._apply_bdone(e, f"BDONE 0 91 length 256.75 {bad}".split())
+            self.assertEqual((e.last["hits"], e.last["lookups"]), (6, 10), bad)
+
+
 class EngineOwnedDefaults(unittest.TestCase):
     """The parallel stack, the GDN speedups, the Q8_0 hyper-connection read and the Metal fp16 windows are the engine's own defaults
     (src/core/arch_defaults.cpp, generate.cpp): the server adds none of them, and a value the config or the shell sets still reaches the engine."""

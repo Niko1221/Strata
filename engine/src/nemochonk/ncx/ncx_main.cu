@@ -741,6 +741,7 @@ struct Engine {
     std::function<bool(int)> reclaim_idle;  // installed only during continuous serving
     bool batch_decode = false;
     int row_slot[NCX_MAX_SLOTS]{}, row_pos[NCX_MAX_SLOTS]{};
+    uint64_t slot_exp_hits[NCX_MAX_SLOTS]{}, slot_exp_lookups[NCX_MAX_SLOTS]{};
     ncx::KvArena extra_kv[NCX_MAX_SLOTS - 1];
     ncx::KvArena& slot_kv(int slot) { return slot ? extra_kv[slot - 1] : kv_arena; }
     bool tmax_explicit = false;
@@ -8336,6 +8337,19 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
     }
     const double ht_b = prof ? now_s() : 0;
     const int base_g = l.moe_slot * NEXP;
+    if (batch_decode) {
+        for (int r = 0; r < T && r < NCX_MAX_SLOTS; ++r) {
+            const int slot = row_slot[r];
+            if (slot < 0 || slot >= NCX_MAX_SLOTS) continue;
+            uint64_t sh = 0;
+            for (int k = 0; k < TOPK; ++k) {
+                const int ex = h_ids[r * TOPK + k];
+                if (ex >= 0 && ex < NEXP && tier.res[(size_t)(base_g + ex)] >= 0) ++sh;
+            }
+            slot_exp_hits[slot] += sh;
+            slot_exp_lookups[slot] += (uint64_t)TOPK;
+        }
+    }
     // P16 fast path: on phase 5 (spec_tail), if every routed expert is already resident in VRAM and pp.early already ran them,
     // return immediately without scanning/rebuilding by_e or touching missing/cpu_list!
     if (phase == 5 && pp.early && !peer) {
