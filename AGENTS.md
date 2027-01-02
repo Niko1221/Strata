@@ -92,6 +92,7 @@ Source setup does not make an unsupported model or backend compatible. Strata's 
   the packages and the update feed: [packaging/README.md](tools/packaging/README.md) and [packaging/UPDATES.md](tools/packaging/UPDATES.md).
 - AMD (HIP) build and validation: [docs/AMD_HIP.md](docs/AMD_HIP.md); multi-GPU: [docs/MULTI_GPU.md](docs/MULTI_GPU.md);
   Mac (Metal): [docs/MAC.md](docs/MAC.md).
+- **Keep older NVIDIA architectures and CUDA 12 alive:** Pascal (`sm_60`, `sm_61`) and Volta (`sm_70`) are not legacy code to delete. They run through the CUDA 12 engine (`STRATA_EXPERIMENTAL_SM60=ON`); CUDA 13 cannot compile them. Shared CUDA/kernel/build changes must not raise the floor to `sm_75+`, remove the older `__CUDA_ARCH__` guards, or assume CUDA 13. Keep the CUDA 12.9 preset (`sm_60;sm_61;sm_70`, experimental SM60 on) compiling alongside the CUDA 13 preset, and read [docs/OLDER_GPUS.md](docs/OLDER_GPUS.md) and [docs/NVIDIA_V100.md](docs/NVIDIA_V100.md).
 - Tests: the Terminal and Control tests are in `terminal/tests/terminal` (`python -m pytest terminal/tests/terminal`). The app's UI
   tests run with `npm test` in `app/host`. Setup's own tests run without a GPU or downloads:
   `python tools/test_setup_<name>.py` (for example `terminal/tools/test_setup_amd.py`, `terminal/tools/test_setup_choices.py`).
