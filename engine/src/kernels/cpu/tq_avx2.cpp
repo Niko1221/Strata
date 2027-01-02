@@ -109,7 +109,9 @@ void rows_tqp_t(const uint8_t* w, size_t row_bytes, int n, const TqAct* const* a
             uint32_t st[64];
             tq_states_tqp<KB>(blk + 2, st);
             __m256i wv[8];   // wv[2g], wv[2g+1]: the weights of the 32-value group g
+#if defined(__GNUC__) || defined(__clang__)
 #pragma GCC unroll 4
+#endif
             for (int g = 0; g < 4; ++g) {
                 const uint32_t* s = st + 16 * g;
                 wv[2 * g] = pairs8(tab, s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]);
@@ -119,7 +121,9 @@ void rows_tqp_t(const uint8_t* w, size_t row_bytes, int n, const TqAct* const* a
             for (int t = 0; t < nt; ++t) {
                 const __m256i* q = (const __m256i*) (a[t]->q + 128 * i);
                 int32_t sum[4];
+#if defined(__GNUC__) || defined(__clang__)
 #pragma GCC unroll 4
+#endif
                 for (int g = 0; g < 4; ++g) {
                     const __m256i p = _mm256_add_epi32(_mm256_madd_epi16(wv[2 * g], _mm256_load_si256(q + 2 * g)),
                                                        _mm256_madd_epi16(wv[2 * g + 1], _mm256_load_si256(q + 2 * g + 1)));
