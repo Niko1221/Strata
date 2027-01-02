@@ -28,6 +28,112 @@ static float q4s_reduce_avx2(const __m256* v) {
     return _mm_cvtss_f32(v1);
 }
 
+// Codes 1, 2, 3, 7 and 8 without the int32 buffer: q4s_group<Code> puts weights j of lanes 8 g .. 8 g + 7 into q[j], the same integers as
+// q4s_unpack_sb_transposed.
+
+// Eight lanes of eight signed bytes (a: lanes 0-3, b: lanes 4-7), sign-extended.
+static inline void q4s_group_bytes(__m256i a, __m256i b, __m256i q[8]) {
+    const __m256 fa = _mm256_castsi256_ps(a), fb = _mm256_castsi256_ps(b);
+    const __m256i lo = _mm256_permute4x64_epi64(_mm256_castps_si256(_mm256_shuffle_ps(fa, fb, 0x88)), 0xD8);
+    const __m256i hi = _mm256_permute4x64_epi64(_mm256_castps_si256(_mm256_shuffle_ps(fa, fb, 0xDD)), 0xD8);
+    q[0] = _mm256_srai_epi32(_mm256_slli_epi32(lo, 24), 24);
+    q[1] = _mm256_srai_epi32(_mm256_slli_epi32(lo, 16), 24);
+    q[2] = _mm256_srai_epi32(_mm256_slli_epi32(lo, 8), 24);
+    q[3] = _mm256_srai_epi32(lo, 24);
+    q[4] = _mm256_srai_epi32(_mm256_slli_epi32(hi, 24), 24);
+    q[5] = _mm256_srai_epi32(_mm256_slli_epi32(hi, 16), 24);
+    q[6] = _mm256_srai_epi32(_mm256_slli_epi32(hi, 8), 24);
+    q[7] = _mm256_srai_epi32(hi, 24);
+}
+
+// Code 7: four lanes of codebook magnitudes with bit j of the lane's sign byte negating weight j.
+static inline __m256i q4s_e8p_lanes4(const uint8_t* p, const uint8_t* book) {
+    const __m256i pair = _mm256_cvtepu16_epi64(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(p)));
+    const __m256i mag = _mm256_i64gather_epi64(reinterpret_cast<const long long*>(book),
+                                               _mm256_and_si256(pair, _mm256_set1_epi64x(255)), 8);
+    const __m256i sign = _mm256_shuffle_epi8(pair, _mm256_setr_epi8(1, 1, 1, 1, 1, 1, 1, 1, 9, 9, 9, 9, 9, 9, 9, 9,
+                                                                     1, 1, 1, 1, 1, 1, 1, 1, 9, 9, 9, 9, 9, 9, 9, 9));
+    const __m256i bit = _mm256_set1_epi64x(static_cast<long long>(0x8040201008040201ull));
+    const __m256i neg = _mm256_cmpeq_epi8(_mm256_and_si256(sign, bit), bit);
+    return _mm256_sub_epi8(_mm256_xor_si256(mag, neg), neg);
+}
+
+template <int Code>
+static inline void q4s_group(const uint8_t* pl, int g, const uint8_t* book, __m256i q[8]);
+
+template <>
+inline void q4s_group<2>(const uint8_t* pl, int g, const uint8_t*, __m256i q[8]) {
+    const __m256i u = _mm256_cvtepu16_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(pl + 16 * g)));
+    const __m256i m3 = _mm256_set1_epi32(3);
+    for (int j = 0; j < 8; ++j) q[j] = _mm256_and_si256(_mm256_srli_epi32(u, 2 * j), m3);
+}
+
+template <>
+inline void q4s_group<3>(const uint8_t* pl, int g, const uint8_t*, __m256i q[8]) {
+    const __m256i u = _mm256_cvtepu16_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(pl + 16 * g)));
+    // bit j of a lane's high byte is the third bit of weight j
+    const __m256i hi = _mm256_slli_epi32(_mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(pl + 64 + 8 * g))), 2);
+    const __m256i m3 = _mm256_set1_epi32(3), m4 = _mm256_set1_epi32(4);
+    for (int j = 0; j < 8; ++j)
+        q[j] = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi32(u, 2 * j), m3), _mm256_and_si256(_mm256_srli_epi32(hi, j), m4));
+}
+
+template <>
+inline void q4s_group<7>(const uint8_t* pl, int g, const uint8_t* book, __m256i q[8]) {
+    q4s_group_bytes(q4s_e8p_lanes4(pl + 16 * g, book), q4s_e8p_lanes4(pl + 16 * g + 8, book), q);
+}
+
+template <>
+inline void q4s_group<8>(const uint8_t* pl, int g, const uint8_t*, __m256i q[8]) {
+    const __m256i* p = reinterpret_cast<const __m256i*>(pl + 64 * g);
+    q4s_group_bytes(_mm256_loadu_si256(p), _mm256_loadu_si256(p + 1), q);
+}
+
+// The FMA chain, the scales and the reduction of the general path below, one group of eight lanes at a time.
+template <int Code>
+static void dot_direct(int sbb, float half, const uint8_t* wbase, int r0, int r1, int nsb, const float* const* x, int nt,
+                       const strata::q4lite::cpu::Rdna23Tables& tab, const uint8_t* book, float* out, int stride, int base) {
+    if (nt > 8) {   // 16 activations in one pass measured slower than 8 + 8
+        dot_direct<Code>(sbb, half, wbase, r0, r1, nsb, x, 8, tab, book, out, stride, base);
+        x += 8, out += static_cast<size_t>(8) * stride, nt -= 8;
+    }
+    const __m256 vhalf = _mm256_set1_ps(half);
+    __m256 acc[8][4];
+    for (int r = r0; r < r1; ++r) {
+        const uint8_t* row = wbase + static_cast<size_t>(r) * nsb * sbb;
+        for (int t = 0; t < nt; ++t)
+            for (int g = 0; g < 4; ++g) acc[t][g] = _mm256_setzero_ps();
+        for (int sb = 0; sb < nsb; ++sb) {
+            const uint8_t* blk = row + static_cast<size_t>(sb) * sbb;
+            const float d = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(blk[0] | blk[1] << 8)));
+            const uint8_t* pl = blk + 6;
+            alignas(32) uint8_t trits[264];
+            if constexpr (Code == 1) {   // five trits per byte; the next store overwrites the three spare bytes
+                for (int k = 0; k < 52; ++k)
+                    _mm_storel_epi64(reinterpret_cast<__m128i*>(trits + 5 * k), _mm_loadl_epi64(reinterpret_cast<const __m128i*>(&tab.s15_u64[pl[k]])));
+                pl = trits;
+            }
+            for (int g = 0; g < 4; ++g) {
+                __m256i q[8];
+                q4s_group<Code == 1 ? 8 : Code>(pl, g, book, q);
+                __m256 w[8];
+                for (int j = 0; j < 8; ++j) {
+                    w[j] = _mm256_cvtepi32_ps(q[j]);
+                    if constexpr (Code == 2 || Code == 3) w[j] = _mm256_sub_ps(w[j], vhalf);
+                }
+                const __m256 scale = _mm256_set1_ps(d * tab.div255[blk[2 + g]]);
+                for (int t = 0; t < nt; ++t) {
+                    const float* xt = x[t] + sb * 256 + g * 8;
+                    __m256 y = _mm256_setzero_ps();
+                    for (int j = 0; j < 8; ++j) y = _mm256_fmadd_ps(w[j], _mm256_load_ps(xt + j * 32), y);
+                    acc[t][g] = _mm256_fmadd_ps(scale, y, acc[t][g]);
+                }
+            }
+        }
+        for (int t = 0; t < nt; ++t) out[static_cast<size_t>(t) * stride + (r - base)] = q4s_reduce_avx2(acc[t]);
+    }
+}
+
 // For one or two activations, unpack eight adjacent lanes directly into
 // registers. Lane l owns weights [8*l, 8*l+8) in the scalar reference.
 // Keep the eight FMAs, per-group scales and final butterfly in that order.
@@ -167,6 +273,14 @@ void avx2_dot_rows(int code, int sbb, float half, const uint8_t* wbase, int r0, 
         case 7:
             return run.template operator()<7>();
         }
+    }
+    switch (code) {
+    case 1: return dot_direct<1>(sbb, half, wbase, r0, r1, nsb, x_t_ptrs, nt, tab, e8p, out_base, out_stride, out_row_base);
+    case 2: return dot_direct<2>(sbb, half, wbase, r0, r1, nsb, x_t_ptrs, nt, tab, e8p, out_base, out_stride, out_row_base);
+    case 3: return dot_direct<3>(sbb, half, wbase, r0, r1, nsb, x_t_ptrs, nt, tab, e8p, out_base, out_stride, out_row_base);
+    case 7: return dot_direct<7>(sbb, half, wbase, r0, r1, nsb, x_t_ptrs, nt, tab, e8p, out_base, out_stride, out_row_base);
+    case 8: return dot_direct<8>(sbb, half, wbase, r0, r1, nsb, x_t_ptrs, nt, tab, e8p, out_base, out_stride, out_row_base);
+    default: break;   // 4, 5 and 6 below
     }
     const size_t row_bytes = static_cast<size_t>(nsb) * static_cast<size_t>(sbb);
     const bool has_half = (half != 0.0f);
