@@ -186,6 +186,35 @@ def vram_reserve_args(args: list[str], cfg: dict, mine: list[str], exe: str | No
         return args + ["--vram-reserve-mib", str(want_mib)]
     return args
 
+def conversation_spill_args(args: list[str], cfg: dict, exe: str | None, *, announce: bool = True) -> list[str]:
+    """Forward run config `conversation_spill_persist` (bool; True = save the solo KV cache to disk on
+    shutdown and adopt it at start) and `conversation_spill_dir` (root folder) as
+    `--conversation-spill-persist` / `--conversation-spill-dir DIR` when the engine binary supports
+    the flags (HIP only; matching `slot_cache_args`' binary byte check).  The dir alone does
+    nothing: persist must be True, as in the main engine's docs."""
+    if cfg.get("conversation_spill_persist") is not True:
+        return args
+    try:
+        with open(str(exe), "rb") as f:
+            body = f.read()
+    except (OSError, TypeError):
+        body = b""
+    if b"--conversation-spill-persist" not in body:
+        if announce:
+            print('[strata] "conversation_spill_persist" is set, but this Muse Glimmer engine has no --conversation-spill-persist: the KV cache is not saved on shutdown (update Strata)', flush=True)
+        return args
+    out = args
+    if "--conversation-spill-persist" not in out:
+        out = out + ["--conversation-spill-persist"]
+    d = cfg.get("conversation_spill_dir")
+    if isinstance(d, str) and d and "--conversation-spill-dir" not in out and b"--conversation-spill-dir" in body:
+        out = out + ["--conversation-spill-dir", d]
+    elif isinstance(d, str) and d and "--conversation-spill-dir" not in out and b"--conversation-spill-dir" not in body:
+        if announce:
+            print('[strata] "conversation_spill_dir" is set, but this Muse Glimmer engine has no --conversation-spill-dir: the default spill folder is used', flush=True)
+    if announce:
+        print("[strata] conversation spill: the solo KV cache is saved to disk on shutdown and adopted at the next start", flush=True)
+    return out
 
 def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> list[str]:
     """The arguments of a Muse Glimmer start: the config's and the options the person set by hand over them, and nothing else."""
@@ -201,6 +230,7 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
     args = [a for a in args if a != "--prompt-cache-spread"]
     args = slot_cache_args(args, cfg, exe, announce=announce)
     args = vram_reserve_args(args, cfg, mine, exe, announce=announce)
+    args = conversation_spill_args(args, cfg, exe, announce=announce)
     return args
 
 

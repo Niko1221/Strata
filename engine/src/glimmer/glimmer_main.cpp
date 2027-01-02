@@ -542,18 +542,27 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus, int n_sl
             have_line = in->try_next(line, seq, eof_seen);
             if (!have_line) {
                 const bool stepped = window();
-                if (!stepped && engine.batch_active_count() == 0 && eof_seen) return 0;
+                if (!stepped && engine.batch_active_count() == 0 && eof_seen) {
+                    (void)engine.save_conversation_spill_on_shutdown();
+                    return 0;
+                }
                 if (!stepped) {
                     // Safety exit if engine cannot advance while EOF was already received.
                     for (int s = 0; s < n_slots; ++s) {
                         if (slots[static_cast<size_t>(s)].active) cancel_slot(s, "cancel");
                     }
-                    if (eof_seen) return 0;
+                    if (eof_seen) {
+                        (void)engine.save_conversation_spill_on_shutdown();
+                        return 0;
+                    }
                 }
                 continue;
             }
         } else {
-            if (!in->next(line, seq)) return 0;
+            if (!in->next(line, seq)) {
+                (void)engine.save_conversation_spill_on_shutdown();
+                return 0;
+            }
         }
 
         if (line.empty()) continue;
@@ -561,6 +570,7 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus, int n_sl
             for (int s = 0; s < n_slots; ++s) {
                 if (slots[static_cast<size_t>(s)].active) engine.batch_cancel(s);
             }
+            (void)engine.save_conversation_spill_on_shutdown();
             return 0;
         }
         // The id goes out before anything else of the request, refusals too (#11028).
@@ -1744,6 +1754,7 @@ void print_usage() {
               << "                 [--control-vector FILE] [--control-vector-scaled FILE:SCALE[,...]]\n"
               << "                 [--control-vector-layer-range A B] [--cvec-mode add|project]\n"
               << "                 [--cvec-dir per-layer|single:L]\n"
+              << "                 [--conversation-spill-dir DIR] [--conversation-spill-persist]  (HIP only)\n"
               << "                 [--profile-ops] [--profile]\n"
               << "                 [--ids CSV_OR_FILE] [--max-tokens N] [--temp T]\n"
               << "                 [--jobs JOBS.jsonl --jobs-out DIR]\n"
@@ -1905,6 +1916,10 @@ int main(int argc, char** argv) {
                     return 2;
                 }
                 opts.vram_gib_cap = vg;
+            } else if (a == "--conversation-spill-persist") {
+                opts.conversation_spill_persist = true;
+            } else if (a == "--conversation-spill-dir" && i + 1 < argc) {
+                opts.conversation_spill_dir = argv[++i];
             } else if (a == "--slot-cache-mib" && i + 1 < argc) {
                 int iv = 0;
                 if (!parse_strict_int(argv[++i], iv) || iv < 0) {
@@ -2350,6 +2365,7 @@ int main(int argc, char** argv) {
                           << ",\"tok_s\":" << stats.tok_s
                           << ",\"wall_s\":" << stats.wall_s << "}" << std::endl;
             }
+            (void)engine.save_conversation_spill_on_shutdown();
             return 0;
         }
 

@@ -30,6 +30,11 @@
 #include "../glimmer_vision.hpp"
 #include "../glimmer_vision_cuda.hpp"
 #include "../nc_image_ids.hpp"
+#include "hip/glimmer_conversation_spill.hpp"
+
+#ifndef GLIMMER_VERSION
+#define GLIMMER_VERSION "0.1.90"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -863,6 +868,16 @@ struct GlimmerEngine::Impl {
     SwaHostCheckpoint swa_ckpt[2];
     bool swa_ckpt_allowed = false;
 
+    // --conversation-spill-persist (HIP only): solo KV cache saved to disk on a
+    // graceful shutdown and adopted at start (hip/glimmer_conversation_spill.hpp).
+    std::string spill_root_;       // --conversation-spill-dir, or the temp default
+    std::string spill_dir_;       // <root>/fp-<model fingerprint>
+    std::string spill_file_;      // <spill_dir_>/conv.bin
+    int spill_lock_fd_ = -1;
+    bool spill_enabled_ = false;  // persist requested, identity computed, lock held (or Windows)
+    std::optional<strata::core::SessionFileIdentity> spill_identity_;
+    bool spill_restored_ = false;
+
     void clear_swa_checkpoints() {
         swa_ckpt[0].clear();
         swa_ckpt[1].clear();
@@ -1185,6 +1200,269 @@ struct GlimmerEngine::Impl {
         return true;
     }
 
+    // --conversation-spill-persist (HIP only): see hip/glimmer_conversation_spill.hpp.
+    spill::Geometry spill_geometry() const {
+        spill::Geometry g;
+        const auto& cfg = model.cfg;
+        g.n_layers = cfg.n_layers;
+        g.n_kv = cfg.n_kv;
+        g.head_dim = cfg.head_dim;
+        g.max_ctx = max_ctx;
+        g.global_mode = (int64_t) global_kv_mode;
+        g.swa_mode = (int64_t) swa_kv_mode;
+        g.sw_win = target_sw_win;
+        g.ring_cap = target_swa_ring_cap;
+        g.global_row_bytes = kv_row_bytes_for_mode(global_kv_mode, cfg.n_kv, cfg.head_dim);
+        g.swa_row_bytes = kv_row_bytes_for_mode(swa_kv_mode, cfg.n_kv, cfg.head_dim);
+        g.sw_pattern.assign((size_t) cfg.n_layers, 0);
+        for (int l = 0; l < cfg.n_layers; ++l) g.sw_pattern[(size_t) l] = cfg.sw_pattern[l] != 0 ? 1 : 0;
+        return g;
+    }
+
+    std::vector<strata::core::SessionModelFile> spill_model_files() const {
+        std::vector<strata::core::SessionModelFile> files;
+        files.push_back({"target gguf", options.target_gguf});
+        if (!options.draft_gguf.empty()) files.push_back({"draft gguf", options.draft_gguf, true});
+        if (!options.mmproj_path.empty()) files.push_back({"mmproj", options.mmproj_path, true});
+        return files;
+    }
+
+    std::string spill_root_for() const {
+        return options.conversation_spill_dir.empty()
+            ? (std::filesystem::temp_directory_path() / "strata-glimmer-conversation-spill").string()
+            : options.conversation_spill_dir;
+    }
+
+    // Pre-planner pin: a saved file's KV modes are the ones that actually fit this
+    // card, while the planner re-picks from free VRAM on every start.  Pin the
+    // Auto modes from the file's header so the geometry the restore checks against
+    // is the one that was saved.  Explicit --kv / --kv-swa choices still win.
+    void pin_spill_kv_modes() {
+        if (!options.conversation_spill_persist) return;
+        if (options.kv_mode != KvMode::Auto && options.swa_kv_mode != KvMode::Auto) return;
+        uint64_t model_fp = 0;
+        std::string err;
+        if (!spill::model_fingerprint(spill_model_files(), model_fp, err)) return;
+        const std::string file = (std::filesystem::path(spill_root_for()) /
+                                 spill::persist_name(model_fp) / "conv.bin").string();
+        spill::Geometry geo;
+        if (!spill::peek_header(file, geo, err)) return;
+        if (geo.max_ctx != (int64_t) max_ctx) {
+            std::fprintf(stderr, "[glimmer] conversation-spill: saved file is for ctx %lld, not %d; modes left Auto\n",
+                         (long long) geo.max_ctx, max_ctx);
+            return;
+        }
+        if (options.kv_mode == KvMode::Auto && geo.global_mode >= 0 && geo.global_mode <= 5) {
+            options.kv_mode = static_cast<KvMode>(geo.global_mode);
+            std::fprintf(stderr, "[glimmer] conversation-spill: pinned global KV mode %lld from the saved file\n",
+                         (long long) geo.global_mode);
+        }
+        if (options.swa_kv_mode == KvMode::Auto && geo.swa_mode >= 0 && geo.swa_mode <= 5) {
+            options.swa_kv_mode = static_cast<KvMode>(geo.swa_mode);
+            std::fprintf(stderr, "[glimmer] conversation-spill: pinned SWA KV mode %lld from the saved file\n",
+                         (long long) geo.swa_mode);
+        }
+    }
+
+    bool compute_spill_identity() {
+        if (spill_identity_) return true;
+        std::vector<strata::core::SessionModelFile> files = spill_model_files();
+        uint64_t model_fp = 0;
+        std::string err;
+        if (!spill::model_fingerprint(files, model_fp, err)) {
+            std::fprintf(stderr, "[glimmer] conversation-spill: model cannot be fingerprinted (%s); spill off\n", err.c_str());
+            return false;
+        }
+        spill_identity_ = strata::core::SessionFileIdentity{model_fp, spill::config_fingerprint(GLIMMER_VERSION, spill_geometry())};
+        return true;
+    }
+
+    uint8_t* spill_layer_ptr(int l, bool is_swa) const {
+        const auto& w = ws[model.layers[l].device];
+        const KvMode mode = is_swa ? swa_kv_mode : global_kv_mode;
+        return (mode == KvMode::Fp16) ? reinterpret_cast<uint8_t*>(w.cache_k[l])
+                                      : reinterpret_cast<uint8_t*>(w.cache_k8[l]);
+    }
+    uint8_t* spill_layer_v_ptr(int l, bool is_swa) const {
+        const auto& w = ws[model.layers[l].device];
+        const KvMode mode = is_swa ? swa_kv_mode : global_kv_mode;
+        return (mode == KvMode::Fp16) ? reinterpret_cast<uint8_t*>(w.cache_v[l])
+                                      : reinterpret_cast<uint8_t*>(w.cache_v8[l]);
+    }
+
+    // Adopt a saved file at start: verify (header + identity + bounded parse + payload
+    // hash) before any byte touches the KV cache; a file that fails is deleted by the
+    // caller, like adopt_locked in the main engine's conversation_spill.hpp.
+    bool restore_spill_snapshot() {
+        spill::Snapshot snap;
+        std::string err;
+        if (!spill::read_file(spill_file_, *spill_identity_, spill_geometry(), snap, err)) {
+            std::fprintf(stderr, "[glimmer] conversation-spill: saved file refused (%s)\n", err.c_str());
+            return false;
+        }
+        kv_corrupted = true;  // until the H2D below completes
+        try {
+            for (int l = 0; l < model.cfg.n_layers; ++l) {
+                const bool is_swa = model.cfg.sw_pattern[l] != 0;
+                const auto& layer = snap.layers[(size_t) l];
+                const size_t rb = is_swa ? spill_geometry().swa_row_bytes : spill_geometry().global_row_bytes;
+                const auto& w = ws[model.layers[l].device];
+                GLIMMER_CUDA_CHECK(cudaSetDevice(model.layers[l].device));
+                if (!is_swa) {
+                    GLIMMER_CUDA_CHECK(cudaMemcpyAsync(spill_layer_ptr(l, false), layer.k.data(),
+                                                       (size_t) layer.rows * rb, cudaMemcpyHostToDevice, w.stream));
+                    GLIMMER_CUDA_CHECK(cudaMemcpyAsync(spill_layer_v_ptr(l, false), layer.v.data(),
+                                                       (size_t) layer.rows * rb, cudaMemcpyHostToDevice, w.stream));
+                } else {
+                    const int ring_cap = target_swa_ring_cap;
+                    const int d0 = (int)(snap.swa_oldest % ring_cap);
+                    const int n1 = std::min<int>((int) layer.rows, ring_cap - d0);
+                    const int n2 = (int) layer.rows - n1;
+                    GLIMMER_CUDA_CHECK(cudaMemcpyAsync(spill_layer_ptr(l, true) + (size_t) d0 * rb,
+                                                       layer.k.data(), (size_t) n1 * rb, cudaMemcpyHostToDevice, w.stream));
+                    GLIMMER_CUDA_CHECK(cudaMemcpyAsync(spill_layer_v_ptr(l, true) + (size_t) d0 * rb,
+                                                       layer.v.data(), (size_t) n1 * rb, cudaMemcpyHostToDevice, w.stream));
+                    if (n2 > 0) {
+                        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(spill_layer_ptr(l, true), layer.k.data() + (size_t) n1 * rb,
+                                                           (size_t) n2 * rb, cudaMemcpyHostToDevice, w.stream));
+                        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(spill_layer_v_ptr(l, true), layer.v.data() + (size_t) n1 * rb,
+                                                           (size_t) n2 * rb, cudaMemcpyHostToDevice, w.stream));
+                    }
+                }
+            }
+            for (int d = 0; d < model.num_gpus; ++d) {
+                GLIMMER_CUDA_CHECK(cudaSetDevice(d));
+                GLIMMER_CUDA_CHECK(cudaStreamSynchronize(ws[d].stream));
+            }
+        } catch (...) {
+            kv_corrupted = true;
+            return false;
+        }
+        cached_prompt = snap.tokens;
+        kv_valid_end = (int) snap.token_count;
+        target_swa_oldest = snap.swa_oldest;
+        draft_kv_oldest = 0;
+        draft_kv_valid_from = 0;
+        clear_swa_checkpoints();
+        kv_corrupted = false;
+        spill_restored_ = true;
+        std::fprintf(stderr, "[glimmer] conversation-spill: restored %d tokens from %s\n",
+                     kv_valid_end, spill_file_.c_str());
+        return true;
+    }
+
+    void open_conversation_spill() {
+        if (!options.conversation_spill_persist) return;
+        spill_root_ = spill_root_for();
+        std::error_code ec;
+        std::filesystem::create_directories(spill_root_, ec);
+        if (ec || !std::filesystem::is_directory(spill_root_, ec)) {
+            std::fprintf(stderr, "[glimmer] conversation-spill: root %s cannot be used; spill off\n", spill_root_.c_str());
+            return;
+        }
+        if (!compute_spill_identity()) return;
+        const std::string keep = spill::persist_name(spill_identity_->model);
+        const size_t cleaned = spill::clean_dead_fp_folders(spill_root_, keep);
+        spill_dir_ = (std::filesystem::path(spill_root_) / keep).string();
+        if (!std::filesystem::is_directory(spill_dir_, ec) && !std::filesystem::create_directory(spill_dir_, ec)) {
+            std::fprintf(stderr, "[glimmer] conversation-spill: folder %s cannot be made; spill off\n", spill_dir_.c_str());
+            spill_dir_.clear();
+            return;
+        }
+        spill_lock_fd_ = spill::try_lock_folder(spill_dir_);
+#if !defined(_WIN32)
+        if (spill_lock_fd_ < 0) {
+            std::fprintf(stderr, "[glimmer] conversation-spill: %s held by another engine; spill off\n", spill_dir_.c_str());
+            spill_dir_.clear();
+            return;
+        }
+#endif
+        spill_enabled_ = true;
+        spill_file_ = (std::filesystem::path(spill_dir_) / "conv.bin").string();
+        if (std::filesystem::exists(spill_file_)) {
+            if (!restore_spill_snapshot()) {
+                std::error_code e2;
+                std::filesystem::remove(spill_file_, e2);
+                std::fprintf(stderr, "[glimmer] conversation-spill: removed invalid saved file %s\n", spill_file_.c_str());
+            }
+        }
+        rt_info.conversation_spill_persist = spill_enabled_;
+        rt_info.conversation_spill_dir = spill_enabled_ ? spill_dir_ : std::string();
+        rt_info.conversation_spill_restored = spill_restored_;
+        if (cleaned) std::fprintf(stderr, "[glimmer] conversation-spill: %zu folder(s) of other models or ended engines removed\n", cleaned);
+        std::fprintf(stderr, "[glimmer] conversation-spill: persistent folder %s%s\n", spill_dir_.c_str(),
+                     spill_restored_ ? " (restored)" : "");
+    }
+
+    // Graceful shutdown only: write the live solo KV cache.  A refusal leaves any
+    // previous file untouched (write_file publishes atomically).
+    bool save_spill_on_shutdown() {
+        if (!spill_enabled_) {
+            std::fprintf(stderr, "[glimmer] conversation-spill: save refused (persist off, lock not held, or no identity)\n");
+            return false;
+        }
+        if (paged_batch_active || kv_corrupted || kv_valid_end <= 0 ||
+            cached_prompt.size() != (size_t) kv_valid_end || target_swa_ring_cap <= 0) {
+            std::fprintf(stderr, "[glimmer] conversation-spill: save refused (paged batch, corrupted KV, or no live conversation)\n");
+            return false;
+        }
+        const double t0 = now_sec();
+        for (int d = 0; d < model.num_gpus; ++d) {
+            GLIMMER_CUDA_CHECK(cudaSetDevice(d));
+            GLIMMER_CUDA_CHECK(cudaStreamSynchronize(ws[d].stream));
+        }
+        spill::Snapshot snap;
+        snap.geo = spill_geometry();
+        snap.token_count = (uint64_t) kv_valid_end;
+        snap.tokens = cached_prompt;
+        const uint64_t swa_rows = std::min<uint64_t>((uint64_t) kv_valid_end, (uint64_t) target_swa_ring_cap);
+        snap.swa_oldest = (int64_t) kv_valid_end - (int64_t) swa_rows;
+        try {
+            for (int l = 0; l < model.cfg.n_layers; ++l) {
+                const bool is_swa = model.cfg.sw_pattern[l] != 0;
+                const size_t rb = is_swa ? snap.geo.swa_row_bytes : snap.geo.global_row_bytes;
+                spill::Layer layer;
+                layer.kind = is_swa ? 1 : 0;
+                layer.rows = is_swa ? swa_rows : (uint64_t) kv_valid_end;
+                layer.k.resize((size_t)(layer.rows * rb));
+                layer.v.resize((size_t)(layer.rows * rb));
+                if (!is_swa) {
+                    GLIMMER_CUDA_CHECK(cudaMemcpy(layer.k.data(), spill_layer_ptr(l, false),
+                                                  (size_t) layer.rows * rb, cudaMemcpyDeviceToHost));
+                    GLIMMER_CUDA_CHECK(cudaMemcpy(layer.v.data(), spill_layer_v_ptr(l, false),
+                                                  (size_t) layer.rows * rb, cudaMemcpyDeviceToHost));
+                } else {
+                    const int d0 = (int)(snap.swa_oldest % target_swa_ring_cap);
+                    const int n1 = std::min<int>((int) swa_rows, target_swa_ring_cap - d0);
+                    const int n2 = (int) swa_rows - n1;
+                    GLIMMER_CUDA_CHECK(cudaMemcpy(layer.k.data(), spill_layer_ptr(l, true) + (size_t) d0 * rb,
+                                                  (size_t) n1 * rb, cudaMemcpyDeviceToHost));
+                    GLIMMER_CUDA_CHECK(cudaMemcpy(layer.v.data(), spill_layer_v_ptr(l, true) + (size_t) d0 * rb,
+                                                  (size_t) n1 * rb, cudaMemcpyDeviceToHost));
+                    if (n2 > 0) {
+                        GLIMMER_CUDA_CHECK(cudaMemcpy(layer.k.data() + (size_t) n1 * rb, spill_layer_ptr(l, true),
+                                                      (size_t) n2 * rb, cudaMemcpyDeviceToHost));
+                        GLIMMER_CUDA_CHECK(cudaMemcpy(layer.v.data() + (size_t) n1 * rb, spill_layer_v_ptr(l, true),
+                                                      (size_t) n2 * rb, cudaMemcpyDeviceToHost));
+                    }
+                }
+                snap.layers.push_back(std::move(layer));
+            }
+        } catch (...) {
+            std::fprintf(stderr, "[glimmer] conversation-spill: save failed copying KV to host\n");
+            return false;
+        }
+        std::string err;
+        if (!spill::write_file(spill_file_, snap, *spill_identity_, err)) {
+            std::fprintf(stderr, "[glimmer] conversation-spill: save failed (%s)\n", err.c_str());
+            return false;
+        }
+        std::fprintf(stderr, "[glimmer] conversation-spill: saved %d tokens (%zu bytes) to %s in %.1f ms\n",
+                     kv_valid_end, spill::payload_bytes_of(snap) + 80, spill_file_.c_str(),
+                     (now_sec() - t0) * 1000.0);
+        return true;
+    }
+
     // Dual-GPU synchronization & staging
     PinnedBuf<float> h_stage_res;
     bool p2p_ok = false;
@@ -1462,6 +1740,9 @@ struct GlimmerEngine::Impl {
             const int v = std::atoi(e);
             if (v == 16 || v == 32 || v == 64) tc16_bm_mode = v;
         }
+
+        // --conversation-spill-persist: pin Auto KV modes from a saved file before planning.
+        pin_spill_kv_modes();
 
         // 1. Probe CUDA devices & Host RAM for whole-PC placement planning.
         int dev_count = 0;
@@ -2457,6 +2738,8 @@ struct GlimmerEngine::Impl {
         for (int d = 0; d < model.num_gpus; ++d) {
             rt_info.vram_bytes[d] = model.vram_bytes[d] + ws[d].alloc_bytes;
         }
+        // --conversation-spill-persist: adopt a previous shutdown save (verified first).
+        open_conversation_spill();
         std::fprintf(stderr,
                      "[glimmer] ready: arch=%s kv_global=%s(ssd_tier2_mib=%.1f,spill=%d) kv_swa=%s ctx=%d parallel=%d chunk=%d swa_ring=%d "
                      "draft=%d(host_sel=%d,ring=%d) suffix=%d fp8_pf=%d nvfp4_pf=%d tile_mib=%zu bp_head=%d gpu_emb=%d cpu_ffn=%d/%d paged_pages=%lld\n",
@@ -2742,6 +3025,7 @@ struct GlimmerEngine::Impl {
         if (vision) {
             vision_cuda::clear_cache();
         }
+        if (spill_lock_fd_ >= 0) { spill::unlock_folder(spill_lock_fd_); spill_lock_fd_ = -1; }
         for (int d = 0; d < model.num_gpus; ++d) {
             cudaSetDevice(d);
             if (ws[d].stream) cudaStreamSynchronize(ws[d].stream);
@@ -5653,6 +5937,10 @@ const std::string& GlimmerEngine::mmproj_path() const { return impl_->mmproj_pat
 
 void GlimmerEngine::invalidate_cache() {
     impl_->invalidate_cache();
+}
+
+bool GlimmerEngine::save_conversation_spill_on_shutdown() {
+    return impl_->save_spill_on_shutdown();
 }
 
 int GlimmerEngine::match_cached_prefix(const std::vector<int32_t>& expanded_ids, bool reuse_prefix,
