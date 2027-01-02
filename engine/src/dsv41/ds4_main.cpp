@@ -29,6 +29,7 @@
 #endif
 #include "ds4_launch.h"   // ds4_dbg
 #include "ds4_evt.hpp"
+#include "ds4_hold.hpp"
 #include "ds4_marks.hpp"
 #include "ds4_sched.hpp"
 #include "ds4_model.hpp"
@@ -483,6 +484,9 @@ struct Req {
     int pen_n = 0;
     float pen_repeat = 1.0f, pen_freq = 0.0f, pen_present = 0.0f;
     std::string file;   // GENI: the pictures
+    long long hold_n = 0;    // hold=N:ID: stop cleanly with finish="hold" after N reasoning tokens unless ID emitted
+    int hold_end = -1;       // closing </think> token id (clears hold & brake when emitted)
+    long long hold_brake = 0;   // hold_brake=M: clamp speculative drafts to 1-token steps at produced >= M while holding
     std::vector<int> ids;
 };
 
@@ -630,6 +634,11 @@ bool parse_gen(const std::string& line, Req& r, bool geni) {
         else if (k == "penalty_freq") r.pen_freq = std::strtof(v.c_str(), nullptr);
         else if (k == "penalty_present") r.pen_present = std::strtof(v.c_str(), nullptr);
         else if (k == "rid") r.rid = std::atoll(v.c_str());
+        else if (k == "hold") {
+            (void) strata::ds4::parse_hold_spec(v, r.hold_n, r.hold_end);
+        } else if (k == "hold_brake") {
+            r.hold_brake = std::max(0LL, std::atoll(v.c_str()));
+        }
     }
     return !r.ids.empty() && (!geni || !r.file.empty());
 }
@@ -638,9 +647,9 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
     std::vector<int> eos = parse_ids(eos_list);
     for (const std::string& l : m.info_lines()) std::printf("%s\n", l.c_str());
     if (m.seq_count() > 1)   // (--parallel: n conversations at once, GEN rid=<id>)
-        std::printf("READY %lld stop multi=%d\n", (long long) m.max_context(), m.seq_count());
+        std::printf("READY %lld stop hold holdb multi=%d\n", (long long) m.max_context(), m.seq_count());
     else
-        std::printf("READY %lld stop\n", (long long) m.max_context());
+        std::printf("READY %lld stop hold\n", (long long) m.max_context());
     std::fflush(stdout);
     std::fprintf(stderr, "maya ds4 serve: GEN <max_new> [keys] <ids>; GENI <max_new> [keys] <pictures> <ids>; STOP, QUIT\n");
     Lines in;
@@ -1564,6 +1573,8 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         bool cool = false;
         strata::ds4::sched::RunawayDetector runaway;
         runaway.init(strata::ds4::sched::RunawayCfg::get(), r.ids.data(), r.ids.size());
+        strata::ds4::HoldState hold;
+        hold.init(r.hold_n, r.hold_end, r.hold_brake);
         if (dump_prefix != nullptr) {
             if (dump_f != nullptr) std::fclose(dump_f);
             dump_f = std::fopen((std::string(dump_prefix) + "." + std::to_string(++n_req) + ".f32").c_str(), "wb");
@@ -1620,13 +1631,18 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 finish = "stop";
                 break;
             }
+            if (hold.on_emit(tok)) {
+                finish = "hold";
+                break;
+            }
             if (runaway.on_token(tok, r.ids.data(), r.ids.size())) {
                 finish = "length";
                 break;
             }
             if (produced >= limit || m.pos() >= m.max_context()) break;
             if (got.empty()) {   // the next round: the drafts (if any) and the token after them
-                const int room = (int) std::min<long long>(limit - produced, m.max_context() - m.pos());
+                const int raw_room = (int) std::min<long long>(limit - produced, m.max_context() - m.pos());
+                const int room = hold.clamp_room(raw_room, produced);
                 int off = 0, acc = 0;
                 // a round whose drafts were all below the confidence floor: the next one does without the drafter
                 // (a request's spec / dspark_conf keys over the engine's: the speed calibration measures both ways)
@@ -1699,6 +1715,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             int tok = -1;                     // written next, not fed yet
             std::vector<int> got;             // a round's tokens still to write, the last first
             strata::ds4::sched::RunawayDetector runaway;   // stack-resident <= 2 KiB loop guard
+            strata::ds4::HoldState hold;                   // hold=N:ID + hold_brake=M
         };
         const int nseq = m.seq_count();
         std::vector<long long> seq_rid((size_t) nseq, -1);   // the request in each conversation (-1: idle)
@@ -1809,6 +1826,11 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                     a.done = true;
                     break;
                 }
+                if (a.hold.on_emit(a.tok)) {
+                    a.finish = "hold";
+                    a.done = true;
+                    break;
+                }
                 if (a.runaway.on_token(a.tok, a.r.ids.data(), a.r.ids.size())) {
                     a.finish = "length";
                     a.done = true;
@@ -1843,7 +1865,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 const Act& a = *need[i];
                 const int raw_r = (int) std::min<long long>(a.limit - a.produced, m.max_context() - m.seq_pos(a.seq));
                 iso_info[i].want_spec = (a.r.spec < 0 ? spec : a.r.spec != 0) && !a.cool;
-                iso_info[i].room = std::max(1, raw_r);
+                iso_info[i].room = std::max(1, a.hold.clamp_room(raw_r, a.produced));
             }
             const auto iso_part = strata::ds4::sched::partition_spec_batch(iso_info);
             // Split nospec slots onto full-width step_multi only when combining in one
@@ -1906,7 +1928,8 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         }
         const auto run_single = [&](Act& a) {
             bind(a.seq);
-            const int room = (int) std::min<long long>(a.limit - a.produced, m.max_context() - m.pos());
+            const int raw_room = (int) std::min<long long>(a.limit - a.produced, m.max_context() - m.pos());
+            const int room = a.hold.clamp_room(raw_room, a.produced);
             penalties(a.r);
             int off = 0, acc = 0;
             const bool try_spec = (a.r.spec < 0 ? spec : a.r.spec != 0) && !a.cool;
@@ -1945,7 +1968,8 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             if (spec_iso.enabled && m.draft_block() > 0) {
                 for (int i = 0; i < nn; ++i) {
                     const Act& a = *need[(size_t) i];
-                    const int base_r = (int) std::min<long long>(a.limit - a.produced, m.max_context() - m.seq_pos(a.seq));
+                    const int raw_base_r = (int) std::min<long long>(a.limit - a.produced, m.max_context() - m.seq_pos(a.seq));
+                    const int base_r = a.hold.clamp_room(raw_base_r, a.produced);
                     const bool ws = (a.r.spec < 0 ? spec : a.r.spec != 0) && !a.cool;
                     if (ws && base_r > 1) ++n_spec_b;
                 }
@@ -1968,7 +1992,8 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 const bool want_spec = m.draft_block() > 0 && (a.r.spec < 0 ? spec : a.r.spec != 0) && !a.cool;
                 int room = (int) std::min<long long>(a.limit - a.produced, m.max_context() - m.seq_pos(a.seq));
                 const int slot_cap = (spec_iso.enabled && want_spec) ? spec_share_b : share;
-                room = std::max(1, std::min(room, (spec_iso.enabled && !want_spec) ? 1 : slot_cap));
+                room = a.hold.clamp_room(std::max(1, std::min(room, (spec_iso.enabled && !want_spec) ? 1 : slot_cap)),
+                                         a.produced);
                 rooms[(size_t) i] = room;
                 if (!(want_spec && room > 1)) continue;
                 tried[(size_t) i] = 1;
@@ -2069,6 +2094,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             a.t1 = now_ms();
             a.limit = a.r.max_new > 0 ? a.r.max_new : m.max_context() - (long long) a.r.ids.size();
             a.runaway.init(strata::ds4::sched::RunawayCfg::get(), a.r.ids.data(), a.r.ids.size());
+            a.hold.init(a.r.hold_n, a.r.hold_end, a.r.hold_brake);
             penalties(a.r);
             a.tok = m.sample(a.r.temperature, a.r.top_p, a.r.top_k, a.r.min_p, a.r.seed, a.counter++);
         };
