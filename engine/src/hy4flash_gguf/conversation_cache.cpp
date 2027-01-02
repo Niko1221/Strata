@@ -576,7 +576,8 @@ int ConversationCache::resume(const ServeState& s, float* hidden, const std::vec
                 checked(cudaMemcpy(r.device, src, r.bytes, cudaMemcpyHostToDevice));
                 src += r.bytes;
             }
-            if (target < ck.pos && !kv_cache_swa_truncate(*s.cache, target, nullptr)) return false;
+            if ((target < ck.pos || (s.cache->ssd_spill && target < s.cache->len)) &&
+                !kv_cache_swa_truncate(*s.cache, target, nullptr)) return false;
             s.cache->ring_valid_lo = std::max(0, ck.ring_min_pos);
             set_position(*s.cache, target_idx, target);
             if (s.mtp) {
@@ -597,8 +598,9 @@ int ConversationCache::resume(const ServeState& s, float* hidden, const std::vec
 
     if (chosen_ckpt != nullptr) best = ckpt_best;
 
+    const bool ssd_spill_active = s.cache->ssd_spill || (s.mtp && s.mtp->kv_cache().ssd_spill);
     auto finalize_live_rings = [&] {
-        if (!has_rings) return;
+        if (!has_rings && !ssd_spill_active) return;
         if (best == 0 && s.cache->len > 0) {
             if (!kv_cache_reset(*s.cache, nullptr)) throw std::runtime_error("kv_cache_reset failed");
         } else if (best > 0 && best < s.cache->len) {
@@ -608,6 +610,9 @@ int ConversationCache::resume(const ServeState& s, float* hidden, const std::vec
     };
 
     const bool tier_is_enabled = [&] {
+        // E12 SSD spill stores sparse KV in a compact circular host ring + SSD file; skip full-session
+        // contiguous snapshots until ring-aware export/import exists.
+        if (ssd_spill_active) return false;
         std::lock_guard<std::mutex> tlk(tier_mu_);
         return tier_.enabled();
     }();
@@ -780,7 +785,8 @@ int ConversationCache::resume(const ServeState& s, float* hidden, const std::vec
 bool ConversationCache::park_live_to_disk(const ServeState& s, float* hidden, const std::vector<int32_t>& live,
                                           const std::vector<ImageSpanHash>& live_images,
                                           int32_t live_rope_delta) {
-    if (!disk_enabled() || !s.cache || !s.g || live.empty()) return false;
+    if (!disk_enabled() || !s.cache || !s.g || live.empty() || s.cache->ssd_spill ||
+        (s.mtp && s.mtp->kv_cache().ssd_spill)) return false;
     const int group = std::max(1, s.g->idx_key_dim > 0 ? s.g->idx_kpool : 1);
     auto aligned = [&](int n) { return std::max(0, (n / group) * group); };
     const int available = std::min(int(live.size()), s.cache->len);
@@ -824,7 +830,8 @@ bool ConversationCache::schedule_background_disk_save(const ServeState& s, float
                                                       const std::vector<int32_t>& live,
                                                       const std::vector<ImageSpanHash>& live_images,
                                                       int32_t live_rope_delta) {
-    if (!bg_thread_.joinable() || !disk_enabled() || !s.cache || !s.g || live.empty()) return false;
+    if (!bg_thread_.joinable() || !disk_enabled() || !s.cache || !s.g || live.empty() || s.cache->ssd_spill ||
+        (s.mtp && s.mtp->kv_cache().ssd_spill)) return false;
     const int group = std::max(1, s.g->idx_key_dim > 0 ? s.g->idx_kpool : 1);
     auto aligned = [&](int n) { return std::max(0, (n / group) * group); };
     const int available = std::min(int(live.size()), s.cache->len);

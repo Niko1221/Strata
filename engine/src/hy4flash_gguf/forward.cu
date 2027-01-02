@@ -9094,7 +9094,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             // P6: On 12/16 GB --kv-resident when sequence exceeds resident_cells, stage THIS sparse
             // layer's KV once onto GPU VRAM instead of reading pinned host RAM over PCIe on every chunk!
             lm.kv_stage_layer = -1;
-            if (opt.cache && opt.cache->resident_streaming && !opt.cache->block_is_ring(il) &&
+            if (opt.cache && opt.cache->resident_streaming && !opt.cache->ssd_spill && !opt.cache->block_is_ring(il) &&
                 g.layers[(std::size_t)il].attention != Attention::Sliding &&
                 (original + (int)tokens.size() > opt.cache->resident_cells) &&
                 lm.compute_stream != nullptr && !opt.picture) {
@@ -12814,7 +12814,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                              graphs_enabled() ? 1 : 0, wk.warm ? 1 : 0, wk.spec_warm_nt, verify_graph_max_nt, token_path ? 1 : 0,
                              g_layer_major ? 1 : 0, opt.cache != nullptr ? 1 : 0, base_pos);
         }
-        const bool can_capture = !opt.picture && opt.rope_delta == 0 && (!opt.speculative || spec_capture) && !g_layer_major && !token_path && opt.dfly == nullptr && res != nullptr && opt.cache != nullptr && (nt == 1 || spec_capture) && base_pos > 0 &&
+        const bool can_capture = !opt.picture && opt.rope_delta == 0 && (!opt.speculative || spec_capture) && !g_layer_major && !token_path && !ssd_kv_active && opt.dfly == nullptr && res != nullptr && opt.cache != nullptr && (nt == 1 || spec_capture) && base_pos > 0 &&
                                  opt.on_block == nullptr && opt.teacher_state == nullptr &&
                                  opt.on_attn == nullptr &&
                                  opt.on_routing == nullptr && opt.on_routing_top32 == nullptr && opt.on_early_routing == nullptr &&
@@ -13043,7 +13043,8 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                 // `--kv-resident`: transparently serve active_len <= resident_cells from VRAM, then switch
                 // to authoritative pinned host RAM (invalidating captured graphs on the crossing!).
                 if (opt.cache->resident_streaming && !swa_ring) {
-                    const bool want_vram = (base_pos + nt) <= opt.cache->resident_cells;
+                    if ((base_pos + nt) > opt.cache->resident_cells) opt.cache->res_l1_wrapped = true;
+                    const bool want_vram = !opt.cache->res_l1_wrapped && (base_pos + nt) <= opt.cache->resident_cells;
                     if (want_vram != wk.kv_resident_vram_mode) {
                         wk.kv_resident_vram_mode = want_vram;
                         wk.invalidate_token_graph();
@@ -13055,7 +13056,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                 kv_cache_active_ptrs(*opt.cache, il, base_pos + nt, keys, keys_pe, block_kv_stride);
                 // P6: In layer-major prefill on 12/16 GB --kv-resident beyond resident_cells, mirror
                 // just this chunk's appended rows into the per-layer VRAM stage and read 100% VRAM!
-                if (g_layer_major != nullptr && g_layer_major->kv_stage_layer == il &&
+                if (g_layer_major != nullptr && !opt.cache->ssd_spill && g_layer_major->kv_stage_layer == il &&
                     g_layer_major->kv_stage_lat.p != nullptr && g_layer_major->kv_stage_pe.p != nullptr &&
                     base_pos + nt <= g_layer_major->kv_stage_stride) {
                     const std::size_t l_off = (std::size_t)base_pos * g_layer_major->kv_stage_lat_rb;
@@ -13089,6 +13090,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         const int32_t* sel = nullptr;
         int n_sel = 0;
         bool sel_is_slots = false;
+        bool e12_gathered = false;
         MlaPerQuery pq_use = pq_meta;
         if (!sliding && ix_k.p != nullptr && opt.cache != nullptr && wk.idx != nullptr) {
             const int ilayer = wk.idx->ids[(std::size_t) il];
@@ -13154,7 +13156,8 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                     // contiguous VRAM slab (and persistent 6.8 MiB DFly slab for layers {25,29,33,37,41}!)
                     // so all 32 attention heads read 100% from VRAM across BOTH AR (nt=1) AND DFly verify (nt=2..8)!
                     if (opt.cache != nullptr && opt.cache->resident_streaming && !swa_ring &&
-                        (base_pos + nt) > opt.cache->resident_cells && n_sel > 0) {
+                        ((base_pos + nt) > opt.cache->resident_cells || opt.cache->res_l1_wrapped ||
+                         opt.cache->ssd_has_evicted(il)) && n_sel > 0) {
                         if (nt == 1 && n_sel <= opt.cache->gather_cap) {
                             const void* g_lat = nullptr;
                             const void* g_pe = nullptr;
@@ -13170,6 +13173,10 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                                 block_d_n_kv = nullptr;
                                 sel = nullptr;
                                 n_sel = 0;
+                                e12_gathered = true;
+                            } else if (opt.cache->ssd_spill) {
+                                err = "forward: E12 SSD 3-zone gather failed at block " + std::to_string(il);
+                                return false;
                             }
                         } else if (nt >= 2 && nt <= 8 && (pq_merged || opt.cache->ssd_spill) && max_sel > 0 &&
                                    n_sel <= KvCache::kGatherCap && n_sel * nt <= opt.cache->gather_cap) {
@@ -13191,6 +13198,10 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                                 block_kv_stride = g_stride;
                                 block_d_n_kv = nullptr;
                                 if (pq_merged) pq_use.n_kv = const_cast<int32_t*>(g_pq_n_kv);
+                                e12_gathered = true;
+                            } else if (opt.cache->ssd_spill) {
+                                err = "forward: E12 SSD 3-zone gather batch failed at block " + std::to_string(il);
+                                return false;
                             }
                         }
                     }
@@ -13262,7 +13273,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             const bool e12_ssd_prefill_chunked =
                 !pq_merged && !per_query && nt > 8 && opt.cache != nullptr && opt.cache->ssd_spill &&
                 !swa_ring && sel != nullptr && n_sel > 0 && n_sel <= KvCache::kGatherCap &&
-                (base_pos + nt) > opt.cache->ssd_ram_cells;
+                ((base_pos + nt) > opt.cache->ssd_ram_cells || opt.cache->ssd_has_evicted(il));
             if (e12_ssd_prefill_chunked) {
                 // E12: When cold KV overflows the compact host RAM ring to SSD during long prefill (nt > 8),
                 // stream sub-batches of up to 8 tokens through kv_cache_3zone_gather_batch so mla_attention
@@ -13312,6 +13323,10 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                                   sub_nt == 1 ? nullptr : g_sel_local, sub_nt == 1 ? 0 : n_sel, max_sel,
                                   nullptr, nullptr, sub_nt > 1);
                 }
+            } else if (opt.cache != nullptr && opt.cache->ssd_spill && !swa_ring && !e12_gathered &&
+                       ((base_pos + nt) > opt.cache->ssd_ram_cells || opt.cache->ssd_has_evicted(il))) {
+                err = "forward: E12 SSD spill requires 3-zone gather beyond host RAM ring at block " + std::to_string(il);
+                return false;
             } else if (pq_merged) {
                 // Every query's own count comes from pq_use; n_kv is the largest of them.
                 mla_attention(absorbed.as<float>(), pj.q_pe, keys, keys_pe, keys_format, sinks.as<float>(), vb.p,
@@ -13327,11 +13342,12 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                     mla_attention(absorbed.as<float>() + (std::size_t) j * kv_lora * n_head,
                                   pj.q_pe + (std::size_t) j * n_rot * n_head, keys, keys_pe, keys_format,
                                   sinks.as<float>(), vb.p, vb.type, kv_lora, n_rot, v_head, n_head, 1,
-                                  std::min(base_pos + j + 1, block_kv_stride), d_pos.as<int32_t>() + j, kv_pos, window,
+                                  sel_is_slots ? block_kv_stride : std::min(base_pos + j + 1, block_kv_stride),
+                                  d_pos.as<int32_t>() + j, kv_pos, window,
                                   1.0f / std::sqrt((float) qk_head),
                                   kqv.as<float>() + (std::size_t) j * v_head * n_head, at_sc.p, stream, block_kv_stride,
                                   nullptr, sel != nullptr ? sel + (std::size_t) j * n_sel : nullptr, n_sel, max_sel,
-                                  nullptr, sm120_q8_ptr);
+                                  nullptr, sm120_q8_ptr, sel_is_slots);
             } else {
                 mla_attention(absorbed.as<float>(), pj.q_pe, keys, keys_pe, keys_format, sinks.as<float>(), vb.p, vb.type, kv_lora,
                               n_rot, v_head, n_head, nt, block_n_kv, d_pos.as<int32_t>(), kv_pos, window,
