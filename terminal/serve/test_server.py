@@ -413,7 +413,7 @@ class MaxTokens(unittest.TestCase):
             self.assertEqual(status, 200)
             self.assertEqual(eng.last_prompt, prompt_ids)
             self.assertEqual(res["choices"][0]["text"], "ok")
-            self.assertEqual(res["choices"][0]["token_ids"], out_ids)
+            self.assertEqual(res["choices"][0]["token_ids"], out_ids + [eos_id])
             self.assertEqual(res["usage"]["prompt_tokens_details"], {"cached_tokens": 3})
             self.assertEqual(res["timings"]["draft_n"], 10)
             self.assertEqual(res["metrics"]["speculative_decoding"],
@@ -444,7 +444,7 @@ class MaxTokens(unittest.TestCase):
             chunks = [json.loads(line[6:]) for line in raw.splitlines() if line.startswith("data: {")]
             self.assertEqual("".join(c["choices"][0]["text"] for c in chunks if c["choices"]), "ok")
             streamed_ids = [t for c in chunks for ch in c["choices"] for t in (ch.get("token_ids") or [])]
-            self.assertEqual(streamed_ids, out_ids)
+            self.assertEqual(streamed_ids, out_ids + [eos_id])
             self.assertEqual(chunks[-1]["choices"], [])
             self.assertEqual(chunks[-1]["usage"]["prompt_tokens_details"], {"cached_tokens": 3})
             self.assertEqual(chunks[-1]["timings"]["draft_n_accepted"], 7)
@@ -467,7 +467,7 @@ class MaxTokens(unittest.TestCase):
             })
             self.assertEqual(status, 200)
             self.assertEqual(hres["choices"][0]["text"], "okEN")
-            self.assertEqual(hres["choices"][0]["token_ids"], held_ids)
+            self.assertEqual(hres["choices"][0]["token_ids"], held_ids + [eos_id])
             self.assertEqual("".join(hres["choices"][0]["logprobs"]["tokens"]), "okEN")
 
             req = urllib.request.Request(
@@ -489,8 +489,20 @@ class MaxTokens(unittest.TestCase):
             )
             self.assertEqual(
                 [t for c in hchunks for ch in c["choices"] for t in (ch.get("token_ids") or [])],
-                held_ids,
+                held_ids + [eos_id],
             )
+
+            # Immediate 1-token EOS-only reply still emits the EOS token_id and logprob.
+            with mock.patch.object(self.svc, "engine", _LPEngine([])):
+                status, eres = self.post("/v1/completions", {
+                    "model": "m", "prompt": prompt_ids, "max_tokens": 1, "temperature": 0,
+                    "return_token_ids": True, "logprobs": 2, "return_tokens_as_token_ids": True,
+                })
+                self.assertEqual(status, 200)
+                self.assertEqual(eres["choices"][0]["text"], "")
+                self.assertEqual(eres["choices"][0]["token_ids"], [eos_id])
+                self.assertEqual(eres["choices"][0]["logprobs"]["tokens"], [f"token_id:{eos_id}"])
+                self.assertEqual(eres["choices"][0]["finish_reason"], "stop")
 
             # Partial hold flushed at max_tokens length limit also keeps text/ids/logprobs aligned.
             status, lres = self.post("/v1/completions", {

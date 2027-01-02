@@ -12968,9 +12968,12 @@ def make_handler(svc: Service):
                                 if lp_reader is not None and tids else None
                             )
                             if is_eos:
-                                if lp_obj is not None:
+                                if lp_obj is not None or return_token_ids:
+                                    eos_choice = {"text": "", "index": 0, "logprobs": lp_obj, "finish_reason": None}
+                                    if return_token_ids:
+                                        eos_choice["token_ids"] = list(tids)
                                     yield {"id": cid, "object": "text_completion", "created": created, "model": model,
-                                           "choices": [{"text": "", "index": 0, "logprobs": lp_obj, "finish_reason": None}]}
+                                           "choices": [eos_choice]}
                                 continue
                             choice = {"text": txt, "index": 0, "logprobs": lp_obj, "finish_reason": None}
                             if return_token_ids:
