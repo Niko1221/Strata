@@ -21,6 +21,7 @@
 #include "ds4_engram_io.hpp"
 #include "ds4_direct_gguf.hpp"
 #include "ds4_chunk_unwind.hpp"
+#include "ds4_ima_guards.hpp"
 
 #include "ds4_gguf.cuh"
 #include "ds4_iq.cuh"
@@ -1167,10 +1168,12 @@ constexpr int kMaxL = 64;   // layers (the trunk's and the drafter's) a window p
 class WindowGraphs {
 public:
     static constexpr bool kAvailable = true;
-    ~WindowGraphs() {   // (a layer failed while recording, or the model goes)
+    ~WindowGraphs() { clear(); }
+    void clear() {   // (a layer failed while recording, or the model goes; or a full-VRAM layer demoted)
         abandon();
         for (auto& [key, v] : made)
             for (Made& m : v) cudaGraphExecDestroy(m.exec);
+        made.clear();
     }
     // recording starts before these layers: short segments first, the GPU has nothing to run until the first is submitted
     static bool cut(int il) { return il == 0 || il == 1 || il == 4 || il == 10 || il == 20; }
@@ -10825,6 +10828,10 @@ struct Model::Impl {
             std::this_thread::sleep_for(std::chrono::microseconds(200));
         }
         cache_switch();
+        for (size_t di = 0; di < devs.size(); ++di) {
+            cudaSetDevice(devs[di].id);
+            (void) cudaStreamSynchronize(devs[di].st);
+        }
     }
     // the moves that landed, switched in (between windows: nothing reads the tables or the tier meanwhile)
     void cache_switch() {
@@ -14588,6 +14595,7 @@ struct Model::Impl {
             use_dev[di] = 1;
         }
         // Pass 2: issue per-step coalesced D2H backups (0 ms on clean steps!) + zeroing in parallel across GPUs.
+        std::vector<std::vector<strata::ds4::ima_guards::TailBackupRange>> pending_clean(chunks.size());
         for (size_t di = 0; di < chunks.size(); ++di) {
             if (!use_dev[di]) continue;
             Dev& d = devs[di];
@@ -14620,7 +14628,7 @@ struct Model::Impl {
                         ok = false;
                         break;
                     }
-                    for (int s2 = st; s2 < st1; ++s2) d.tail_step_clean[(size_t) s2] = 1;
+                    pending_clean[di].push_back({st, st1});
                     st = st1;
                 }
                 if (ok) {
@@ -14628,11 +14636,19 @@ struct Model::Impl {
                     d.tail_bak_len = lend_len;
                     d.tail_bak_cov_b0 = bak_b0;
                 } else {
+                    pending_clean[di].clear();
                     d.tail_step_clean.assign((size_t) d.tail_k, 0);
                     d.tail_bak_len = 0;
                 }
             }
-            CK(cudaMemsetAsync(d.tail + b0, 0, lend_len, d.st));
+            const cudaError_t me = cudaMemsetAsync(d.tail + b0, 0, lend_len, d.st);
+            if (me != cudaSuccess) {
+                pending_clean[di].clear();
+                d.tail_step_clean.assign((size_t) std::max(0, d.tail_k), 0);
+                d.tail_bak_len = 0;
+                err = std::string("borrow_begin memset failed: ") + cudaGetErrorString(me);
+                return false;
+            }
         }
         // Pass 3: synchronize all borrowing GPUs and hide lent tail slots from VRAM sets during the prompt.
         for (size_t di = 0; di < chunks.size(); ++di) {
@@ -14640,7 +14656,14 @@ struct Model::Impl {
             Dev& d = devs[di];
             const size_t b0 = b0s[di];
             cudaSetDevice(d.id);
-            CK(cudaStreamSynchronize(d.st));
+            const cudaError_t se = cudaStreamSynchronize(d.st);
+            if (se != cudaSuccess) {
+                strata::ds4::ima_guards::commit_tail_step_clean(d.tail_step_clean, pending_clean[di], false);
+                d.tail_bak_len = 0;
+                err = std::string("borrow_begin sync failed: ") + cudaGetErrorString(se);
+                return false;
+            }
+            strata::ds4::ima_guards::commit_tail_step_clean(d.tail_step_clean, pending_clean[di], true);
             for (Layer& l : L) {
                 if (l.dev != (int) di || l.mtp || l.n_main >= l.n_slots) continue;
                 const size_t off = (size_t) (l.xbase - d.tail), u = align256(unit(l));
@@ -14692,10 +14715,34 @@ struct Model::Impl {
     void borrow_end() {
         if (!lent) return;
         lent = false;
+        int sticky_dev = -1;
+        cudaError_t sticky_err = cudaSuccess;
         for (size_t di = 0; di < devs.size(); ++di) {
             cudaSetDevice(devs[di].id);
-            cudaStreamSynchronize(devs[di].st);
-            if (di < chunks.size() && chunks[di] != nullptr && chunks[di]->cs != nullptr) cudaStreamSynchronize(chunks[di]->cs);
+            const cudaError_t s1 = cudaStreamSynchronize(devs[di].st);
+            if (sticky_err == cudaSuccess && strata::ds4::ima_guards::is_fatal_sticky_cuda_error((int) s1)) {
+                sticky_err = s1;
+                sticky_dev = devs[di].id;
+            }
+            if (di < chunks.size() && chunks[di] != nullptr && chunks[di]->cs != nullptr) {
+                const cudaError_t s2 = cudaStreamSynchronize(chunks[di]->cs);
+                if (sticky_err == cudaSuccess && strata::ds4::ima_guards::is_fatal_sticky_cuda_error((int) s2)) {
+                    sticky_err = s2;
+                    sticky_dev = devs[di].id;
+                }
+            }
+        }
+        if (sticky_err != cudaSuccess) {
+            for (Dev& d : devs) {
+                d.tail_restored = false;
+                d.tail_bak_len = 0;
+                d.tail_bak_cov_b0 = d.tail_bytes;
+                d.tail_step_clean.assign((size_t) std::max(0, d.tail_k), 0);
+            }
+            for (Layer& l : L) l.pv_n = l.n_slots;
+            std::fprintf(stderr, "ds4: borrow_end skipped: sticky GPU fault on CUDA%d (%s)\n",
+                         sticky_dev, cudaGetErrorString(sticky_err));
+            return;
         }
         std::vector<char> restored_dev(devs.size(), 0), issued_dev(devs.size(), 0);
         const double tr = now_ms();
@@ -14812,19 +14859,25 @@ struct Model::Impl {
             });
         for (auto& t : th) t.join();
         size_t n_bad = 0, bytes = 0;
+        bool demoted_full_layer = false;
         for (size_t i = 0; i < jobs.size(); ++i) {
             Layer& l = L[(size_t) jobs[i].layer];
             const int e = jobs[i].e;
             bytes += l.blob;
             if (!bad[i] && !rf_stage.empty()) continue;
             ++n_bad;   // (to the CPU lane: the file has it)
+            if (l.n_vram == l.n_exp) demoted_full_layer = true;
             l.slot[(size_t) e] = -1;
             l.host[(size_t) e] = (uint8_t*) mx_mat(l, e, 0);
+            if (!l.vm.empty() && (size_t) e < l.vm.size()) l.vm[(size_t) e] = {};
             --l.n_vram;
             const unsigned long long zero = 0;
             cudaSetDevice(devs[(size_t) l.dev].id);
-            cudaMemcpy(l.vram_tab + e, &zero, 8, cudaMemcpyHostToDevice);
+            if (cudaMemcpy(l.vram_tab + e, &zero, 8, cudaMemcpyHostToDevice) != cudaSuccess) {
+                (void) cudaGetLastError();
+            }
         }
+        if (demoted_full_layer) win_graphs.clear();
         lent_experts += (int64_t) jobs.size();
         lent_ms += now_ms() - t0;
         if (o.verbose || n_bad > 0 || check)

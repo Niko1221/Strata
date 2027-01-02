@@ -32,12 +32,14 @@ namespace {
 
 std::atomic<int> g_errors{0};
 
-void check(const char* what) {
+bool check(const char* what) {
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         std::fprintf(stderr, "ds4 gguf %s: %s\n", what, cudaGetErrorString(e));
         g_errors.fetch_add(1, std::memory_order_relaxed);
+        return false;
     }
+    return true;
 }
 void fail(const char* what) {
     std::fprintf(stderr, "ds4 gguf %s\n", what);
@@ -1709,8 +1711,7 @@ bool mv(const x3::MvJob* jobs, int n, cudaStream_t s) {
         const bool contig_io = (q.ncol == 1) || (q.xf_cs == (size_t) m.k && q.y_cs == (size_t) m.n);
         const bool contig_w = (m.ld == 0) || ((size_t) m.ld == row_stride(m));
         if (contig_io && contig_w && sm120::dense_mv(m.raw, m.fmt, m.K, m.n, m.k, q.xf, q.y, q.ncol, s)) {
-            check("mv");
-            return true;
+            return check("mv");
         }
     }
 #endif
@@ -1734,9 +1735,9 @@ bool mv(const x3::MvJob* jobs, int n, cudaStream_t s) {
     BfJobs J[3] = {};   // the BF16 jobs, the MXFP4 ones, the Q8_0 ones: a launch each
     int nj[3] = {0, 0, 0}, max_n[3] = {0, 0, 0}, max_k[3] = {0, 0, 0}, max_c[3] = {1, 1, 1};
     bool vec[3] = {true, true, true};
-    iq::MvJob IJ[x3::kMaxMvJobs];   // the low-bit ones (ds4_iq: a launch a type)
+    iq::MvJob IJ[x3::kMaxMvJobs] = {};   // the low-bit ones (ds4_iq: a launch a type)
     int nij = 0;
-    QuantItems QI;   // the int8 roundings of this call's jobs, one launch (identical inputs once)
+    QuantItems QI = {};   // the int8 roundings of this call's jobs, one launch (identical inputs once)
     QI.n = 0;
     for (int i = 0; i < n; ++i) {
         const x3::MvJob& q = jobs[i];
@@ -1866,8 +1867,7 @@ bool mv(const x3::MvJob* jobs, int n, cudaStream_t s) {
         }
     }
 #endif
-    check("mv");
-    return true;
+    return check("mv");
 }
 
 void rows(const x3::Mat& m, uint16_t* dst, bool bf16, cudaStream_t s) {
@@ -2095,8 +2095,7 @@ bool win_experts_compute(const x3::WinArgs& a, cudaStream_t s, bool quant_x) {
     } else {
         iq::down(ia, groups, a.T, s);
     }
-    check("win_experts_compute");
-    return true;
+    return check("win_experts_compute");
 }
 
 void win_experts_finish(const x3::WinArgs& a, cudaStream_t s) {
