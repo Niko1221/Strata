@@ -18,8 +18,12 @@ from tools.gguf_reader import BLOCK_GEOMETRY, GGML_TYPES
 MAX_HEADER_BYTES = 64 * 1024 * 1024
 MAX_METADATA_KEYS = 4096
 MAX_STRING_BYTES = 1024 * 1024
-MAX_ARRAY_ITEMS = 500_000
+# The real bound is MAX_HEADER_BYTES: every byte the reader consumes counts against it, so a hostile file cannot make this read more than 64 MiB
+# or hold more than a few bytes in memory. MAX_ARRAY_ITEMS only caps the work (one loop step per string), and is set well above the biggest
+# real arrays: NemoChonk's `tokenizer.ggml.merges` has 532,391 entries and Gemma 4's has 514,906 (#10225, #10226); the old 500,000 refused both.
+MAX_ARRAY_ITEMS = 2_000_000
 MAX_TENSORS = 100_000
+STRING_HEADER_BYTES = 8                                   # the least a string array element takes: its u64 length
 SCALAR_BYTES = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1,
                 10: 8, 11: 8, 12: 8}
 CAPTURE_STRINGS = {"general.architecture", "tokenizer.ggml.model", "clip.projector_type"}
@@ -71,6 +75,9 @@ class _Reader:
             if count > MAX_ARRAY_ITEMS:
                 raise ProfileError("GGUF metadata array exceeds the inspection limit", 5)
             if element_type == 8:
+                # a string array needs at least 8 bytes per element: one that cannot fit in what is left is refused before any loop step
+                if count * STRING_HEADER_BYTES > min(self.size, MAX_HEADER_BYTES) - self.used:
+                    raise ProfileError("GGUF metadata exceeds the bounded inspection limit", 5)
                 for _ in range(count):
                     self.string()
             elif element_type in SCALAR_BYTES:
@@ -100,6 +107,70 @@ def real_model_file(path: Path) -> Path:
     if not stat.S_ISREG(info.st_mode):
         raise ProfileError("GGUF shard must be a regular file", 5)
     return target
+
+
+def general_name(path: Path) -> str | None:
+    """The maker's name for the model (`general.name`) of one GGUF file, only to suggest a name for the person's own list; None when there is none or the
+    header cannot be read. Read within the same bounds as inspect_metadata; never raises."""
+    try:
+        target = real_model_file(Path(path))
+        with open(target, "rb") as stream:
+            reader = _Reader(stream, os.fstat(stream.fileno()).st_size)
+            if reader.take(4) != b"GGUF":
+                return None
+            _version, _tensors, keys = reader.u32(), reader.u64(), reader.u64()
+            if keys > MAX_METADATA_KEYS:
+                return None
+            for _ in range(keys):
+                key = reader.string(capture=True)
+                kind = reader.u32()
+                if key == "general.name":
+                    value = reader.value(kind, capture=True)
+                    return value if isinstance(value, str) else None
+                reader.value(kind)
+    except (ProfileError, OSError, struct.error):
+        return None
+    return None
+
+
+def arch_geometry(path: Path) -> dict:
+    """Bounded header-only read of `general.architecture`, `<arch>.block_count`, and `<arch>.expert_count`.
+
+    Used to distinguish 40/41-block 256-expert Qwen4-35B-A3B fine-tunes (#12451) from 48/49-block
+    512-expert Qwen3.8-Flash-Next fine-tunes (#11873) without modifying `inspect_metadata`'s schema.
+    Never raises.
+    """
+    out: dict = {"architecture": None, "block_count": None, "expert_count": None}
+    try:
+        target = real_model_file(Path(path))
+        with open(target, "rb") as stream:
+            reader = _Reader(stream, os.fstat(stream.fileno()).st_size)
+            if reader.take(4) != b"GGUF":
+                return out
+            _version, _tensors, keys = reader.u32(), reader.u64(), reader.u64()
+            if keys > MAX_METADATA_KEYS:
+                return out
+            raw_ints: dict[str, int] = {}
+            for _ in range(keys):
+                key = reader.string(capture=True)
+                kind = reader.u32()
+                if key == "general.architecture" and kind == 8:
+                    val = reader.value(kind, capture=True)
+                    if isinstance(val, str):
+                        out["architecture"] = val
+                elif key and key.endswith((".block_count", ".expert_count")) and kind in (4, 10):
+                    val = reader.value(kind, capture=True)
+                    if isinstance(val, int):
+                        raw_ints[key] = val
+                else:
+                    reader.value(kind)
+            arch = out["architecture"]
+            if arch:
+                out["block_count"] = raw_ints.get(f"{arch}.block_count")
+                out["expert_count"] = raw_ints.get(f"{arch}.expert_count")
+    except (ProfileError, OSError, struct.error):
+        return out
+    return out
 
 
 def tensor_types(path: Path) -> dict[str, int]:
@@ -248,7 +319,7 @@ def inspect_metadata(path: Path) -> dict:
                 required_payload_bytes = max(required_payload_bytes, needed)
                 extents.append((offset, needed))
                 tensor_types[type_name] = tensor_types.get(type_name, 0) + 1
-                if "_exps" in name or ".experts." in name:
+                if ("_exps" in name or ".experts." in name) and not name.endswith((".scale", ".input_scale")):
                     expert_types[type_name] = expert_types.get(type_name, 0) + 1
             data_start = (reader.used + alignment - 1) // alignment * alignment
             extents.sort()

@@ -15,8 +15,10 @@ or `serve/server.py --replicas 2`.  Nothing changes without it.
 Routing.  Each request goes to the replica with the lowest cost, cost = prompt tokens the replica would have to read
 again (it holds the start of a conversation in its cache) + LOAD_TOKENS for every request already running there.  A
 conversation's next turn therefore goes back to its replica, until that replica is so much busier than another that
-reading the prompt again is cheaper than waiting.  What each replica holds is tracked as hashes of 64-token blocks of
-the prompts and answers it served (the engine itself checks the real prefix, as it always does).
+reading the prompt again is cheaper than waiting. For replicas with different capacities or observed speed skew,
+available slots take priority over full replicas. Once all living replicas have measured prefill rates, unmatched
+prompt cost reflects those rates. If those rates are incomplete, measured decode rates break idle cost ties. The index
+tracks hashes of 64-token blocks of the prompts and answers served (the engine checks the real prefix).
 
 Host RAM.  Every engine keeps its own copy of the experts in RAM (about 47 GiB for Qwen3.8-Flash-Next IQ3_S), so two
 replicas need two copies and four need four.  "replica_shared_arena": true (or STRATA_REPLICA_SHARED_ARENA=1; opt-in)
@@ -37,6 +39,7 @@ from __future__ import annotations
 
 import collections
 import copy
+import math
 import os
 import sys
 import threading
@@ -171,6 +174,8 @@ def shared_arena_plan(cfg: dict, n_replicas: int, *, shm: str = "/dev/shm", plat
         want = str(environ.get("STRATA_REPLICA_SHARED_ARENA", "")).strip().lower() in ("1", "true", "on", "yes")
     if not want or n_replicas < 2:
         return None, ""
+    if cfg.get("arch") in ("hy4-flash", "deepseek41"):
+        return None, f"{cfg.get('arch')} replicas use their own expert placement"
     if platform.startswith("win"):
         # a named pagefile-backed section the engines open by name (src/core/pinned.cu); it lives while any engine holds it
         name = f"Local{chr(92)}strata-replicas-{os.getpid()}"
@@ -319,6 +324,26 @@ class Router:
             while len(self.blocks) > self.cap:
                 self.blocks.popitem(last=False)
 
+    def unclaim(self, r: int, ids, reused_tokens: int) -> int:
+        """#8991: clear replica r's claim on blocks past `reused_tokens` when the engine reports fewer reused tokens than expected."""
+        start = max(0, int(reused_tokens) // BLOCK)
+        hashes = self.chain(ids)[start:]
+        if not hashes:
+            return 0
+        bit = ~(1 << r)
+        cleared = 0
+        with self.lock:
+            for h in hashes:
+                m = self.blocks.get(h, 0)
+                if m & (1 << r):
+                    cleared += 1
+                    m2 = m & bit
+                    if m2:
+                        self.blocks[h] = m2
+                    else:
+                        del self.blocks[h]
+        return cleared
+
     def forget(self, r: int) -> None:
         """Replica r lost its cache (it restarted)."""
         with self.lock:
@@ -335,7 +360,7 @@ class ReplicaEngine:
     """Stands in for one engine (the interface Service uses), over several."""
 
     NOT_HERE = {"session_file", "vram", "ctl", "slot_cv"}       # not offered: one conversation file / VRAM resize / control line
-    PROPAGATE = {"silence_s", "gpu_busy"}
+    PROPAGATE = {"silence_s", "pp_floor_tok_s", "gpu_busy"}
 
     def __init__(self, engines: list, load_tokens: int = LOAD_TOKENS):
         if len(engines) < 2:
@@ -352,6 +377,8 @@ class ReplicaEngine:
         d["heal_at"] = [0.0] * len(engines)
         d["routed"] = [0] * len(engines)
         d["gen_seen"] = [getattr(e, "gen", 0) for e in engines]
+        d["prefill_ewma"] = [None] * len(engines)
+        d["decode_ewma"] = [None] * len(engines)
 
     # ---- attribute plumbing
     @property
@@ -533,14 +560,75 @@ class ReplicaEngine:
             alive = [k for k, e in enumerate(self.engines) if e.alive()]
             if not alive:
                 return -1
-            cost = {k: (len(ids) - got[k]) + self.load_tokens * self.inflight[k] for k in alive}
-            # the least loaded wins a tie of cost (equal cards, nothing cached): spread, do not pile on replica 0
-            k = min(alive, key=lambda k: (cost[k], self.inflight[k], self.routed[k]))
+            caps = {k: max(1, int(getattr(self.engines[k], "batch", 0) or 0)) for k in alive}
+            pf = [self.prefill_ewma[k] for k in alive]
+            dec = [self.decode_ewma[k] for k in alive]
+            pf_known = all(v is not None for v in pf)
+            dec_known = all(v is not None for v in dec)
+            pf_skew = pf_known and max(pf) > 1.05 * min(pf)
+            dec_skew = dec_known and max(dec) > 1.05 * min(dec)
+            opened = [k for k in alive if self.inflight[k] < caps[k]]
+            # Equal-capacity, equal-speed replicas keep their original routing, including prefix affinity.
+            # #8991: even on heterogeneous replicas, keep a busy replica eligible when it already holds
+            # more than 3000 matched tokens of the prompt so long prefix affinity is not lost.
+            heterogeneous = len(set(caps.values())) > 1 or pf_skew or dec_skew
+            if heterogeneous and opened:
+                affinity_min = max(3000, int(self.load_tokens))
+                candidates = [k for k in alive if self.inflight[k] < caps[k] or got[k] > affinity_min]
+            else:
+                candidates = alive
+            if pf_skew:
+                fastest = max(pf)
+                speed = {k: max(0.05, self.prefill_ewma[k] / fastest) for k in alive}
+                cost = {k: (len(ids) - got[k]) / speed[k] + self.load_tokens * self.inflight[k] for k in candidates}
+                k = min(candidates, key=lambda k: (cost[k], self.inflight[k], -speed[k], self.routed[k]))
+            else:
+                cost = {k: (len(ids) - got[k]) + self.load_tokens * self.inflight[k] for k in candidates}
+                # Decode rate is only an idle tie-breaker, not a proxy for prefill time.
+                if not pf_known and dec_skew and all(self.inflight[k] == 0 for k in alive):
+                    k = min(candidates, key=lambda k: (cost[k], self.inflight[k], -self.decode_ewma[k], self.routed[k]))
+                else:
+                    k = min(candidates, key=lambda k: (cost[k], self.inflight[k], self.routed[k]))
             self.inflight[k] += 1
             self.routed[k] += 1
         if len(alive) < len(self.engines):
             self.heal()
         return k
+
+    def _observe_speed(self, k, figures, prompt_len, first_s, allow_cancel=False):
+        """Record only this request's completed, sufficiently large prefill and decode figures."""
+        def positive(value):
+            try:
+                v = float(value)
+                return v if math.isfinite(v) and v > 0 else None
+            except (TypeError, ValueError, OverflowError):
+                return None
+
+        if figures.get("finish") in ("error", "nonfinite") or (figures.get("finish") == "cancel" and not allow_cancel):
+            return
+        read = figures.get("prompt_read")
+        if read is None:
+            try:
+                reused = float(figures.get("reused", 0))
+            except (TypeError, ValueError, OverflowError):
+                reused = float("nan")
+            read = prompt_len - reused if math.isfinite(reused) and 0 <= reused <= prompt_len else None
+        read = positive(read)
+        if read is not None and read > prompt_len:
+            read = None
+        pf = None
+        if read is not None and read >= 256:
+            ms = positive(figures.get("prompt_ms"))
+            pf = positive(figures.get("prefill_tok_s")) or (read * 1000 / ms if ms else None)
+            if pf is None and first_s is not None and first_s > 0:
+                pf = read / first_s
+        generated = positive(figures.get("generated"))
+        decode_ms = positive(figures.get("decode_ms"))
+        dec = positive(figures.get("decode_tok_s")) or (generated * 1000 / decode_ms if generated and decode_ms else None)
+        with self.lock:
+            for rates, sample in ((self.prefill_ewma, positive(pf)), (self.decode_ewma, positive(dec))):
+                if sample is not None:
+                    rates[k] = sample if rates[k] is None else 0.2 * sample + 0.8 * rates[k]
 
     def heal(self) -> None:
         """Start a replica that died again, in the background (the others keep serving)."""
@@ -573,12 +661,17 @@ class ReplicaEngine:
             raise EngineDied("no replica is running; this request was not sent")
         e = self.engines[k]
         self.tl.cur = e
+        expected_matched = self.router.matched(ids)[k]
         _ = self.last                                         # the caller's figures exist before this request (#2892)
         produced: list[int] = []
         held = False
         gen = None
         native_before = None
         nonfinite = False
+        completed = False
+        drained = True
+        failed = False
+        started = first_s = None
         try:
             selected = getattr(cancel, "_strata_replica_selected", None)
             if selected is not None:
@@ -595,12 +688,21 @@ class ReplicaEngine:
                 gen = e.generate(ids, max_new, sampling, cancel, embeddings=embeddings)
             else:
                 gen = e.generate(ids, max_new, sampling, cancel)
+            started = time.monotonic()
             for t in gen:
                 if t is not None:
+                    if first_s is None:
+                        first_s = time.monotonic() - started
                     produced.append(t)
                 yield t
+            completed = True
         except EngineNonFinite:
             nonfinite = True
+            raise
+        except GeneratorExit:
+            raise
+        except BaseException:
+            failed = True
             raise
         finally:
             # #2892: the replica's pipe belongs to this request until its native exchange is over.  The child
@@ -613,6 +715,7 @@ class ReplicaEngine:
                     try:
                         gen.close()
                     except BaseException:                     # noqa: BLE001 - the pipe cannot be trusted any more
+                        drained = False
                         self.quarantine(k)
                         raise
             finally:
@@ -621,6 +724,29 @@ class ReplicaEngine:
                     # no new DONE the caller's earlier object stays, so Service does not record an old result as new
                     if gen is not None and e.last is not native_before:
                         self.tl.last = dict(e.last)
+                        # #8991: if the engine reported fewer reused tokens than the router believed this replica held,
+                        # unclaim the stale blocks past actual reused so future turns do not keep hitting a cold cache.
+                        if expected_matched > 0 and drained and not failed and not nonfinite:
+                            reused_raw = self.tl.last.get("reused")
+                            if reused_raw is None and self.tl.last.get("prompt_read") is not None:
+                                try:
+                                    reused_raw = max(0, len(ids) - int(self.tl.last["prompt_read"]))
+                                except (TypeError, ValueError):
+                                    reused_raw = None
+                            if reused_raw is not None:
+                                try:
+                                    actual_reused = max(0, int(reused_raw))
+                                except (TypeError, ValueError):
+                                    actual_reused = expected_matched
+                                if actual_reused + BLOCK <= expected_matched:
+                                    cleared = self.router.unclaim(k, ids, actual_reused)
+                                    print(f"[strata] replica {k}: reused {actual_reused} of {expected_matched} expected "
+                                          f"cached tokens; unclaimed {cleared} block(s)", flush=True)
+                        # A frontend stop token can close the generator after the first token; its
+                        # drained DONE still has valid prefill timing. Do not learn from a client cancellation.
+                        client_cancelled = cancel is not None and cancel.is_set()
+                        if drained and not failed and not nonfinite and not client_cancelled and (completed or (produced and first_s is not None)):
+                            self._observe_speed(k, self.tl.last, len(ids), first_s, allow_cancel=not completed)
                 finally:
                     if held:
                         self.run_locks[k].release()

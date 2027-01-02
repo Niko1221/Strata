@@ -54,6 +54,28 @@ class ToolImage(unittest.TestCase):
         self.assertIn("[image omitted:", part["text"])
         self.assertIn("did not start", part["text"])
 
+    def test_an_invalid_tool_picture_never_starts_the_reader(self):
+        """A bad image a tool returned becomes an omission note without spending the elastic reader's VRAM."""
+        vision = Vision({"exe": "gpu-reader", "mmproj": "m", "model": "t", "gpu": True, "elastic": True}, lazy=True)
+        started = []
+
+        def restart():
+            started.append(vision.spawn[0][0])
+            vision.proc = mock.Mock()
+            vision.proc.poll.return_value = None
+            vision.stopped = False
+        vision.restart = restart
+        svc = self.service(vision)
+        svc.free_vram_mib = lambda: None                                  # (not this PC's card)
+        messages = [{"role": "user", "content": "look at it"},
+                    {"role": "tool", "tool_call_id": "t1", "content": [
+                        {"type": "image", "source": "data:image/png;base64,abcde"}]}]
+        svc._note_unreadable_tool_images(messages)
+        self.assertEqual(started, [])
+        part = messages[1]["content"][0]
+        self.assertEqual(part["type"], "text")
+        self.assertIn("data: URL could not be read", part["text"])
+
     def test_prepare_survives_a_tool_picture_with_an_elastic_encoder(self):
         vision = ElasticVision(tempfile.mkdtemp())
         svc = self.service(vision)

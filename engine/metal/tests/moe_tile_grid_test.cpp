@@ -96,10 +96,10 @@ int main() {
     check(moe_grid_x(N, dn2_tile(ref::IQ4_NL).tn) == 40 && moe_grid_x(N, dn2_tile(ref::Q5_0).tn) == 40 &&
               moe_grid_x(N, dn2_tile(ref::Q3_K).tn) == 40 && moe_grid_x(N, dn2_tile(ref::Q2_0).tn) == 40,
           "the other v2 down grids are 2560 / 64 = 40");
-    // the K-quant down tile (Q4-KQ, 2bc8c6692) writes 16 columns too: its grid is 2560 / 16, where the constant gave 40
-    check(moe_grid_x(N, dn2_tile(ref::Q4_K).tn) == 160 && moe_grid_x(N, dn2_tile(ref::Q6_K).tn) == 160 &&
+    // the K-quant down tile (#9260, _16_32_128_2) writes 32 columns: its grid is 2560 / 32 = 80, covering n_embd exactly
+    check(moe_grid_x(N, dn2_tile(ref::Q4_K).tn) == 80 && moe_grid_x(N, dn2_tile(ref::Q6_K).tn) == 80 &&
               moe_grid_x(N, dn2_tile(ref::Q4_K).tn) * dn2_tile(ref::Q4_K).tn == N,
-          "a K-quant layer's v2 down grid is 2560 / 16 = 160 and covers n_embd");
+          "a K-quant layer's v2 down grid is 2560 / 32 = 80 and covers n_embd");
 
     // the v3 (M5) tiles the engine's window dispatches: gate/up TN 32 over SG 4 simdgroups, down TN 64 over DSG 2
     check(name_matches_tn(MoeTile{"_16_32_32_4", GU3_TN}) && name_matches_tn(MoeTile{"_16_64_32_2", DN3_TN}),

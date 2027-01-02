@@ -661,6 +661,7 @@ __global__ void __launch_bounds__(128) k3_flash_swa_gqa_tree(
     for (int kp = k_start + wave; kp < base_pos; kp += 4) {
         const int ring_p = (swa_window > 0) ? (kp % swa_ring) : kp;
         const int phys = pt_row[ring_p >> 6];
+        if (phys < 0) continue;
         const size_t tok_base = static_cast<size_t>(phys) * 64 + (ring_p & 63);
         const size_t base = tok_base * elems + kv_off;
 
@@ -670,14 +671,8 @@ __global__ void __launch_bounds__(128) k3_flash_swa_gqa_tree(
             const float vs = v_scales ? v_scales[tok_base] : 1.0f;
             const uint32_t kw = *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(k_pool) + base);
             const uint32_t vw = *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(v_pool) + base);
-            k0 = e4m3fn_to_f32(static_cast<uint8_t>(kw & 0xFFu)) * ks;
-            k1 = e4m3fn_to_f32(static_cast<uint8_t>((kw >> 8) & 0xFFu)) * ks;
-            k2 = e4m3fn_to_f32(static_cast<uint8_t>((kw >> 16) & 0xFFu)) * ks;
-            k3 = e4m3fn_to_f32(static_cast<uint8_t>((kw >> 24) & 0xFFu)) * ks;
-            v0 = e4m3fn_to_f32(static_cast<uint8_t>(vw & 0xFFu)) * vs;
-            v1 = e4m3fn_to_f32(static_cast<uint8_t>((vw >> 8) & 0xFFu)) * vs;
-            v2 = e4m3fn_to_f32(static_cast<uint8_t>((vw >> 16) & 0xFFu)) * vs;
-            v3 = e4m3fn_to_f32(static_cast<uint8_t>((vw >> 24) & 0xFFu)) * vs;
+            e4m3fn_x4_to_f32(kw, ks, k0, k1, k2, k3);
+            e4m3fn_x4_to_f32(vw, vs, v0, v1, v2, v3);
         } else {
             const uint2 kw = *reinterpret_cast<const uint2*>(static_cast<const half_t*>(k_pool) + base);
             const uint2 vw = *reinterpret_cast<const uint2*>(static_cast<const half_t*>(v_pool) + base);
@@ -824,6 +819,7 @@ __global__ void __launch_bounds__(256) k3_flash_tree_splitkv_part(
         if (kp < base_pos) {
             const int ring_p = (swa_window > 0) ? (kp % swa_ring) : kp;
             const int phys = pt_row[ring_p >> 6];
+            if (phys < 0) continue;
             const size_t tok_base = static_cast<size_t>(phys) * 64 + (ring_p & 63);
             const size_t base = tok_base * elems + kv_off;
             const uint2 kw = *reinterpret_cast<const uint2*>(static_cast<const half_t*>(k_pool) + base);
@@ -877,7 +873,7 @@ __global__ void __launch_bounds__(256) k3_flash_tree_splitkv_part(
                 r2 = fmaf(wt, p.z, r2); r3 = fmaf(wt, p.w, r3);
             }
         }
-        float* dst = partials + ((static_cast<size_t>(m) * n_q_heads + qh) * KSPLITS + sp) * 130;
+        float* dst = partials + ((static_cast<size_t>(m) * n_q_heads + qh) * KSPLITS + sp) * 132;
         *reinterpret_cast<float4*>(dst + d0) = make_float4(r0, r1, r2, r3);
         if (lane == 0) { dst[128] = gmax; dst[129] = tot_s; }
     }

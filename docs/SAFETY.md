@@ -20,6 +20,20 @@ you trust can check it. Where Strata does less than you might hope, the page say
 - **In its default mode the coding agent asks before it changes anything**, and once per chat before its first web search or web page.
 - **The code is open.** Anyone can read it, and security problems go to [SECURITY.md](../.github/SECURITY.md).
 
+## Official download sources
+
+Strata has **no standalone website**. Official releases, installers, containers, and model packages are published **only**
+at:
+
+- **GitHub repository and releases:** [github.com/Niko1221/Strata/releases](https://github.com/Niko1221/Strata/releases) (installers, `install.sh`, `install.ps1`, signed update feeds, and engine packages)
+- **Windows WinGet:** `Niko1221.Strata`
+- **Container images (GHCR):** `ghcr.io/niko1221/strata`
+- **Model repositories:** [huggingface.co/strata-engine](https://huggingface.co/strata-engine) and the SHA-256-pinned Hugging Face and ModelScope repositories checked automatically by Strata
+
+Any lookalike website claiming to offer Strata downloads (such as `strata-ai[.]net`) is **unofficial and unaffiliated**;
+impersonation sites have been reported spreading malware. Never run shell or PowerShell commands copied from unofficial
+websites or unknown issue-tracker comments.
+
 ## Does Strata phone home?
 
 No. A search of the app, the Terminal, the engine server and the installers found no analytics library, no crash
@@ -43,7 +57,7 @@ Like any download, each connection below shows the other side your IP address an
 | What | Where it goes | When |
 | --- | --- | --- |
 | Model files, the picture reader, the speed-up layer (MTP) | huggingface.co, or the mirror in `HF_ENDPOINT` if you set one | When you install a model |
-| The same files from ModelScope, for PCs that cannot reach Hugging Face | modelscope.cn | Only if you ask for it (`--source modelscope`). Strata never switches to it by itself |
+| The same files from ModelScope | modelscope.cn, modelscope.ai | For the Qwen4 files that both hosts hold and Strata pins by SHA-256 (Unsloth's GGUFs, the draft layer, and every file of Strata's own Qwen4-35B-A3B repo: the `.strata` tiers, the PLE tables, the draft layer, Vision, Loop and the tokenizer files; ModelScope's copy of Strata's repo is on www.modelscope.ai and www.modelscope.cn, both public, no key), the **Download source** setting decides: **Automatic** (the default) measures the hosts for a few seconds when the download starts (Hugging Face, ModelScope's two sites), uses the fastest, says which and why, and switches to the next if the first fails or crawls; **Hugging Face** uses it first and ModelScope only if it fails; **ModelScope** uses its faster site first and Hugging Face only if both fail. A download that one host left unfinished goes on at the next host from where it stopped. Every file is checked against the same pinned SHA-256 whichever host sent it. Other models come from Hugging Face unless you ask for ModelScope (`--source modelscope`, or the setting) |
 | Engine, Terminal and Control updates | The signed feed on GitHub Releases of Niko1221/Strata | When you install an engine, press **Update engine** or **Check for updates**, or run `strata update`. Opening **Settings, Engine** does not connect: it shows the result of your last check |
 | App updates | `latest.json` on the same GitHub Releases, through Tauri's updater | When you press **Check for updates** or **Update Strata** |
 | llama.cpp source code (a fixed commit) | github.com/ggml-org/llama.cpp | During a model install, if it is not on your PC yet. Strata uses only its model-preparation scripts |
@@ -58,11 +72,11 @@ Like any download, each connection below shows the other side your IP address an
 
 That is the full list found in the code. Some details:
 
-- **An engine is never updated by itself.** The app does not check when it starts, and not when you open Settings,
+- **An engine is updated only when you ask — with one documented `strata launch` exception for model-shape engines.** The desktop app does not check when it starts, and not when you open Settings,
   Engine either: that screen shows the result of your last check, or nothing if you have not checked. The checks in the table
-  run when you press a button or run a command. With no connection, the check says so and nothing else happens. The Terminal fetches an engine by itself only when none is
-  installed (and `strata launch` asks first when the one installed is older than the model needs). `strata launch`, setup and a
-  model download never fetch, replace or remove an engine that is installed. An update is `strata update`
+  run when you press a button or run a command. With no connection, the check says so and nothing else happens. The Terminal fetches the main engine by itself only when none is
+  installed (and `strata launch` asks first when the one installed is older than the model needs); `strata launch`, setup and a
+  model download never replace or remove the main engine. For model-shape engines (such as Qwen4-35B-A3B, NemoChonk, Ling-3.2-Air, Inkling-2-Mini, and Hy4-Flash), `strata launch` checks the signed feed and installs a newer matching shape engine automatically when one is published (keeping the previous copy; set `STRATA_NO_AUTO_UPDATE=1` to skip automatic shape-engine updates at launch while still allowing model downloads). The desktop app sets `STRATA_NO_ACQUIRE=1` so it never auto-updates engines on launch. Manual updates use `strata update`
   or the app's Update engine: with a model loaded it names the model, asks before stopping it, and downloads while the model
   keeps serving; a script is refused (exit 7) unless it passes `--stop-model`. One quiet exception, the launch monitor only:
   once a day it reads the signed update feed (a few KB, no engine, a 5 second limit, nothing shown if it fails or there is no

@@ -61,6 +61,11 @@ bool load(const fs::path& dir, int64_t n_layers, int64_t n_expert, std::string& 
 
 // ---- 1. the real packs' files
 void real_packs(const fs::path& data) {
+    if (strata::kernels::cpu::H != 2560 || strata::kernels::cpu::FF != 640) {
+        std::printf("  %-84s skip (Flash-Next 2560x640 fixtures; compiled geometry is %dx%d)\n",
+                    "real_packs", strata::kernels::cpu::H, strata::kernels::cpu::FF);
+        return;
+    }
     for (const char* pack : {"q2_0", "iq2_xs", "iq3_xxs", "iq3_s", "coder-iq1_m", "swift-iq2_xs"}) {
         TempDir d;
         fs::copy_file(data / (std::string(pack) + ".txt"), d.path / "native_experts.txt");
@@ -120,7 +125,7 @@ std::string manifest(int version, const std::string& col1, int64_t blob, int n_e
 void columns() {
     strata::kernels::cpu::NativeFmt f;
     std::string err;
-    if (!strata::kernels::cpu::native_fmt(12, 7, 2560, 640, f, err)) {
+    if (!strata::kernels::cpu::native_fmt(12, 7, strata::kernels::cpu::H, strata::kernels::cpu::FF, f, err)) {
         check(false, "Q4_K/Q5_1 native format: " + err);
         return;
     }
@@ -151,7 +156,7 @@ void columns() {
 // ---- 3. the arena from synthetic shards
 void arena() {
     using fixture::Tensor;
-    constexpr int64_t H = 2560, FF = 640, NE = 2;
+    constexpr int64_t H = strata::kernels::cpu::H, FF = strata::kernels::cpu::FF, NE = 2;
     const uint32_t Q4_K = 12, Q5_1 = 7, Q5_K = 13, Q8_0 = 8, Q3_K = 11, IQ3_S = 21;
     strata::kernels::cpu::NativeFmt f0, f1;
     std::string err;
@@ -271,6 +276,64 @@ void arena() {
                   "prefetch on 2 threads, then blob(): the same bytes");
         }
         fs.close();
+        {   // the end of the startup reads runs release_startup_stage (end_startup_unbuffered's stage-pool step): experts.bin lets go of
+            // its stage buffers, the GGUF in place keeps its pool, so a later blob() assembles the expert into a buffer of its own size
+            strata::core::FileExpertSource sp;
+            sp.set_gguf(A.string());
+            std::string e4;
+            const bool o4 = sp.open(pack.string(), 2, NE, e4);
+            bool pooled = o4;
+            for (int round = 0; o4 && round < 3; ++round) {
+                for (int64_t l = 0; l < 2; ++l)
+                    for (int64_t e = 0; e < NE; ++e) {
+                        sp.begin_layer(l, nullptr, 0);
+                        const uint8_t* b = sp.blob(l, e);
+                        pooled = pooled && b != nullptr && std::memcmp(b, dst.data() + L.blob_offset(l, e), (size_t) L.blob_bytes(l)) == 0;
+                    }
+                sp.release_startup_stage();
+            }
+            check(pooled, "blob() on the GGUF in place still assembles every expert after release_startup_stage" + (o4 ? "" : ": " + e4));
+            sp.close();
+        }
+#if defined(_WIN32)
+        {   // Windows: the startup reads of the GGUF in place unbuffered with the views closed (begin_startup_unbuffered), then
+            // the views back (end_startup_unbuffered).  The stage pool the GGUF tier assembles blobs into must survive that:
+            // 0.1.67 zeroed its buffer size there, and the next blob() copied a whole blob into a zero-byte allocation.
+            strata::core::FileExpertSource sg;
+            sg.set_gguf(A.string());
+            std::string e3, why;
+            const bool o3 = sg.open(pack.string(), 2, NE, e3);
+            const bool began = o3 && sg.begin_startup_unbuffered(why);
+            check(began, "begin_startup_unbuffered on the GGUF in place" + (began ? "" : ": " + e3 + why));
+            if (began) {
+                std::vector<uint8_t> buf((size_t) std::max(f0.bytes, f1.bytes));
+                bool unb = true;
+                for (int64_t l = 0; l < 2; ++l)
+                    for (int64_t e = 0; e < NE; ++e) {
+                        sg.begin_layer(l, nullptr, 0);
+                        const uint8_t* b = sg.blob(l, e);
+                        unb = unb && b != nullptr && std::memcmp(b, dst.data() + L.blob_offset(l, e), (size_t) L.blob_bytes(l)) == 0 &&
+                              sg.copy_blob(l, e, buf.data()) &&
+                              std::memcmp(buf.data(), dst.data() + L.blob_offset(l, e), (size_t) L.blob_bytes(l)) == 0;
+                    }
+                check(unb, "with the views closed, blob() and copy_blob() read unbuffered and equal the arena");
+                std::string ewhy;
+                check(sg.end_startup_unbuffered(ewhy), "end_startup_unbuffered maps the views again" + (ewhy.empty() ? "" : ": " + ewhy));
+                bool after = true;
+                for (int round = 0; round < 3; ++round)
+                    for (int64_t l = 0; l < 2; ++l)
+                        for (int64_t e = 0; e < NE; ++e) {
+                            sg.begin_layer(l, nullptr, 0);
+                            const uint8_t* b = sg.blob(l, e);
+                            after = after && b != nullptr && std::memcmp(b, dst.data() + L.blob_offset(l, e), (size_t) L.blob_bytes(l)) == 0 &&
+                                    sg.copy_blob(l, e, buf.data()) &&
+                                    std::memcmp(buf.data(), dst.data() + L.blob_offset(l, e), (size_t) L.blob_bytes(l)) == 0;
+                        }
+                check(after, "after end_startup_unbuffered blob() still assembles every expert (the stage pool survives)");
+            }
+            sg.close();
+        }
+#endif
         // with experts.bin present, the pack's file is mapped as before, whatever set_gguf says
         {
             std::ofstream eb(pack / "experts.bin", std::ios::binary);
@@ -333,7 +396,9 @@ void arena() {
                            {"blk.0.ffn_down_exps.weight", {FF, H, NE + 1}, Q5_1, 33}});
     ok = load(d2.path / "pack", 1, 512, err) && !strata::core::check_experts_gguf(C.string(),
                                                                                   strata::kernels::cpu::expert_layout(), err);
-    check(ok && err.find("is not [640, 2560, 2]") != std::string::npos, "a down tensor of another shape is refused");
+    const std::string want_shape =
+        "is not [" + std::to_string(FF) + ", " + std::to_string(H) + ", " + std::to_string(NE) + "]";
+    check(ok && err.find(want_shape) != std::string::npos, "a down tensor of another shape is refused");
 }
 }  // namespace
 

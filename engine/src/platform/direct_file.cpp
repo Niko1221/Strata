@@ -90,6 +90,9 @@ struct DirectFile::Impl {
     std::deque<Pending> queue;          // submitted, not yet issued
     std::condition_variable cv;
     bool stop = false;
+#if defined(STRATA_Q4_LITE)
+    size_t inflight = 0;                // overlapped ReadFile requests owned by kernel I/O Manager until IOCP completion
+#endif
     std::vector<std::thread> pool;
 
     Req* take() {
@@ -103,12 +106,16 @@ struct DirectFile::Impl {
         return r;
     }
 
+#if defined(STRATA_Q4_LITE)
+    void issue(const Pending& p, Req* r) {
+#else
     void issue(const Pending& p) {
         Req* r;
         {
             std::lock_guard<std::mutex> lk(mu);
             r = take();
         }
+#endif
         std::memset(&r->ov, 0, sizeof r->ov);
         r->ov.Offset = (DWORD) (p.offset & 0xFFFFFFFFull);
         r->ov.OffsetHigh = (DWORD) (p.offset >> 32);
@@ -117,6 +124,9 @@ struct DirectFile::Impl {
             const DWORD e = GetLastError();
             if (e != ERROR_IO_PENDING) {
                 std::lock_guard<std::mutex> lk(mu);
+#if defined(STRATA_Q4_LITE)
+                if (inflight > 0) --inflight;
+#endif
                 free_reqs.push_back(r);
                 // at or past end of file: a zero-byte completion; anything else: a failed one
                 immediate.push_back(Completion{p.tag, 0, e == ERROR_HANDLE_EOF});
@@ -129,11 +139,21 @@ struct DirectFile::Impl {
         std::unique_lock<std::mutex> lk(mu);
         for (;;) {
             cv.wait(lk, [&] { return stop || !queue.empty(); });
+#if defined(STRATA_Q4_LITE)
+            if (stop) return;           // #12570: do not launch new NVMe reads while shutting down
+            const Pending p = queue.front();
+            queue.pop_front();
+            Req* r = take();
+            ++inflight;
+            lk.unlock();
+            issue(p, r);
+#else
             if (stop && queue.empty()) return;
             const Pending p = queue.front();
             queue.pop_front();
             lk.unlock();
             issue(p);
+#endif
             lk.lock();
         }
     }
@@ -153,21 +173,54 @@ struct DirectFile::Impl {
 DirectFile::DirectFile() : impl_(new Impl) {}
 DirectFile::~DirectFile() {
     close();
+#if defined(STRATA_Q4_LITE)
+    // Only free OVERLAPPED blocks after every in-flight IRP drained; if a disconnected NVMe timed out, avoid UAF.
+    if (impl_->inflight == 0) {
+        for (Req* r : impl_->all_reqs) delete r;
+    }
+#else
     for (Req* r : impl_->all_reqs) delete r;
+#endif
     delete impl_;
 }
 
+namespace {
+// The path as a wide string in code page `cp`; empty when the bytes are not valid there (strict for UTF-8, so an ANSI path is not read as UTF-8 with U+FFFD in it) or the path is empty.
+std::wstring wide_path_in(const std::string& path, UINT cp) {
+    const DWORD flags = cp == CP_UTF8 ? MB_ERR_INVALID_CHARS : 0;
+    const int n = MultiByteToWideChar(cp, flags, path.c_str(), -1, nullptr, 0);
+    if (n <= 1) return std::wstring();
+    std::wstring w((size_t) n, L'\0');
+    if (MultiByteToWideChar(cp, flags, path.c_str(), -1, w.data(), n) <= 0) return std::wstring();
+    w.resize((size_t) n - 1);
+    return w;
+}
+}  // namespace
+
 bool DirectFile::open(const std::string& path, std::string& err) {
     close();
-    const int wlen = MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, nullptr, 0);
-    std::wstring wpath((size_t) (wlen > 0 ? wlen : 1), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, wpath.data(), wlen);
+    // #8132: a path that came in through argv is in the system's ANSI code page (the Control starts the engine with a wide command line, Windows hands main() the narrow form, and the trunk
+    // and the other files are opened with the narrow API in that same code page), so a Chinese or other non-ASCII folder name is not UTF-8 and "D:\<mojibake>\..." was not found (error 3).
+    // The path is tried as UTF-8 first (a UTF-8 caller, and every ASCII path, open exactly as before), then, when that file is not there, in the ANSI code page.  A byte string that
+    // happens to be valid UTF-8 and also valid ANSI (rare) is found by whichever of the two names a file that exists.
+    const std::wstring as_utf8 = wide_path_in(path, CP_UTF8);
+    std::wstring as_acp = GetACP() == CP_UTF8 ? std::wstring() : wide_path_in(path, CP_ACP);
+    if (as_acp == as_utf8) as_acp.clear();
     // NO_BUFFERING: the cache manager never holds these pages, so the table cannot grow into RAM.
     // RANDOM_ACCESS: no read-ahead. OVERLAPPED: many reads in flight, completed through the port below.
-    impl_->file = CreateFileW(wpath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-                              FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS, nullptr);
+    DWORD first_error = ERROR_PATH_NOT_FOUND;
+    bool tried = false;
+    const std::wstring* const candidates[2] = {&as_utf8, &as_acp};
+    for (const std::wstring* wp : candidates) {
+        if (wp->empty()) continue;
+        impl_->file = CreateFileW(wp->c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                                  FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS, nullptr);
+        if (impl_->file != INVALID_HANDLE_VALUE) break;
+        if (!tried) first_error = GetLastError();
+        tried = true;
+    }
     if (impl_->file == INVALID_HANDLE_VALUE) {
-        err = "DirectFile: cannot open " + path + " (error " + std::to_string(GetLastError()) + ")";
+        err = "DirectFile: cannot open " + path + " (error " + std::to_string((unsigned long) first_error) + ")";
         return false;
     }
     LARGE_INTEGER sz;
@@ -199,6 +252,33 @@ bool DirectFile::open(const std::string& path, std::string& err) {
 
 void DirectFile::close() {
     impl_->stop_pool();
+#if defined(STRATA_Q4_LITE)
+    // #12570: cancel any in-flight overlapped NVMe reads and drain their IOCP completions before closing handles or
+    // freeing OVERLAPPED structs, preventing orphaned IRPs / UAF on Windows shutdown or device disconnect.
+    if (impl_->file != INVALID_HANDLE_VALUE && impl_->inflight > 0) {
+        (void) CancelIoEx(impl_->file, nullptr);
+        if (impl_->port != nullptr) {
+            const ULONGLONG deadline = GetTickCount64() + 5000ull;
+            OVERLAPPED_ENTRY entries[64];
+            while (impl_->inflight > 0) {
+                const ULONGLONG now = GetTickCount64();
+                if (now >= deadline) break;
+                const DWORD wait_ms = (DWORD) (deadline - now > 250ull ? 250ull : (deadline - now));
+                ULONG got = 0;
+                if (!GetQueuedCompletionStatusEx(impl_->port, entries, 64, &got, wait_ms, FALSE)) {
+                    if (GetLastError() == WAIT_TIMEOUT) continue;
+                    break;
+                }
+                std::lock_guard<std::mutex> lk(impl_->mu);
+                for (ULONG i = 0; i < got; ++i) {
+                    if (entries[i].lpOverlapped == nullptr) continue;
+                    if (impl_->inflight > 0) --impl_->inflight;
+                    impl_->free_reqs.push_back((Req*) entries[i].lpOverlapped);
+                }
+            }
+        }
+    }
+#endif
     if (impl_->port != nullptr) CloseHandle(impl_->port);
     if (impl_->file != INVALID_HANDLE_VALUE) CloseHandle(impl_->file);
     impl_->port = nullptr;
@@ -254,6 +334,9 @@ int DirectFile::wait(Completion* out, int max, int timeout_ms) {
             continue;
         }
         Req* r = (Req*) entries[i].lpOverlapped;
+#if defined(STRATA_Q4_LITE)
+        if (impl_->inflight > 0) --impl_->inflight;
+#endif
         const uint32_t status = (uint32_t) r->ov.Internal;   // an NTSTATUS
         Completion c;
         c.tag = r->tag;

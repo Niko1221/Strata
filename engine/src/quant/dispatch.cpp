@@ -84,6 +84,25 @@ const DotX4Kernel* dot_x4_kernel(Type w, Arith a, Isa max_isa) noexcept {
 
 const DotX4Kernel* dot_x4_kernel(Type w, Arith a) noexcept { return dot_x4_kernel(w, a, best_isa()); }
 
+const DotMtKernel* dot_mt_kernel(Type w, Arith a, Isa max_isa) noexcept {
+#ifdef STRATA_QUANT_X86_TIERS
+    const DotMtTable tb = avx2_dot_mt_table();
+    const DotMtKernel* best = nullptr;
+    for (int i = 0; i < tb.n; ++i) {
+        const DotMtKernel& k = tb.v[i];
+        if (k.weight == w && k.arith == a && (int) k.isa <= (int) max_isa && isa_ok(k.isa)) {
+            if (!best || (int) k.isa > (int) best->isa) best = &k;
+        }
+    }
+    return best;
+#else
+    (void) w; (void) a; (void) max_isa;
+    return nullptr;
+#endif
+}
+
+const DotMtKernel* dot_mt_kernel(Type w, Arith a) noexcept { return dot_mt_kernel(w, a, best_isa()); }
+
 const ActKernel* act_kernel(Type act, Arith a, Isa max_isa) noexcept {
     const ActKernel* v[kMaxK];
     const int n = collect_acts(act, a, v, kMaxK);

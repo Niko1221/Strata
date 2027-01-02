@@ -19,11 +19,13 @@
 // reference: (S, h_v, S) with j fastest instead of (S, S, h_v).  A layout mix-up is silent, so the state is
 // filled with a value that encodes its own coordinates.
 #define DPCT_PROFILING_ENABLED
+#include "../qwen4_bmg.hpp"
 #include <sycl/sycl.hpp>
 #include <dpct/dpct.hpp>
 #include "strata/kernels/gdn.hpp"
 #include "strata/kernels/fused_gdn.hpp"
 #include "strata/kernels/verify_kernels.hpp"
+#include "strata/kernels/native_mmvq.hpp"
 #include "strata/core/geometry.hpp"
 
 #include "strata/prefill/kernels.hpp"
@@ -95,6 +97,7 @@ double rel_l1(const std::vector<float>& a, const std::vector<float>& b) {
     }
     return d / (m > 1e-30 ? m : 1e-30);
 }
+
 
 // Compare every state element and every token/head output, including FP16 bits.
 // Fixtures have nonzero initial state, modulo-paired heads, signed q/k/v, and
@@ -180,8 +183,27 @@ int prefill_case(int T, int seed, int repeats) {
     compare(refst, gotst, state_bad);
     compare(refy, goty, y_bad);
     for (size_t i = 0; i < ref16.size(); ++i) half_bad += ref16[i] != got16[i];
-    std::printf("prefill T=%d seed=%d heads=%d: state=%zu y=%zu fp16=%zu mismatches; max_abs=%.9g max_rel=%.9g; baseline=%.3f ms xe=%.3f ms\n",
-                T, seed, HV, state_bad, y_bad, half_bad, max_abs, max_rel, base_ms, xe_ms);
+    // STRATA_KQP_B70: also verify paired 2-head SG16 (variant 7) and register QK pair (variant 8) at HV=32.
+    double p2_ms = 0.0, rq_ms = 0.0;
+    size_t p2_bad = 0, rq_bad = 0;
+    if constexpr (S == 128 && HK == 16 && HV == 32) {
+        std::vector<float> p2st(st.size()), p2y(z.size());
+        std::vector<uint16_t> p216(z.size());
+        p2_ms = run(7, p2st, p2y, p216);
+        compare(refst, p2st, p2_bad);
+        compare(refy, p2y, p2_bad);
+        for (size_t i = 0; i < ref16.size(); ++i) p2_bad += ref16[i] != p216[i];
+
+        std::vector<float> rqst(st.size()), rqy(z.size());
+        std::vector<uint16_t> rq16(z.size());
+        rq_ms = run(8, rqst, rqy, rq16);
+        compare(refst, rqst, rq_bad);
+        compare(refy, rqy, rq_bad);
+        for (size_t i = 0; i < ref16.size(); ++i) rq_bad += ref16[i] != rq16[i];
+        state_bad += p2_bad + rq_bad;
+    }
+    std::printf("prefill T=%d seed=%d heads=%d: state=%zu y=%zu fp16=%zu (p2=%zu rq=%zu) mismatches; max_abs=%.9g max_rel=%.9g; baseline=%.3f ms xe=%.3f ms p2=%.3f ms rq=%.3f ms\n",
+                T, seed, HV, state_bad, y_bad, half_bad, p2_bad, rq_bad, max_abs, max_rel, base_ms, xe_ms, p2_ms, rq_ms);
     // Exercise production prefill at both sides of the 128-token Battlemage threshold. The seven-token case also checks T=0.
     int extra_bad = 0;
     if (T == 7 || T == 127 || T == 128) {
@@ -235,7 +257,9 @@ int main(int argc, char** argv) {
     for (auto n : device.get_info<sycl::info::device::sub_group_sizes>()) std::printf(" %zu", n);
     std::printf("\n");
     int prefill_bad = 0;
-    for (int t : prefill_tokens ? std::vector<int>{prefill_tokens} : std::vector<int>{1, 7, 127, 128, 129, 256, 1000})
+    std::vector<int> lengths{1,7,127,128,129,256,1000};
+    if(prefill_tokens) lengths={prefill_tokens};
+    for (int t : lengths)
         for (int seed : {2025, 2026}) prefill_bad += prefill_case(t, seed, prefill_repeat);
     std::printf("prefill gdn: %d failures\n", prefill_bad);
     if (prefill_only) {
@@ -246,6 +270,7 @@ int main(int argc, char** argv) {
     const int S = strata::core::kCompiledGeometry.ssm_state_size, h_k = strata::core::kCompiledGeometry.ssm_k_heads, h_v = strata::core::kCompiledGeometry.ssm_v_heads;      // the compiled shape (Flash-Next: the artifact's 128 / 16 / 48)
     std::mt19937 rng(2024);
     std::normal_distribution<float> gauss(0.0f, 1.0f);
+
     int bad = prefill_bad;
 
     // ================= 1. the recurrence =================
@@ -806,7 +831,7 @@ int main(int argc, char** argv) {
         auto d_dt = (float*) up(dt.data(), dt.size() * 4);
         auto d_sa = (float*) up(ssm_a.data(), ssm_a.size() * 4);
         auto d_gm = (float*) up(gamma.data(), gamma.size() * 4);
-        int ab_bad = 0, sn_bad = 0, ab_n = 0, sn_n = 0;
+        int ab_bad = 0, sn_bad = 0, ab_n = 0, sn_n = 0, qf_bad = 0, qf_n = 0, qf_clamped = 0;
         for (int T = 1; T <= strata::kernels::kVerifyMaxT; ++T) {
             // --- alpha/beta
             std::vector<float> x((size_t) T * n_embd);
@@ -961,6 +986,43 @@ int main(int argc, char** argv) {
                     }
                 }
             }
+            // --- STRATA_QFUSE (S26 / #7297): the q8_1 image written beside y must be native_quantize_q8_1 of that y, byte for
+            // byte. A gamma 3e4 times larger puts block sums past the fp16 range and 1e7 the scales too; both
+            // quantizers keep them finite (#606), so these cases check the clamp as well.
+            {
+                auto* q = &dpct::get_in_order_queue();
+                const size_t blocks = (size_t) T * vd / 32, qbytes = blocks * 36;   // 36: half2 ds + 32 int8
+                void* d_xq = dev(qbytes);
+                void* d_xr = dev(qbytes);
+                std::vector<uint8_t> xq(qbytes), xr(qbytes);
+                for (const float scale : {1.0f, 3e4f, 1e7f}) {
+                    std::vector<float> gs(gamma);
+                    for (auto& v : gs) v *= scale;
+                    auto d_gs = (float*) up(gs.data(), gs.size() * 4);
+                    q->memcpy(d_st, st0.data(), st0.size() * 4).wait();
+                    strata::kernels::gdn_step_norm_multi(d_st, d_h, C, d_gate, d_beta, d_z, d_gs, eps, d_y, h_k, h_v, T,
+                                                         nullptr, q, 0, d_xq);
+                    strata::kernels::native_quantize_q8_1(d_y, d_xr, vd, T, q);
+                    q->memcpy(xq.data(), d_xq, qbytes).wait();
+                    q->memcpy(xr.data(), d_xr, qbytes).wait();
+                    size_t diff = 0;
+                    for (size_t i = 0; i < blocks; ++i) {
+                        if (std::memcmp(&xq[i * 36], &xr[i * 36], 36) != 0) ++diff;
+                        uint16_t ds[2];
+                        std::memcpy(ds, &xr[i * 36], 4);
+                        if ((ds[0] & 0x7fff) == 0x7bff || (ds[1] & 0x7fff) == 0x7bff) ++qf_clamped;   // +-65504
+                    }
+                    ++qf_n;
+                    if (diff) {
+                        std::printf("    *** gdn_step_norm_multi T=%d gamma x%g: %zu of %zu q8_1 blocks differ from "
+                                    "native_quantize_q8_1 ***\n", T, scale, diff, blocks);
+                        ++qf_bad;
+                    }
+                    sycl::free(d_gs, *q);
+                }
+                sycl::free(d_xq, *q);
+                sycl::free(d_xr, *q);
+            }
             sycl::free(d_h, dpct::get_in_order_queue());
                 sycl::free(d_gate, dpct::get_in_order_queue());
                 sycl::free(d_beta, dpct::get_in_order_queue());
@@ -978,7 +1040,9 @@ int main(int argc, char** argv) {
             sycl::free(d_gm, dpct::get_in_order_queue());
         std::printf("\n  %-42s %s (%d cases)\n", "gdn_ab_multi T=1..8 == fused_gdn_ab", ab_bad ? "*** NO ***" : "bitwise", ab_n);
         std::printf("  %-42s %s (%d cases)\n", "gdn_step_norm_multi T=1..8 == single-token", sn_bad ? "*** NO ***" : "bitwise", sn_n);
-        bad += ab_bad + sn_bad;
+        std::printf("  %-42s %s (%d cases, %d blocks clamped to +-65504)\n", "gdn_step_norm_multi q8_1 == native quantizer",
+                    qf_bad ? "*** NO ***" : "bitwise", qf_n, qf_clamped);
+        bad += ab_bad + sn_bad + qf_bad;
     }
 
     std::printf("\ngdn: %d failures\n", bad);

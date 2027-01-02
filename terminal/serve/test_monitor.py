@@ -134,6 +134,23 @@ class Monitor(unittest.TestCase):
                     else:
                         self.assertNotIn("response", record)
 
+    def test_legacy_completions_capture_output_and_usage(self):
+        for stream in (False, True):
+            with self.subTest(stream=stream):
+                code, reply = self.request("/v1/completions", {
+                    "prompt": "raw prompt", "max_tokens": 128, "enable_thinking": False, "stream": stream})
+                self.assertEqual(code, 200)
+                if stream:
+                    chunks = [json.loads(line[6:]) for line in reply.splitlines() if line.startswith("data: {")]
+                    text = "".join(c["choices"][0]["text"] for c in chunks)
+                    usage = chunks[-1]["usage"]
+                else:
+                    text, usage = reply["choices"][0]["text"], reply["usage"]
+                record = self.latest()
+                self.assertTrue(text)
+                self.assertEqual(record["output"], text)
+                self.assertEqual(record["usage"], usage)
+
     def test_error_and_engine_death_are_not_successes(self):
         # a request the server refuses is an error record: the strict mode (fit_max_tokens off) refuses a max_tokens
         # that overshoots the context, the default shortens it (serve/test_server.py MaxTokens)
@@ -328,8 +345,10 @@ class ConversationCacheCard(unittest.TestCase):
             with urllib.request.urlopen(req, timeout=10) as r:
                 r.read()
             with urllib.request.urlopen(base + "/metrics", timeout=10) as r:
-                c = json.loads(r.read())["conversation_cache"]
+                m = json.loads(r.read())
+            c = m["conversation_cache"]
             self.assertEqual(c["requests"], 1)
+            self.assertNotIn("replica", m["requests"][0])               # one engine: no replica key in its history
             self.assertGreater(c["last_prompt"], 0)
             engine.info = {}
             with urllib.request.urlopen(base + "/metrics", timeout=10) as r:
@@ -344,6 +363,102 @@ class ConversationCacheCard(unittest.TestCase):
         for el in ("cc-card", "cc-slots-text", "cc-mem-text", "cc-facts", "cc-note"):
             self.assertIn(f'id="{el}"', html)
             self.assertIn(f'"{el}"', js)
+
+    def test_ssd_metrics_follow_engine_spill_log(self):
+        import tempfile
+
+        prefix = "strata serve: conversation cache: "
+        disk_keys = ("disk_on", "disk_cap_mib", "disk_files", "disk_mib", "disk_writes", "disk_reads")
+        tok = ByteTokenizer()
+        engine = MockEngine(tok, "Hello.", max_context=4096)
+        svc = Service(engine, tok, ChatTemplate(Path(__file__).parent / "chat_template.jinja"))
+        with tempfile.TemporaryDirectory() as d:
+            log = Path(d) / "strata.log"
+            log.write_text(prefix + "SSD tier in /test/spill, cache, up to 51200 MiB, "
+                           "1 folder of other models or ended engines removed, "
+                           "kept across restarts: 2 conversations adopted from the last run, 19 MiB\n", encoding="utf-8")
+            engine.log_path, engine.log_start = str(log), 0
+            httpd = serve(svc, port=0)
+            url = f"http://127.0.0.1:{httpd.server_address[1]}/metrics"
+
+            def cache():
+                with urllib.request.urlopen(url, timeout=10) as r:
+                    return json.loads(r.read())["conversation_cache"]
+
+            try:
+                data = cache()
+                self.assertTrue(data["enabled"])
+                self.assertEqual(tuple(data[k] for k in disk_keys), (True, 51200, 2, 19, 0, 0))
+                with log.open("a", encoding="utf-8") as f:
+                    f.write(prefix + "spilled 154455 tokens to the SSD tier (evicted from RAM, written in the background) "
+                            "in 619.9 ms; on SSD 3, 2208 MiB\n")
+                data = cache()
+                self.assertEqual(tuple(data[k] for k in disk_keys), (True, 51200, 3, 2208, 1, 0))
+                with log.open("a", encoding="utf-8") as f:
+                    f.write(prefix + "could not read 7 tokens back from the SSD tier (stale entry); the prompt is read again\n")
+                    f.write(prefix + "could not spill 12 tokens to the SSD tier (the RAM floor after the capture): out of memory\n")
+                    f.write(self.PARK)
+                    f.write(prefix + "read 154455 tokens back from the SSD tier in 41.5 ms "
+                            "(this prompt starts with 154455 of them); on SSD 2, 19 MiB\n")
+                for _ in range(2):
+                    data = cache()
+                    self.assertEqual(tuple(data[k] for k in disk_keys), (True, 51200, 2, 19, 1, 1))
+                    self.assertEqual((data["parked"], data["bytes"], data["parks"], data["restores"]), (1, 104857600, 1, 0))
+                engine.log_start = log.stat().st_size
+                with log.open("a", encoding="utf-8") as f:
+                    f.write(prefix + "no SSD tier: disk tier disabled\n")
+                data = cache()
+                self.assertEqual(tuple(data[k] for k in disk_keys), (False, 0, 0, 0, 0, 0))
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+
+    def test_ssd_log_accepts_a_temporary_tier_and_synchronous_write(self):
+        import tempfile
+        from serve.server import ConvCacheLog
+
+        prefix = "strata serve: conversation cache: "
+        write = prefix + "spilled 4096 tokens to the SSD tier (the RAM floor after the capture) in 4.0 ms; on SSD 1, 21 MiB\n"
+        with tempfile.TemporaryDirectory() as d:
+            log = Path(d) / "strata.log"
+            log.write_text(prefix + "SSD tier in /test/spill, up to 1024 MiB, 2 folders of ended engines removed\n"
+                           + write, encoding="utf-8", newline="\n")
+            c = ConvCacheLog()
+            keys = ("disk_on", "disk_cap_mib", "disk_files", "disk_mib", "disk_writes")
+            st = c.poll(str(log), 0)
+            self.assertEqual(tuple(st[k] for k in keys), (True, 1024, 1, 21, 1))
+            st = c.poll(str(log), log.stat().st_size - len(write))  # observable even when startup is outside the log window
+            self.assertEqual(tuple(st[k] for k in keys), (True, 0, 1, 21, 1))
+
+
+class ExpertsInVramBar(unittest.TestCase):
+    """#10010: the web Monitor's "Experts in VRAM" bar filled by cache bytes / card memory (71%) while `strata monitor` and the row
+    text count experts (9,335 of 10,240 = 91%).  The bar is expert_slots / experts; the byte share only when the count is missing."""
+
+    def source(self):
+        import re
+        js = (Path(__file__).parent / "web" / "app.js").read_text(encoding="utf-8")
+        fn = re.search(r"^function expertsInVramPct\(eng, hw\) \{.*?^\}", js, re.S | re.M)
+        self.assertIsNotNone(fn)
+        self.assertIn('$("slots-bar").style.width = `${expertsInVramPct(eng, hw)}%`;', js)
+        return fn.group(0)
+
+    def test_the_bar_counts_experts(self):
+        import shutil
+        import subprocess
+        fn = self.source()
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node is not installed")
+        cases = [({"expert_slots": 9335, "experts": 10240, "expert_cache_mib": 17336}, {"gpu_mem_total": 25753026560}, 91.2),
+                 ({"expert_cache_mib": 12288}, {"gpu_mem_total": 24 * 1024 ** 3}, 50.0),
+                 ({"expert_slots": 0, "experts": 0}, {}, 0.0),
+                 ({"expert_slots": 12000, "experts": 10240}, {}, 100.0)]
+        script = fn + "\nconst cases = " + json.dumps([[e, h] for e, h, _ in cases]) + ";\nconsole.log(JSON.stringify(cases.map(([e, h]) => expertsInVramPct(e, h))));"
+        out = subprocess.run([node, "-e", script], capture_output=True, text=True, timeout=60)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        for got, (_, _, want) in zip(json.loads(out.stdout), cases):
+            self.assertAlmostEqual(got, want, places=1)
 
 
 if __name__ == "__main__":

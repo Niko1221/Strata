@@ -24,6 +24,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 #include "strata/kernels/native_gdn.hpp"
+#include "strata/kernels/gdn_pairing.hpp"
 #include "strata/core/geometry.hpp"
 #include <cuda_runtime.h>
 #include <atomic>
@@ -52,7 +53,7 @@ step(float* __restrict__ state, const float* __restrict__ q, const float* __rest
     const int head = blockIdx.x;
     const int lane = threadIdx.x;
     const int col = blockIdx.z * blockDim.y + threadIdx.y;
-    const int q_head = head % h_k;
+    const int q_head = STRATA_GDN_QH(head, h_k, h_v);
     float s_shard[4], k_reg[4], q_reg[4];
 #pragma unroll
     for (int r = 0; r < 4; ++r) {

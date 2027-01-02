@@ -65,14 +65,19 @@ void test_type(int ggml_type, const char* name, int n_in, int n_out, bool bench)
         }
     }
 
-    // Plant clear peaked target rows for tokens 0..15 (matching realistic LLM softmax peaks) + near-ties!
-    std::vector<float> h_x((size_t) 16 * (size_t) n_in);
+    // Plant clear peaked target rows for tokens 0..MAX_TEST_T-1 (matching realistic LLM softmax peaks) + near-ties!
+#if defined(STRATA_VERIFY_MAX_T) && STRATA_VERIFY_MAX_T > 16
+    constexpr int MAX_TEST_T = 64;
+#else
+    constexpr int MAX_TEST_T = 16;
+#endif
+    std::vector<float> h_x((size_t) MAX_TEST_T * (size_t) n_in);
     std::normal_distribution<float> nd(0.0f, 1.0f);
     for (float& v : h_x) v = nd(rng);
 
-    // Plant realistic positive correlation on all 16 tokens when benchmarking (realistic LLM softmax peaks);
+    // Plant realistic positive correlation on all tokens when benchmarking (realistic LLM softmax peaks);
     // in fast parity mode leave 25% of tokens completely unplanted to exercise the overflow fallback too!
-    for (int t = 0; t < 16; ++t) {
+    for (int t = 0; t < MAX_TEST_T; ++t) {
         if (!bench && (t % 4 == 3)) continue;
         const int target = (t * 7919 + 137) % n_out;
         if (ggml_type == 8) {
@@ -122,9 +127,9 @@ void test_type(int ggml_type, const char* name, int n_in, int n_out, bool bench)
     int32_t* d_out = nullptr;
     ck(cudaMalloc(&d_w, w_bytes), "malloc w");
     ck(cudaMalloc(&d_x, h_x.size() * sizeof(float)), "malloc x");
-    ck(cudaMalloc(&d_xq, 2u * strata::kernels::native_q8_1_bytes(n_in, 8)), "malloc xq");
-    ck(cudaMalloc(&d_logits, (size_t) 16 * (size_t) n_out * sizeof(float)), "malloc logits");
-    ck(cudaMalloc(&d_out, 16 * sizeof(int32_t)), "malloc out");
+    ck(cudaMalloc(&d_xq, (size_t) (MAX_TEST_T / 8) * strata::kernels::native_q8_1_bytes(n_in, 8)), "malloc xq");
+    ck(cudaMalloc(&d_logits, (size_t) MAX_TEST_T * (size_t) n_out * sizeof(float)), "malloc logits");
+    ck(cudaMalloc(&d_out, (size_t) MAX_TEST_T * sizeof(int32_t)), "malloc out");
 
     ck(cudaMemcpy(d_w, h_w.data(), w_bytes, cudaMemcpyHostToDevice), "H2D w");
     ck(cudaMemcpy(d_x, h_x.data(), h_x.size() * sizeof(float), cudaMemcpyHostToDevice), "H2D x");
@@ -138,7 +143,11 @@ void test_type(int ggml_type, const char* name, int n_in, int n_out, bool bench)
         std::exit(1);
     }
 
+#if defined(STRATA_VERIFY_MAX_T) && STRATA_VERIFY_MAX_T > 16
+    for (int T : {1, 4, 8, 16, 17, 32, 64}) {
+#else
     for (int T : {1, 4, 8, 16}) {
+#endif
         // Quantize in <=8-col slices (native_quantize_q8_1 caps at STRATA_VERIFY_MAX_T = 8 in default CUDA builds)
         for (int t0 = 0; t0 < T; t0 += 8) {
             const int nt = std::min(8, T - t0);
@@ -227,6 +236,53 @@ void test_type(int ggml_type, const char* name, int n_in, int n_out, bool bench)
         }
     }
 
+    // Multi-round CUDA graph replay check: replaying a captured vhead_bitplane_argmax graph with fresh inputs
+    // on Round 2+ must track the new inputs and fresh materialized logits (regression guard for per-T bitplane state).
+    {
+        constexpr int GT = 4;
+        const size_t qrow_bytes = strata::kernels::native_q8_1_bytes(n_in, 1);
+        void* d_xq_replay = nullptr;
+        ck(cudaMalloc(&d_xq_replay, (size_t) GT * qrow_bytes), "malloc xq_replay");
+        cudaGraph_t graph = nullptr;
+        cudaGraphExec_t exec = nullptr;
+        ck(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal), "bp cap beg");
+        if (!strata::kernels::vhead_bitplane_argmax(bh, d_xq_replay, GT, d_out, s)) {
+            std::fprintf(stderr, "vhead_bitplane_test: graph capture launch failed for %s\n", name);
+            std::exit(1);
+        }
+        ck(cudaStreamEndCapture(s, &graph), "bp cap end");
+        ck(cudaGraphInstantiate(&exec, graph, 0), "bp graph inst");
+        ck(cudaGraphDestroy(graph), "bp graph dest");
+
+        // Two distinct rounds with disjoint activation slices (rows 0..3, then rows 4..7)
+        for (int round = 0; round < 2; ++round) {
+            const int base_t = round * GT;
+            strata::kernels::native_quantize_q8_1(d_x + (size_t) base_t * (size_t) n_in, d_xq_replay, n_in, GT, s);
+            ck(cudaGraphLaunch(exec, s), "bp graph launch");
+            strata::kernels::native_mmvq(ggml_type, d_w, d_xq_replay, d_logits, n_in, n_out, GT, s);
+            ck(cudaStreamSynchronize(s), "bp replay sync");
+            std::vector<int32_t> got_tok(GT, -1);
+            std::vector<float> h_logits((size_t) GT * (size_t) n_out);
+            ck(cudaMemcpy(got_tok.data(), d_out, (size_t) GT * sizeof(int32_t), cudaMemcpyDeviceToHost), "D2H replay out");
+            ck(cudaMemcpy(h_logits.data(), d_logits, h_logits.size() * sizeof(float), cudaMemcpyDeviceToHost), "D2H replay logits");
+            for (int t = 0; t < GT; ++t) {
+                const float* row = h_logits.data() + (size_t) t * n_out;
+                float bv = row[0];
+                int32_t br = 0;
+                for (int r = 1; r < n_out; ++r) {
+                    if (row[r] > bv) { bv = row[r]; br = r; }
+                }
+                if (got_tok[t] != br) {
+                    std::fprintf(stderr, "FAIL %s graph replay round=%d tok=%d: got=%d vs ref=%d\n",
+                                 name, round, t, got_tok[t], br);
+                    std::exit(1);
+                }
+            }
+        }
+        ck(cudaGraphExecDestroy(exec), "bp exec dest");
+        ck(cudaFree(d_xq_replay), "free xq_replay");
+    }
+
     strata::kernels::vhead_bitplane_destroy(bh);
     ck(cudaStreamDestroy(s), "destroy stream");
     ck(cudaFree(d_w), "free"); ck(cudaFree(d_x), "free"); ck(cudaFree(d_xq), "free");
@@ -245,6 +301,11 @@ int main(int argc, char** argv) {
     const int n_out = full ? 248320 : 16384;
     test_type(8, "Q8_0", 2560, n_out, full);
     test_type(14, "Q6_K", 2560, n_out, full);
+#if defined(STRATA_Q4_LITE)
+    // A single live warp in the final block still needs all four warps to
+    // load activations for tokens 4..15 into shared memory.
+    if (!full) test_type(14, "Q6_K", 2048, 32784, false);
+#endif
     std::printf("vhead_bitplane_test: ok\n");
     return 0;
 }

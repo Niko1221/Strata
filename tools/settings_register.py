@@ -8,13 +8,18 @@
     python tools/settings_register.py --docs      # write docs/SETTINGS.md from the register
 
 What counts as "the engine reads it": the name is the string literal argument of a ``getenv`` call or of one of the engine's env
-helpers (``env_on``, ``env_int``, ``pipe_dbg_env`` ...) in engine/src/, engine/include/, engine/metal/src/ or sycl/src/. Calls that write or remove a
+helpers (``env_on``, ``env_int``, ``pipe_dbg_env``, the architecture switches ``q4_arch_flag`` / ``q4_arch_int`` / ``sub_on`` / ``sub_exact`` ...) in engine/src/, engine/include/, engine/metal/src/ or sycl/src/. Calls that write or remove a
 variable (``_putenv_s``, ``put_env``, ``set_env``, ``unset_env``) are not reads; they are listed as ``engine_sets``.
 
 Automatic fields (rebuilt on every run): backends, reads, parse, code_default, default_state, engine_sets, launch_sets, launch_reads,
 doc_mentions, first/last commit and the first release that has the name.
 
 Hand-kept fields (copied over from the old file on every run, never written by the scan): status, owner, note, retire_after, retired_in.
+The optional applies_to field describes runtime support when a read site also checks an unsupported backend.
+
+Beside ``settings`` the register has ``launch_settings``: the options of a model family that are NOT an engine environment variable (command-line flags of
+`strata launch` / setup.py, the engine flags the launcher passes, and the environment variables only Python reads), kept by hand.  Each entry names where it is defined
+(``where``: file -> the text that must be in it) and ``launch_setting_problems()`` checks that, so an entry cannot outlive its code.  Today: Ling-3.2-Air.
 ``status`` is one of STATUSES below. A new name comes in with status "" and the test refuses an empty status until somebody sets it.
 
 Only the standard library is used.
@@ -34,7 +39,7 @@ ROOT = Path(__file__).resolve().parent.parent
 REGISTER = ROOT / "terminal" / "data" / "settings-register.json"
 SETTINGS_PAGE = "docs/SETTINGS.md"
 
-ENGINE_DIRS = ("engine/src", "engine/include", "engine/metal/src", "engine/sycl/src")
+ENGINE_DIRS = ("engine/src", "engine/include", "engine/metal/src", "engine/sycl/src", "engine/sycl/include")
 LAUNCH_PATHS = ("strata_control", "strata_cli", "terminal/setup.py", "app/host/server", "serve")
 DOC_PATHS = ("docs", "README.md", "AGENTS.md")
 LAUNCH_EXT = (".py", ".mjs", ".js", ".cjs", ".ts")
@@ -42,14 +47,22 @@ SKIP_PARTS = ("node_modules", "/tests/", "/test/", "__pycache__")
 
 STATUSES = ("default", "rollback", "opt-in", "research", "retire-candidate", "unsure", "retired")
 HAND_FIELDS = ("status", "owner", "note", "retire_after", "retired_in")
+LAUNCH_KEY = "launch_settings"
+LAUNCH_KINDS = ("launcher-flag", "setup-flag", "engine-flag", "env")
 
 NAME_RE = re.compile(r"STRATA_[A-Z0-9_]+")
-# a call whose first argument is the name literal: getenv, env_on, env_int, pipe_dbg_env, il_env_on, kva_env_flag ...
-CALL_RE = re.compile(r'(\w*(?:getenv|env\w*|\w*_env\w*)\s*\(\s*)"(STRATA_[A-Z0-9_]+)"')
+# a call whose first argument is the name literal: getenv, env_on, env_int, pipe_dbg_env, il_env_on, kva_env_flag, RuntimeConfig::value ...
+CALL_RE = re.compile(r'(\w*(?:getenv|env\w*|\w*_env\w*|q4_arch_flag|q4_arch_int|sub_on|sub_exact|RuntimeConfig::value)\s*\(\s*)"(STRATA_[A-Z0-9_]+)"')
+# q4lite's sub_on(name, exact_name) (q4_arch_switches.hpp) reads both names
+SECOND_RE = re.compile(r'(\bsub_on\s*\(\s*)"STRATA_[A-Z0-9_]+"\s*,\s*"(STRATA_[A-Z0-9_]+)"')
+# RuntimeConfig::resolve (runtime_config.hpp) reads settings through local lookup/flag/number/truthy lambdas
+RUNTIME_CFG_RE = re.compile(r'\b((?:lookup|flag|number|truthy)\s*\(\s*)"(STRATA_[A-Z0-9_]+)"')
+# the architecture switches (strata/core/q4_arch_switch.hpp, q4lite/q4_arch_switches.hpp): unset follows STRATA_Q4_ARCH (=1 turns them on)
+ARCH_FNS = {"q4_arch_flag", "q4_arch_int", "sub_on", "sub_exact"}
 WRITE_FN_RE = re.compile(r"put|set_env|unset|setenv")
 
-FLAG_FNS = {"env_on", "env_flag", "il_env_on", "kva_env_flag", "env_tri"}
-INT_FNS = {"env_int", "env_int_or", "kva_env_i64", "a_env", "env_count", "lanes_env"}
+FLAG_FNS = {"env_on", "env_flag", "il_env_on", "kva_env_flag", "env_tri", "flag", "truthy"}
+INT_FNS = {"env_int", "env_int_or", "kva_env_i64", "a_env", "env_count", "lanes_env", "number"}
 FLOAT_FNS = {"env_num", "env_f"}
 
 HIP_MACROS = {"STRATA_USE_HIP", "__HIPCC__", "STRATA_HIP_GFX906", "FNX_HIP", "__HIP_PLATFORM_AMD__", "STRATA_HIPBLASLT_AVAILABLE",
@@ -239,17 +252,28 @@ def _analyze(lines, i, name, fn, col):
     first = lines[i][col:]
     # arguments of a helper that takes a default: env_int("X", 5)
     argm = re.match(r'[^"]*"' + re.escape(name) + r'"\s*,\s*([^),;]+(?:\([^)]*\))?[^),;]*)\)', first)
+    if short in ARCH_FNS:
+        if short == "q4_arch_int":   # q4_arch_int("X", default_val, arch_val[, lossy])
+            m = re.match(r'[^"]*"' + re.escape(name) + r'"\s*,\s*([^,)]+)', first)
+            return "int", None, (_num_clean(m.group(1).strip()) + " (STRATA_Q4_ARCH=1: the arch value)") if m else None
+        return "flag", "off", "unset follows STRATA_Q4_ARCH"
     if short in FLAG_FNS or short in INT_FNS or short in FLOAT_FNS or short == "pipe_dbg_env":
         arg = argm.group(1).strip() if argm else None
         if short == "il_env_on":
             return "flag", "on", "set to 0 turns it off"
-        if short in ("env_on", "env_flag"):
+        if short in ("env_on", "env_flag", "truthy"):
             return "flag", "off", "unset is off"
+        if short == "flag":
+            d = "off" if arg is None else ("on" if arg in ("true", "1") else "off" if arg in ("false", "0") else None)
+            return "flag", d, arg or "false"
         if short == "kva_env_flag":
             d = None if arg is None else ("on" if arg in ("true", "1") else "off" if arg in ("false", "0") else None)
             return "flag", d, arg
         if short == "env_tri":
             return "flag", None, "unset / 0 / non-zero"
+        if short == "number":
+            vo = re.search(r"\.value_or\(\s*(" + _NUM + r")\s*\)", first)
+            return "int", None, (_num_clean(vo.group(1)) if vo else None)
         if short in INT_FNS:
             return "int", None, (_num_clean(arg) if arg else None)
         if short in FLOAT_FNS:
@@ -262,7 +286,7 @@ def _analyze(lines, i, name, fn, col):
         if i + k < len(lines):
             win.append(lines[i + k])
     text = "\n".join(win)
-    cut = re.search(r'getenv\(\s*"STRATA_', text[len(first.split(name, 1)[0]) + len(name):])
+    cut = re.search(r'(?:getenv|RuntimeConfig::value|lookup)\(\s*"STRATA_', text[len(first.split(name, 1)[0]) + len(name):])
     if cut:
         text = text[: len(first.split(name, 1)[0]) + len(name) + cut.start()]
     prev = lines[i - 1] if i > 0 else ""
@@ -295,7 +319,7 @@ def _analyze(lines, i, name, fn, col):
             default_state = "off"
         elif not on and not off:
             # presence only: getenv("X") != nullptr (set = on) / == nullptr (set = off)
-            pres = re.match(r'getenv\("' + re.escape(name) + r'"\)\s*(!=|==)\s*(?:nullptr|NULL)\b(?!\s*&&)', t)
+            pres = re.match(r'(?:getenv|RuntimeConfig::value|lookup)\("' + re.escape(name) + r'"\)\s*(!=|==)\s*(?:nullptr|NULL)\b(?!\s*&&)', t)
             if pres:
                 default_state = "off" if pres.group(1) == "!=" else "on"
     elif kind in ("int", "float"):
@@ -321,7 +345,10 @@ def scan_engine():
         for i, l in enumerate(lines):
             if "STRATA_" not in l:
                 continue
-            for m in CALL_RE.finditer(l):
+            matches = [*CALL_RE.finditer(l), *SECOND_RE.finditer(l)]
+            if rel == "engine/include/strata/program/runtime_config.hpp":
+                matches.extend(RUNTIME_CFG_RE.finditer(l))
+            for m in matches:
                 fn, name = m.group(1), m.group(2)
                 if states is None:
                     states = _pp_states(lines)
@@ -329,9 +356,15 @@ def scan_engine():
                     sets[name].append({"file": rel, "line": i + 1})
                     continue
                 kind, dstate, dflt = _analyze(lines, i, name, fn, m.start())
+                backend = _backend_of(rel, states[i])[0]
+                # Shared generate.cpp wraps these getenv calls in numeric parsers.
+                # GreenPartition is a stub outside CUDA (green_ctx.hpp).
+                if name in ("STRATA_GREEN_PREFILL_SMS", "STRATA_GREEN_PREFILL_MIN_TOKENS"):
+                    backend, kind, dstate = "cuda", "int", None
+                    dflt = "0" if name == "STRATA_GREEN_PREFILL_SMS" else "512"
                 reads[name].append({
                     "file": rel, "line": i + 1,
-                    "backend": _backend_of(rel, states[i])[0],
+                    "backend": backend,
                     "fn": fn.strip().rstrip("(").strip().split("::")[-1],
                     "parse": kind, "default_state": dstate, "code_default": dflt,
                 })
@@ -510,6 +543,8 @@ _BACKEND_WORDS = {"cuda-hip": "NVIDIA and AMD", "cuda": "NVIDIA", "hip": "AMD", 
 
 
 def _where(e):
+    if e.get("applies_to"):
+        return e["applies_to"].replace("|", r"\|")
     have = set(e["backends"])
     if "cuda-hip" in have:
         have -= {"cuda", "hip"}
@@ -571,6 +606,46 @@ def render_page(entries):
     ]
     for e in roll:
         out.append(f"| `{e['name']}` | {_kind(e)} | {_where(e)} | {e.get('since') or '-'} | {_doc_links(e)} |")
+    out += [
+        "",
+        "The K-quant parallel switches (`STRATA_KQP_PARALLEL` and `STRATA_KQP_CUDA` on NVIDIA) are on by default from 0.2.34 for the K-quant GGUF tiers of Qwen4 on an engine package built with the wide windows (its BUILD.json says `verify_max_t` 128 or",
+        "more) and with the engine fix they wait for (its BUILD.json says `kqp_fix` 1 or more; a package without it gets no default). On NVIDIA they are for single chats and several chats at once (at most 32 requests together on a card under 32 GB, 64 from 32 GB) on an RTX 30, RTX 40 or RTX 50 class card (one setting per class in the Control), for the K-quant GGUF tiers only (turning them on yourself for a Compact / Balanced / Ultra tier can stop the engine when parallel chats start, fix planned), and a single chat also gets `--lookup-max-t 12`. Setting any of their",
+        "names yourself, `=0` included, keeps the default out and nothing is added. Switching them off on a wide package is an explicit opt-out: the answers then differ numerically",
+        "from 0.2.33 at 12-row windows. `STRATA_LOOKUP_MAX_T=0` leaves out the lookup windows.",
+        "`STRATA_KQP_R9700` stays a switch you turn on: off by default in 0.2.34 (the release checks on the R9700 did not pass).",
+        "`STRATA_KQP_B70` is on by default on a Windows Intel Arc Pro B70 for the K-quant GGUF tiers, only with an engine package that has the fix (`kqp_fix`).",
+    ]
+    ling = [e for e in launch_settings() if e.get("family") == "ling-3.2-air"]
+    if ling:
+        out += [
+            "",
+            f"## Ling-3.2-Air options ({len(ling)})",
+            "",
+            "These are command-line options and variables of `strata launch` and setup, not engine variables. Nothing here is on unless you ask,",
+            "except the thinking default (off) and the memory tier (chosen for your computer when you say `auto`).",
+            "",
+            "| Option | What it does | Kind | Status |",
+            "|---|---|---|---|",
+        ]
+        for e in ling:
+            out.append(f"| `{e['name'].replace('|', '/')}` | {e['note'].replace('|', '/')} | {e['kind']} | {e['status']} |")      # (a pipe would end the table cell)
+        out.append("")
+    q4 = [e for e in launch_settings() if e.get("family") == "qwen4-35b-a3b"]
+    if q4:
+        out += [
+            "",
+            f"## Qwen4-35B-A3B options ({len(q4)})",
+            "",
+            "These are command-line options and variables of `strata launch` and setup, not engine variables. Nothing here is on unless you ask,",
+            "except the build and the PLE table (chosen for your computer), pictures and the MTP sidecar (on by default; `--mtp off` and `--vision off` leave them out).",
+            "The engine flags named here are provisional until the engine's own list is final.",
+            "",
+            "| Option | What it does | Kind | Status |",
+            "|---|---|---|---|",
+        ]
+        for e in q4:
+            out.append(f"| `{e['name'].replace('|', '/')}` | {e['note'].replace('|', '/')} | {e['kind']} | {e['status']} |")
+        out.append("")
     out.append("")
     return "\n".join(out)
 
@@ -632,15 +707,58 @@ def build(with_git=True):
             for k in ("first_commit", "first_date", "since", "last_commit", "last_date"):
                 if k in old[nm]:
                     e[k] = old[nm][k]
+        previous = old.get(nm, {})
         for k in HAND_FIELDS:
-            e[k] = old.get(nm, {}).get(k, "")
+            e[k] = previous.get(k, "")
+        if previous.get("applies_to"):
+            e["applies_to"] = previous["applies_to"]
         entries.append(e)
     # entries that the engine no longer reads but were retired on purpose stay (status "retired" with retired_in)
     for nm, o in sorted(old.items()):
         if nm not in names and o.get("status") == "retired" and o.get("retired_in"):
             entries.append(o)
     entries.sort(key=lambda e: e["name"])
-    return {"version": 1, "scanned": list(ENGINE_DIRS), "launch": list(LAUNCH_PATHS), "statuses": list(STATUSES), "settings": entries}
+    doc = {"version": 1, "scanned": list(ENGINE_DIRS), "launch": list(LAUNCH_PATHS), "statuses": list(STATUSES), "settings": entries}
+    kept = launch_settings()                                      # hand-kept: never written by the scan
+    if kept:
+        doc[LAUNCH_KEY] = kept
+    return doc
+
+
+def launch_settings(doc=None) -> list[dict]:
+    """The hand-kept `launch_settings` entries of the register (flags and Python-side variables of a model family)."""
+    if doc is None:
+        doc = json.loads(REGISTER.read_text(encoding="utf-8")) if REGISTER.exists() else {}
+    return list(doc.get(LAUNCH_KEY) or [])
+
+
+def launch_setting_problems(entries=None) -> list[str]:
+    """What is wrong with the `launch_settings` entries: a missing field, an unknown kind or status, a retire-candidate / unsure entry with no note, or a `where` whose file does not
+    contain its text (the flag or variable is not defined there any more)."""
+    problems = []
+    seen = set()
+    for e in launch_settings() if entries is None else entries:
+        name = e.get("name", "?")
+        key = (name, e.get("kind"), e.get("family"))
+        if key in seen:
+            problems.append(f"{name}: listed twice")
+        seen.add(key)
+        for f in ("name", "kind", "family", "status", "note", "where"):
+            if not e.get(f):
+                problems.append(f"{name}: no {f}")
+        if e.get("kind") not in LAUNCH_KINDS:
+            problems.append(f"{name}: kind {e.get('kind')!r} is not one of {', '.join(LAUNCH_KINDS)}")
+        if e.get("status") not in STATUSES:
+            problems.append(f"{name}: status {e.get('status')!r} is not one of {', '.join(STATUSES)}")
+        for rel, text in (e.get("where") or {}).items():
+            path = ROOT / rel
+            try:
+                found = text in path.read_text(encoding="utf-8")
+            except OSError:
+                found = False
+            if not found:
+                problems.append(f"{name}: {rel} does not contain {text!r}")
+    return problems
 
 
 def write(doc):
@@ -668,7 +786,10 @@ def main(argv=None):
             print("not in the register:", n)
         for n in extra:
             print("in the register, not read by the engine:", n)
-        return 1 if (missing or extra) else 0
+        bad = launch_setting_problems()
+        for line in bad:
+            print("launch_settings:", line)
+        return 1 if (missing or extra or bad) else 0
     if a.docs:
         entries = json.loads(REGISTER.read_text(encoding="utf-8"))["settings"]
         (ROOT / SETTINGS_PAGE).write_text(render_page(entries), encoding="utf-8", newline="\n")

@@ -2,12 +2,22 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { build } from 'esbuild';
+import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 
 const src = f => fileURLToPath(new URL(`../src/${f}`, import.meta.url));
 const stub = fileURLToPath(new URL('./helpers/react-stub.mjs', import.meta.url));
 const result = await build({ entryPoints: [src('lib/deliverables.ts')], bundle: true, format: 'esm', platform: 'node', write: false, alias: { react: stub }, logLevel: 'silent' });
 const D = await import(`data:text/javascript;base64,${Buffer.from(result.outputFiles[0].text).toString('base64')}`);
+
+/** The real components as HTML; `open`: every block that is closed at first is drawn open. */
+const require = createRequire(import.meta.url), React = require('react'), { renderToStaticMarkup } = require('react-dom/server');
+const parts = await build({ entryPoints: [src('components/Deliverables.tsx')], bundle: true, format: 'cjs', platform: 'node', write: false, jsx: 'automatic', external: ['react', 'react-dom', 'react/jsx-runtime'], loader: { '.json': 'json', '.css': 'empty' }, logLevel: 'silent' });
+function draw(name, files, open = false) {
+  const react = { ...React, useSyncExternalStore: (_, get) => get(), useState: v => (open && v === false ? [true, () => {}] : React.useState(v)) }, mod = { exports: {} };
+  new Function('module', 'exports', 'require', parts.outputFiles[0].text)(mod, mod.exports, id => (id === 'react' ? react : require(id)));
+  return renderToStaticMarkup(React.createElement(mod.exports[name], { files, answer: '', sessionId: 's', onPreview() {} }));
+}
 
 test('a deliverable frame is read; unknown kinds become "other"; no path means no card', () => {
   const d = D.readDeliverable({ path: 'a/pagoda.html', abs: 'C:/a/pagoda.html', kind: 'html', status: 'created', size: 7270, lines: 225, added: 225, removed: 0 });
@@ -48,6 +58,26 @@ test('a finished run opens one main result in the sidebar: the file the answer n
   assert.equal(D.mainResult(add(undefined, f('run.py', 'code')), 'Made run.py'), null, 'code is not opened by itself');
   assert.equal(D.mainResult(undefined, ''), null);
   for (const kind of ['html', 'markdown', 'pdf', 'image', 'csv', 'text']) assert.ok(D.SIDEBAR_KINDS.includes(kind), kind);
+});
+
+test('a deleted file is named, and never offered to open', async () => {
+  const f = (path, status) => D.readDeliverable({ path, abs: '/w/' + path, kind: 'markdown', status, size: 10, lines: null, added: 0, removed: 0 });
+  const list = D.mergeDeliverable(D.mergeDeliverable(undefined, f('out/a.md', 'changed')), f('old/gone.md', 'deleted'));
+  assert.deepEqual(list.map(x => x.status), ['changed', 'deleted']);
+  assert.equal(D.mainResult(list, 'I deleted gone.md.').name, 'a.md'); assert.equal(D.mainResult([list[1]], 'gone.md'), null); assert.equal(D.deliveryFolder([list[1]], ''), '');
+  assert.equal(D.mergeDeliverable(list, f('old/gone.md', 'changed'))[1].status, 'changed', 'made again');
+  const { readFile } = await import('node:fs/promises');
+  const report = f('report.md', 'created'), gone = n => Array.from({ length: n }, (_, i) => f(`old/gone${i}.md`, 'deleted'));
+  // One new report and five deleted files: the report keeps its card with Open, and nothing is counted as a result that is gone.
+  const few = draw('ResultFiles', [...gone(5), report]);
+  assert.equal((few.match(/class="fcard__open"/g) ?? []).length, 1); assert.ok(few.indexOf('report.md') < few.indexOf('gone0.md')); assert.equal((few.match(/File deleted/g) ?? []).length, 5); assert.doesNotMatch(few, /fsum/);
+  const many = draw('ResultFiles', gone(6));
+  assert.match(many, /6 files deleted/); assert.doesNotMatch(many, /Delivered to|fsum__places/);
+  const opened = draw('FilesSummary', gone(6), true);
+  assert.equal((opened.match(/class="fsum__file"[^>]* disabled=""/g) ?? []).length, 6, 'no row can be pressed');
+  const live = draw('WorkingFiles', [report, ...gone(2)]);
+  assert.match(live, /report\.md/); assert.doesNotMatch(live, /gone/);
+  for (const l of ['en', 'de', 'es', 'fr', 'he', 'ja', 'ko', 'pt', 'ru', 'zh']) assert.ok(JSON.parse(await readFile(new URL(`../src/locales/files-${l}.json`, import.meta.url), 'utf8')).resfile2?.includes('{0}'), l);
 });
 
 test('the file card: Open uses the system, the menu has Open in sidebar, and a run opens its result by itself', async () => {

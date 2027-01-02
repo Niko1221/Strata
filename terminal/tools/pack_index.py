@@ -146,9 +146,12 @@ def main() -> int:
             hi = max(int(v[k]["offset"]) + int(v[k].get("bytes", 0)) for k in planes)
             src_off, src_bytes = lo, hi - lo
 
-            # the planes must be CONTIGUOUS, in order, because the loader reads them as one span.  If a future
-            # pack interleaves them this refuses; the alternative is reading the scale plane as offsets and
-            # decoding a plausible weight.
+            # the planes must be CONTIGUOUS, in order, because the loader (weights.cpp) reads them as one
+            # tightly-packed span with no gap - strata_pack.py's `put()` does not pad between a tensor's own
+            # planes (issue #7295 found and removed a stray ALIGN pad there: the engine reader never knew
+            # about it, so a tensor whose plane byte length was not already a multiple of ALIGN produced a
+            # layout the engine loaded wrong bytes from). The alternative to this check is reading the scale
+            # plane as offsets and decoding a plausible weight.
             expect = src_off
             for k in PLANE_KEYS:
                 if k not in planes:

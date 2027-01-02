@@ -789,16 +789,30 @@ inline unsigned grid_for(long long n, int threads) {
 namespace {
 
 int32_t *step_scratch() try {
+#ifdef STRATA_Q4_LITE
+    static int32_t* d_step[64] = {};
+    int dev = dpct::get_current_device_id();
+    if (dev < 0 || dev >= 64) dev = 0;
+    if (d_step[dev] == nullptr) {
+        if (DPCT_CHECK_ERROR(
+                d_step[dev] = (int32_t *)sycl::malloc_device(
+                    qsa_step_bytes(), dpct::get_in_order_queue())) != 0) {
+#else
     static int32_t* d_step = nullptr;
     if (d_step == nullptr) {
         if (DPCT_CHECK_ERROR(
                 d_step = (int32_t *)sycl::malloc_device(
                     qsa_step_bytes(), dpct::get_in_order_queue())) != 0) {
+#endif
             std::fprintf(stderr, "qsa: step upload: cudaMalloc failed\n");
             std::exit(1);
         }
     }
+#ifdef STRATA_Q4_LITE
+    return d_step[dev];
+#else
     return d_step;
+#endif
 }
 catch (sycl::exception const &exc) {
   std::cerr << exc.what() << "Exception caught at file:" << __FILE__
@@ -864,7 +878,9 @@ const int32_t* step_upload_width(int64_t width, const QsaShapes& s) {
 // buffer and forward this token's counts as the capacities.
 
 void kv_append_step(uint16_t* k_pool, uint16_t* v_pool, const int32_t* page_table, const int32_t* step,
-                    const float* kcur, const float* vcur, const QsaShapes& s, void* stream, const KvHostPools* host) {
+                    const float* kcur, const float* vcur, const QsaShapes& s, void* stream, const KvHostPools* host,
+                    memory::KvFormat storage) {
+    if (storage != memory::KvFormat::Fp16) fail("kv_append: non-FP16 storage is not on SYCL");
     validate(s, "kv_append");
     if (step == nullptr) fail("kv_append: step is null");
     // The grid is the head x dim count, which is a CONSTANT - `kv_append` writes one cell.
@@ -1107,6 +1123,8 @@ void indexer_key_append(const float* raw, const int32_t* pos_dev, int32_t pos_ba
                         const float* sin_tab, void* stream) {
     validate(s, "indexer_key_append");
     if (pos_dev == nullptr) fail("indexer_key_append: pos_dev is null");
+    if (cos_tab == nullptr || sin_tab == nullptr)
+        fail("indexer_key_append: RoPE cos/sin table is null (check STRATA_ROPE_TABLE_SKIP)");
     if (b.tail == nullptr || b.dead == nullptr || b.pooled == nullptr || b.block_pos == nullptr)
         fail("indexer_key_append: the indexer buffers are not all set (tail/dead/pooled/block_pos)");
     const int threads = (int) s.idx_dim;

@@ -35,11 +35,11 @@ test('the run config says it is Hy4-Flash by its arch or its program', () => {
   assert.equal(isHy4Family('qwen'), false);
 });
 
-test('the catalog lists Hy4-Flash as a group of its own, with no KV choice and pictures on', () => {
+test('the catalog lists Hy4-Flash as a group of its own with SQ-128 first, no KV choice, and pictures on', () => {
   const groups = catalog.nativeCatalogModels(FAMILIES);
   const hy4 = groups.find(g => g.family === 'hy4-flash');
   assert.ok(hy4, 'the group exists (a family nobody whitelisted used to be dropped)');
-  assert.deepEqual(hy4.sizes.map(s => s.model), ['SQ-64', 'SQ-128']);
+  assert.deepEqual(hy4.sizes.map(s => s.model), ['SQ-128', 'SQ-64']);
   assert.equal(hy4.sizes[0].sourceFamily, 'hy4-flash');
   assert.equal(hy4.images, true, 'images are on by default (owner, 2026-11-19)');
   assert.equal(catalog.hasKvChoice('hy4-flash'), false);
@@ -137,26 +137,24 @@ test('Hy4-Flash profile uses Off/High/Max efforts (max -> max) while Qwen keeps 
 
 test('Hy4-Flash on-demand Vision fetch, Step 4 tune() vision preservation, and UI edge controls', async () => {
   const { readFileSync } = await import('node:fs');
-  const read = rel => readFileSync(new URL(rel, import.meta.url), 'utf8');
+  const read = rel => readFileSync(new URL(rel, import.meta.url), 'utf8').replaceAll('\r\n', '\n');
   const nc = read('../server/native-control.mjs');
   const bridge = read('../server/agent/agent-bridge.mjs');
   const composer = read('../src/components/ComposerControls.tsx');
   const models = read('../src/components/NativeModels.tsx');
-  const guided = read('../src/components/GuidedSetup.tsx');
   const settings = read('../src/components/NativeSettings.tsx');
   const sidebar = read('../src/app/Sidebar.tsx');
-  assert.match(nc, /vision:\(isHy4\(current\.config\)\|\|isInkling\(current\.config\)\|\|current\.config\.vision\)\?args\.vision:'no'/);
-  assert.match(nc, /withoutHy4Vision/);
-  assert.match(bridge, /known\.vision === false && vision === true/);
-  assert.match(bridge, /isHy4Route = route\.kind === 'local' && \/\^hy4-flash\/i\.test/);
+  assert.match(nc, /vision:\(isNativeStrata\(current\.config\)\|\|current\.config\.vision\)\?args\.vision:'no'/);
+  assert.match(nc, /cfg\.args=withoutNativeStrataVision\(cfg,cfg\.args\)/);
+  assert.match(bridge, /resolve\(cwd\)\)\) \{ ownership\.retire\(c\.id\); known = null; \}\n    if \(known\) \{\n      if \(typeof vision === 'boolean' && known\.vision !== vision\) ownership\.update\(c\.id, \{ vision \}\);\n      return /, 'only another folder gives the session up; a model that reads pictures goes on in it (agent-sight.test.mjs shows that it sees them)');
+  assert.match(bridge, /LOCAL_LEVELS = \[[^\n]*\[\/\^hy4-flash\/i, 'hy4flash', 'High'\]/);
   assert.match(composer, /hy4Efforts = \['Off', 'High', 'Max'\]/);
-  assert.match(composer, /isHy4Active[\s\S]*'High' : isInklingActive \? 'Low' : 'Medium'/);
-  assert.match(models, /isHy4Selected = selectedFamily\?\.family === HY4_FAMILY/);
+  assert.match(composer, /isHy4Active[\s\S]*'High' : isInklingActive \? 'Low' : isLingActive \? 'Off' : 'Medium'/);
+  assert.match(models, /isHy4Selected = isNativeStrataFamily\(selectedFamily\?\.family\)/);
   assert.match(models, /!isHy4Selected \? <NativeTuneBadge/);
   assert.match(models, /!isHy4Selected \? <Btn icon="gauge"/);
-  assert.match(guided, /isHy4Selected = selectedFamily\?\.family === HY4_FAMILY/);
   assert.match(settings, /HY4_HIDDEN_FIELDS/);
-  assert.match(settings, /isHy4 \? \['dfly2', 'off'\]/);
+  assert.match(settings, /isHy4Gguf \? \['auto', 'dfly2\.1', 'mtp', 'off'\]/);
   assert.match(sidebar, /nativeFamily\?\.title \?\? nativeCurrent\?\.label/);
 });
 
@@ -239,7 +237,7 @@ test('behavioral: native-control tune() and load on-demand Vision fetch keep Hy4
   try {
     await native.refresh(true);
     // 1. Load without --vision in args -> ensurePictures fetches Hy4-Flash-Vision.strata, splices --vision, sets instance.vision === true
-    const j1 = await finish(native.operation('load', { model: 'hy4-flash-sq-64', vision: 'yes' }).id);
+    const j1 = await finish(native.operation('prepare-load', { model: 'hy4-flash-sq-64', vision: 'yes' }).id);
     assert.equal(j1.state, 'done', j1.error);
     assert.equal(fetchCalls.length, 1);
     assert.equal(fetchCalls[0].family, 'hy4-flash');

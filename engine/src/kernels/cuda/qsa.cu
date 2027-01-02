@@ -1,3 +1,5 @@
+#include "../../backends/cuda/native_bf16.cuh"
+#include "strata/core/dispatch_stats.hpp"
 // src/kernels/cuda/qsa.cu - P2.S2: the QSA cache, indexer and attention (see include/strata/kernels/qsa.hpp).
 //
 // The header documents the layouts and the scope; this file documents the four decisions that are about the
@@ -45,6 +47,7 @@
 
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/kv_stream.hpp"
+#include "strata/kernels/qsa_decode_attn.hpp"
 #include "strata/kernels/rope.hpp"
 #include "strata/kernels/mrope.hpp"
 
@@ -117,12 +120,15 @@ void validate(const QsaShapes& s, const char* who) {
 
 __device__ __forceinline__ float h2f(uint16_t bits) { return f32_from_f16(bits); }
 
+__device__ __forceinline__ uint16_t store16(float v, memory::KvFormat storage) {
+    return storage==memory::KvFormat::Bf16 ? kv16::write_bf16(v) : f16_from_f32(v);
+}
 // ================= 1. kv_append =================
 
 __global__ void kv_append_kernel(uint16_t* __restrict__ k_pool, uint16_t* __restrict__ v_pool,
                                  const int32_t* __restrict__ table, const int32_t* __restrict__ step,
                                  const float* __restrict__ kcur, const float* __restrict__ vcur, int kv_heads,
-                                 int head_dim, int page_size, KvHostPools host) {
+                                 int head_dim, int page_size, KvHostPools host, memory::KvFormat storage) {
     const long long pos = (long long) __ldg(step + kStepPos);
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= kv_heads * head_dim) return;
@@ -132,13 +138,39 @@ __global__ void kv_append_kernel(uint16_t* __restrict__ k_pool, uint16_t* __rest
     const long long page = (long long) table[pos / page_size];
     if (page >= 0) {
         const long long row = (page * kv_heads + h) * page_size + (pos % page_size);
-        k_pool[row * head_dim + d] = f16_from_f32(kcur[i]);
-        v_pool[row * head_dim + d] = f16_from_f32(vcur[i]);
+        k_pool[row * head_dim + d] = store16(kcur[i], storage);
+        v_pool[row * head_dim + d] = store16(vcur[i], storage);
     }
     if (host.k_pool != nullptr) {
         const long long row = ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size);
-        host.k_pool[row * head_dim + d] = f16_from_f32(kcur[i]);
-        host.v_pool[row * head_dim + d] = f16_from_f32(vcur[i]);
+        host.k_pool[row * head_dim + d] = store16(kcur[i], storage);
+        host.v_pool[row * head_dim + d] = store16(vcur[i], storage);
+    }
+}
+
+__global__ void kv_append_steps_kernel(uint16_t* __restrict__ k_pool, uint16_t* __restrict__ v_pool,
+                                       const int32_t* __restrict__ table, const int32_t* __restrict__ steps,
+                                       int step_stride, const float* __restrict__ kcur,
+                                       const float* __restrict__ vcur, int cur_stride, int kv_heads, int head_dim,
+                                       int page_size, KvHostPools host, memory::KvFormat storage) {
+    const int tok = (int) blockIdx.y;
+    const long long pos = (long long) __ldg(steps + (size_t) tok * step_stride + kStepPos);
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= kv_heads * head_dim) return;
+    const long long page = (long long) table[pos / page_size];
+    if (page < 0 && host.k_pool == nullptr) return;
+    const int h = i / head_dim, d = i - h * head_dim;
+    const uint16_t kh = store16(kcur[(size_t) tok * cur_stride + i], storage);
+    const uint16_t vh = store16(vcur[(size_t) tok * cur_stride + i], storage);
+    if (page >= 0) {
+        const long long row = (page * kv_heads + h) * page_size + (pos % page_size);
+        k_pool[row * head_dim + d] = kh;
+        v_pool[row * head_dim + d] = vh;
+    }
+    if (host.k_pool != nullptr) {
+        const long long row = ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size);
+        host.k_pool[row * head_dim + d] = kh;
+        host.v_pool[row * head_dim + d] = vh;
     }
 }
 
@@ -593,16 +625,39 @@ const int32_t* step_upload_width(int64_t width, const QsaShapes& s) {
 // buffer and forward this token's counts as the capacities.
 
 void kv_append_step(uint16_t* k_pool, uint16_t* v_pool, const int32_t* page_table, const int32_t* step,
-                    const float* kcur, const float* vcur, const QsaShapes& s, void* stream, const KvHostPools* host) {
+                    const float* kcur, const float* vcur, const QsaShapes& s, void* stream, const KvHostPools* host, memory::KvFormat storage) {
     validate(s, "kv_append");
     if (step == nullptr) fail("kv_append: step is null");
     // The grid is the head x dim count, which is a CONSTANT - `kv_append` writes one cell.
     const long long n = s.n_head_kv * s.head_dim;
+    if (storage!=memory::KvFormat::Fp16 && storage!=memory::KvFormat::Bf16) fail("invalid 16-bit KV format");
+    strata::dispatch::Stats::get().note(storage==memory::KvFormat::Bf16?"kv_append_kernel_bf16":"kv_append_kernel_fp16");
     kv_append_kernel<<<grid_for(n, THREADS), THREADS, 0, (cudaStream_t) stream>>>(
         k_pool, v_pool, page_table, step, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size,
-        host ? *host : KvHostPools{});
+        host ? *host : KvHostPools{}, storage);
     check_launch("kv_append");
     if (stream == nullptr) check_sync("kv_append");
+}
+
+void kv_append_steps(uint16_t* k_pool, uint16_t* v_pool, const int32_t* page_table, const int32_t* steps,
+                     int step_stride, const float* kcur, const float* vcur, int cur_stride, int n_tokens,
+                     const QsaShapes& s, void* stream, const KvHostPools* host, memory::KvFormat storage) {
+    validate(s, "kv_append_steps");
+    if (n_tokens <= 0) return;
+    if (steps == nullptr) fail("kv_append_steps: steps is null");
+    if (n_tokens == 1) {
+        kv_append_step(k_pool, v_pool, page_table, steps, kcur, vcur, s, stream, host, storage);
+        return;
+    }
+    const long long n = s.n_head_kv * s.head_dim;
+    const dim3 grid(grid_for(n, 256), (unsigned) n_tokens);
+    if (storage!=memory::KvFormat::Fp16 && storage!=memory::KvFormat::Bf16) fail("invalid 16-bit KV format");
+    strata::dispatch::Stats::get().note(storage==memory::KvFormat::Bf16?"kv_append_steps_kernel_bf16":"kv_append_steps_kernel_fp16");
+    kv_append_steps_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(
+        k_pool, v_pool, page_table, steps, step_stride, kcur, vcur, cur_stride, (int) s.n_head_kv, (int) s.head_dim,
+        (int) s.page_size, host ? *host : KvHostPools{}, storage);
+    check_launch("kv_append_steps");
+    if (stream == nullptr) check_sync("kv_append_steps");
 }
 
 void qsa_index_step(const float* pooled, const float* q_idx, const float* bias, const QsaShapes& s,
@@ -724,6 +779,8 @@ void indexer_key_append(const float* raw, const int32_t* pos_dev, int32_t pos_ba
                         const float* sin_tab, void* stream) {
     validate(s, "indexer_key_append");
     if (pos_dev == nullptr) fail("indexer_key_append: pos_dev is null");
+    if (cos_tab == nullptr || sin_tab == nullptr)
+        fail("indexer_key_append: RoPE cos/sin table is null (check STRATA_ROPE_TABLE_SKIP)");
     if (b.tail == nullptr || b.dead == nullptr || b.pooled == nullptr || b.block_pos == nullptr)
         fail("indexer_key_append: the indexer buffers are not all set (tail/dead/pooled/block_pos)");
     const int threads = (int) s.idx_dim;
@@ -816,6 +873,38 @@ void qsa_gate_apply(const float* attn, const float* q_full, const QsaShapes& s, 
                                                                               (int) s.head_dim, out);
     check_launch("qsa_gate_apply");
     if (stream == nullptr) check_sync("qsa_gate_apply");
+}
+
+__global__ void kv_append_fp16_indirect_kernel(const QsaAttnPools* __restrict__ pools_d,
+                                               const int32_t* __restrict__ steps, int step_stride,
+                                               const float* __restrict__ kcur, const float* __restrict__ vcur,
+                                               int cur_stride, int kv_heads, int head_dim, int page_size) {
+    const int tok = (int) blockIdx.y;
+    const QsaAttnPools p = pools_d[tok];
+    const long long pos = (long long) __ldg(steps + (size_t) tok * step_stride + kStepPos);
+    const int i = (int) (blockIdx.x * blockDim.x + threadIdx.x);
+    if (i >= kv_heads * head_dim) return;
+    const long long page = (long long) p.page_table[pos / page_size];
+    if (page < 0) return;
+    const int h = i / head_dim, d = i - h * head_dim;
+    const long long row = (page * kv_heads + h) * page_size + (pos % page_size);
+    const_cast<uint16_t*>(p.k_pool)[row * head_dim + d] = store16(kcur[(size_t) tok * cur_stride + i], p.storage);
+    const_cast<uint16_t*>(p.v_pool)[row * head_dim + d] = store16(vcur[(size_t) tok * cur_stride + i], p.storage);
+}
+
+void kv_append_fp16_indirect(const QsaAttnPools* pools_d, const int32_t* steps, int step_stride,
+                             const float* kcur, const float* vcur, int cur_stride, int n_tokens,
+                             const QsaShapes& s, void* stream) {
+    validate(s, "kv_append_fp16_indirect");
+    if (n_tokens <= 0 || pools_d == nullptr) return;
+    if (steps == nullptr) fail("kv_append_fp16_indirect: steps is null");
+    const long long n = s.n_head_kv * s.head_dim;
+    kv_append_fp16_indirect_kernel<<<dim3(grid_for(n, THREADS), (unsigned) n_tokens), THREADS, 0,
+                                     (cudaStream_t) stream>>>(
+        pools_d, steps, step_stride, kcur, vcur, cur_stride, (int) s.n_head_kv, (int) s.head_dim,
+        (int) s.page_size);
+    check_launch("kv_append_fp16_indirect");
+    if (stream == nullptr) check_sync("kv_append_fp16_indirect");
 }
 
 }  // namespace strata::kernels

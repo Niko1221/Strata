@@ -15,6 +15,7 @@
 #pragma once
 
 #include "strata/kernels/qsa.hpp"
+#include "strata/kernels/window_limits.hpp"
 
 #include <cstdint>
 
@@ -87,5 +88,28 @@ bool qsa_decode_attn_batch_try_two_stage(const float* q, const QsaAttnPools& poo
     const int32_t* ids, const int32_t* steps, int64_t cap, const QsaShapes& s,
     float* scratch, float* attn, int64_t n_q, float* secondary,
     uint64_t secondary_floats, void* stream);
+
+#ifdef STRATA_Q4_LITE
+#if defined(STRATA_XMX_SG16)
+// Emit the gated Q8_1 output directly from the chunk reduction. A false
+// return leaves the scratch and output buffers untouched.
+bool qwen4_qsa_gated(const float* query, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
+                      int64_t cap, const QsaShapes& s, float* scratch, const float* query_gate, void* output,
+                      int64_t n_q, void* stream, const uint8_t* output_codes = nullptr);
+#endif
+
+#endif
+#if defined(STRATA_Q4S_BMG_AOT) || defined(STRATA_HAS_QWEN4_QSA_PACKED)
+// Both native selectors yield to explicit Top-K overrides.
+bool q4s_default_topk();
+// Q4S block selection, with an explicit prompt bound or a captured verification
+// window (active_blocks == 0). False leaves the destination untouched.
+bool q4s_block_scores(const float* pooled, const float* dead, const float* query, const int32_t* steps,
+                      int64_t nq, int64_t stride, const QsaShapes& shape, float* out, void* stream, int64_t active_blocks);
+bool q4s_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64_t stride, int64_t cap,
+                    const QsaShapes& shape, int32_t* out, void* stream, int64_t active_blocks);
+bool q4s_attention_int8(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
+                        int64_t cap, const QsaShapes& s, float* scratch, float* out, int64_t nq, void* stream);
+#endif
 
 }  // namespace strata::kernels

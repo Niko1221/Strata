@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { EventEmitter } from 'node:events';
-import { luidName, parseDxAdapters, windowsOtherGpus, parseGpuCounterLine, createWindowsGpuReader } from '../server/windows-gpu.mjs';
+import { readGpuTelemetry } from '../server/device-probes.mjs';
+import { luidName, parseDxAdapters, windowsOtherGpus, parseGpuCounterLine, createWindowsGpuReader, d3dkmtTemperatureC } from '../server/windows-gpu.mjs';
 
 const dxRaw = JSON.stringify([
   { Description: 'AMD Radeon RX 9070 XT', VendorId: '4098', Luid: '90370', Dedicated: '17094934528', Software: '0' },
@@ -32,22 +32,27 @@ test('without the registry list an AMD card is still listed, with no size', () =
   assert.deepEqual(cards.map(c => [c.vendor, c.vramGb, c.luid]), [['amd', 0, null]]);
 });
 
-test('counter lines are read, and the load and VRAM in use reach the card by its LUID', () => {
+test('counter lines are read, and native Win32 bridge readings reach the card by its LUID', async () => {
   assert.equal(parseGpuCounterLine('nonsense'), null);
   const line = parseGpuCounterLine('G luid_0x00000000_0x00016102 37 4294967296');
   assert.equal(line.utilizationPct, 37);
   assert.equal(line.memoryUsedGb, 4);
-  const procs = [];
-  const reader = createWindowsGpuReader({ spawnFn: () => { const p = new EventEmitter(); p.stdout = new EventEmitter(); p.kill = () => {}; procs.push(p); return p; }, now: () => 5 });
-  assert.equal(reader.read('luid_0x00000000_0x00016102'), null, 'nothing before the first line');
-  procs[0].stdout.emit('data', 'G luid_0x00000000_0x00016102 37 4294967296\nG luid_0x00000000_0x00000001 0 0\n');
-  assert.equal(reader.read('LUID_0x00000000_0x00016102').utilizationPct, 37);
-  assert.equal(reader.read('luid_0x00000000_0x00099999'), null);
-  assert.equal(procs.length, 1, 'one process for every read');
+  let calls = 0;
+  const reader = createWindowsGpuReader({
+    fetchTelemetry: async () => {
+      calls++;
+      return { ok: true, gpus: [{ luid: 'luid_0x00000000_0x00016102', utilizationPct: 37, memoryUsedGb: 4, temperatureC: 47 }, { luid: 'luid_0x00000000_0x00000001', utilizationPct: 0, memoryUsedGb: 0, temperatureC: null }] };
+    },
+    now: () => 5,
+  });
+  try {
+    await reader.refresh();
+    assert.equal(reader.read('LUID_0x00000000_0x00016102').utilizationPct, 37);
+    assert.equal(reader.read('luid_0x00000000_0x00016102').temperatureC, 47);
+    assert.equal(reader.read('luid_0x00000000_0x00099999'), null);
+    assert.ok(calls >= 1);
+  } finally { reader.stop(); }
 });
-
-// ---- 0.2.8: the card's temperature from the display driver (D3DKMT), #3727 ----
-import { d3dkmtTemperatureC, GPU_TEMP_CSHARP } from '../server/windows-gpu.mjs';
 
 test('temperature comes in tenths of a degree; no answer, zero and nonsense are not a reading', () => {
   assert.equal(d3dkmtTemperatureC(300), 30);
@@ -66,23 +71,53 @@ test('a counter line carries the temperature; the older three-field line and a f
   assert.equal(old.temperatureC, null); assert.equal(old.utilizationPct, 37);
 });
 
-test('the temperature reaches the reader by LUID next to load and memory', () => {
-  const procs = [];
-  const reader = createWindowsGpuReader({ spawnFn: () => { const p = new EventEmitter(); p.stdout = new EventEmitter(); p.kill = () => {}; procs.push(p); return p; }, now: () => 5 });
-  reader.read('luid_0x00000000_0x00016102');
-  procs[0].stdout.emit('data', 'G luid_0x00000000_0x00016102 90 17000000000 465\n');
-  const r = reader.read('luid_0x00000000_0x00016102');
-  assert.equal(r.temperatureC, 47); assert.equal(r.utilizationPct, 90);
+test('stale GPU bridge readings expire cleanly', async () => {
+  let clock = 5;
+  const reader = createWindowsGpuReader({
+    fetchTelemetry: async () => ({ ok: true, gpus: [{ luid: 'luid_0x00000000_0x00016102', utilizationPct: 90, memoryUsedGb: 15.8, temperatureC: 47 }] }),
+    intervalSec: 4,
+    now: () => clock,
+  });
+  try {
+    await reader.refresh();
+    const r = reader.read('luid_0x00000000_0x00016102');
+    assert.equal(r.temperatureC, 47); assert.equal(r.utilizationPct, 90);
+    clock += 30_000;
+    assert.equal(reader.read('luid_0x00000000_0x00016102'), null);
+  } finally { reader.stop(); }
 });
 
-test('the PowerShell script that asks D3DKMT is single-quote safe and uses adapter performance data type 62 with the temperature at byte 56', () => {
-  assert.ok(!GPU_TEMP_CSHARP.includes("'"), 'it sits inside a single-quoted PowerShell string');
-  assert.match(GPU_TEMP_CSHARP, /i\.T=62/);
-  assert.match(GPU_TEMP_CSHARP, /ReadInt32\(buf,56\)/);
-  assert.match(GPU_TEMP_CSHARP, /AllocHGlobal\(64\)/);
-  let script = '';
-  createWindowsGpuReader({ spawnFn: (_cmd, args) => { script = args.at(-1); const p = new EventEmitter(); p.stdout = new EventEmitter(); p.kill = () => {}; return p; } }).read('x');
-  assert.ok(script.includes('Add-Type -TypeDefinition'), 'compiled once, before the loop');
-  assert.ok(script.indexOf('Add-Type') < script.indexOf('while($true)'));
-  assert.match(script, /try\{Add-Type[^]*\}catch\{\}/, 'a failed compile must not stop load and memory');
+function matchedWindowsCards(rows, entries) {
+  const dx = parseDxAdapters(JSON.stringify(entries.map(([Description, Luid, gb]) => ({
+    Description, Luid: String(Luid), Dedicated: String(gb * 1024 ** 3), VendorId: '4098', Software: '0',
+  }))));
+  return windowsOtherGpus(rows.map((Name, i) => ({ Name, PNPDeviceID: `PCI-${i}` })), dx);
+}
+
+test('Windows Monitor uses live duplicate adapters while retaining static card sizes', async () => {
+  const r9700 = 'AMD Radeon AI PRO R9700', r9070 = 'AMD Radeon RX 9070 XT', igpu = 'AMD Radeon(TM) Graphics';
+  const cards = matchedWindowsCards([r9700, r9070, igpu], [
+    [igpu, 238158, 2], [r9070, 0, 16], [r9700, 0, 32],
+    [igpu, 142964, 2], [r9070, 165562, 16], [r9700, 154076, 0],
+  ]);
+  assert.deepEqual(cards.map(c => c.vramGb), [32, 16, 2]);
+  assert.deepEqual(cards.map(c => c.luid), [154076, 165562, 238158].map(luidName));
+  const counters = new Map([
+    [154076, 89, 31, 490], [165562, 25, 15, 455], [142964, 3, 1, 390],
+  ].map(([id, busy, gb, temp]) => [luidName(id), parseGpuCounterLine(`G ${luidName(id)} ${busy} ${gb * 1024 ** 3} ${temp}`)]));
+  const windowsRead = luid => counters.get(luid) ?? null;
+  const quiet = await readGpuTelemetry(cards, { windowsRead: () => { throw new Error('polling disabled'); }, windowsPoll: false });
+  assert.ok(quiet.every(row => row.utilizationPct === null));
+  const before = await readGpuTelemetry(cards, { windowsRead: () => null });
+  assert.ok(before.every(row => row.utilizationPct === null));
+  const readings = await readGpuTelemetry(cards, { windowsRead });
+  assert.deepEqual(readings.map(row => [row.utilizationPct, row.memoryUsedGb, row.temperatureC]), [[89, 31, 49], [25, 15, 46], [3, 1, 39]]);
+});
+
+test('Windows Monitor does not reuse a same-name card’s primary or an already recorded alternate', async () => {
+  const name = 'AMD Radeon RX 9070 XT';
+  const cards = matchedWindowsCards([name, name, name], [[name, 11, 16], [name, 22, 16], [name, 33, 16], [name, 44, 16]]);
+  const counters = new Map([[luidName(22), { utilizationPct: 22, memoryUsedGb: 1 }], [luidName(44), { utilizationPct: 44, memoryUsedGb: 2 }]]);
+  const readings = await readGpuTelemetry(cards, { windowsRead: luid => counters.get(luid) ?? null });
+  assert.deepEqual(readings.map(row => row.utilizationPct), [44, 22, null]);
 });

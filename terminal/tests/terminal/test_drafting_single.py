@@ -110,7 +110,7 @@ class EveryChoiceOnEveryBackend(Base):
                 if family == "coder" and mode == "dflash2":
                     continue                                    # #5240: the Coder named runs DFlash2 (test_drafting_coder_named.py)
                 cfg = self.cfg(family, **({} if mode is None else {"drafting": mode}))
-                d, args = self.apply(cfg, family, "cuda", ("sm_120",))
+                d, args = self.apply(cfg, family, "cuda", ("sm_86",))      # a card where Auto keeps the MTP for the Coder too (not in AUTO_DFLASH2_NAMED)
                 self.assertNotIn("--draft", args, (family, mode))
                 self.assertEqual(loaded(args), {"mtp"}, (family, mode))
 

@@ -93,3 +93,9 @@ with two big cards, and contexts over 128K have not been run. The copy-engine ri
 
 `-DSTRATA_BUILD_SPLIT=ON [-DSTRATA_SPLIT_CARDS="2;3"] [-DSTRATA_SPLIT_ARCH=86]` builds
 `strata-split-N` per card count; `tools/packaging/build_split_cuda.sh` does that with the release engine's toolchain rules and checks the result (`tools/packaging/build_split_hip.sh` for AMD).
+
+## Intel Arc Pro, two cards (experimental, SYCL)
+
+`engine/src/split/sycl` builds the same engine for two Intel Arc Pro cards with oneAPI DPC++ (`strata-split-sycl-2`; its own CMake project, off by default, not started by Auto, not in the app).
+It carries Intel's prompt-ring options `FNX_PF_RING_Q8` (INT8 ring sums) and `FNX_PF_RING_P3` (device-to-device copies between the cards), both off unless set. Its README says how to
+build and run it with one or two cards and what has and has not been checked; the model has not been run on it by Strata.

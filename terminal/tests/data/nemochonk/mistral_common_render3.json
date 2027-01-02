@@ -1,0 +1,933 @@
+{
+ "two_users": {
+  "messages": [
+   {
+    "role": "user",
+    "content": "U1"
+   },
+   {
+    "role": "user",
+    "content": "U2"
+   }
+  ],
+  "tools": null,
+  "effort": "high",
+  "continue_final": false,
+  "text": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]U1\n\nU2[/INST]"
+ },
+ "three_users_empty_middle": {
+  "messages": [
+   {
+    "role": "user",
+    "content": "U1"
+   },
+   {
+    "role": "user",
+    "content": ""
+   },
+   {
+    "role": "user",
+    "content": "U3"
+   }
+  ],
+  "tools": null,
+  "effort": "high",
+  "continue_final": false,
+  "text": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]U1\n\nU3[/INST]"
+ },
+ "user_blocks": {
+  "messages": [
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "A"
+     },
+     {
+      "type": "text",
+      "text": "B"
+     }
+    ]
+   }
+  ],
+  "tools": null,
+  "effort": "high",
+  "continue_final": false,
+  "text": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]AB[/INST]"
+ },
+ "users_blocks_merge": {
+  "messages": [
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "A"
+     },
+     {
+      "type": "text",
+      "text": "B"
+     }
+    ]
+   },
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "C"
+     }
+    ]
+   }
+  ],
+  "tools": null,
+  "effort": "high",
+  "continue_final": false,
+  "text": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]AB\n\nC[/INST]"
+ },
+ "user_image_then_user": {
+  "messages": [
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "A"
+     },
+     {
+      "type": "image_url",
+      "image_url": {
+       "url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/q842iQAAAABJRU5ErkJggg=="
+      }
+     }
+    ]
+   },
+   {
+    "role": "user",
+    "content": "B"
+   }
+  ],
+  "tools": null,
+  "effort": "high",
+  "continue_final": false,
+  "text": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]A[IMG]B[/INST]"
+ },
+ "user_image_text_text": {
+  "messages": [
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "A"
+     },
+     {
+      "type": "image_url",
+      "image_url": {
+       "url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/q842iQAAAABJRU5ErkJggg=="
+      }
+     },
+     {
+      "type": "text",
+      "text": "B"
+     }
+    ]
+   },
+   {
+    "role": "user",
+    "content": "C"
+   }
+  ],
+  "tools": null,
+  "effort": "high",
+  "continue_final": false,
+  "text": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]A[IMG]B\n\nC[/INST]"
+ },
+ "user_then_image_user": {
+  "messages": [
+   {
+    "role": "user",
+    "content": "A"
+   },
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "image_url",
+      "image_url": {
+       "url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/q842iQAAAABJRU5ErkJggg=="
+      }
+     },
+     {
+      "type": "text",
+      "text": "B"
+     }
+    ]
+   }
+  ],
+  "tools": null,
+  "effort": "high",
+  "continue_final": false,
+  "text": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]A[IMG]B[/INST]"
+ },
+ "two_assistants": {
+  "messages": [
+   {
+    "role": "user",
+    "content": "q"
+   },
+   {
+    "role": "assistant",
+    "content": "A1",
+    "reasoning_content": "R1"
+   },
+   {
+    "role": "assistant",
+    "content": "A2",
+    "reasoning_content": "R2"
+   },
+   {
+    "role": "user",
+    "content": "next"
+   }
+  ],
+  "tools": null,
+  "effort": "high",
+  "continue_final": false,
+  "text": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]q[/INST][THINK]R1[/THINK]A1[THINK]R2[/THINK]A2</s>[INST]next[/INST]"
+ },
+ "two_assistants_no_think": {
+  "messages": [
+   {
+    "role": "user",
+    "content": "q"
+   },
+   {
+    "role": "assistant",
+    "content": "A1"
+   },
+   {
+    "role": "assistant",
+    "content": "A2"
+   },
+   {
+    "role": "user",
+    "content": "next"
+   }
+  ],
+  "tools": null,
+  "effort": "high",
+  "continue_final": false,
+  "text": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]q[/INST]A1\n\nA2</s>[INST]next[/INST]"
+ },
+ "assistants_calls": {
+  "messages": [
+   {
+    "role": "user",
+    "content": "q"
+   },
+   {
+    "role": "assistant",
+    "content": "A1",
+    "reasoning_content": "R1",
+    "tool_calls": [
+     {
+      "id": "aaaaaaaaa",
+      "type": "function",
+      "function": {
+       "name": "f",
+       "arguments": "{\"a\": \"1\"}"
+      }
+     }
+    ]
+   },
+   {
+    "role": "assistant",
+    "content": "A2",
+    "tool_calls": [
+     {
+      "id": "bbbbbbbbb",
+      "type": "function",
+      "function": {
+       "name": "f",
+       "arguments": "{\"a\": \"2\"}"
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "aaaaaaaaa",
+    "name": "f",
+    "content": "r1"
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "bbbbbbbbb",
+    "name": "f",
+    "content": "r2"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "f",
+     "description": "d",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "a": {
+        "type": "string"
+       }
+      }
+     }
+    }
+   }
+  ],
+  "effort": "high",
+  "continue_final": false,
+  "error": "InvalidMessageStructureException: Not the same number of function calls and responses"
+ },
+ "assistants_think_then_plain": {
+  "messages": [
+   {
+    "role": "user",
+    "content": "q"
+   },
+   {
+    "role": "assistant",
+    "content": "A1",
+    "reasoning_content": "R1"
+   },
+   {
+    "role": "assistant",
+    "content": "A2"
+   },
+   {
+    "role": "user",
+    "content": "next"
+   }
+  ],
+  "tools": null,
+  "effort": "high",
+  "continue_final": false,
+  "text": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]q[/INST][THINK]R1[/THINK]A1\n\nA2</s>[INST]next[/INST]"
+ },
+ "assistants_plain_then_think": {
+  "messages": [
+   {
+    "role": "user",
+    "content": "q"
+   },
+   {
+    "role": "assistant",
+    "content": "A1"
+   },
+   {
+    "role": "assistant",
+    "content": "A2",
+    "reasoning_content": "R2"
+   },
+   {
+    "role": "user",
+    "content": "next"
+   }
+  ],
+  "tools": null,
+  "effort": "high",
+  "continue_final": false,
+  "text": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]q[/INST]A1[THINK]R2[/THINK]A2</s>[INST]next[/INST]"
+ },
+ "three_assistants": {
+  "messages": [
+   {
+    "role": "user",
+    "content": "q"
+   },
+   {
+    "role": "assistant",
+    "content": "A1",
+    "reasoning_content": "R1"
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "reasoning_content": "R2"
+   },
+   {
+    "role": "assistant",
+    "content": "A3"
+   },
+   {
+    "role": "user",
+    "content": "next"
+   }
+  ],
+  "tools": null,
+  "effort": "high",
+  "continue_final": false,
+  "text": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]q[/INST][THINK]R1[/THINK]A1[THINK]R2[/THINK]A3</s>[INST]next[/INST]"
+ },
+ "assistant_text_think_calls": {
+  "messages": [
+   {
+    "role": "user",
+    "content": "q"
+   },
+   {
+    "role": "assistant",
+    "content": "A1",
+    "reasoning_content": "R1",
+    "tool_calls": [
+     {
+      "id": "aaaaaaaaa",
+      "type": "function",
+      "function": {
+       "name": "f",
+       "arguments": "{\"a\": \"1\"}"
+      }
+     }
+    ]
+   },
+   {
+    "role": "assistant",
+    "content": "A2",
+    "reasoning_content": "R2"
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "aaaaaaaaa",
+    "name": "f",
+    "content": "r"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "f",
+     "description": "d",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "a": {
+        "type": "string"
+       }
+      }
+     }
+    }
+   }
+  ],
+  "effort": "high",
+  "continue_final": false,
+  "error": "InvalidMessageStructureException: Not the same number of function calls and responses"
+ },
+ "assistant_call_then_call": {
+  "messages": [
+   {
+    "role": "user",
+    "content": "q"
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "tool_calls": [
+     {
+      "id": "aaaaaaaaa",
+      "type": "function",
+      "function": {
+       "name": "f",
+       "arguments": "{\"a\": \"1\"}"
+      }
+     }
+    ]
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "tool_calls": [
+     {
+      "id": "bbbbbbbbb",
+      "type": "function",
+      "function": {
+       "name": "f",
+       "arguments": "{\"a\": \"2\"}"
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "aaaaaaaaa",
+    "name": "f",
+    "content": "r1"
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "bbbbbbbbb",
+    "name": "f",
+    "content": "r2"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "f",
+     "description": "d",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "a": {
+        "type": "string"
+       }
+      }
+     }
+    }
+   }
+  ],
+  "effort": "high",
+  "continue_final": false,
+  "error": "InvalidMessageStructureException: Not the same number of function calls and responses"
+ },
+ "assistant_call_then_text": {
+  "messages": [
+   {
+    "role": "user",
+    "content": "q"
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "tool_calls": [
+     {
+      "id": "aaaaaaaaa",
+      "type": "function",
+      "function": {
+       "name": "f",
+       "arguments": "{\"a\": \"1\"}"
+      }
+     }
+    ]
+   },
+   {
+    "role": "assistant",
+    "content": "after"
+   },
+   {
+    "role": "user",
+    "content": "next"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "f",
+     "description": "d",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "a": {
+        "type": "string"
+       }
+      }
+     }
+    }
+   }
+  ],
+  "effort": "high",
+  "continue_final": false,
+  "error": "InvalidMessageStructureException: Not the same number of function calls and responses"
+ },
+ "assistant_call_then_text_old": {
+  "messages": [
+   {
+    "role": "user",
+    "content": "q"
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "tool_calls": [
+     {
+      "id": "aaaaaaaaa",
+      "type": "function",
+      "function": {
+       "name": "f",
+       "arguments": "{\"a\": \"1\"}"
+      }
+     }
+    ]
+   },
+   {
+    "role": "assistant",
+    "content": "after"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "f",
+     "description": "d",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "a": {
+        "type": "string"
+       }
+      }
+     }
+    }
+   }
+  ],
+  "effort": "high",
+  "continue_final": false,
+  "error": "InvalidMessageStructureException: Expected last role User or Tool (or Assistant with prefix) for serving but got assistant"
+ },
+ "assistant_text_then_call": {
+  "messages": [
+   {
+    "role": "user",
+    "content": "q"
+   },
+   {
+    "role": "assistant",
+    "content": "before"
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "tool_calls": [
+     {
+      "id": "aaaaaaaaa",
+      "type": "function",
+      "function": {
+       "name": "f",
+       "arguments": "{\"a\": \"1\"}"
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "aaaaaaaaa",
+    "name": "f",
+    "content": "r"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "f",
+     "description": "d",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "a": {
+        "type": "string"
+       }
+      }
+     }
+    }
+   }
+  ],
+  "effort": "high",
+  "continue_final": false,
+  "text": "<s>[AVAILABLE_TOOLS][{\"type\": \"function\", \"function\": {\"name\": \"f\", \"description\": \"d\", \"parameters\": {\"type\": \"object\", \"properties\": {\"a\": {\"type\": \"string\"}}}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]q[/INST]before[TOOL_CALLS]f[ARGS]{\"a\": \"1\"}</s>[TOOL_RESULTS]r[/TOOL_RESULTS]"
+ },
+ "tool_results_then_user": {
+  "messages": [
+   {
+    "role": "user",
+    "content": "q"
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "tool_calls": [
+     {
+      "id": "aaaaaaaaa",
+      "type": "function",
+      "function": {
+       "name": "f",
+       "arguments": "{\"a\": \"1\"}"
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "aaaaaaaaa",
+    "name": "f",
+    "content": "r"
+   },
+   {
+    "role": "user",
+    "content": "thanks"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "f",
+     "description": "d",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "a": {
+        "type": "string"
+       }
+      }
+     }
+    }
+   }
+  ],
+  "effort": "high",
+  "continue_final": false,
+  "text": "<s>[AVAILABLE_TOOLS][{\"type\": \"function\", \"function\": {\"name\": \"f\", \"description\": \"d\", \"parameters\": {\"type\": \"object\", \"properties\": {\"a\": {\"type\": \"string\"}}}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]q[/INST][TOOL_CALLS]f[ARGS]{\"a\": \"1\"}</s>[TOOL_RESULTS]r[/TOOL_RESULTS][INST]thanks[/INST]"
+ },
+ "tool_then_assistant": {
+  "messages": [
+   {
+    "role": "user",
+    "content": "q"
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "tool_calls": [
+     {
+      "id": "aaaaaaaaa",
+      "type": "function",
+      "function": {
+       "name": "f",
+       "arguments": "{\"a\": \"1\"}"
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "aaaaaaaaa",
+    "name": "f",
+    "content": "r"
+   },
+   {
+    "role": "assistant",
+    "content": "done"
+   },
+   {
+    "role": "user",
+    "content": "ok"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "f",
+     "description": "d",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "a": {
+        "type": "string"
+       }
+      }
+     }
+    }
+   }
+  ],
+  "effort": "high",
+  "continue_final": false,
+  "text": "<s>[AVAILABLE_TOOLS][{\"type\": \"function\", \"function\": {\"name\": \"f\", \"description\": \"d\", \"parameters\": {\"type\": \"object\", \"properties\": {\"a\": {\"type\": \"string\"}}}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]q[/INST][TOOL_CALLS]f[ARGS]{\"a\": \"1\"}</s>[TOOL_RESULTS]r[/TOOL_RESULTS]done</s>[INST]ok[/INST]"
+ },
+ "system_after_user": {
+  "messages": [
+   {
+    "role": "user",
+    "content": "q"
+   },
+   {
+    "role": "system",
+    "content": "late"
+   },
+   {
+    "role": "user",
+    "content": "q2"
+   }
+  ],
+  "tools": null,
+  "effort": "high",
+  "continue_final": false,
+  "text": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]q[/INST][SYSTEM_PROMPT]late[/SYSTEM_PROMPT][INST]q2[/INST]"
+ },
+ "two_systems": {
+  "messages": [
+   {
+    "role": "system",
+    "content": "s1"
+   },
+   {
+    "role": "system",
+    "content": "s2"
+   },
+   {
+    "role": "user",
+    "content": "q"
+   }
+  ],
+  "tools": null,
+  "effort": "high",
+  "continue_final": false,
+  "text": "<s>[SYSTEM_PROMPT]s1[/SYSTEM_PROMPT][SYSTEM_PROMPT]s2[/SYSTEM_PROMPT][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]q[/INST]"
+ },
+ "system_between_assistant": {
+  "messages": [
+   {
+    "role": "user",
+    "content": "q"
+   },
+   {
+    "role": "assistant",
+    "content": "a"
+   },
+   {
+    "role": "system",
+    "content": "mid"
+   },
+   {
+    "role": "user",
+    "content": "q2"
+   }
+  ],
+  "tools": null,
+  "effort": "high",
+  "continue_final": false,
+  "error": "InvalidMessageStructureException: Unexpected role 'system' after role 'assistant'"
+ },
+ "assistant_empty_content": {
+  "messages": [
+   {
+    "role": "user",
+    "content": "q"
+   },
+   {
+    "role": "assistant",
+    "content": ""
+   },
+   {
+    "role": "user",
+    "content": "q2"
+   }
+  ],
+  "tools": null,
+  "effort": "high",
+  "continue_final": false,
+  "error": "TokenizerException: Invalid assistant message: role='assistant' content='' tool_calls=None prefix=False"
+ },
+ "assistant_only_think": {
+  "messages": [
+   {
+    "role": "user",
+    "content": "q"
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "reasoning_content": "just thinking"
+   },
+   {
+    "role": "user",
+    "content": "q2"
+   }
+  ],
+  "tools": null,
+  "effort": "high",
+  "continue_final": false,
+  "text": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]q[/INST][THINK]just thinking[/THINK]</s>[INST]q2[/INST]"
+ },
+ "user_empty_only": {
+  "messages": [
+   {
+    "role": "user",
+    "content": ""
+   }
+  ],
+  "tools": null,
+  "effort": "high",
+  "continue_final": false,
+  "text": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST][/INST]"
+ },
+ "prefill_last_assistant": {
+  "messages": [
+   {
+    "role": "user",
+    "content": "q"
+   },
+   {
+    "role": "assistant",
+    "content": "The answer is"
+   }
+  ],
+  "tools": null,
+  "effort": "high",
+  "continue_final": true,
+  "text": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]q[/INST]The answer is"
+ },
+ "prefill_last_assistant_no_flag": {
+  "messages": [
+   {
+    "role": "user",
+    "content": "q"
+   },
+   {
+    "role": "assistant",
+    "content": "The answer is"
+   }
+  ],
+  "tools": null,
+  "effort": "high",
+  "continue_final": false,
+  "error": "InvalidMessageStructureException: Expected last role User or Tool (or Assistant with prefix) for serving but got assistant"
+ },
+ "prefill_with_think": {
+  "messages": [
+   {
+    "role": "user",
+    "content": "q"
+   },
+   {
+    "role": "assistant",
+    "content": "partial",
+    "reasoning_content": "R"
+   }
+  ],
+  "tools": null,
+  "effort": "high",
+  "continue_final": true,
+  "text": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]q[/INST][THINK]R[/THINK]partial"
+ },
+ "assistant_first": {
+  "messages": [
+   {
+    "role": "assistant",
+    "content": "hello"
+   },
+   {
+    "role": "user",
+    "content": "q"
+   }
+  ],
+  "tools": null,
+  "effort": "high",
+  "continue_final": false,
+  "text": "<s>hello</s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]q[/INST]"
+ }
+}

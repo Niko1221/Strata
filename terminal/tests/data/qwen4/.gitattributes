@@ -1,0 +1,2 @@
+# byte-exact copies of the upstream Qwen4 files (their sha256 is pinned in the Hugging Face repo): no line-ending conversion
+* -text

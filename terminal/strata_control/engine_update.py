@@ -45,13 +45,16 @@ def notice(root=None) -> dict | None:
     """What the last check found newer, as {"engine": v, "have": {...}, "line": plain sentence}, or None.  Local files only."""
     offers = ec.cached_offers(root)
     engine = offers.get("engine")
-    if not engine:
-        return None
+    shapes = offers.get("shapes") or {}
     have = _installed_words(root)
-    if not have["engine"]:                  # no engine yet: the launch installs the newest one itself, so there is nothing to update first
+    if engine and not have["engine"]:       # no engine yet: the launch installs the newest one itself, so there is nothing to update first
+        engine = None
+    if not engine and not shapes:
         return None
-    head ="A new " + f"engine {engine}" + (f" (you have {have['engine']})" if have["engine"] else "") + " is available"
-    return {"engine": engine, "have": have, "line": head}
+    parts = ([f"engine {engine} (you have {have['engine']})"] if engine else []) + \
+            [f"engine {row['version']} for {row.get('title') or shape} (you have {row.get('installed')})" for shape, row in shapes.items()]   # 0.2.25: the engine of an Inkling-2-Mini or other model-shape install
+    head = "A new " + " and a new ".join(parts) + (" is" if len(parts) == 1 else " are") + " available"
+    return {"engine": engine, "shapes": shapes, "have": have, "line": head}
 
 
 def notice_line(root=None, how: str = f"Update with {NEXT_STEP}.") -> str | None:
@@ -138,7 +141,11 @@ def monitor_note(root=None) -> str | None:
     found = notice(root)
     if found is None:
         return None
-    return f"New engine {found['engine']} is available. Press u to update."
+    if not found.get("shapes"):
+        return f"New engine {found['engine']} is available. Press u to update."
+    parts = ([f"engine {found['engine']}"] if found.get("engine") else []) + \
+            [f"engine {row['version']} for {row.get('title') or shape}" for shape, row in found["shapes"].items()]
+    return "New " + " and ".join(parts) + (" is" if len(parts) == 1 else " are") + " available. Press u to update."
 
 
 # ---------------------------------------------------------------------------------------------------- models that are loaded
@@ -402,18 +409,31 @@ class ModelGate:
         return {"stopped": [m.to_dict() for m in self.stopped], "restarts": list(self.restarts)}
 
 
-def update_with_models(ctx: "updater.Context", gate: ModelGate, show: Callable[[dict], None] | None = None, **kwargs) -> dict:
+def update_with_models(ctx: "updater.Context", gate: ModelGate, show: Callable[[dict], None] | None = None,
+                       on_control_handoff: Callable[[dict], int | dict] | None = None, **kwargs) -> dict:
     """``updater.run_update`` with the gate attached, and the stopped models started again afterwards (also when the update failed or was refused
     after a model had been stopped).  Returns run_update's answer plus ``models`` and, if a model did not start again, exit code 8.
     Raises what run_update raises (Busy, Declined, a refused feed) after the models have had their chance to start again."""
     ctx.gate = gate
     ok, out, error, changed = False, None, None, False
     try:
-        out = updater.run_update(ctx, **kwargs)
+        out = updater.run_update(ctx, control_first_handoff=(on_control_handoff is not None), **kwargs)
         ok = out["exit_code"] == 0
         changed = any(r.get("changed") for r in out["results"])
         if show is not None:
             show(out)                                    # what the update did comes before the questions about the models
+        if out.get("control_handoff") and on_control_handoff is not None:
+            handed = on_control_handoff(out)
+            out["handed_off"] = True
+            if isinstance(handed, dict):
+                out["exit_code"] = int(handed.get("exit_code", 0))
+                extra_results = handed.get("results") or []
+                if extra_results:
+                    out["results"] = list(out["results"]) + [r for r in extra_results if r.get("component") != "control"]
+            else:
+                out["exit_code"] = int(handed)
+            ok = out["exit_code"] == 0
+            changed = changed or any(r.get("changed") for r in out["results"])
     except Exception as exc:                             # noqa: BLE001 - restarted below, then re-raised
         error = exc
     restarted = gate.finish(ok, changed) if gate.stopped else True
@@ -438,23 +458,108 @@ def build_context(root=None, feed: str | None = None, emit: Callable[[dict], Non
 def summary(out: dict) -> str:
     """One plain sentence for what an update did, for a screen that has one line (the monitor)."""
     parts = []
+    restart = False
     for r in out.get("results", []):
-        name = {"engine": "Engine", "control": "Control"}.get(r.get("component"), str(r.get("component")))
         status = r.get("status")
+        if r.get("shape"):                               # the engine of a model shape (Inkling-2-Mini's): named by the model, never by its component id
+            who = f"The engine for {r.get('title') or r.get('shape')}"
+            if status in ("updated", "installed"):
+                parts.append(f"{who} is now {r.get('installed_after') if isinstance(r.get('installed_after'), str) else 'new'}")
+                restart = restart or bool(r.get("restart_needed"))
+            elif status == "failed":
+                parts.append(f"{who} was not changed: {str(r.get('error', '')).rstrip('.')}")
+            continue
+        if r.get("component") == "model-move":           # the one-time move of an installed Qwen4 model to the main engine
+            if status == "moved":
+                parts.append(str(r.get("note") or "A model now runs on the faster engine").rstrip("."))
+            continue
+        name = {"engine": "Engine", "control": "Control"}.get(r.get("component"), str(r.get("component")))
         if status == "updated":
             parts.append(f"{name} is now {r.get('installed_after') if isinstance(r.get('installed_after'), str) else (r.get('installed_after') or {}).get('version', 'new')}")
         elif status == "failed":
             parts.append(f"{name} was not changed: {str(r.get('error', '')).rstrip('.')}")
-    text = "; ".join(parts) or "Nothing needed updating."
+    text = "; ".join(parts)
+    if not text:
+        rc = out.get("exit_code")
+        text = f"Update did not finish (exit code {rc})." if rc else "Nothing needed updating."
+    if restart:                                          # the new engine is beside the old one: a model that was serving during the update keeps the old one
+        from strata_control import shape_engine
+        text += ". " + shape_engine.WORDS["restart"]
     for r in (out.get("models") or {}).get("restarts", []):
         text += " " + (r.get("message") or (f"{r['name']} is stopped." if not r.get("restarted") else f"{r['name']} is serving again."))
     return text
+
+
+def _flow_control_handoff(ctx: "updater.Context", say: Callable[[str], None], emit: Callable[[dict], None], *, feed: str | None, allow_stop: bool = False) -> Callable[[dict], dict]:
+    """Run the engine portion of a monitor/TUI `run_flow` update under the newly installed Control in one pass."""
+    def handoff(out: dict) -> dict:
+        import os
+        import subprocess
+        import sys
+        from strata_cli import handover, update_cmd
+        info = out.get("control_handoff") or {}
+        ver = info.get("version") or "new"
+        say(f"Control {ver} installed; finishing engine update with Control {ver}...")
+        active = updater.active_control(ctx.components) or {}
+        folder_name = active.get("folder") if isinstance(active.get("folder"), str) else str(ver)
+        folder = updater.control_dir(ctx.components) / folder_name
+        entry = folder / "strata.py"
+        if not entry.is_file():
+            return {"exit_code": 6, "results": [{"component": "engine", "status": "failed", "changed": False,
+                                                 "error": f"Control {ver} was installed, but its entry point is missing. Run `strata update` again."}]}
+        py = handover.bundled_python(folder)
+        interpreter = str(py) if py.is_file() else sys.executable
+        cmd = [interpreter, str(entry), "update", update_cmd.FLAG_AFTER_CONTROL_UPDATE, "--no-control", "--yes", "--output", "jsonl",
+               "--components-dir", str(ctx.components)]
+        if allow_stop:
+            cmd.append("--stop-model")
+        if getattr(ctx, "force", False):
+            cmd.append("--force")
+        if feed or ctx.source:
+            cmd += ["--feed", str(feed or ctx.source)]
+        env = handover._child_env(ctx.environ)
+        env[update_cmd.ENV_AFTER_CONTROL_UPDATE] = "1"
+        try:
+            done = subprocess.run(cmd, env=env, capture_output=True, text=True, errors="replace",
+                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        except OSError as exc:
+            return {"exit_code": 6, "results": [{"component": "engine", "status": "failed", "changed": False,
+                                                 "error": f"Control {ver} was installed, but could not start automatically ({exc}). Run `strata update` again."}]}
+        final = None
+        err_msg = None
+        for raw in (done.stdout or "").splitlines():
+            raw = raw.strip()
+            if not raw:
+                continue
+            try:
+                ev = json.loads(raw)
+            except ValueError:
+                continue
+            if "results" in ev:
+                final = ev
+            elif ev.get("ok") is False and isinstance(ev.get("error"), dict):
+                err_msg = str(ev["error"].get("message") or ev["error"].get("detail") or ev["error"].get("code") or "").strip() or err_msg
+            elif ev.get("event"):
+                emit(ev)
+                if ev.get("event") == "phase" and ev.get("message"):
+                    say(str(ev["message"]))
+        if isinstance(final, dict):
+            return {"exit_code": int(final.get("exit_code", done.returncode)), "results": list(final.get("results") or [])}
+        if done.returncode != 0 or err_msg:
+            msg = err_msg or ((done.stderr or "").strip().splitlines()[-1] if (done.stderr or "").strip() else f"exit code {done.returncode}")
+            return {"exit_code": done.returncode or 1, "results": [{"component": "engine", "status": "failed", "changed": False, "error": msg}]}
+        return {"exit_code": done.returncode, "results": []}
+    return handoff
 
 
 def run_flow(*, ask, say, emit: Callable[[dict], None] = lambda event: None, allow_stop: bool = False, start_again: bool = False,
              feed: str | None = None, root=None, engine: bool = True, control: bool = True) -> dict:
     """The whole opt-in update for a screen that cannot print (the monitor) or a host (the app): build the context, attach the gate, run, start the
     models again.  Raises what the update raises (Declined, Busy, a refused feed): the caller shows ``str(exc)``."""
+    import os
+    from strata_cli import handover, update_cmd
     ctx = build_context(root, feed, emit)
     gate = ModelGate(ask=ask, say=say, emit=emit, allow_stop=allow_stop, start_again=start_again)
-    return update_with_models(ctx, gate, engine=engine, control=control)
+    want_handoff = bool(engine and control and os.environ.get(update_cmd.ENV_AFTER_CONTROL_UPDATE) != "1" and not os.environ.get(handover.ENV_OFF))
+    return update_with_models(ctx, gate, on_control_handoff=_flow_control_handoff(ctx, say, emit, feed=feed, allow_stop=allow_stop) if want_handoff else None,
+                              engine=engine, control=control)

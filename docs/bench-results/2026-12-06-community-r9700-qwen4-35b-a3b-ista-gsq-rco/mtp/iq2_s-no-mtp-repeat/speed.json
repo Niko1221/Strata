@@ -1,0 +1,134 @@
+[
+ {
+  "first_token_s": 0.817,
+  "tokens": 316,
+  "tok_s_after_first": 90.57,
+  "total_s": 4.3,
+  "server_timings": {
+   "cache_n": 0,
+   "prompt_n": 74,
+   "prompt_ms": 803.3,
+   "prompt_per_token_ms": 10.855,
+   "prompt_per_second": 92.1,
+   "predicted_n": 316,
+   "predicted_ms": 3489.5,
+   "predicted_per_token_ms": 11.043,
+   "predicted_per_second": 90.6,
+   "draft_n": 26,
+   "draft_n_accepted": 19
+  },
+  "text": "```python\nimport csv\nfrom collections import defaultdict\nfrom datetime import datetime\nfrom typing import Dict, Tuple\n\n\ndef total_amount_per_customer_per_month(csv_path: str) -> Dict[Tuple[str, str], float]:\n    \"\"\"\n    Parse a CSV file of orders (columns: id, customer, amount, date)\n    and return the total amount per customer per month.\n\n    Keys are (customer, 'YYYY-MM') tuples. Rows with missing fields,\n    a non-numeric amount, or an unparseable date are skipped.\n    \"\"\"\n    totals: Dict[Tuple[str, str], float] = defaultdict(float)\n\n    with open(csv_path, newline=\"\", encoding=\"utf-8\") as f:\n        reader = csv.DictReader(f)\n\n        required = {\"id\", \"customer\", \"amount\", \"date\"}\n        if reader.fieldnames is None or not required.issubset(reader.fieldnames):\n            raise ValueError(f\"CSV must contain columns: {required}\")\n\n        for row in reader:\n            try:\n                customer = row[\"customer\"].strip()\n                amount = float(row[\"amount\"])\n                month = datetime.strptime(row[\"date\"].strip(), \"%Y-%m-%d\").strftime(\"%Y-%m\")\n            except (KeyError, AttributeError, ValueError, TypeError):\n                continue  # skip malformed rows\n\n            if not customer:\n                continue\n\n            totals[(customer, month)] += amount\n\n    return dict(totals)\n```",
+  "kind": "code",
+  "run": 1
+ },
+ {
+  "first_token_s": 0.032,
+  "tokens": 316,
+  "tok_s_after_first": 89.43,
+  "total_s": 3.55,
+  "server_timings": {
+   "cache_n": 69,
+   "prompt_n": 5,
+   "prompt_ms": 19.7,
+   "prompt_per_token_ms": 3.94,
+   "prompt_per_second": 253.8,
+   "predicted_n": 316,
+   "predicted_ms": 3532.8,
+   "predicted_per_token_ms": 11.18,
+   "predicted_per_second": 89.4,
+   "draft_n": 26,
+   "draft_n_accepted": 19
+  },
+  "text": "```python\nimport csv\nfrom collections import defaultdict\nfrom datetime import datetime\nfrom typing import Dict, Tuple\n\n\ndef total_amount_per_customer_per_month(csv_path: str) -> Dict[Tuple[str, str], float]:\n    \"\"\"\n    Parse a CSV file of orders (columns: id, customer, amount, date)\n    and return the total amount per customer per month.\n\n    Keys are (customer, 'YYYY-MM') tuples. Rows with missing fields,\n    a non-numeric amount, or an unparseable date are skipped.\n    \"\"\"\n    totals: Dict[Tuple[str, str], float] = defaultdict(float)\n\n    with open(csv_path, newline=\"\", encoding=\"utf-8\") as f:\n        reader = csv.DictReader(f)\n\n        required = {\"id\", \"customer\", \"amount\", \"date\"}\n        if reader.fieldnames is None or not required.issubset(reader.fieldnames):\n            raise ValueError(f\"CSV must contain columns: {required}\")\n\n        for row in reader:\n            try:\n                customer = row[\"customer\"].strip()\n                amount = float(row[\"amount\"])\n                month = datetime.strptime(row[\"date\"].strip(), \"%Y-%m-%d\").strftime(\"%Y-%m\")\n            except (KeyError, AttributeError, ValueError, TypeError):\n                continue  # skip malformed rows\n\n            if not customer:\n                continue\n\n            totals[(customer, month)] += amount\n\n    return dict(totals)\n```",
+  "kind": "code",
+  "run": 2
+ },
+ {
+  "first_token_s": 0.033,
+  "tokens": 316,
+  "tok_s_after_first": 91.39,
+  "total_s": 3.48,
+  "server_timings": {
+   "cache_n": 69,
+   "prompt_n": 5,
+   "prompt_ms": 20.3,
+   "prompt_per_token_ms": 4.06,
+   "prompt_per_second": 246.3,
+   "predicted_n": 316,
+   "predicted_ms": 3457.7,
+   "predicted_per_token_ms": 10.942,
+   "predicted_per_second": 91.4,
+   "draft_n": 26,
+   "draft_n_accepted": 19
+  },
+  "text": "```python\nimport csv\nfrom collections import defaultdict\nfrom datetime import datetime\nfrom typing import Dict, Tuple\n\n\ndef total_amount_per_customer_per_month(csv_path: str) -> Dict[Tuple[str, str], float]:\n    \"\"\"\n    Parse a CSV file of orders (columns: id, customer, amount, date)\n    and return the total amount per customer per month.\n\n    Keys are (customer, 'YYYY-MM') tuples. Rows with missing fields,\n    a non-numeric amount, or an unparseable date are skipped.\n    \"\"\"\n    totals: Dict[Tuple[str, str], float] = defaultdict(float)\n\n    with open(csv_path, newline=\"\", encoding=\"utf-8\") as f:\n        reader = csv.DictReader(f)\n\n        required = {\"id\", \"customer\", \"amount\", \"date\"}\n        if reader.fieldnames is None or not required.issubset(reader.fieldnames):\n            raise ValueError(f\"CSV must contain columns: {required}\")\n\n        for row in reader:\n            try:\n                customer = row[\"customer\"].strip()\n                amount = float(row[\"amount\"])\n                month = datetime.strptime(row[\"date\"].strip(), \"%Y-%m-%d\").strftime(\"%Y-%m\")\n            except (KeyError, AttributeError, ValueError, TypeError):\n                continue  # skip malformed rows\n\n            if not customer:\n                continue\n\n            totals[(customer, month)] += amount\n\n    return dict(totals)\n```",
+  "kind": "code",
+  "run": 3
+ },
+ {
+  "first_token_s": 0.446,
+  "tokens": 452,
+  "tok_s_after_first": 84.52,
+  "total_s": 5.78,
+  "server_timings": {
+   "cache_n": 0,
+   "prompt_n": 57,
+   "prompt_ms": 429.9,
+   "prompt_per_token_ms": 7.542,
+   "prompt_per_second": 132.6,
+   "predicted_n": 452,
+   "predicted_ms": 5349.4,
+   "predicted_per_token_ms": 11.835,
+   "predicted_per_second": 84.5,
+   "draft_n": 16,
+   "draft_n_accepted": 5
+  },
+  "text": "## How Mixture-of-Experts Models Route Tokens\n\nImagine a standard transformer language model where every layer contains a large feed-forward network that processes every token identically. A Mixture-of-Experts (MoE) model replaces that single network with many parallel copies — the \"experts\" — and adds a small component called a **router** (or gate) that decides which experts actually process each token.\n\n**The router is simple.** It's essentially a linear layer that takes the token's hidden-state vector and produces a score for every expert. Think of it as:\n\n```python\nscores = hidden_state @ router_weight  # shape: (num_experts,)\n```\n\nThese scores are then passed through a softmax to produce probabilities. The model picks the top-k experts (typically k=1 or k=2) with the highest scores. Only those experts run their full feed-forward computation on the token. The remaining experts are skipped entirely — this is what makes MoE models computationally efficient despite having, say, 8× more parameters than a dense model.\n\n**The output is a weighted sum.** The hidden states from the selected experts are combined using their softmax probabilities as weights:\n\n```python\noutput = sum(prob[expert_i] * expert_i(hidden_state) for i in selected_experts)\n```\n\n**Training is the tricky part.** A naive approach would let the router always pick the same one or two experts, leaving the rest unused. To prevent this, MoE models add an auxiliary **load-balancing loss** that penalizes uneven distribution of tokens across experts. This encourages the router to spread work roughly evenly, so all experts stay useful.\n\nSome models also use a shared expert that always processes every token, plus additional routed experts selected per-token.\n\n**In practice**, the routing decision is learned end-to-end during training. The router discovers which experts are good at handling which kinds of tokens — sometimes correlating with language, domain, or syntactic role — though these patterns are not explicitly programmed. The result is a model with enormous capacity that activates only a fraction of its parameters per token, giving you the quality of a much larger model at the inference cost of a smaller one.",
+  "kind": "prose",
+  "run": 1
+ },
+ {
+  "first_token_s": 0.035,
+  "tokens": 452,
+  "tok_s_after_first": 85.31,
+  "total_s": 5.32,
+  "server_timings": {
+   "cache_n": 52,
+   "prompt_n": 5,
+   "prompt_ms": 21.5,
+   "prompt_per_token_ms": 4.3,
+   "prompt_per_second": 232.6,
+   "predicted_n": 452,
+   "predicted_ms": 5297.4,
+   "predicted_per_token_ms": 11.72,
+   "predicted_per_second": 85.3,
+   "draft_n": 16,
+   "draft_n_accepted": 5
+  },
+  "text": "## How Mixture-of-Experts Models Route Tokens\n\nImagine a standard transformer language model where every layer contains a large feed-forward network that processes every token identically. A Mixture-of-Experts (MoE) model replaces that single network with many parallel copies — the \"experts\" — and adds a small component called a **router** (or gate) that decides which experts actually process each token.\n\n**The router is simple.** It's essentially a linear layer that takes the token's hidden-state vector and produces a score for every expert. Think of it as:\n\n```python\nscores = hidden_state @ router_weight  # shape: (num_experts,)\n```\n\nThese scores are then passed through a softmax to produce probabilities. The model picks the top-k experts (typically k=1 or k=2) with the highest scores. Only those experts run their full feed-forward computation on the token. The remaining experts are skipped entirely — this is what makes MoE models computationally efficient despite having, say, 8× more parameters than a dense model.\n\n**The output is a weighted sum.** The hidden states from the selected experts are combined using their softmax probabilities as weights:\n\n```python\noutput = sum(prob[expert_i] * expert_i(hidden_state) for i in selected_experts)\n```\n\n**Training is the tricky part.** A naive approach would let the router always pick the same one or two experts, leaving the rest unused. To prevent this, MoE models add an auxiliary **load-balancing loss** that penalizes uneven distribution of tokens across experts. This encourages the router to spread work roughly evenly, so all experts stay useful.\n\nSome models also use a shared expert that always processes every token, plus additional routed experts selected per-token.\n\n**In practice**, the routing decision is learned end-to-end during training. The router discovers which experts are good at handling which kinds of tokens — sometimes correlating with language, domain, or syntactic role — though these patterns are not explicitly programmed. The result is a model with enormous capacity that activates only a fraction of its parameters per token, giving you the quality of a much larger model at the inference cost of a smaller one.",
+  "kind": "prose",
+  "run": 2
+ },
+ {
+  "first_token_s": 0.035,
+  "tokens": 452,
+  "tok_s_after_first": 85.46,
+  "total_s": 5.31,
+  "server_timings": {
+   "cache_n": 52,
+   "prompt_n": 5,
+   "prompt_ms": 21.9,
+   "prompt_per_token_ms": 4.38,
+   "prompt_per_second": 228.3,
+   "predicted_n": 452,
+   "predicted_ms": 5288.6,
+   "predicted_per_token_ms": 11.7,
+   "predicted_per_second": 85.5,
+   "draft_n": 16,
+   "draft_n_accepted": 5
+  },
+  "text": "## How Mixture-of-Experts Models Route Tokens\n\nImagine a standard transformer language model where every layer contains a large feed-forward network that processes every token identically. A Mixture-of-Experts (MoE) model replaces that single network with many parallel copies — the \"experts\" — and adds a small component called a **router** (or gate) that decides which experts actually process each token.\n\n**The router is simple.** It's essentially a linear layer that takes the token's hidden-state vector and produces a score for every expert. Think of it as:\n\n```python\nscores = hidden_state @ router_weight  # shape: (num_experts,)\n```\n\nThese scores are then passed through a softmax to produce probabilities. The model picks the top-k experts (typically k=1 or k=2) with the highest scores. Only those experts run their full feed-forward computation on the token. The remaining experts are skipped entirely — this is what makes MoE models computationally efficient despite having, say, 8× more parameters than a dense model.\n\n**The output is a weighted sum.** The hidden states from the selected experts are combined using their softmax probabilities as weights:\n\n```python\noutput = sum(prob[expert_i] * expert_i(hidden_state) for i in selected_experts)\n```\n\n**Training is the tricky part.** A naive approach would let the router always pick the same one or two experts, leaving the rest unused. To prevent this, MoE models add an auxiliary **load-balancing loss** that penalizes uneven distribution of tokens across experts. This encourages the router to spread work roughly evenly, so all experts stay useful.\n\nSome models also use a shared expert that always processes every token, plus additional routed experts selected per-token.\n\n**In practice**, the routing decision is learned end-to-end during training. The router discovers which experts are good at handling which kinds of tokens — sometimes correlating with language, domain, or syntactic role — though these patterns are not explicitly programmed. The result is a model with enormous capacity that activates only a fraction of its parameters per token, giving you the quality of a much larger model at the inference cost of a smaller one.",
+  "kind": "prose",
+  "run": 3
+ }
+]

@@ -3,6 +3,7 @@ so every caller and test still reaches them as `serve.server.<name>`."""
 from __future__ import annotations
 
 import json
+import math
 import os
 import platform
 import re
@@ -19,7 +20,7 @@ from strata_control import engine_component
 from strata_control import reader_room
 from strata_control import gpu_roles
 
-from serve.server_parts.base import ENGINE_SILENCE_S
+from serve.server_parts.base import ENGINE_SILENCE_S, PP_FLOOR_TOK_S
 
 
 class Engine(Protocol):
@@ -213,7 +214,7 @@ def commit_failure_hint(text: str) -> str:
 def start_failure_hint(log: str | None, offset: int) -> str:
     """#474: what to change when the engine stopped at the start because the MTP draft head did not fit the VRAM
     left: the engine's own `strata mtp:` lines after that failure (0.1.36+: what it needs, what is free, the smaller
-    subsets), else the same advice in words for an older engine.  "" for any other failure: the log says why."""
+    subsets), else the same advice in words for an older engine. Also surfaces known startup diagnostics."""
     if not log:
         return ""
     try:
@@ -223,7 +224,9 @@ def start_failure_hint(log: str | None, offset: int) -> str:
     except (OSError, ValueError):
         return ""
     if DRAFT_HEAD_FAIL not in text:
-        return commit_failure_hint(text)
+        # #9837: the full usage text pushes this diagnostic out of the startup log tail.
+        unknown = re.search(r"^unknown argument: [ \t]*\S[^\r\n]*", text, re.MULTILINE)
+        return ". " + unknown[0].rstrip() if unknown else commit_failure_hint(text)
     said = [x.strip()[len("strata mtp: "):] for x in text.splitlines()
             if x.strip().startswith("strata mtp: ") and ("draft head over" in x or "hint:" in x)]
     return ". mtp: " + DRAFT_HEAD_FAIL + ". " + (" ".join(said) if said else "Hint: " + DRAFT_HEAD_HINT)
@@ -370,6 +373,8 @@ def experts_loading_words(args: list, size: str) -> str:
     copies the hottest N GiB into RAM (--resident-budget-gib), the resident low-RAM mode the ones the GPU does not hold
     (--resident-experts), plain --mmap-experts reads them from the model files through the OS file cache (nothing is
     loaded into RAM up front); otherwise all of them go into RAM."""
+    if "--ssd-experts" in args:
+        return f"reading the experts directly from SSD ({size}, --ssd-experts) to fill the GPU cache."
     if "--resident-budget-gib" in args:
         try:
             n = f"up to {float(args[args.index('--resident-budget-gib') + 1]):g} GiB"
@@ -402,10 +407,29 @@ def conversation_slots(engine) -> int | None:
 def conversation_cache_view(info: dict, hist: list, totals: dict, parked: dict) -> dict:
     """#596: the Monitor's Conversation cache card: the parked conversations (the engine's opt-in
     --conversation-cache-mib: budget, slots, what its log says) and how much of the prompts the cache gave back."""
+    clean_parked = {k: v for k, v in parked.items() if not k.startswith("_")}
     mib = info.get("conversation_cache_mib")
+    if not (isinstance(mib, int) and mib > 0):
+        # strata-inkling's own budget (--slot-cache-mib, INFO slot_cache_mib; 0 when the load cannot park): the same card
+        try:
+            slot_mib = int(info.get("slot_cache_mib") or 0)
+        except (TypeError, ValueError):
+            slot_mib = 0
+        if slot_mib > 0:
+            mib = slot_mib
+    if not (isinstance(mib, int) and mib > 0):
+        # #10571: strata-nemochonk logs its budget & slots on stderr even before/without INFO fields.
+        log_mib = parked.get("_log_budget_mib")
+        if isinstance(log_mib, int) and log_mib > 0:
+            mib = log_mib
+    slots = info.get("conversation_cache_slots")
+    if not isinstance(slots, int):
+        log_slots = parked.get("_log_slots")
+        if isinstance(log_slots, int):
+            slots = log_slots
     last = hist[-1] if hist else None
-    return {"enabled": isinstance(mib, int) and mib > 0, "budget_mib": mib if isinstance(mib, int) else None,
-            "slots": info.get("conversation_cache_slots"), **parked,
+    return {"enabled": (isinstance(mib, int) and mib > 0) or bool(clean_parked.get("disk_on")), "budget_mib": mib if isinstance(mib, int) else None,
+            "slots": slots, **clean_parked,
             "requests": len(hist), "requests_reused": sum(1 for r in hist if (r.get("reused") or 0) > 0),
             "reused_tokens": totals.get("reused", 0), "prompt_tokens": totals.get("prompt_tokens", 0),
             "last_reused": last.get("reused") if last else None,
@@ -425,7 +449,9 @@ def btrace(*a):
 # the process may stay alive and even print DONE, but it must not take another request.
 FATAL_PREFIXES = ("ERR verify: timed out at layer ", "ERR verify batch: timed out at layer ",
                   "ERR verify: an earlier window never finished", "ERR verify batch: an earlier window never finished",
-                  "ERR verify: the GPU stopped waiting")
+                  "ERR verify: the GPU stopped waiting",
+                  "ERR pinned-memory-exhausted", "ERR pinned memory exhausted",
+                  "ERR fatal GPU error: pinned-memory-exhausted")
 
 
 def parse_engine_stage_line(line: str) -> list[dict] | None:
@@ -675,13 +701,28 @@ class VisionNoRoom(RuntimeError):
         self.room = room
 
 
+def _uses_main_first_order(cfg: dict) -> bool:
+    """#8540: engines that do NOT use `--layer-split` (peer-device / non-split multi-GPU) load the model on ordinal 0
+    (Main) and use ordinal 1+ as Helper/Peer. Layer-split engines place Main LAST (output head + drafter stage)."""
+    arch = str(cfg.get("arch") or "").lower()
+    args = [str(a) for a in (cfg.get("args") or ())]
+    if arch in ("nemochonk", "muse-glimmer", "hy4-flash", "qwen35moe"):
+        return True
+    return "--peer-device" in args or "--hy4-peer-device" in args
+
+
 def gpu_list(cfg: dict) -> list[int]:
     """The config's "gpu": one card (2), or several for a layer split ([0, 2] or "0,2"), numbered as nvidia-smi
     numbers them; [] when it names none."""
     roles, _ = gpu_roles.saved_roles(cfg)       # "gpu_roles" (Main / Helper / Off per card) wins unless "gpu" was edited by hand
     if roles is not None:
         legacy = _gpu_numbers(cfg.get("gpu"))
-        return legacy if legacy else gpu_roles.engine_order(roles)     # Main LAST; Off cards left out; [] when every card is Off
+        cards = legacy if legacy else gpu_roles.engine_order(roles)     # Main LAST; Off cards left out; [] when every card is Off
+        if len(cards) > 1 and _uses_main_first_order(cfg):
+            main_id = next((i for i, r in roles.items() if r == "main"), None)
+            if main_id is not None and main_id in cards and cards[0] != main_id:
+                cards = [main_id] + [i for i in cards if i != main_id]
+        return cards
     return _gpu_numbers(cfg.get("gpu"))
 
 
@@ -723,17 +764,31 @@ def card_roles_lines(cfg: dict) -> list[str]:
 
 
 def engine_binary(exe: str, cfg: dict | None = None) -> str:
-    """The file that holds the engine's own option strings, for a feature check that reads it.  The Intel launcher
-    (sycl/serve/strata-sycl.sh) is a shell script that runs its repo's STRATA_SYCL_BIN (default build-sycl-aot/strata)
-    in a container, so the check reads that binary, not the script.  Any other `exe` is the engine itself."""
-    p = Path(exe)
+    """The file that holds the engine's own option strings, for a feature check that reads it.  A component reference
+    (`component:...`) is expanded to its installed executable path (#11095) so feature probes (`engine_has_text`) read
+    the real binary.  The Intel launcher (engine/sycl/serve/strata-sycl.sh) is a shell script that runs its repo's
+    STRATA_SYCL_BIN (default build-sycl-aot/strata) from the checkout root, so the check reads that binary, not the
+    script.  Any other `exe` is the engine itself."""
+    text = str(exe or "")
+    if engine_component.is_reference(text):
+        try:
+            resolved = engine_component.expand(text, cfg, full=False)
+            if resolved:
+                text = str(resolved)
+        except Exception:                                  # noqa: BLE001 - unresolved component falls back cleanly
+            pass
+    p = Path(text)
     if p.name == "strata-sycl.sh":
         rel = ((cfg or {}).get("env") or {}).get("STRATA_SYCL_BIN") or os.environ.get("STRATA_SYCL_BIN") \
             or "build-sycl-aot/strata"
-        b = p.resolve().parents[2] / rel
-        if b.is_file():
-            return str(b)
-    return exe
+        # strata-sycl.sh runs STRATA_SYCL_BIN from the checkout root (parents[3]); engine/ (parents[2]) is the older base
+        parents = p.resolve().parents
+        for idx in (3, 2):
+            if idx < len(parents):
+                b = parents[idx] / rel
+                if b.is_file():
+                    return str(b)
+    return text
 
 
 def engine_silence_s(cfg: dict) -> float:
@@ -745,6 +800,24 @@ def engine_silence_s(cfg: dict) -> float:
     if isinstance(v, bool) or not isinstance(v, (int, float)) or v < 0:
         raise ValueError(f'"engine_silence_s" must be a number of seconds >= 0 (0 = no limit), not {v!r}')
     return float(v)
+
+
+def pp_floor_tok_s(cfg: dict) -> float:
+    """#12541: minimum prompt-read speed (tok/s) for the silence watchdog allowance (default PP_FLOOR_TOK_S = 50.0;
+    0 or empty uses the default). Reads config key "pp_floor_tok_s", falling back to $STRATA_PP_FLOOR_TOK_S."""
+    v = cfg.get("pp_floor_tok_s")
+    if v is None or v == "":
+        env = (os.environ.get("STRATA_PP_FLOOR_TOK_S") or "").strip()
+        if not env:
+            return PP_FLOOR_TOK_S
+        try:
+            v = float(env)
+        except ValueError:
+            raise ValueError(f'"STRATA_PP_FLOOR_TOK_S" must be a number >= 0 (0 = default {PP_FLOOR_TOK_S:g}), not {env!r}') from None
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)) or float(v) < 0:
+        raise ValueError(f'"pp_floor_tok_s" must be a number >= 0 (0 = default {PP_FLOOR_TOK_S:g}), not {v!r}')
+    f = float(v)
+    return PP_FLOOR_TOK_S if f == 0.0 else f
 
 
 def layer_split_value(cfg: dict) -> str:
@@ -782,16 +855,20 @@ def layer_split_value(cfg: dict) -> str:
 
 def layer_split_of(cfg: dict) -> bool:
     """Several GPUs in the config are a layer split, unless the args put the later card(s) to another use: with
-    --peer-device the second card is an expert-cache tier, and the engine refuses that beside --layer-split (#665)."""
-    return len(gpu_list(cfg)) > 1 and "--peer-device" not in cfg["args"]
+    --peer-device / --hy4-peer-device the second card is an expert-cache tier, and the engine refuses that beside --layer-split (#665).
+    NemoChonk (ncx), Muse-Glimmer, and Hy4.1-Flash never use --layer-split (#10329)."""
+    if str(cfg.get("arch") or "").lower() in ("nemochonk", "muse-glimmer", "hy4-flash"):
+        return False
+    args = cfg.get("args") or ()
+    return len(gpu_list(cfg)) > 1 and "--peer-device" not in args and "--hy4-peer-device" not in args
 
 
 def own_path_context_warning(cfg: dict, args: list, vram_mib: float | None) -> str | None:
     """The sentence for a Qwen3.6 start whose --max-context does not fit its one card (strata_control/own_path_fit.py, the rule setup's menu
     uses); None for any other model, a context that fits, or a card that is not known.  Nothing about the start changes."""
     try:
-        from strata_control import own_path_fit
-        fit = own_path_fit.from_model_name(cfg.get("model_name"))
+        from strata_control import custom_models, own_path_fit
+        fit = custom_models.own_path_inputs(cfg) or own_path_fit.from_model_name(cfg.get("model_name"))      # a custom build: the closest published size's rule
         if not fit or not vram_mib or "--max-context" not in args:
             return None
         ctx = int(args[args.index("--max-context") + 1])
@@ -813,7 +890,28 @@ def parallel_flag_conflicts(cfg: dict) -> bool:
     return ("--batch" in args or "--slots" in args) and not cfg.get("split_engine_note")
 
 
-def parallel_args(cfg: dict, args: list[str]) -> list[str]:
+def mac_parallel_cap(cfg: dict, args: list[str], *, components=None, ram_gb: float | None = None, platform_name: str | None = None) -> int | None:
+    """The batch slots this Mac's memory holds for a Qwen4 start on Metal, whatever the engine's switches or the package's window (the W=64 engine with the switch off already holds 43 GB at 8 slots at 128K): the RAM rule of
+    qwen4_fit.mac_slots_max (1 to 64, the Control's own price of a slot at this start's context and K/V format).  None when it is not a Qwen4 start on a Mac or the memory / the model's size is not known."""
+    try:
+        from strata_control import qwen4_family
+        if not qwen4_family.mac_qwen4_start(cfg, platform_name=platform_name):
+            return None
+        return qwen4_family.mac_slots_max(cfg, args, ram_gb=ram_gb)
+    except Exception:                                        # noqa: BLE001 - a rule that fails changes nothing
+        return None
+
+
+def kqp_metal_switch_on(cfg: dict, *, components=None, platform_name: str | None = None) -> bool:
+    """STRATA_KQP_METAL is on for this start (the Control's default for an engine with a wide window, or the person's own 1): the cap may then go past 8."""
+    try:
+        from strata_control import qwen4_family
+        return qwen4_family.kqp_metal_state(cfg, env={**os.environ, **{str(k): str(v) for k, v in (cfg.get("env") or {}).items()}}, components=components, platform_name=platform_name) in ("default", "person")
+    except Exception:                                        # noqa: BLE001
+        return False
+
+
+def parallel_args(cfg: dict, args: list[str], *, components=None, ram_gb: float | None = None, platform_name: str | None = None) -> list[str]:
     """#465 (opt-in): "parallel": N in the config - up to N requests decode together in the engine's batch slots
     (--batch N); more wait their turn.  1 or absent: one request at a time, as before.  A value the engine cannot use
     is said and passed on: the engine warns and adjusts (recommend, never force)."""
@@ -823,8 +921,8 @@ def parallel_args(cfg: dict, args: list[str]) -> list[str]:
         if isinstance(n, int) and not isinstance(n, bool) and n >= 1:
             args[args.index("--batch") + 1] = str(min(n, SPLIT_MAX_LANES))
         return []
-    if cfg.get("arch") in ("inkling2_loop", "inkling2", "inkling2_loop_text"):
-        # Inkling-2-Mini supports native 1..64 continuous batching (`--parallel 1|4|8|32|64`)!
+    if cfg.get("arch") in ("inkling2_loop", "inkling2", "inkling2_loop_text", "muse-glimmer"):
+        # Inkling-2-Mini and Muse-Glimmer support native 1..64 continuous batching (`--parallel 1..64`).
         if "--parallel" in args or "--batch" in args or "--slots" in args:
             return []
         n = cfg.get("parallel")
@@ -844,11 +942,52 @@ def parallel_args(cfg: dict, args: list[str]) -> list[str]:
         return []
     # (on a layer split the pipelined groups each hold up to 8 slots - 16 in a HIP engine with wide windows - so more than 8 is
     # not a limit there: the engine says how many slots it runs, INFO batch_slots)
-    if (n > PARALLEL_MAX and "--batch-mtp" not in args and os.environ.get("STRATA_BATCH_MTP", "0") in ("", "0")
+    batch, _slots, line = parallel_plan(cfg, args, n, components=components, ram_gb=ram_gb, platform_name=platform_name)
+    if line:
+        print(line, flush=True)
+    if batch <= 1:
+        return []                                            # one request at a time: no slots (a Mac whose memory holds one)
+    return ["--batch", str(batch)]
+
+
+def parallel_plan(cfg: dict, args: list[str], n: int, *, components=None, ram_gb: float | None = None,
+                  platform_name: str | None = None) -> tuple[int, int, str]:
+    """(--batch value, the requests the engine runs together, the one line that says it is fewer than asked or "") for "parallel" n of a start (n >= 2) on the generic --batch path.
+    One rule for the server's own line (parallel_args) and the Terminal's launch notice (strata_cli/launch/settings.py qwen4_parallel_notices), so the number a person reads is the
+    number of slot sessions the engine makes: the Control's KQP default (its VRAM cap: 32 / 64), the person's STRATA_KQP_PARALLEL (64), a wide-window package (16), else PARALLEL_MAX (8);
+    with --batch-mtp, STRATA_BATCH_MTP or a layer split the engine runs n (waves / groups) and nothing is said."""
+    from serve import kqp_default
+    have = kqp_default.effective_env(cfg)
+    kqp_par = str(have.get("STRATA_KQP_PARALLEL", "0") or "0").strip() not in ("", "0")          # the person's (the environment or the run config's env)
+    eff_max = 64 if kqp_par else PARALLEL_MAX                 # a Mac's own window: 8 rows without the switch (QA-MAC: the W=64 engine with the switch off stays at 8)
+    mac_cap = mac_parallel_cap(cfg, args, components=components, ram_gb=ram_gb, platform_name=platform_name)
+    if mac_cap is not None:                                  # a Qwen4 start on a Mac: the RAM rule always wins, whatever the engine's switches or the package's window (a slot costs several GB at a long context: 8 of them do not fit a 36 GB Mac); coordinator 2026-12-17
+        waved = "--batch-mtp" in args or os.environ.get("STRATA_BATCH_MTP", "0") not in ("", "0")      # per-chat MTP waves more requests through the window: the old line says nothing then either
+        waved = waved or kqp_metal_switch_on(cfg, components=components, platform_name=platform_name)   # the switch is on: the wide window runs up to 64 (the RAM cap is the limit)
+        limit = mac_cap if waved else min(mac_cap, eff_max)                                         # the engine's own window runs eff_max rows at most (the cap alone never lifts it)
+        line = ""
+        if n > limit:                                        # (it only lowers the count; ONE line, naming the lower of the two)
+            if mac_cap < eff_max or waved:
+                line = (f'[strata] "parallel": {n} - this Mac\'s memory holds about {mac_cap} requests together with this model (70 % of it); it will use '
+                        f"{limit}")
+            else:
+                line = (f'[strata] "parallel": {n} - the engine runs at most {eff_max} requests together; it will use '
+                        f"{eff_max}")
+            n = limit
+        return n, n, line                                    # (n <= 1: parallel_args passes no --batch)
+    default_cap, default_batch, default_line = kqp_default.capped_batch(cfg, args, n, env=have)     # 0.2.34 X4: the Control's own KQP default (a card, an engine and a package that have it; the person set nothing)
+    if default_cap:
+        return default_batch, default_batch, default_line                                           # "parallel" above the VRAM guard of the window graphs: fewer requests, said once
+    wide = kqp_default.verify_max_t(cfg.get("exe"), cfg)                                            # a wide-window package (BUILD.json verify_max_t in 8..16) runs up to min(verify_max_t, 16) requests together without KQP, not 8
+    wide_max = (max(PARALLEL_MAX, min(wide, 16))
+                if isinstance(wide, int) and not isinstance(wide, bool) and wide >= PARALLEL_MAX
+                else PARALLEL_MAX)
+    eff_max = 64 if kqp_par else wide_max
+    if (n > eff_max and "--batch-mtp" not in args and os.environ.get("STRATA_BATCH_MTP", "0") in ("", "0")
             and not layer_split_of(cfg)):
-        print(f'[strata] "parallel": {n} - the engine runs at most {PARALLEL_MAX} requests together; it will use '
-              f"{PARALLEL_MAX}", flush=True)
-    return ["--batch", str(n)]
+        return n, eff_max, (f'[strata] "parallel": {n} - the engine runs at most {eff_max} requests together; it will use '
+                            f"{eff_max}")
+    return n, n, ""
 
 
 _POOL_CORES_OK = re.compile(r"^[0-9]+(-[0-9]+(:[0-9]+)?)?(,[0-9]+(-[0-9]+(:[0-9]+)?)?)*$")
@@ -893,25 +1032,40 @@ def profile_shape(path: str) -> tuple[int, int] | None:
 
 
 def learned_profile_args(cfg: dict, args: list[str]) -> list[str]:
-    """#477 (opt-in): "expert_profile_save": "<path>" in the config has the engine (0.1.36+) save what its adaptive
-    tier learned there - on QUIT and every "expert_profile_save_every" minutes (10 by default, 0 = at QUIT only) -
-    and the next start begins from it instead of the config's --expert-profile, when it is a profile of the same
-    model (its header's layers and experts match); otherwise from the config's own, as before.  A relative path is
-    the engine's (the config's "cwd").  Without the key, the arguments are the config's, unchanged."""
-    save = cfg.get("expert_profile_save")
-    if not isinstance(save, str) or not save.strip() or "--expert-profile-save" in args:
-        return args
-    args = args + ["--expert-profile-save", save]
-    every = cfg.get("expert_profile_save_every")
-    if isinstance(every, (int, float)) and not isinstance(every, bool) and every >= 0:
-        args += ["--expert-profile-save-every", str(every)]
-    if "--expert-profile" in args[:-1]:
-        i = args.index("--expert-profile") + 1
+    """#477 (opt-in): the save flag or config key lets the next start reuse a compatible learned STRP profile.
+    Look relative to the engine's working directory, and keep the original profile when either shape is unknown."""
+    def last_value_index(flag: str) -> int | None:
+        for i in range(len(args) - 1, -1, -1):
+            if args[i] == flag:
+                value = args[i + 1] if i + 1 < len(args) else None
+                if isinstance(value, str) and value.strip() and not value.startswith("--"):
+                    return i + 1
+                return None
+        return None
+
+    if "--expert-profile-save" in args:
+        save_at = last_value_index("--expert-profile-save")
+        if save_at is None:
+            return args
+        save = args[save_at]
+    else:
+        save = cfg.get("expert_profile_save")
+        if not isinstance(save, str) or not save.strip():
+            return args
+        args = [*args, "--expert-profile-save", save]
+        every = cfg.get("expert_profile_save_every")
+        if ("--expert-profile-save-every" not in args and isinstance(every, (int, float))
+                and not isinstance(every, bool) and every >= 0):
+            args += ["--expert-profile-save-every", str(every)]
+
+    profile_at = last_value_index("--expert-profile")
+    if profile_at is not None:
         here = cfg.get("cwd") or "."
-        learned = profile_shape(save if os.path.isabs(save) else os.path.join(here, save))
-        base = profile_shape(args[i] if os.path.isabs(args[i]) else os.path.join(here, args[i]))
+        learned = profile_shape(os.path.join(here, save))
+        base = profile_shape(os.path.join(here, args[profile_at]))
         if learned is not None and learned == base:
-            args[i] = save
+            args = list(args)
+            args[profile_at] = save
     return args
 
 
@@ -1017,14 +1171,24 @@ def igpu_cards(indices: list[int], archs: dict[int, str] | None) -> set[int]:
 HIP_IGPU_ARCHS = engine_component.HIP_IGPU_ARCHS      # one list, also what the package choice counts (#6650)
 
 
+def _norm_pci_bus(bus: str) -> str:
+    """Normalize a PCI bus ID (e.g. `00000000:03:00.0`, `0000:03:00.0`, `03:00.0`) to `dddd:bb:dd.f`, or `""`."""
+    s = str(bus or "").strip().lower()
+    m = re.fullmatch(r"(?:([0-9a-f]{1,8}):)?([0-9a-f]{1,2}):([0-9a-f]{1,2})(?:\.([0-9a-f]))?", s)
+    if not m:
+        return ""
+    dom, bus_num, dev, fn = m.groups()
+    return f"{int(dom or '0', 16):04x}:{int(bus_num, 16):02x}:{int(dev, 16):02x}.{int(fn or '0', 16):x}"
+
+
 def parse_hip_devices(text: str) -> list[dict]:
-    """`strata-device --list-devices`: [{"index", "name", "arch", "vram_gb", "integrated", "cannot_run"}], numbered as the HIP runtime numbers them."""
+    """`strata-device --list-devices`: [{"index", "name", "arch", "vram_gb", "bus", "integrated", "cannot_run"}], numbered as the HIP runtime numbers them."""
     found: list[dict] = []
     for line in text.splitlines():
         s = line.strip()
         m = re.match(r"device\s+(\d+):\s*(.*)$", s)
         if m:
-            found.append({"index": int(m.group(1)), "name": m.group(2).strip(), "arch": "", "vram_gb": 0.0, "integrated": False, "cannot_run": None})
+            found.append({"index": int(m.group(1)), "name": m.group(2).strip(), "arch": "", "vram_gb": 0.0, "bus": "", "integrated": False, "cannot_run": None})
             continue
         if not found:
             continue
@@ -1032,8 +1196,15 @@ def parse_hip_devices(text: str) -> list[dict]:
         if a and not found[-1]["arch"]:
             found[-1]["arch"], found[-1]["vram_gb"] = a.group(1), float(a.group(2))
             found[-1]["integrated"] = "integrated" in a.group(3)      # a newer engine says so itself
+            p = re.search(r"\b(?:pci|bus)\s*:?\s*([0-9a-fA-F:.]+)", a.group(3), re.IGNORECASE)
+            if p:
+                found[-1]["bus"] = _norm_pci_bus(p.group(1))
         elif s.startswith("cannot run:"):
             found[-1]["cannot_run"] = s[len("cannot run:"):].strip()
+        elif not found[-1]["bus"]:
+            p = re.match(r"^(?:pci(?:\s+bus(?:\s+id)?)?|bus)\s*:?\s+([0-9a-fA-F:.]+)$", s, re.IGNORECASE)
+            if p:
+                found[-1]["bus"] = _norm_pci_bus(p.group(1))
     for d in found:
         d["integrated"] = d["integrated"] or d["arch"] in HIP_IGPU_ARCHS
     return found
@@ -1065,6 +1236,133 @@ def pick_hip_devices(devices: list[dict]) -> tuple[list[int] | None, str | None]
         return ([d["index"] for d in runnable] if len(runnable) < len(devices) else None), None
     best = max(pool, key=lambda d: (round(d["vram_gb"]), -d["index"]))
     return [best["index"]], None
+
+
+def _norm_hip_card_name(name: str) -> str:
+    """Normalize a GPU display name (or `gpu_cards` entry like `RX 9060 XT|0000:03:00.0`) for OS-to-HIP matching."""
+    n = str(name or "").split("|", 1)[0].strip()
+    for junk in ("NVIDIA GeForce ", "NVIDIA ", "GeForce ", "AMD Radeon ", "AMD ", "Intel(R) ", "Intel "):
+        if n.lower().startswith(junk.lower()):
+            n = n[len(junk):]
+            break
+    n = re.sub(r"\((?:tm|r)\)|[™®]", "", n, flags=re.IGNORECASE)
+    return " ".join(n.lower().split())
+
+
+def _split_hip_card_entry(value: str) -> tuple[str, str]:
+    """Split a `gpu_cards` entry (`name|bus`) into `(normalized_name, normalized_pci_bus)`."""
+    parts = str(value or "").split("|", 1)
+    return _norm_hip_card_name(parts[0]), (_norm_pci_bus(parts[1]) if len(parts) > 1 else "")
+
+
+def explain_hip_device_map(indices: list[int], gpu_cards: dict | None, devices: list[dict]) -> tuple[list[int] | None, str | None]:
+    """Translate OS/UI card indices (`gpu_cards`) to HIP runtime ordinals from `strata-device --list-devices`.
+    Matches unique PCI bus IDs first when supplied by both sides, then unique normalized card names (never guessing on duplicate
+    identities). Returns `(mapped_ordinals, ambiguity_reason)`."""
+    if not indices or not isinstance(gpu_cards, dict) or not gpu_cards or not devices:
+        return None, None
+    os_cards: list[tuple[int, str, str, str]] = []
+    for k, v in gpu_cards.items():
+        try:
+            os_idx = int(str(k).strip())
+        except ValueError:
+            continue
+        raw = str(v or "").split("|", 1)[0].strip()
+        want, bus = _split_hip_card_entry(str(v or ""))
+        os_cards.append((os_idx, want, bus, raw))
+    if not os_cards:
+        return None, None
+    os_cards.sort(key=lambda item: item[0])
+    hip_devs = [
+        (int(d["index"]), _norm_hip_card_name(str(d.get("name") or "")), _norm_pci_bus(str(d.get("bus") or d.get("pci_bus_id") or "")))
+        for d in devices
+        if "index" in d
+    ]
+    if not hip_devs:
+        return None, None
+
+    used_os: set[int] = set()
+    used_hip: set[int] = set()
+    os_to_hip: dict[int, int] = {}
+
+    # Pass 1: unique PCI bus ID on both sides.
+    os_bus_counts: dict[str, int] = {}
+    for _, _, bus, _ in os_cards:
+        if bus:
+            os_bus_counts[bus] = os_bus_counts.get(bus, 0) + 1
+    hip_bus_map: dict[str, list[int]] = {}
+    for hip_idx, _, bus in hip_devs:
+        if bus:
+            hip_bus_map.setdefault(bus, []).append(hip_idx)
+    for os_idx, _, bus, _ in os_cards:
+        if bus and os_bus_counts.get(bus) == 1 and len(hip_bus_map.get(bus, ())) == 1:
+            hip_idx = hip_bus_map[bus][0]
+            if hip_idx not in used_hip:
+                os_to_hip[os_idx] = hip_idx
+                used_os.add(os_idx)
+                used_hip.add(hip_idx)
+
+    # Pass 2: unique normalized card name across remaining unmapped cards/devices.
+    rem_os = [(os_idx, want, raw) for os_idx, want, _, raw in os_cards if os_idx not in used_os]
+    rem_hip = [(hip_idx, dn) for hip_idx, dn, _ in hip_devs if hip_idx not in used_hip]
+    os_name_counts: dict[str, int] = {}
+    for _, want, _ in rem_os:
+        if want:
+            os_name_counts[want] = os_name_counts.get(want, 0) + 1
+    hip_exact_map: dict[str, list[int]] = {}
+    for hip_idx, dn in rem_hip:
+        if dn:
+            hip_exact_map.setdefault(dn, []).append(hip_idx)
+    for os_idx, want, _ in rem_os:
+        if want and os_name_counts.get(want) == 1 and len(hip_exact_map.get(want, ())) == 1:
+            hip_idx = hip_exact_map[want][0]
+            if hip_idx not in used_hip:
+                os_to_hip[os_idx] = hip_idx
+                used_os.add(os_idx)
+                used_hip.add(hip_idx)
+
+    # Pass 2b: unique 1-to-1 substring match among still-unmapped cards/devices.
+    rem_os = [(os_idx, want, raw) for os_idx, want, _, raw in os_cards if os_idx not in used_os]
+    rem_hip = [(hip_idx, dn) for hip_idx, dn, _ in hip_devs if hip_idx not in used_hip]
+    sub_cands: dict[int, list[int]] = {}
+    hip_claims: dict[int, int] = {}
+    for os_idx, want, _ in rem_os:
+        if not want:
+            continue
+        cands = [hip_idx for hip_idx, dn in rem_hip if dn and (want in dn or dn in want)]
+        sub_cands[os_idx] = cands
+        for hip_idx in cands:
+            hip_claims[hip_idx] = hip_claims.get(hip_idx, 0) + 1
+    for os_idx, want, _ in rem_os:
+        cands = sub_cands.get(os_idx, [])
+        if want and os_name_counts.get(want) == 1 and len(cands) == 1 and hip_claims.get(cands[0]) == 1:
+            os_to_hip[os_idx] = cands[0]
+            used_os.add(os_idx)
+            used_hip.add(cands[0])
+
+    if all(i in os_to_hip for i in indices):
+        return [os_to_hip[i] for i in indices], None
+
+    rem_os_by_idx = {os_idx: (want, raw) for os_idx, want, _, raw in os_cards if os_idx not in used_os}
+    ambig: list[str] = []
+    for i in indices:
+        if i in os_to_hip or i not in rem_os_by_idx:
+            continue
+        want, raw = rem_os_by_idx[i]
+        cands = sub_cands.get(i, [])
+        if want and (os_name_counts.get(want, 0) > 1 or len(cands) > 1 or (len(cands) == 1 and hip_claims.get(cands[0], 0) > 1)):
+            label = raw or want
+            if label not in ambig:
+                ambig.append(label)
+    if ambig:
+        return None, f"ambiguous duplicate card name ({', '.join(ambig)}) without PCI bus IDs from strata-device"
+    return None, None
+
+
+def map_hip_devices_by_cards(indices: list[int], gpu_cards: dict | None, devices: list[dict]) -> list[int] | None:
+    """Translate OS/UI card indices (Windows WMI/DXGI order in `gpu_cards`) to HIP runtime ordinals from `strata-device --list-devices`.
+    Returns mapped HIP ordinals in the same stage order as `indices`, or None when any selected card cannot be uniquely matched."""
+    return explain_hip_device_map(indices, gpu_cards, devices)[0]
 
 
 def parallel_slots(cfg: dict) -> int:

@@ -7,6 +7,8 @@
 
 #include <cstdint>
 
+#include "dp4a_rdna1.hpp"
+
 namespace strata::hip_compat {
 
 __device__ __forceinline__ int signed_byte(uint32_t word, int lane) {
@@ -17,15 +19,16 @@ __device__ __forceinline__ int signed_byte(uint32_t word, int lane) {
 // CUDA's signed __dp4a: four signed byte products accumulated modulo 2^32.
 __device__ __forceinline__ int dp4a(int a, int b, int c) {
 #if (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || \
-     defined(__gfx1151__) || defined(__gfx1200__) || \
+     defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1200__) || \
      defined(__gfx1201__)) && __has_builtin(__builtin_amdgcn_sudot4)
     // RDNA3 and RDNA4 expose the signed/unsigned dot4 form (v_dot4_i32_iu8). Mark
     // both packed operands signed to preserve CUDA __dp4a semantics; keep the
     // portable path for other HIP compilers/targets.
     return __builtin_amdgcn_sudot4(true, a, true, b, c, false);
-#elif (defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__)) && __has_builtin(__builtin_amdgcn_sdot4)
-    // RDNA2 has no sudot4 (that is gfx11+), but it has the plain signed v_dot4_i32_i8 (dot1-insts): the same
-    // signed x signed byte products accumulated modulo 2^32, no clamp.
+#elif (defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__) || defined(__gfx906__)) && \
+    __has_builtin(__builtin_amdgcn_sdot4)
+    // RDNA2 and gfx906 (Vega 20 / MI50) have no sudot4 (that is gfx11+), but they have the plain signed v_dot4_i32_i8
+    // (dot1-insts): the same signed x signed byte products accumulated modulo 2^32, no clamp.
     return __builtin_amdgcn_sdot4(a, b, c, false);
 #elif (defined(__gfx1012__) || (defined(__gfx1010__) && !defined(STRATA_AMD_COMMUNITY_DOT_OFF))) && \
     !defined(STRATA_GFX1012_PORTABLE_DOT)
@@ -33,18 +36,8 @@ __device__ __forceinline__ int dp4a(int a, int b, int c) {
     // operands directly, avoiding separate shift/mask/sign-extension work.  gfx1010 takes this since #4855 (Keoian; no card here
     // runs it): the community switch, cmake -DSTRATA_AMD_COMMUNITY_TUNING=OFF, defines STRATA_AMD_COMMUNITY_DOT_OFF and
     // gfx1010 gets the portable loop again (strata/core/amd_community.hpp).
-    // Adapted from pinned llama.cpp ggml-cuda/common.cuh (MIT; see
-    // third_party/ggml/LICENSE), same modulo-2^32 accumulation contract.
-    int lo, hi;
-    asm("v_mul_i32_i24 %1, sext(%3), sext(%4) dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:BYTE_0 src1_sel:BYTE_0\n"
-        "v_mul_i32_i24 %2, sext(%3), sext(%4) dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:BYTE_1 src1_sel:BYTE_1\n"
-        "v_add3_u32 %0, %1, %2, %0\n"
-        "v_mul_i32_i24 %1, sext(%3), sext(%4) dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:BYTE_2 src1_sel:BYTE_2\n"
-        "v_mul_i32_i24 %2, sext(%3), sext(%4) dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:BYTE_3 src1_sel:BYTE_3\n"
-        "v_add3_u32 %0, %1, %2, %0\n"
-        // c changes before the high-byte reads; it must not alias a or b.
-        : "+&v"(c), "=&v"(lo), "=&v"(hi) : "v"(a), "v"(b));
-    return c;
+    // same modulo-2^32 accumulation contract as the other branches (hip_compat/dp4a_rdna1.hpp, no dot instruction).
+    return strata::hip_compat::dp4a_rdna1(a, b, c);
 #else
     const uint32_t ua = static_cast<uint32_t>(a);
     const uint32_t ub = static_cast<uint32_t>(b);
@@ -141,7 +134,64 @@ __device__ __forceinline__ T shfl_sync(uint32_t mask, T value, int source_lane, 
 
 __device__ __forceinline__ unsigned ballot_sync(uint32_t mask, int predicate) {
     require_full_wave_mask(mask);
+#if defined(STRATA_Q4_LITE) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 64
+    // F25 (#12115): on Wave64 (gfx906 MI50/Radeon Pro VII), __ballot returns a 64-bit mask covering two
+    // 32-lane sub-warps. Extract the caller's 32-lane half instead of truncating to the low 32 bits.
+    const unsigned long long b = __ballot(predicate);
+    return static_cast<unsigned>(__lane_id() >= 32u ? (b >> 32) : b);
+#else
     return static_cast<unsigned>(__ballot(predicate));
+#endif
+}
+
+__device__ __forceinline__ int any_sync(uint32_t mask, int predicate) {
+    require_full_wave_mask(mask);
+#if defined(STRATA_Q4_LITE) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 64
+    return ballot_sync(mask, predicate) != 0u ? 1 : 0;
+#else
+    return __any(predicate);
+#endif
+}
+
+// Exact wave32 emulation of CUDA's __match_any_sync(0xffffffffu, value).
+// Fast 9-bit ballot path covers [-256, 255] (including 0..255 expert IDs and -2..-33 sentinels)
+// with zero shared memory and zero barriers; arbitrary 32-bit ints fall back to 32-bit ballot.
+__device__ __forceinline__ unsigned match_any_sync(uint32_t mask, int value) {
+    require_full_wave_mask(mask);
+    const unsigned u = static_cast<unsigned>(value);
+    unsigned m = 0xffffffffu;
+#if defined(STRATA_Q4_LITE) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 64
+    if (ballot_sync(mask, (value >= -256) & (value < 256)) == 0xffffffffu) {
+#pragma unroll
+        for (int b = 0; b < 9; ++b) {
+            const unsigned bit = (u >> b) & 1u;
+            const unsigned bal = ballot_sync(mask, static_cast<int>(bit));
+            m &= bit ? bal : ~bal;
+        }
+        return m;
+    }
+    for (int b = 0; b < 32; ++b) {
+        const unsigned bit = (u >> b) & 1u;
+        const unsigned bal = ballot_sync(mask, static_cast<int>(bit));
+        m &= bit ? bal : ~bal;
+    }
+#else
+    if (__all((value >= -256) & (value < 256))) {
+#pragma unroll
+        for (int b = 0; b < 9; ++b) {
+            const unsigned bit = (u >> b) & 1u;
+            const unsigned bal = static_cast<unsigned>(__ballot(static_cast<int>(bit)));
+            m &= bit ? bal : ~bal;
+        }
+        return m;
+    }
+    for (int b = 0; b < 32; ++b) {
+        const unsigned bit = (u >> b) & 1u;
+        const unsigned bal = static_cast<unsigned>(__ballot(static_cast<int>(bit)));
+        m &= bit ? bal : ~bal;
+    }
+#endif
+    return m;
 }
 
 }  // namespace strata::hip_compat
@@ -156,6 +206,8 @@ __device__ __forceinline__ unsigned ballot_sync(uint32_t mask, int predicate) {
 #define __shfl_up_sync(...) (::strata::hip_compat::shfl_up_sync(__VA_ARGS__))
 #define __shfl_sync(...) (::strata::hip_compat::shfl_sync(__VA_ARGS__))
 #define __ballot_sync(mask, predicate) (::strata::hip_compat::ballot_sync((mask), (predicate)))
+#define __any_sync(mask, predicate) (::strata::hip_compat::any_sync((mask), (predicate)))
+#define __match_any_sync(mask, value) (::strata::hip_compat::match_any_sync((mask), (value)))
 #if HIP_VERSION_MAJOR < 7
 #define __syncwarp(...) (::strata::hip_compat::syncwarp(__VA_ARGS__))
 #endif

@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import { existsSync, lstatSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { mkdir, mkdtemp, realpath, stat, writeFile } from 'node:fs/promises';
 import { basename, dirname, extname, join, resolve, sep } from 'node:path';
 import { externalEnvironment } from './external-env.mjs';
@@ -40,4 +41,64 @@ export async function openArtifact(body,{examplesDir,previewsDir,platform=proces
   else if(platform==='win32')await launch('explorer.exe',body.action==='reveal'?[`/select,${file}`]:[file]);
   else await launch('xdg-open',[body.action==='reveal'?dirname(file):file]);
   return {ok:true};
+}
+
+/**
+ * Whole outputs of tools in the system's temp folder: dsh-subprocess (the Harness never removes them) and dsh-spill (one folder per session; the
+ * Harness keeps them for 30 days). The folders stay, an agent may be using them. A link inside is never followed.
+ */
+export function sweepShellOutputs(temp, { keepMs = 7 * 864e5, now = Date.now() } = {}) {
+  let removed = 0;
+  const sweep = dir => {
+    try {
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        const path = join(dir, entry.name);
+        if (entry.isDirectory()) sweep(path);
+        else if (entry.isFile()) try { if (now - lstatSync(path).mtimeMs > keepMs) { rmSync(path, { force: true }); removed++; } } catch { /* still in use */ }
+      }
+    } catch { /* another owner */ }
+  };
+  for (const entry of readdirSync(temp, { withFileTypes: true })) if (entry.isDirectory() && /^dsh-(?:subprocess|spill)-[A-Za-z0-9]{6}$/.test(entry.name)) sweep(join(temp, entry.name));
+  return removed;
+}
+
+/** Delete temporary preview folders in `previewsDir` older than `maxAgeMs` (default 24h). */
+export function sweepPreviews(previewsDir, maxAgeMs = 24 * 3600_000, { now = Date.now } = {}) {
+  if (!previewsDir || !existsSync(previewsDir)) return 0;
+  const cutoff = now() - maxAgeMs;
+  let removed = 0;
+  let entries;
+  try { entries = readdirSync(previewsDir, { withFileTypes: true }); } catch { return 0; }
+  for (const entry of entries) {
+    if (!entry.name.startsWith('preview-')) continue;
+    const full = join(previewsDir, entry.name);
+    try {
+      const st = statSync(full);
+      if (st.mtimeMs <= cutoff) {
+        rmSync(full, { recursive: true, force: true });
+        removed++;
+      }
+    } catch { /* ignore race */ }
+  }
+  return removed;
+}
+
+/** Delete abandoned incoming engine upload files in `incomingDir` older than `maxAgeMs` (default 6h). */
+export function sweepIncomingEngines(incomingDir, maxAgeMs = 6 * 3600_000, { now = Date.now } = {}) {
+  if (!incomingDir || !existsSync(incomingDir)) return 0;
+  const cutoff = now() - maxAgeMs;
+  let removed = 0;
+  let entries;
+  try { entries = readdirSync(incomingDir, { withFileTypes: true }); } catch { return 0; }
+  for (const entry of entries) {
+    const full = join(incomingDir, entry.name);
+    try {
+      const st = statSync(full);
+      if (st.mtimeMs <= cutoff) {
+        rmSync(full, { recursive: true, force: true });
+        removed++;
+      }
+    } catch { /* ignore race */ }
+  }
+  return removed;
 }

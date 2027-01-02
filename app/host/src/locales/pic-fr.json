@@ -14,5 +14,6 @@
  "pic13": "Les fichiers d’images n’ont pas pu être téléchargés. Réessayez.",
  "pic14": "Fichiers d’images prêts",
  "pic15": "Rechargez le modèle pour lire les images.",
- "pic16": "La lecture d’images est prête."
+ "pic16": "La lecture d’images est prête.",
+ "pic17": "Le modèle n’a pas démarré avec la lecture d’images sur cet ordinateur, il a donc démarré sans elle. Les images restent désactivées jusqu’à ce que vous le rechargiez avec plus de mémoire libre."
 }

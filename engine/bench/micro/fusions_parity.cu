@@ -76,6 +76,16 @@ __global__ void swilu_fast_kernel(const float* g, const float* u, float* out, in
     if (i >= n) return;
     out[i] = (g[i] / (1.0f + __expf(-g[i]))) * u[i];
 }
+__global__ void swilu_fast_stages_kernel(const float* g, const float* u, float* stages) {
+    if (blockIdx.x != 0 || threadIdx.x != 0) return;
+    const float e = __expf(-g[31]);
+    const float d = 1.0f + e;
+    const float q = g[31] / d;
+    stages[0] = e;
+    stages[1] = d;
+    stages[2] = q;
+    stages[3] = q * u[31];
+}
 __global__ void swilu_native_kernel(const float* g, const float* u, float* out, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
@@ -123,6 +133,165 @@ void check_swilu_quantize(int kind, bool scaled, const char* name) {
     report(name, ok);
     cudaFree(dg); cudaFree(du); cudaFree(dfused); cudaFree(dref); cudaFree(db80); cudaFree(db80r);
     cudaFree(ds); cudaFree(dsr);
+}
+
+uint32_t f32_bits(float value) {
+    uint32_t bits = 0;
+    std::memcpy(&bits, &value, sizeof(bits));
+    return bits;
+}
+
+std::vector<float> floats_from_bits(const uint32_t* bits, size_t n) {
+    std::vector<float> values(n);
+    for (size_t i = 0; i < n; ++i) std::memcpy(&values[i], &bits[i], sizeof(values[i]));
+    return values;
+}
+
+bool matches_bytes(const std::vector<uint8_t>& actual, const uint8_t* expected, size_t n, const char* what) {
+    if (actual.size() != n) {
+        std::fprintf(stderr, "  %s: size %zu, expected %zu\n", what, actual.size(), n);
+        return false;
+    }
+    for (size_t i = 0; i < n; ++i) {
+        if (actual[i] != expected[i]) {
+            std::fprintf(stderr, "  %s: byte %zu is %02x, expected %02x\n", what, i,
+                         (unsigned) actual[i], (unsigned) expected[i]);
+            return false;
+        }
+    }
+    return true;
+}
+
+bool matches_float_bits(const std::vector<float>& actual, const std::vector<float>& expected, const char* what) {
+    if (actual.size() != expected.size()) {
+        std::fprintf(stderr, "  %s: size %zu, expected %zu\n", what, actual.size(), expected.size());
+        return false;
+    }
+    for (size_t i = 0; i < expected.size(); ++i) {
+        const uint32_t got = f32_bits(actual[i]);
+        const uint32_t want = f32_bits(expected[i]);
+        if (got != want) {
+            std::fprintf(stderr, "  %s: value %zu is %08x, expected %08x\n", what, i,
+                         (unsigned) got, (unsigned) want);
+            return false;
+        }
+    }
+    return true;
+}
+
+void check_fixed_q8_0(const std::vector<float>& hidden, const uint8_t* expected, const char* label) {
+    float* dx = dalloc<float>(32);
+    uint8_t *dplain = dalloc<uint8_t>(34), *dscaled = dalloc<uint8_t>(34);
+    float* dscale = dalloc<float>(1);
+    up(dx, hidden);
+    k::quantize_q8_0(dx, dplain, 32, nullptr);
+    k::quantize_q8_0_scaled(dx, dscaled, dscale, 32, nullptr);
+    ck(cudaDeviceSynchronize(), "fixed q8_0 sync");
+
+    const std::vector<uint8_t> plain = down(dplain, 34), scaled = down(dscaled, 34);
+    char name[96];
+    std::snprintf(name, sizeof(name), "%s: quantize_q8_0 bytes", label);
+    report(name, matches_bytes(plain, expected, 34, name));
+    std::snprintf(name, sizeof(name), "%s: quantize_q8_0_scaled bytes/scale", label);
+    const uint32_t scale_bits = f32_bits(down(dscale, 1)[0]);
+    const bool scaled_ok = matches_bytes(scaled, expected, 34, name) && scale_bits == 0x3b0329e2u;
+    if (scale_bits != 0x3b0329e2u)
+        std::fprintf(stderr, "  %s: d32 is %08x, expected 3b0329e2\n", name, (unsigned) scale_bits);
+    report(name, scaled_ok);
+
+    cudaFree(dx); cudaFree(dplain); cudaFree(dscaled); cudaFree(dscale);
+}
+
+void check_swilu_6479_boundary() {
+    // Public 32-lane fixture from issue #6479, supplied by its reporter:
+    // https://github.com/Niko1221/Strata/issues/6479#issuecomment-7061742961
+    // These are raw IEEE-754 bits to avoid decimal conversion.
+    static const uint32_t gate_bits[32] = {
+        0x3e05407e, 0xbf4d2d74, 0xbd83626c, 0xbf933a13, 0xbf33484c, 0x3efc1ee6, 0x3ef82f86, 0xbebdf40e,
+        0xbc3b3200, 0x3e84afd1, 0xbd3578a0, 0x3f15f0d6, 0xbf0a0230, 0xbfb5750d, 0xbfd8cb22, 0xbe377d29,
+        0xbdd94cf4, 0xbebc30bd, 0x3e8c7133, 0x3efdf466, 0xbf1713f6, 0xbe74fd3f, 0x3f4ed217, 0xbe2fd314,
+        0x3f70af71, 0xbf44ba7c, 0x3f59f2fa, 0xc025f388, 0xbfd1ba3e, 0xbf95f3d4, 0xbf2c4c49, 0xbfccdb9e
+    };
+    static const uint32_t up_bits[32] = {
+        0xbebd1ea1, 0xbf3182ce, 0xbe3508f0, 0x3e3cae2e, 0xbf70284a, 0xbcda73b0, 0x3e3f9e94, 0xbf1212c5,
+        0x3eb4d304, 0xbf56c6a5, 0x3fae2bae, 0x3e04c3be, 0x3e0efa0c, 0x3d5dfb60, 0xbf3ed00a, 0xbe913558,
+        0xbf3c04ba, 0xbf94513a, 0xbf4e67f0, 0xbef11ff4, 0xbdb75b9c, 0xbf838c10, 0xbe03cb80, 0x3e4ba1e0,
+        0xbe981690, 0x3f85a29e, 0xbceabc80, 0x3e7a895a, 0xbe0c5bc8, 0xbe89eb49, 0xbe1f6bdb, 0xbf436a0b
+    };
+    static const uint32_t hidden_cpu_bits[32] = {
+        0xbcd1abd0, 0x3e304023, 0x3bb3dcfe, 0xbd50bb82, 0x3e5f2dbb, 0xbc058891, 0x3d65ef0f, 0x3db10474,
+        0xbb037816, 0xbdfb5427, 0xbcf175cd, 0x3d47cef1, 0xbce329dd, 0xbc757fae, 0x3e48befa, 0x3cbd8eaa,
+        0x3d17230a, 0x3e326e76, 0xbe00ab1a, 0xbe14aaa5, 0x3c9a5946, 0x3dddcd73, 0xbd934a71, 0xbc7fc292,
+        0xbe4da873, 0xbe82238e, 0xbc8c100e, 0xbd34d601, 0x3d15a424, 0x3d98e6cf, 0x3d10fc8e, 0x3e521115
+    };
+    static const uint32_t hidden_gpu_bits[32] = {
+        0xbcd1abd0, 0x3e304023, 0x3bb3dcfe, 0xbd50bb82, 0x3e5f2dbb, 0xbc058891, 0x3d65ef0f, 0x3db10474,
+        0xbb037817, 0xbdfb5427, 0xbcf175cd, 0x3d47cef1, 0xbce329dd, 0xbc757fac, 0x3e48befa, 0x3cbd8eaa,
+        0x3d17230a, 0x3e326e76, 0xbe00ab1b, 0xbe14aaa5, 0x3c9a5946, 0x3dddcd73, 0xbd934a71, 0xbc7fc292,
+        0xbe4da873, 0xbe82238e, 0xbc8c100e, 0xbd34d602, 0x3d15a424, 0x3d98e6cf, 0x3d10fc8e, 0x3e521113
+    };
+    static const uint8_t q8_cpu[34] = {
+        0x19, 0x18, 0xf3, 0x56, 0x03, 0xe7, 0x6d, 0xfc, 0x1c, 0x2b, 0xff, 0xc3, 0xf1, 0x18, 0xf2, 0xf9,
+        0x62, 0x0c, 0x12, 0x57, 0xc1, 0xb7, 0x09, 0x36, 0xdc, 0xf8, 0x9c, 0x81, 0xf7, 0xea, 0x12, 0x25, 0x12, 0x67
+    };
+    static const uint8_t q8_gpu[34] = {
+        0x19, 0x18, 0xf3, 0x56, 0x03, 0xe7, 0x6d, 0xfc, 0x1c, 0x2b, 0xff, 0xc3, 0xf1, 0x18, 0xf2, 0xf9,
+        0x62, 0x0c, 0x12, 0x57, 0xc1, 0xb7, 0x09, 0x36, 0xdc, 0xf8, 0x9c, 0x81, 0xf7, 0xea, 0x12, 0x25, 0x12, 0x66
+    };
+
+    const std::vector<float> gate = floats_from_bits(gate_bits, 32);
+    const std::vector<float> up_values = floats_from_bits(up_bits, 32);
+    const std::vector<float> hidden_cpu = floats_from_bits(hidden_cpu_bits, 32);
+    const std::vector<float> hidden_gpu = floats_from_bits(hidden_gpu_bits, 32);
+    check_fixed_q8_0(hidden_cpu, q8_cpu, "#6479 CPU hidden fixture");
+    check_fixed_q8_0(hidden_gpu, q8_gpu, "#6479 SM86 hidden fixture");
+
+    int device = 0;
+    cudaDeviceProp prop{};
+    ck(cudaGetDevice(&device), "get device");
+    ck(cudaGetDeviceProperties(&prop, device), "get device properties");
+
+    float *dg = dalloc<float>(32), *du = dalloc<float>(32), *dfused = dalloc<float>(32),
+          *dfused_scaled = dalloc<float>(32), *dsplit = dalloc<float>(32), *dstages = dalloc<float>(4);
+    up(dg, gate); up(du, up_values);
+    uint8_t *dq_fused = dalloc<uint8_t>(34), *dq_fused_scaled = dalloc<uint8_t>(34),
+            *dq_split = dalloc<uint8_t>(34), *dq_split_scaled = dalloc<uint8_t>(34);
+    float *dscale_fused = dalloc<float>(1), *dscale_split = dalloc<float>(1);
+
+    k::swilu_quantize_q8_0(dg, du, dfused, 32, 1, dq_fused, nullptr);
+    k::swilu_quantize_q8_0_scaled(dg, du, dfused_scaled, 32, 1, dq_fused_scaled, dscale_fused, nullptr);
+    swilu_fast_kernel<<<1, 32>>>(dg, du, dsplit, 32);
+    ck(cudaGetLastError(), "#6479 fast split kernel");
+    swilu_fast_stages_kernel<<<1, 1>>>(dg, du, dstages);
+    ck(cudaGetLastError(), "#6479 stage diagnostic kernel");
+    k::quantize_q8_0(dsplit, dq_split, 32, nullptr);
+    k::quantize_q8_0_scaled(dsplit, dq_split_scaled, dscale_split, 32, nullptr);
+    ck(cudaDeviceSynchronize(), "#6479 boundary sync");
+
+    const std::vector<float> fused = down(dfused, 32), fused_scaled = down(dfused_scaled, 32),
+                             split = down(dsplit, 32), stages = down(dstages, 4);
+    const std::vector<uint8_t> q_fused = down(dq_fused, 34), q_fused_scaled = down(dq_fused_scaled, 34),
+                               q_split = down(dq_split, 34), q_split_scaled = down(dq_split_scaled, 34);
+    const bool hidden_match = matches_float_bits(fused, split, "#6479 fused hidden") &&
+                              matches_float_bits(fused_scaled, split, "#6479 scaled fused hidden");
+    report("#6479 fast SwiGLU fused/split hidden", hidden_match);
+    report("#6479 diagnostic lane 31 matches split hidden", f32_bits(stages[3]) == f32_bits(split[31]));
+    report("#6479 fast SwiGLU fused/split Q8_0 bytes",
+           matches_bytes(q_fused, q_split.data(), 34, "#6479 fused Q8_0") &&
+           matches_bytes(q_fused_scaled, q_split_scaled.data(), 34, "#6479 scaled fused Q8_0"));
+    const uint32_t fused_scale = f32_bits(down(dscale_fused, 1)[0]);
+    const uint32_t split_scale = f32_bits(down(dscale_split, 1)[0]);
+    report("#6479 fast SwiGLU fused/split scaled d32", fused_scale == split_scale);
+
+    // __expf is approximate. Record its result without imposing one toolkit/architecture's
+    // bits on another; fixed hidden fixtures above pin quantization, while these checks pin fusion.
+    std::printf("  #6479 SM%d%d lane 31 exp/denom/quotient/hidden: %08x %08x %08x %08x; q8=%d\n",
+                prop.major, prop.minor, (unsigned) f32_bits(stages[0]), (unsigned) f32_bits(stages[1]),
+                (unsigned) f32_bits(stages[2]), (unsigned) f32_bits(stages[3]), (int) (int8_t) q_split[33]);
+
+    cudaFree(dg); cudaFree(du); cudaFree(dfused); cudaFree(dfused_scaled); cudaFree(dsplit); cudaFree(dstages);
+    cudaFree(dq_fused); cudaFree(dq_fused_scaled); cudaFree(dq_split); cudaFree(dq_split_scaled);
+    cudaFree(dscale_fused); cudaFree(dscale_split);
 }
 
 void check_swilu_quantize_q8_K() {
@@ -411,6 +580,7 @@ int main(int argc, char** argv) {
     std::printf("fusions_parity: V100 fusions vs their unfused pipelines, bitwise\n");
     check_swilu_quantize(1, false, "swilu_quantize_q8_0 (fast silu, expert path)");
     check_swilu_quantize(1, true, "swilu_quantize_q8_0_scaled (fast silu, expert path)");
+    check_swilu_6479_boundary();
     check_swilu_quantize(0, false, "swilu_quantize_q8_0 (legacy silu, shared expert)");
     check_swilu_quantize_q8_K();
     check_images();

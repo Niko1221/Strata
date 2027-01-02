@@ -9,7 +9,7 @@
  * The copy is made under a hidden temporary name and renamed into place, so an interrupted run leaves nothing half-installed
  * (the next start removes the leftover and tries again).
  */
-import { createReadStream, existsSync, readFileSync, readdirSync } from 'node:fs';
+import { constants as fsConstants, createReadStream, existsSync, readFileSync, readdirSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { copyFile, mkdir, readdir, readFile, rename, rm, stat } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
@@ -67,14 +67,22 @@ export function nvidiaDriverVersion() {
 /** Where the builds are published; the wrong-make sentence points here. */
 export const RELEASES_URL = 'https://github.com/Niko1221/Strata/releases';
 
-/** The PCI vendor ids of the display adapters Windows reports as present right now (PowerShell, Win32_VideoController); empty when that cannot be read. */
-export function windowsPresentVendors({ platform = process.platform, run = execFileSync } = {}) {
+/** The PCI vendor ids of the display adapters Windows reports as present right now (Tauri cfgmgr32 env hint or pnputil, zero PowerShell); empty when unreadable. */
+export function windowsPresentVendors({ platform = process.platform, run = execFileSync, env = process.env } = {}) {
   const found = new Set();
   if (platform !== 'win32') return found;
+  const fromBridge = String(env?.STRATA_WIN32_DISPLAY_VENDORS ?? '').trim();
+  if (fromBridge) {
+    for (const part of fromBridge.split(',')) {
+      const hex = part.trim().toLowerCase();
+      if (/^[0-9a-f]{4}$/.test(hex)) found.add(hex);
+    }
+    if (found.size) return found;
+  }
   try {
-    const out = run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', 'Get-CimInstance Win32_VideoController | ForEach-Object { $_.PNPDeviceID }'], { encoding: 'utf8', timeout: 15000, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
+    const out = run('pnputil.exe', ['/enum-devices', '/class', 'Display', '/connected'], { encoding: 'utf8', timeout: 8000, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
     for (const match of String(out).matchAll(/VEN_([0-9A-F]{4})/gi)) found.add(match[1].toLowerCase());
-  } catch { /* no PowerShell or a limited account: the registry answer stands */ }
+  } catch { /* no pnputil or limited account: the registry answer stands */ }
   return found;
 }
 
@@ -147,6 +155,19 @@ export function wrongMakeNotice(manifest, here) {
 /** One engine can ship as several builds of the same backend (CUDA 13 and CUDA 12 differ in the oldest driver they run on). */
 const variantOf = manifest => `${manifest.platform}/${manifest.backend}/${manifest.min_driver?.nvidia ?? ''}`;
 
+/** Copy a file, using APFS copy-on-write cloning (`COPYFILE_FICLONE`) on macOS when supported and falling back to a plain copy. */
+export async function cloneOrCopyFile(src, dest, { platform = process.platform, copy = copyFile } = {}) {
+  if (platform === 'darwin' && fsConstants?.COPYFILE_FICLONE) {
+    try {
+      await copy(src, dest, fsConstants.COPYFILE_FICLONE);
+      return;
+    } catch (err) {
+      if (!['ENOTSUP', 'EXDEV', 'ENOSYS', 'EINVAL'].includes(err?.code)) throw err;
+    }
+  }
+  await copy(src, dest);
+}
+
 /** Does every file the manifest lists exist with its size (and, when `deep`, its SHA-256)? */
 export async function packageIsWhole(folder, manifest, { deep = false } = {}) {
   for (const item of manifest.files) {
@@ -165,9 +186,17 @@ export async function packageIsWhole(folder, manifest, { deep = false } = {}) {
  * Install the bundled engine when it is needed.
  * Returns { action: 'installed' | 'repaired' | 'kept' | 'none' | 'refused', folder?, version?, reason? }; never throws.
  */
+async function protectedChoice(components) {
+  try {
+    const state = JSON.parse((await readFile(join(components, '.updates', 'state.json'), 'utf8')).replace(/^\uFEFF/, ''));
+    return !!(state.engine?.pinned || Object.keys(state.engine?.selections ?? {}).length);
+  } catch (error) { return error?.code !== 'ENOENT'; }
+}
+
 export async function installBundledEngine({ bundleDir, components, platform = null, log = () => {}, driver = undefined, backend = undefined } = {}) {
   try {
     if (!bundleDir || !components || !existsSync(bundleDir)) return { action: 'none' };
+    if (await protectedChoice(components)) return { action: 'kept', reason: 'Engine choice protected' };
     let packages = [];
     for (const entry of await readdir(bundleDir, { withFileTypes: true })) {
       if (!entry.isDirectory() || entry.name.startsWith('.')) continue;
@@ -246,10 +275,11 @@ export async function installBundledEngine({ bundleDir, components, platform = n
           const target = join(temp, ...rel);
           if (!resolve(target).startsWith(resolve(temp) + sep)) throw new Error('a path leaves the package');
           await mkdir(dirname(target), { recursive: true });
-          await copyFile(join(source, ...rel), target);
+          await cloneOrCopyFile(join(source, ...rel), target);
         }
         if (!(await packageIsWhole(temp, manifest, { deep: true }))) throw new Error('the copy does not match the manifest');
         const finalFolder = join(engineRoot, name);
+        if (await protectedChoice(components)) throw new Error('Engine choice changed during installation');
         if (repair) await rm(finalFolder, { recursive: true, force: true });
         await rename(temp, finalFolder);
       } catch (error) {

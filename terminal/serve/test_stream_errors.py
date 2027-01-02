@@ -86,6 +86,21 @@ class StreamErrors(unittest.TestCase):
         self.assertEqual(response["status"], "failed")
         return response["error"]
 
+    def test_completions_failures_end_with_sse_not_http(self):
+        api = ("/v1/completions", {"prompt": "raw", "max_tokens": 128, "stream": True})
+        for failure in (server.EngineDied("engine died"), server.EngineStuck("stuck"),
+                        server.GpuBusy("busy"), server.QueueWaitExpired("queue expired"),
+                        ValueError("engine error"), RuntimeError("private detail")):
+            with self.subTest(failure=type(failure).__name__), contextlib.redirect_stdout(io.StringIO()):
+                got = self.stream(api, failure)
+                self.assertEqual(got[-1], "data: [DONE]")
+                error = data_of(got[-2])["error"]
+                self.assertEqual(error["type"], "rate_limit_error" if isinstance(failure, server.QueueWaitExpired)
+                                 else "server_error")
+                self.assertNotIn("private detail", error["message"])
+        self.assertEqual(self.stream(api, None)[-1], "data: [DONE]")
+        self.assertNotIn("[DONE]", "\n".join(self.stream(api, server.ClientGone())))
+
     def test_a_refusal_after_the_start_is_the_apis_own_frame(self):
         for failure in (server.GpuBusy("busy now", retry_after=5), server.EngineStuck("stuck now"),
                         server.EngineStarting("starting now"), server.ModelBusy("switching now")):

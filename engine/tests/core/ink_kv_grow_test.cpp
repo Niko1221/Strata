@@ -93,6 +93,22 @@ int main() {
     // a K/V that grew to its host tail serves every position up to max_ctx: dev + full tail == max_ctx
     for (int dev : {256, 8192, 32768, 40960, 65471}) CHECK(dev + ink_kv_host_tail_full(dev, 65536) == 65536);
 
+    // #6770, K/V in virtual memory: the context the card still reaches. The reporter's RTX 4090 (DSpark: the copy path failed at 99,328 tokens with 1,244 MiB free); FP8 = 2,112 B a position
+    // and visit for 8 global visits, plus 4,096 B of drafter context: the range path uses the free memory down to the 256 MiB floor.
+    {
+        const size_t per_pos = (size_t)8 * 2112 + 4096;
+        const size_t vfree = 1244ull << 20;
+        CHECK(ink_kv_reach_ctx(99328, vfree, kFloor, per_pos, 131072) == 131072);   // the reporter's 4090: the free 1,244 MiB hold the rest of a 128K context (49K positions more)
+        const int reach = ink_kv_reach_ctx(99328, vfree, kFloor, per_pos, 1 << 20);
+        CHECK(reach > 99328 && reach % 256 == 0);
+        CHECK((size_t)(reach - 99328) * per_pos <= vfree - kFloor);          // what it maps fits
+        CHECK((size_t)(reach + 256 - 99328) * per_pos > vfree - kFloor);     // and it is the last 256-position step that does
+        CHECK(ink_kv_reach_ctx(99328, kFloor, kFloor, per_pos, 131072) == 99328);   // nothing free above the floor: what is mapped
+        CHECK(ink_kv_reach_ctx(99328, 0, kFloor, per_pos, 131072) == 99328);
+        CHECK(ink_kv_reach_ctx(8192, (size_t)64 << 30, kFloor, per_pos, 131072) == 131072);   // lots of room: max_ctx
+        CHECK(ink_kv_reach_ctx(8192, vfree, kFloor, per_pos, 8192) == 8192);                  // never above max_ctx
+    }
+
     if (failed) {
         std::fprintf(stderr, "ink_kv_grow_test: %d failed\n", failed);
         return 1;

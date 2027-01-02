@@ -27,9 +27,12 @@ def function_source(text: str, name: str) -> str:
 
 
 def cards_block(text: str) -> str:
-    """The lines of renderMonitor that make the Decode and Prefill cards."""
-    start = text.index("  // the eight cards")
-    return text[start:text.index('  spark("sp-speed"', start)]
+    """prefillOf + monitorRates + the lines of renderMonitor that fill the Decode and Prefill cards."""
+    p_start = text.index("const prefillOf =")
+    p_end = text.index("function speedRange(", p_start)
+    rates = function_source(text, "monitorRates")
+    start = text.index("  const {speed, prefill, speedLabel, prefillLabel} = monitorRates")
+    return text[p_start:p_end] + "\n" + rates + "\n" + text[start:text.index('  spark("sp-speed"', start)]
 
 
 @unittest.skipUnless(NODE, "node is needed to run the page's own code")
@@ -37,15 +40,20 @@ class MonitorTab(unittest.TestCase):
     """serve/web/app.js: the two cards, run with stand-ins for the page's helpers."""
 
     def cards(self, live, last, totals):
-        block = cards_block((WEB / "app.js").read_text(encoding="utf-8"))
+        src = (WEB / "app.js").read_text(encoding="utf-8")
+        p_start = src.index("const prefillOf =")
+        p_end = src.index("function speedRange(", p_start)
+        rates = function_source(src, "monitorRates")
+        call_start = src.index("  const {speed, prefill, speedLabel, prefillLabel} = monitorRates")
+        call_block = src[call_start:src.index('  spark("sp-speed"', call_start)]
         script = ("const calls = []; const setMetric = (...a) => calls.push(a); const fmt = (n, d = 0) => Number(n).toFixed(d);\n"
-                  f"function run(live, last, totals) {{\n{block}\n}}\nrun({json.dumps(live)}, {json.dumps(last)}, {json.dumps(totals)});\nconsole.log(JSON.stringify(calls));")
-        script = script.replace("spark(", "(() => {})(")
+                  + src[p_start:p_end] + "\n" + rates + "\n"
+                  + f"function run(live, last, totals) {{\n{call_block}\n}}\nrun({json.dumps(live)}, {json.dumps(last)}, {json.dumps(totals)});\nconsole.log(JSON.stringify(calls));")
         calls = run_node(script)
         return {c[0]: (c[1], c[3]) for c in calls}
 
     TOTALS = {"requests": 12, "prompt_tokens": 90000, "reused": 5000, "output_tokens": 40000, "prompt_ms": 120000.0, "decode_ms": 1000000.0}
-    LAST = {"decode_tok_s": 50.5, "prompt_ms": 2000.0, "prompt_tokens": 1000, "reused": 0}
+    LAST = {"output_tokens": 100, "decode_tok_s": 50.5, "prompt_ms": 2000.0, "prompt_tokens": 1000, "reused": 0}
 
     def test_idle_shows_the_run_average_for_both_cards(self):
         cards = self.cards({"state": "idle"}, self.LAST, self.TOTALS)
@@ -56,6 +64,26 @@ class MonitorTab(unittest.TestCase):
         self.assertEqual(self.cards({"state": "generating", "tok_s": 31.5, "prefill_tok_s_mean": 600}, self.LAST, self.TOTALS)["speed"], ("31.5", "Decode now"))
         self.assertEqual(self.cards({"state": "generating", "tok_s": 31.5, "prefill_tok_s_mean": 600}, self.LAST, self.TOTALS)["prefill"], ("600", "Prefill this request"))
         self.assertEqual(self.cards({"state": "reading", "prefill_tok_s_mean": 820}, self.LAST, self.TOTALS)["prefill"], ("820", "Prefill now"))
+
+    def test_single_token_last_request_is_not_a_decode_sample(self):
+        last = {**self.LAST, "output_tokens": 1, "decode_tok_s": 5000}
+        self.assertEqual(self.cards({"state": "idle"}, last, None)["speed"], (None, "Decode"))
+        self.assertEqual(self.cards({"state": "idle"}, last, self.TOTALS)["speed"], ("40.0", "Decode · run average"))
+
+    def test_a_run_of_one_token_requests_has_no_decode_average(self):
+        """#8545, seen live on the Compact engine: one 1-token request gave "Decode avg 6,666.7 t/s" from the run totals (1 token in 0.15 ms of decode time)."""
+        one = {"requests": 1, "prompt_tokens": 25, "reused": 0, "output_tokens": 1, "prompt_ms": 120.0, "decode_ms": 0.15}
+        last = {"output_tokens": 1, "decode_tok_s": 6666.7, "prompt_ms": 120.0, "prompt_tokens": 25, "reused": 0}
+        self.assertEqual(self.cards({"state": "idle"}, last, one)["speed"], (None, "Decode"))
+        two = {**one, "requests": 2, "output_tokens": 2, "decode_ms": 0.3}
+        self.assertEqual(self.cards({"state": "idle"}, last, two)["speed"], (None, "Decode"))
+        real = {**one, "requests": 2, "output_tokens": 202, "decode_ms": 4000.0}
+        self.assertEqual(self.cards({"state": "idle"}, last, real)["speed"], ("50.5", "Decode · run average"))
+
+    def test_the_model_header_average_has_the_same_guard(self):
+        """The "Decode avg" figure of the model header (renderMonitor) is a second place that divides the totals: it must not read thousands from one-token requests either."""
+        line = next(l for l in (WEB / "app.js").read_text(encoding="utf-8").splitlines() if 'avg.push(["Decode avg"' in l)
+        self.assertIn("totals.output_tokens > Math.max(1, totals.requests || 0)", line)
 
     def test_without_totals_it_is_the_last_request_and_never_an_invented_zero(self):
         for totals in (None, {}, {"output_tokens": 0, "decode_ms": 0, "prompt_tokens": 0, "prompt_ms": 0}):
@@ -87,11 +115,11 @@ class MonitorPage(unittest.TestCase):
 
     def test_the_card_says_what_it_shows(self):
         html = (WEB / "monitor.html").read_text(encoding="utf-8")
-        self.assertIn("Average decode speed", html)
-        self.assertIn("Run average", html)
+        self.assertIn("Avg. decode", html)
+        self.assertIn("Tokens per second", html)
         self.assertNotIn("Last decode speed", html)
         js = (WEB / "monitor.js").read_text(encoding="utf-8")
-        self.assertIn('text("speed", speed(averageDecodeSpeed(records.filter(r => !active(r)))))', js)
+        self.assertIn('text("speed",speed(averageDecodeSpeed(finished)))', js)
 
 
 class AddedCodeIsDisplayOnly(unittest.TestCase):

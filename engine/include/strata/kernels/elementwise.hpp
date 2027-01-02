@@ -19,6 +19,7 @@
 // output; a third copy would be two too many.
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 
 namespace strata::kernels {
@@ -106,6 +107,18 @@ void copy_from_mapped(float* dst, const float* src, int64_t n, void* stream);
 /// which are written +0.0 instead (a verify window's GPU-computed entries: the pool leaves zeros there).
 /// multi-GPU: dst[rows[r] * width ..] = src[r * width ..] for r < n (float4; dst may be mapped host memory).
 void scatter_rows_f32(const float* src, float* dst, const int32_t* rows, int64_t n, int64_t width, void* stream);
+void scatter_rows_and_signal_f32(const float* src, float* dst, const int32_t* rows, int64_t n, int64_t width,
+                                 uint32_t* d_done_ptr, uint32_t val, int* d_blocks_finished, void* stream,
+                                 uint32_t* d_flag_ptr = nullptr, uint32_t flag_val = 0);
+void scatter_rows_and_signal_fixed_f32(const float* src, float* dst, const int32_t* rows,
+                                       const int32_t* d_count, int64_t cap_entries, int64_t width,
+                                       int* d_blocks_finished, void* stream,
+                                       uint32_t* d_flag_ptr, uint32_t flag_val);
+void peer_plan(const int32_t* ids, int n, int k, const int32_t* res, int n_expert,
+               const uint8_t* cache_base, const unsigned long long* slot_off, long long blob,
+               unsigned long long* grp_ptr, int32_t* grp_start, int32_t* grp_count,
+               int32_t* grp_dst, int32_t* grp_tok, int32_t* grp_out_row, void* stream);
+void signal_stream_done(uint32_t* d_ptr, uint32_t val, void* stream);
 void copy_rows_from_mapped(float* dst, const float* src, int64_t rows, int64_t width, const int32_t* hit_rows,
                            const int32_t* count, void* stream);
 /// copy_rows_from_mapped after spinning on *flag >= value (every block's thread 0 polls the mapped flag; the
@@ -124,6 +137,12 @@ void doorbell_publish_value(const float* x, const int32_t* ids, const float* wei
                             void* stream);
 void doorbell_publish_res(const float* x, const int32_t* ids, const int32_t* d_res, int n_expert, int64_t n, int64_t k,
                           float* x_out, int32_t* ids_out, uint32_t* d_seq, void* stream);
+/// Opt-in `STRATA_DEVICE_PCIE_FILL=1`: skips copying `x` (`xm`) and `ids` over PCIe when `*skip == ring`
+/// (the device planner already wrote `plan` and `*dev_skip_host = 1`), still advancing `*d_seq` to `ring`.
+/// On fallback (`*skip != ring`), publishes `ids` and `x` before advancing `*d_seq` to `ring`.
+void doorbell_publish_skip(const float* x, const int32_t* ids, int64_t n, int64_t k,
+                           float* x_out, int32_t* ids_out, uint32_t* d_seq,
+                           const uint32_t* skip, uint32_t ring, void* stream);
 /// SYCL: publishes launched or recorded while `on` store the payload with plain stores instead of uncached ones, for
 /// a caller that reads the payload only after the publishing kernel has ended (the stepped verify window).
 void doorbell_plain_payload(bool on);
@@ -154,5 +173,10 @@ struct MappedCopy {
     int64_t words = 0;
 };
 void copy_from_mapped_multi(const MappedCopy* copies, int n, void* stream);
+
+/// Graph-capturable indirect row gather: copies `row_floats` floats from `src_ptrs_d[r]`
+/// into `dst + r * row_floats` for `r = 0..n_rows-1` in one launch (replaces per-slot D2D memcpy).
+void gather_rows_indirect_f32(const float* const* src_ptrs_d, float* dst, int n_rows, int64_t row_floats,
+                              void* stream);
 
 }  // namespace strata::kernels

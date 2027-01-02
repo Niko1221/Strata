@@ -77,7 +77,7 @@ class PleShardStaysCached(unittest.TestCase):
             return True
         with mock.patch.object(op, "applicable", return_value=None), mock.patch.object(op, "in_container", return_value=True):
             return op.make_room(args, self.said.append, {}, drop=drop, cache_of=lambda: self.cache[0], free_of=lambda: free,
-                                sizes=lambda p: 84 * GIB // 3)
+                                sizes=lambda p: 84 * GIB // 3, rootless_of=lambda: True)
 
     def args(self, *extra):
         return ["--pack", str(self.shard1.parent / "pack"), "--native", str(self.shard1), "--ple-gguf", str(self.shard2), *extra]
@@ -155,7 +155,7 @@ class MultiShardNativeAndAutoPle(unittest.TestCase):
 
         with mock.patch.object(op, "applicable", return_value=None), mock.patch.object(op, "in_container", return_value=True):
             return op.make_room(args, self.said.append, {}, drop=drop, cache_of=lambda: self.cache[0], free_of=lambda: free,
-                                sizes=sizes or (lambda p: 26 * GIB if p.suffix == ".gguf" else 1 * GIB))
+                                sizes=sizes or (lambda p: 26 * GIB if p.suffix == ".gguf" else 1 * GIB), rootless_of=lambda: True)
 
     def test_four_shard_native_without_ple_gguf_drops_expert_shards_and_keeps_ple_shard(self):
         # Shard 1 is tiny metadata-only (1 MB), shards 2-4 are ~35 GB each (~105 GB total): total MUST include shards 2-4

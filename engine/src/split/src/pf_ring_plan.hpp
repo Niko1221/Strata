@@ -11,6 +11,11 @@
 #include <string>
 #include <vector>
 
+// windows.h (which the SYCL build's headers pull in) defines OUT as an empty macro; the enumerator below is called OUT
+#ifdef OUT
+#undef OUT
+#endif
+
 namespace fnx {
 
 struct PfRingOp {

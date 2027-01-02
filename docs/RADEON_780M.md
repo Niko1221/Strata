@@ -113,6 +113,15 @@ export STRATA_PF_FUSED=1      # the prompt experts on the fused int8 kernels (on
 export STRATA_HC_UPMIX=1      # the hyper-connection up projection with its epilogue
 ```
 
+**Opt-in: the 890M's PP890 prompt-expert kernels on the 780M.** The PP890 kernels (`moe_pp890.cuh`, `STRATA_PP890_MOE`, 0.2.34) are compiled only into
+a build whose arch list has gfx1150. A gfx1103 build gets them with `-DSTRATA_HIP_PP890_GFX1103=ON`, and then `STRATA_PP890_MOE=1 STRATA_PF_DM16=1` at run
+time puts the prompt experts of the GSQ-RCO i-quant pairs on them (the IQ3_S pair on the PP890 kernel, the other pairs on `native_h11p_kernel`). Without the
+option the build compiles the same code as before (with the option and no `STRATA_PP890_MOE`, the answers were token-identical to main's). Measured on a Radeon 780M
+(Ryzen 7 255, 64 GB DDR5, Linux, ROCm 10.1, Qwen4-35B-A3B GSQ-RCO-IQ3_XXS, 32K context, int8 K/V, MTP on, `--prefill 8192`, server, 2 interleaved rounds):
+prompt 427 / 433 -> 508 / 483 tok/s at 5.9K tokens and 451 / 473 -> 613 / 566 at 20.5K; greedy code and prose answers identical; on three ~5K prompts
+the first 64 tokens differ (mean KL 0.0008 over the shared prefix, top-1 481 of 484). Prose decode read 27.1 / 24.6 against 29.3 / 29.2 tok/s in the same runs
+(same tokens; not explained).
+
 ## 6. Engine flags
 
 `--spec 2` is the best MTP window on this chip: 15.65 tok/s decode at a 4K prompt against 14.18 at `--spec 4` and

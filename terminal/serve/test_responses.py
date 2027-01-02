@@ -6,20 +6,23 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import copy
 import http.client
 import io
 import json
 import socket
 import sys
+import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from serve import responses  # noqa: E402
-from serve.frontend import ChatTemplate  # noqa: E402
-from serve.responses import (ENCRYPTED_PREFIX, ResponsesError, collect, input_messages, prompt_made,  # noqa: E402
+from serve import frontend, responses  # noqa: E402
+from serve.frontend import ChatTemplate, Event, ToolCall  # noqa: E402
+from serve.responses import (Assembler, ENCRYPTED_PREFIX, ResponsesError, collect, input_messages, prompt_made,  # noqa: E402
                              prompt_tools, request_tools, client_found_tools, template_kwargs, text_format,
                              thread_title_events)
 from serve.server import ByteTokenizer, MockEngine, Service, serve  # noqa: E402
@@ -133,7 +136,11 @@ class Parsing(unittest.TestCase):
         self.assertEqual(names["mcp_fs.read"], ("mcp_fs", "read", "function"))
         self.assertEqual(names["apply_patch"], (None, "apply_patch", "custom"))
         self.assertEqual(skipped, ["web_search"])
-        self.assertIsNone(request_tools({"tools": TOOLS, "tool_choice": "none"})[0])
+        # #8649 / #7546: tool_choice "none" keeps its tools (the prompt stays the conversation's cached prefix;
+        # the route reads no call and the engine bans the dialect's opener)
+        self.assertEqual([t["name"] for t in request_tools({"tools": TOOLS, "tool_choice": "none"})[0]],
+                         ["exec_command"])
+        self.assertIsNone(request_tools({"tools": [], "tool_choice": "none"})[0])
 
     def test_additional_tools_input_items_are_accepted(self):
         """#782: Codex sends an `additional_tools` input item; it used to be refused with a 400."""
@@ -257,7 +264,7 @@ def tools_of(req):
 
 class CodexCompaction(unittest.TestCase):
     def setUp(self):
-        responses._kept_prompt_tools = (None, None)
+        responses._reset_kept_prompt_tools()
 
     def test_a_compaction_prompt_starts_as_its_conversations_last_prompt(self):
         turn = codex_request("turn", tools=TOOLS)
@@ -273,17 +280,21 @@ class CodexCompaction(unittest.TestCase):
         self.assertEqual(tools_of(req)[1], request_tools(turn)[0])   # a compaction leaves the entry as it was
 
     def test_another_conversation_never_gets_these_tools(self):
-        tools_of(codex_request("turn", A, TOOLS))
+        a = tools_of(codex_request("turn", A, TOOLS))[1]
         b = tools_of(codex_request("turn", B, OTHER_TOOLS))[1]
-        self.assertIsNone(tools_of(codex_request("compaction", A))[1])    # one entry, B's: A reads again
+        self.assertEqual(tools_of(codex_request("compaction", A))[1], a)  # parallel conversations keep their own tools
         self.assertEqual(tools_of(codex_request("compaction", B))[1], b)
         for other in (("019a-b", "019a-sub"),            # a sub-agent: the root's session, its own thread
                       ("019a-fork", "019a-fork")):        # a fork, or an ephemeral fork (same prompt_cache_key)
             self.assertIsNone(tools_of(codex_request("compaction", other))[1])
-        self.assertEqual(tools_of(codex_request("compaction", B))[1], b)  # and they changed nothing
-        tools_of(codex_request("turn", A, TOOLS))
-        self.assertIsNone(tools_of(codex_request("compaction", B))[1])    # A's turn came last: B reads again
-        self.assertEqual(tools_of(codex_request("compaction", A))[1], request_tools({"tools": TOOLS})[0])
+        self.assertEqual(tools_of(codex_request("compaction", A))[1], a)  # and they changed nothing
+        self.assertEqual(tools_of(codex_request("compaction", B))[1], b)
+        tools_of(codex_request("turn", A, OTHER_TOOLS))
+        self.assertEqual(tools_of(codex_request("compaction", A))[1], b)  # A updated its own tools ...
+        self.assertEqual(tools_of(codex_request("compaction", B))[1], b)  # ... without disturbing B
+        tools_of(codex_request("turn", A))
+        self.assertIsNone(tools_of(codex_request("compaction", A))[1])    # A's no-tools turn clears only A's entry
+        self.assertEqual(tools_of(codex_request("compaction", B))[1], b)
 
     def test_requests_that_are_not_a_codex_compaction_are_rendered_as_sent(self):
         tools_of(codex_request("turn", tools=TOOLS))
@@ -351,6 +362,102 @@ class CodexCompaction(unittest.TestCase):
                                                     "thread_id": "019a-a"})}
         self.assertEqual(tools_of(codex_request("compaction", meta=odd)), (None, None))   # not a compaction: as sent
 
+    def test_compaction_cache_evicts_oldest_beyond_limit(self):
+        limit = responses._KEPT_PROMPT_TOOLS_MAX
+        expected = {}
+        for i in range(limit):
+            conv = (f"019a-lru-{i}", f"019a-lru-{i}")
+            t = [{"type": "function", "name": f"tool_{i}", "description": f"Tool {i}.", "strict": False,
+                  "parameters": {"type": "object", "properties": {}}}]
+            expected[conv] = tools_of(codex_request("turn", conv, t))[1]
+        first = ("019a-lru-0", "019a-lru-0")
+        second = ("019a-lru-1", "019a-lru-1")
+        # Touching the oldest entry promotes it so the second-oldest is evicted instead.
+        self.assertEqual(tools_of(codex_request("compaction", first))[1], expected[first])
+        extra = (f"019a-lru-{limit}", f"019a-lru-{limit}")
+        extra_t = [{"type": "function", "name": f"tool_{limit}", "description": "Extra.", "strict": False,
+                    "parameters": {"type": "object", "properties": {}}}]
+        expected[extra] = tools_of(codex_request("turn", extra, extra_t))[1]
+        self.assertEqual(len(responses._kept_prompt_tools_lru), limit)
+        self.assertIsNone(tools_of(codex_request("compaction", second))[1])
+        self.assertEqual(tools_of(codex_request("compaction", first))[1], expected[first])
+        self.assertEqual(tools_of(codex_request("compaction", extra))[1], expected[extra])
+        for i in range(2, limit):
+            conv = (f"019a-lru-{i}", f"019a-lru-{i}")
+            self.assertEqual(tools_of(codex_request("compaction", conv))[1], expected[conv])
+
+    def test_compaction_cache_evicts_oldest_when_byte_budget_exceeded(self):
+        c0 = ("019a-bytes-0", "019a-bytes-0")
+        c1 = ("019a-bytes-1", "019a-bytes-1")
+        c2 = ("019a-bytes-2", "019a-bytes-2")
+        make_tools = lambda i: [{"type": "function", "name": f"btool_{i}", "description": "x" * 120, "strict": False,
+                                 "parameters": {"type": "object", "properties": {}}}]
+        sample_bytes = len(json.dumps(request_tools({"tools": make_tools(0)})[0]).encode("utf-8"))
+        # Budget fits 2 entries, not 3.
+        with mock.patch.object(responses, "_KEPT_PROMPT_TOOLS_MAX_BYTES", sample_bytes * 2 + 16):
+            t0 = tools_of(codex_request("turn", c0, make_tools(0)))[1]
+            t1 = tools_of(codex_request("turn", c1, make_tools(1)))[1]
+            # Touch c0 so c1 becomes the LRU entry before inserting c2.
+            self.assertEqual(tools_of(codex_request("compaction", c0))[1], t0)
+            t2 = tools_of(codex_request("turn", c2, make_tools(2)))[1]
+            self.assertIsNone(tools_of(codex_request("compaction", c1))[1])
+            self.assertEqual(tools_of(codex_request("compaction", c0))[1], t0)
+            self.assertEqual(tools_of(codex_request("compaction", c2))[1], t2)
+            self.assertLessEqual(responses._kept_prompt_tools_bytes, sample_bytes * 2 + 16)
+            self.assertEqual(len(responses._kept_prompt_tools_lru), 2)
+
+    def test_compaction_cache_skips_oversized_entry_without_evicting_others(self):
+        small_a = [{"type": "function", "name": "small_a", "description": "ok", "strict": False,
+                    "parameters": {"type": "object", "properties": {}}}]
+        small_b = [{"type": "function", "name": "small_b", "description": "ok", "strict": False,
+                    "parameters": {"type": "object", "properties": {}}}]
+        huge = [{"type": "function", "name": "huge", "description": "z" * 1024, "strict": False,
+                 "parameters": {"type": "object", "properties": {}}}]
+        c = ("019a-c", "019a-c")
+        small_bytes = len(json.dumps(request_tools({"tools": small_a})[0]).encode("utf-8"))
+        with mock.patch.object(responses, "_KEPT_PROMPT_TOOLS_MAX_BYTES", small_bytes * 3):
+            tools_of(codex_request("turn", A, small_a))
+            want_b = tools_of(codex_request("turn", B, small_b))[1]
+            # Oversized entry for C is skipped without evicting A or B.
+            tools_of(codex_request("turn", c, huge))
+            self.assertIsNone(tools_of(codex_request("compaction", c))[1])
+            self.assertEqual(tools_of(codex_request("compaction", B))[1], want_b)
+            # Oversized update for A drops A's stale entry without evicting B.
+            tools_of(codex_request("turn", A, huge))
+            self.assertIsNone(tools_of(codex_request("compaction", A))[1])
+            self.assertEqual(tools_of(codex_request("compaction", B))[1], want_b)
+            self.assertEqual(responses._kept_prompt_tools_bytes, len(json.dumps(want_b).encode("utf-8")))
+
+    def test_compaction_cache_concurrent_access_preserves_isolation(self):
+        """Concurrent prompt_made/prompt_tools calls across distinct conversations stay consistent and isolated."""
+        n_threads = 8
+        barrier = threading.Barrier(n_threads)
+        errors = []
+
+        def worker(idx):
+            conv = (f"019a-mt-{idx}", f"019a-mt-{idx}")
+            t = [{"type": "function", "name": f"mt_tool_{idx}", "description": f"Thread {idx}.", "strict": False,
+                  "parameters": {"type": "object", "properties": {}}}]
+            want = request_tools({"tools": t})[0]
+            try:
+                barrier.wait(timeout=5.0)
+                for _ in range(100):
+                    prompt_made(codex_request("turn", conv, t), want)
+                    got = prompt_tools(codex_request("compaction", conv), None)
+                    if got != want:
+                        errors.append((idx, got, want))
+                        return
+            except Exception as exc:
+                errors.append((idx, repr(exc)))
+
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(n_threads)]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join(timeout=10.0)
+            self.assertFalse(th.is_alive())
+        self.assertEqual(errors, [])
+
 
 class NoLeakedSampler(unittest.TestCase):
     """Test isolation: a stopped server stops its hardware sampler.  Every Service these tests started used to leave one
@@ -395,7 +502,7 @@ class Server(unittest.TestCase):
                           headers={"Content-Type": "application/json", **(headers or {})})
                 r = self.response = c.getresponse()
                 raw = r.read().decode()
-            if r.getheader("Content-Type") == "text/event-stream":
+            if (r.getheader("Content-Type") or "").startswith("text/event-stream"):
                 events = []
                 for block in raw.split("\n\n"):
                     lines = block.strip().splitlines()
@@ -1065,6 +1172,32 @@ class ForcedToolChoice(Server):
                 self.assertEqual([o["type"] for o in r["output"]], ["message"])
                 self.assertEqual(log.getvalue().count("[strata] tool_choice"), 1, log.getvalue())
 
+    def test_none_keeps_the_tools_in_the_prompt_and_reads_no_call(self):
+        """#8649 / #7546: "none" renders the same prompt as absent / "auto" (the cached prefix) and no function_call
+        comes back even when the model writes a valid call for a declared tool."""
+        call = "</think>\n\n<tool_call>\n<function=exec_command>\n<parameter=cmd>\ncat a.txt\n</parameter>\n" \
+               "</function>\n</tool_call>"
+
+        def says_call(ids, max_new, sampling, cancel, embeddings=None):
+            self.engine.prompts.append(list(ids))
+            for t in (self.tok.encode(call, parse_special=True) + self.tok.encode("<|im_end|>", parse_special=True))[:max_new]:
+                if cancel.is_set():
+                    return
+                yield t
+        first_prompt = None
+        for extra in ({}, {"tool_choice": "auto"}, {"tool_choice": "none"}):
+            with self.subTest(extra=extra):
+                self.engine.prompts, self.engine.generate = [], says_call
+                code, r = self.post(self.request(**extra))
+                self.assertEqual(code, 200, r)
+                self.assertEqual([o["type"] for o in r["output"]],
+                                 ["message"] if extra.get("tool_choice") == "none" else ["function_call"], r)
+                self.assertIn("Runs a command.", self.tok.decode(self.engine.prompts[0]))   # tools: also under "none"
+                if first_prompt is not None:
+                    self.assertEqual(self.engine.prompts[0], first_prompt)      # identical prefix
+                else:
+                    first_prompt = self.engine.prompts[0]
+
     def test_a_too_long_compaction_prompt_keeps_the_force_on_its_second_try(self):
         """The fallback of #924 renders the request again: the opening must be in that prompt too."""
         self.svc.codex_compaction_cache = True
@@ -1129,14 +1262,14 @@ class CodexCompactionOverHttp(Server):
 
     def setUp(self):
         super().setUp()
-        responses._kept_prompt_tools = (None, None)
+        responses._reset_kept_prompt_tools()
         self.svc.codex_compaction_cache = True       # opt-in (#924)
         self.parser_tools = []
         run = self.svc.run
 
-        def recorded(ids, thinking, tools, *rest):
+        def recorded(ids, thinking, tools, *rest, **kw):
             self.parser_tools.append(tools)
-            return run(ids, thinking, tools, *rest)
+            return run(ids, thinking, tools, *rest, **kw)
         self.svc.run = recorded
 
     def compaction(self, meta, output="before", between=None, **extra):
@@ -1190,6 +1323,24 @@ class CodexCompactionOverHttp(Server):
         self.assertEqual(again, plain)
         self.assertEqual(self.parser_tools[-1], None)
 
+
+    def test_a_compaction_with_tool_choice_none_keeps_the_kept_tools_and_parses_no_call(self):
+        """#8649 / #7546 on the cached route: the compaction request sends tools: [] with tool_choice "none" - the kept
+        conversation tools stay in the prompt (the cache's whole point), the parser gets none and parse_tools=False,
+        and the model's tool-call markup comes back as plain text (zero function_call)."""
+        seen, run = [], self.svc.run
+
+        def recorded(ids, thinking, tools, *rest, **kw):
+            seen.append((tools, kw.get("parse_tools")))
+            return run(ids, thinking, tools, *rest, **kw)
+        self.svc.run = recorded
+        self.addCleanup(setattr, self.svc, "run", run)
+        prompt, code, r = self.compaction(codex_meta("compaction"), tool_choice="none")
+        self.assertEqual(code, 200, r)
+        self.assertTrue(prompt.startswith(self.first_prompt + CALL + "<|im_end|>"))   # the cached conversation ...
+        self.assertIn("Runs a command.", prompt[:prompt.index("<|im_end|>")])          # ... with its tools shown
+        self.assertEqual(seen[-1], (None, False))               # parser: the request's tools (none), no call parsing
+        self.assertNotIn("function_call", [o["type"] for o in r["output"]], r)
 
     def test_a_request_that_fails_leaves_the_kept_tools_as_they_were(self):
         before, code, r = self.compaction(codex_meta("compaction"))
@@ -1322,6 +1473,311 @@ class ServerCancel(Server):
         self.assertNotIn("malformed", log)
         self.assertNotIn("Traceback", log)
         self.assertEqual(state, "error")                 # the 503 nobody reads: known, and named in the pull request
+
+
+class AssemblerSnapshots(unittest.TestCase):
+    """Bounded shallow cloning in Assembler produces the exact same event stream and isolation as copy.deepcopy."""
+
+    @staticmethod
+    def _sample_request():
+        tools = [
+            *TOOLS,
+            {"type": "custom", "name": "apply_patch", "description": "Edit files."},
+            {"type": "tool_search", "execution": "client", "description": "Find tools."},
+            *[{"type": "function", "name": f"fn_{i}", "description": f"Function {i}.", "strict": False,
+               "parameters": {"type": "object", "properties": {"arg": {"type": "string", "enum": ["a", "b"]}}}}
+              for i in range(8)],
+        ]
+        return {
+            "model": "m",
+            "instructions": "You are helpful.",
+            "reasoning": {"effort": "medium", "summary": None},
+            "tools": tools,
+            "metadata": {"session": "s1"},
+            "text": {"format": {"type": "text"}},
+            "temperature": 0.2,
+            "top_p": 0.9,
+            "max_output_tokens": 512,
+        }
+
+    @staticmethod
+    def _run_sequence(asm_cls, mode: str):
+        req = AssemblerSnapshots._sample_request()
+        names = {
+            "exec_command": (None, "exec_command", "function"),
+            "apply_patch": (None, "apply_patch", "custom"),
+            "tool_search": (None, "tool_search", "tool_search"),
+        }
+        seq = {"n": 0}
+
+        def fixed_id(prefix):
+            seq["n"] += 1
+            return f"{prefix}_{seq['n']}"
+
+        with mock.patch.object(responses, "new_id", side_effect=fixed_id), \
+                mock.patch.object(responses.time, "time", return_value=1700000000):
+            asm = asm_cls(req, "m", 120, names, encrypted=True)
+            events = []
+            events += asm.start()
+            events.append(asm.in_progress())
+            events += asm.feed(Event("reasoning", "plan "))
+            events += asm.feed(Event("reasoning", "step"))
+            events += asm.feed(Event("content", "Hello "))
+            events += asm.feed(Event("content", "world"))
+            fc = ToolCall("exec_command", {"cmd": "ls"}, id="call_fc_1")
+            events += asm.feed(Event("tool_start", call=fc))
+            events += asm.feed(Event("tool_args", text='{"cmd":', call=fc))
+            events += asm.feed(Event("tool_args", text='"ls"}', call=fc))
+            events += asm.feed(Event("tool_call", call=fc))
+            ctc = ToolCall("apply_patch", {"input": "*** Begin Patch\n"}, id="call_ctc_1")
+            events += asm.feed(Event("tool_start", call=ctc))
+            events += asm.feed(Event("tool_call", call=ctc))
+            tsc = ToolCall("tool_search", {"query": "read", "paths": ["a/b.py"]}, id="call_tsc_1")
+            events += asm.feed(Event("tool_start", call=tsc))
+            events += asm.feed(Event("tool_call", call=tsc))
+            done = {"finish": "length" if mode == "incomplete" else "stop",
+                    "prompt_tokens": 120, "reused": 80, "completion_tokens": 45, "reasoning_tokens": 12}
+            if mode == "failed":
+                events.append(asm.failed("engine interrupted", "server_error"))
+            else:
+                events += asm.finish(done)
+        return asm, events
+
+    def test_event_stream_matches_deepcopy_baseline(self):
+        class DeepCopyAssembler(Assembler):
+            @staticmethod
+            def _clone_part(part: dict) -> dict:
+                return copy.deepcopy(part)
+
+            @classmethod
+            def _clone_item(cls, item: dict) -> dict:
+                return copy.deepcopy(item)
+
+            def snapshot(self) -> dict:
+                return copy.deepcopy(self.response)
+
+        for mode in ("completed", "incomplete", "failed"):
+            with self.subTest(mode=mode):
+                _, shallow_events = self._run_sequence(Assembler, mode)
+                _, deep_events = self._run_sequence(DeepCopyAssembler, mode)
+                self.assertEqual(shallow_events, deep_events)
+
+    def test_emitted_snapshots_and_items_stay_isolated_after_subsequent_mutations(self):
+        asm, events = self._run_sequence(Assembler, "completed")
+        created = events[0]
+        self.assertEqual(created["type"], "response.created")
+        self.assertEqual(created["response"]["status"], "in_progress")
+        self.assertEqual(created["response"]["output"], [])
+        self.assertIsNone(created["response"]["usage"])
+        self.assertNotIn("completed_at", created["response"])
+
+        keepalive = events[2]
+        self.assertEqual(keepalive["type"], "response.in_progress")
+        self.assertEqual(keepalive["response"]["output"], [])
+
+        added_items = [e for e in events if e["type"] == "response.output_item.added"]
+        done_items = [e for e in events if e["type"] == "response.output_item.done"]
+        self.assertEqual(len(added_items), 5)
+        self.assertEqual(len(done_items), 5)
+        # Reasoning item: added snapshot stays in_progress with empty text and no encrypted_content.
+        self.assertEqual(added_items[0]["item"]["status"], "in_progress")
+        self.assertEqual(added_items[0]["item"]["content"][0]["text"], "")
+        self.assertNotIn("encrypted_content", added_items[0]["item"])
+        self.assertEqual(done_items[0]["item"]["status"], "completed")
+        self.assertEqual(done_items[0]["item"]["content"][0]["text"], "plan step")
+        self.assertTrue(done_items[0]["item"]["encrypted_content"].startswith(ENCRYPTED_PREFIX))
+        # Message item & content part: added snapshots remain empty after streaming & closing.
+        self.assertEqual(added_items[1]["item"]["status"], "in_progress")
+        self.assertEqual(added_items[1]["item"]["content"], [])
+        part_added = next(e for e in events if e["type"] == "response.content_part.added")
+        part_done = next(e for e in events if e["type"] == "response.content_part.done")
+        self.assertEqual(part_added["part"]["text"], "")
+        self.assertEqual(part_done["part"]["text"], "Hello world")
+        # Function / custom / tool_search calls: added snapshots keep empty payloads.
+        self.assertEqual(added_items[2]["item"]["arguments"], "")
+        self.assertEqual(done_items[2]["item"]["arguments"], '{"cmd":"ls"}')
+        self.assertEqual(added_items[3]["item"]["input"], "")
+        self.assertEqual(done_items[3]["item"]["input"], "*** Begin Patch\n")
+        self.assertEqual(added_items[4]["item"]["arguments"], {})
+        self.assertEqual(done_items[4]["item"]["arguments"], {"query": "read", "paths": ["a/b.py"]})
+
+        # Caller mutation of the final response snapshot must not leak back into Assembler or earlier events.
+        final_resp = events[-1]["response"]
+        final_resp["output"][1]["content"][0]["text"] = "mutated"
+        final_resp["output"][1]["content"][0]["annotations"].append({"x": 1})
+        final_resp["output"][4]["arguments"]["paths"].append("mutated.py")
+        final_resp["usage"]["input_tokens_details"]["cached_tokens"] = 999
+        self.assertEqual(asm.response["output"][1]["content"][0]["text"], "Hello world")
+        self.assertEqual(asm.response["output"][1]["content"][0]["annotations"], [])
+        self.assertEqual(asm.response["output"][4]["arguments"]["paths"], ["a/b.py"])
+        self.assertEqual(asm.response["usage"]["input_tokens_details"]["cached_tokens"], 80)
+        self.assertEqual(done_items[1]["item"]["content"][0]["text"], "Hello world")
+
+
+# Minimal Muse-Glimmer-shaped Jinja template enforcing Muse's tool-name requirement
+# (`tool message has no name and no matching tool_call_id`, #11839).
+MUSE_TOOL_NAME_TEMPLATE = (
+    "{{ bos_token }}"
+    "{%- for m in messages -%}"
+    "{%- if m.role == 'user' -%}<|start|>user<|message|>{{ m.content }}<|eot|>"
+    "{%- elif m.role == 'assistant' -%}<|start|>assistant"
+    "{%- if m.content %} to=commentary<|message|>{{ m.content }}<|eom|>{% endif %}"
+    "{%- for c in m.tool_calls or [] %} to={{ c.function.name }}<|message|>"
+    "<atem:function_calls><atem:invoke name=\"{{ c.function.name }}\"></atem:invoke></atem:function_calls>"
+    "{%- if not loop.last %}<|eom|>{% else %}<|eot|>{% endif %}{% endfor %}"
+    "{%- if not (m.tool_calls or []) %}<|eot|>{% endif %}"
+    "{%- elif m.role == 'tool' -%}"
+    "{%- if not m.name %}{{ raise_exception('tool message has no name and no matching tool_call_id') }}{% endif -%}"
+    "<|start|>{{ m.name }} to=assistant<|message|>{{ m.content }}<|eot|>"
+    "{%- endif -%}"
+    "{%- endfor -%}"
+    "{%- if add_generation_prompt %}<|start|>assistant{% endif -%}"
+)
+
+
+class AssistantTextBetweenCallAndOutput(unittest.TestCase):
+    """#11839: assistant text between a function_call and its function_call_output stays on the same turn."""
+
+    def test_text_after_call_matches_text_before_call_on_muse(self):
+        frontend.use_family("muse")
+        self.addCleanup(frontend.use_family, None)
+        user = {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "list files"}]}
+        call = {"type": "function_call", "call_id": "c1", "name": "Bash", "arguments": '{"command":"ls"}'}
+        text = {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Listing."}]}
+        out = {"type": "function_call_output", "call_id": "c1", "output": "a.py"}
+
+        after = input_messages({"model": "muse-glimmer-1.5-30b", "input": [user, call, text, out]})
+        before = input_messages({"model": "muse-glimmer-1.5-30b", "input": [user, text, call, out]})
+        self.assertEqual(after, before)
+        self.assertEqual(after, [
+            {"role": "user", "content": "list files"},
+            {"role": "assistant", "content": "Listing.", "tool_calls": [
+                {"function": {"name": "Bash", "arguments": {"command": "ls"}}}]},
+            {"role": "tool", "content": "a.py", "name": "Bash"},
+        ])
+
+    def test_two_calls_then_text_then_reversed_outputs_and_text_after_result(self):
+        frontend.use_family("muse")
+        self.addCleanup(frontend.use_family, None)
+        msgs = input_messages({"input": [
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "check both"}]},
+            {"type": "function_call", "call_id": "c1", "name": "Bash", "arguments": '{"command":"ls"}'},
+            {"type": "function_call", "call_id": "c2", "name": "Read", "arguments": '{"path":"a.py"}'},
+            {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Checking."}]},
+            {"type": "function_call_output", "call_id": "c2", "output": "print(1)"},
+            {"type": "function_call_output", "call_id": "c1", "output": "a.py"},
+            {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Done."}]},
+        ]})
+        self.assertEqual([m["role"] for m in msgs], ["user", "assistant", "tool", "tool", "assistant"])
+        self.assertEqual(msgs[1]["content"], "Checking.")
+        self.assertEqual([c["function"]["name"] for c in msgs[1]["tool_calls"]], ["Bash", "Read"])
+        self.assertEqual([(m["name"], m["content"]) for m in msgs[2:4]], [("Bash", "a.py"), ("Read", "print(1)")])
+        self.assertEqual(msgs[4], {"role": "assistant", "content": "Done."})
+
+    def test_interleaved_and_multi_text_cases_and_preserved_turn_boundaries(self):
+        frontend.use_family("muse")
+        self.addCleanup(frontend.use_family, None)
+        # Text before and after a call stays in one assistant turn so the output keeps its name.
+        both = input_messages({"input": [
+            {"type": "message", "role": "user", "content": "go"},
+            {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "First."}]},
+            {"type": "function_call", "call_id": "c1", "name": "Bash", "arguments": "{}"},
+            {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Second."}]},
+            {"type": "function_call_output", "call_id": "c1", "output": "ok"},
+        ]})
+        self.assertEqual([m["role"] for m in both], ["user", "assistant", "tool"])
+        self.assertEqual(both[1]["content"], "First.\nSecond.")
+        self.assertEqual(both[2]["name"], "Bash")
+
+        # Text between two calls of the same turn keeps both calls and reorders/names their outputs.
+        between = input_messages({"input": [
+            {"type": "message", "role": "user", "content": "go"},
+            {"type": "function_call", "call_id": "c1", "name": "Bash", "arguments": "{}"},
+            {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Mid."}]},
+            {"type": "function_call", "call_id": "c2", "name": "Read", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "c2", "output": "r2"},
+            {"type": "function_call_output", "call_id": "c1", "output": "r1"},
+        ]})
+        self.assertEqual([m["role"] for m in between], ["user", "assistant", "tool", "tool"])
+        self.assertEqual(between[1]["content"], "Mid.")
+        self.assertEqual([(m["name"], m["content"]) for m in between[2:]], [("Bash", "r1"), ("Read", "r2")])
+
+        # Reasoning before call + text after call matches reasoning + text + call byte-for-byte.
+        rs = {"type": "reasoning", "content": [{"type": "reasoning_text", "text": "plan"}]}
+        fc = {"type": "function_call", "call_id": "c1", "name": "Bash", "arguments": "{}"}
+        tx = {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Listing."}]}
+        out = {"type": "function_call_output", "call_id": "c1", "output": "a.py"}
+        self.assertEqual(
+            input_messages({"input": [{"role": "user", "content": "go"}, rs, fc, tx, out]}),
+            input_messages({"input": [{"role": "user", "content": "go"}, rs, tx, fc, out]}),
+        )
+
+        # Empty assistant text between call and output does not split the turn.
+        empty = input_messages({"input": [
+            {"role": "user", "content": "go"}, fc,
+            {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": ""}]}, out,
+        ]})
+        self.assertEqual([m["role"] for m in empty], ["user", "assistant", "tool"])
+        self.assertEqual(empty[2]["name"], "Bash")
+
+        # An agent_message arriving after the call+text still waits until after the call's output.
+        agent_msg = {"type": "agent_message", "author": "/root", "recipient": "/root/w", "content": "ping"}
+        held = input_messages({"input": [{"role": "user", "content": "go"}, fc, tx, agent_msg, out]})
+        self.assertEqual([m["role"] for m in held], ["user", "assistant", "tool", "user"])
+        self.assertEqual(held[2]["name"], "Bash")
+
+        # Consecutive assistant messages without tool calls remain separate turns.
+        plain = input_messages({"input": [
+            {"role": "user", "content": "go"},
+            {"type": "message", "role": "assistant", "content": "One."},
+            {"type": "message", "role": "assistant", "content": "Two."},
+        ]})
+        self.assertEqual(plain, [
+            {"role": "user", "content": "go"},
+            {"role": "assistant", "content": "One."},
+            {"role": "assistant", "content": "Two."},
+        ])
+
+    def test_http_muse_streaming_and_non_streaming_render_identically(self):
+        frontend.use_family("muse")
+        self.addCleanup(frontend.use_family, None)
+        user = {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "list files"}]}
+        call = {"type": "function_call", "call_id": "c1", "name": "Bash", "arguments": '{"command":"ls"}'}
+        text = {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Listing."}]}
+        out = {"type": "function_call_output", "call_id": "c1", "output": "a.py"}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tpl_path = Path(tmp) / "chat_template.jinja"
+            tpl_path.write_text(MUSE_TOOL_NAME_TEMPLATE, encoding="utf-8")
+            tpl = ChatTemplate(tpl_path)
+            tok = ByteTokenizer()
+            eng = MockEngine(tok, " to=user<|message|>Found a.py.<|eot|>", max_context=4096)
+            svc = Service(eng, tok, tpl, model_name="muse-glimmer-1.5-30b")
+            httpd = serve(svc, port=0)
+            try:
+                port = httpd.server_address[1]
+                for stream in (False, True):
+                    prompts = {}
+                    for label, items in (("after", [user, call, text, out]), ("before", [user, text, call, out])):
+                        eng.last_prompt = None
+                        c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+                        try:
+                            with contextlib.redirect_stdout(io.StringIO()):
+                                c.request("POST", "/v1/responses", json.dumps({
+                                    "model": "muse-glimmer-1.5-30b", "stream": stream, "input": items,
+                                }).encode(), {"Content-Type": "application/json"})
+                                r = c.getresponse()
+                                raw = r.read().decode()
+                        finally:
+                            c.close()
+                        self.assertEqual(r.status, 200, (stream, label, raw))
+                        prompts[label] = tok.decode(eng.last_prompt)
+                        self.assertIn("to=commentary<|message|>Listing.<|eom|>", prompts[label])
+                        self.assertIn("<|start|>Bash to=assistant<|message|>a.py<|eot|>", prompts[label])
+                    self.assertEqual(prompts["after"], prompts["before"])
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
 
 
 if __name__ == "__main__":

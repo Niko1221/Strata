@@ -27,4 +27,37 @@ inline const char* batch_rows_error(const int* rows, int S, const int64_t* pos, 
     return nullptr;
 }
 
+/// Compact a window in place. source[i] is the old row of retained row i; the
+/// predicate sees the slot and its row number within a contiguous run.
+template<class Keep>
+inline int batch_select_rows(int* rows, int32_t* tokens, int64_t* pos, int count, int* source, Keep keep) {
+    int n = 0, first = 0, last = -1;
+    for (int t = 0; t < count; ++t) {
+        if (rows[t] != last) { last = rows[t]; first = t; }
+        if (!keep(last, t - first)) continue;
+        source[n] = t;
+        rows[n] = last;
+        tokens[n] = tokens[t];
+        pos[n++] = pos[t];
+    }
+    return n;
+}
+
+/// A split handoff is three planes, not an array of row structs. Even dropping
+/// just the last row moves bo and inj. Ordered source indices only move data
+/// left; each individual move must support overlap.
+template<class Move>
+inline void batch_repack_handoff(int old_count, int count, const int* source, int64_t embd, int64_t hc, Move move) {
+    int64_t offset = 0;
+    const int64_t widths[] = {hc * embd, embd, hc};
+    for (const int64_t width : widths) {
+        for (int i = 0; i < count; ++i) {
+            const int64_t dst = offset * count + i * width;
+            const int64_t src = offset * old_count + source[i] * width;
+            if (src != dst) move(dst, src, width);
+        }
+        offset += width;
+    }
+}
+
 }  // namespace strata::core

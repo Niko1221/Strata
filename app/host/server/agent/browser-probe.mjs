@@ -31,17 +31,39 @@ export function browserCandidates(platform = process.platform, env = process.env
   ];
 }
 
+const BROWSER_CACHE_TTL_MS = 60_000;
+const browserCache = new Map();
+
+export function clearBrowserCache() {
+  browserCache.clear();
+}
+
 /** @returns {{found: boolean, name: string|null, path: string|null}} */
-export function findBrowser({ platform = process.platform, env = process.env, exists = existsSync } = {}) {
+export function findBrowser({ platform = process.platform, env = process.env, exists = existsSync, whichImpl = spawnSync, cache = exists === existsSync, now = Date.now } = {}) {
+  const cacheKey = cache
+    ? `${platform}|${env?.STRATA_BROWSER_PATH ?? ''}|${env?.PROGRAMFILES ?? ''}|${env?.['PROGRAMFILES(X86)'] ?? ''}|${env?.LOCALAPPDATA ?? ''}|${env?.PATH ?? ''}`
+    : null;
+  if (cacheKey) {
+    const cached = browserCache.get(cacheKey);
+    if (cached && now() - cached.at < BROWSER_CACHE_TTL_MS) return { ...cached.value };
+  }
   const hit = browserCandidates(platform, env).find(c => exists(c.path));
-  if (hit) return { found: true, name: hit.name, path: hit.path };
-  if (platform === 'linux') {
+  let result = hit ? { found: true, name: hit.name, path: hit.path } : null;
+  if (!result && platform === 'linux') {
     for (const [name, bin] of [['Google Chrome', 'google-chrome'], ['Microsoft Edge', 'microsoft-edge'], ['Chromium', 'chromium']]) {
-      const r = spawnSync('which', [bin], { encoding: 'utf8' });
-      if (r.status === 0 && r.stdout.trim()) return { found: true, name, path: r.stdout.trim() };
+      const r = whichImpl('which', [bin], { encoding: 'utf8' });
+      if (r.status === 0 && r.stdout.trim()) {
+        result = { found: true, name, path: r.stdout.trim() };
+        break;
+      }
     }
   }
-  return { found: false, name: null, path: null };
+  result ??= { found: false, name: null, path: null };
+  if (cacheKey) {
+    browserCache.set(cacheKey, { at: now(), value: result });
+    if (browserCache.size > 8) browserCache.delete(browserCache.keys().next().value);
+  }
+  return { ...result };
 }
 
 /**

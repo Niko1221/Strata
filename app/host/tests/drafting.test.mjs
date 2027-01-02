@@ -35,11 +35,11 @@ test('the Models screen offers the choice next to context, DFlash2 only for Qwen
   assert.match(screen, /draftingOptions\(selectedSize\.sourceFamily \?\? selectedFamily\?\.family, native\?\.capabilities\?\.dflash2\)/);
   assert.match(screen, /draftingWords: Record<string, string> = \{ auto: 'Auto \(recommended\)', mtp: 'MTP', dflash2: 'DFlash2', off: 'Off' \}/);
   const row = screen.slice(screen.indexOf('<div className="native-choice__row">'), screen.indexOf('{roleCards.length > 1 ? <GpuRoles'));
-  assert.ok(row.indexOf('Conversation context') < row.indexOf('tr("Drafting")') && row.indexOf('tr("Drafting")') < row.indexOf('Computer use'), 'in the same row, between context and computer use');
-  assert.match(row, /<Select ariaLabel=\{tr\("Drafting"\)\}/, 'the existing Select, no new component');
+  assert.ok(row.indexOf('Conversation context') < row.indexOf('<DrafterPicker') && row.indexOf('<DrafterPicker') < row.indexOf('Computer use'), 'in the same row, between context and computer use');
+  assert.ok(read('../src/components/DrafterPicker.tsx').includes("<Select ariaLabel={tr('Drafting')}"), 'the picker reuses the keyboard-friendly Select');
   assert.match(screen, /setDrafting\(installed\.drafting \?\? 'auto'\)/, 'a model shows what it was saved with');
-  assert.match(screen, /const downloadValues = \{ \.\.\.values, \.\.\.\(draftingChoices \? \{ drafting \} : \{\}\)/);
-  assert.match(screen, /\.\.\.\(draftingChoices \? \{ values: \{ drafting \} \} : \{\}\)/);
+  assert.match(screen, /const downloadValues = \{ \.\.\.values, (?:\.\.\.\(downloadDir \? \{ data_dir: downloadDir \} : \{\}\), )?\.\.\.\(draftingChoices \? \{ drafting \} : \{\}\)/);
+  assert.match(screen, /\.\.\.\(draftingChoices \? \{ values: \{ drafting \} \} : isLingSelected && \(lingMtp !== \(installed\?\.lingMtp \?\? 'auto'\) \|\| lingSkip !== \(installed\?\.lingSkip \?\? 'off'\)\) \? \{ values: \{ \.\.\.\(lingMtp !== \(installed\?\.lingMtp \?\? 'auto'\) \? \{ ling_mtp: lingMtp \} : \{\}\), \.\.\.\(lingSkip !== \(installed\?\.lingSkip \?\? 'off'\) \? \{ ling_skip: lingSkip \} : \{\}\) \} \} : (?:isQ4Selected && .*? \} \} : )?\{\}\)/);
   assert.match(screen, /Choosing MTP downloads its drafter: about \{0\} GB, once\./);
   assert.match(screen, /Choosing DFlash2 downloads its drafter: about \{0\} GB, once\./);
   assert.match(screen, /resolveDrafter\(drafting, selectedSize\?\.sourceFamily \?\? selectedFamily\?\.family, native\?\.capabilities\?\.dflash2, splitCards\)/, 'the fit uses the drafter that is chosen, and the split word counts only with two or more cards');
@@ -66,19 +66,19 @@ test('the host asks Control before a load, and Control decides (the app never re
   await assert.rejects(failing.draftingFetch({ configPath: 'x' }), /DFlash2 download did not finish/);
 });
 
-test('a load fetches the drafter first, never stops for it, and says what ran', () => {
+test('explicit preparation fetches only an approved drafter and reports what ran', () => {
   const source = read('../server/native-control.mjs');
-  const prepare = source.slice(source.indexOf('async function prepareDrafter'), source.indexOf('function rememberSetting'));
+  const prepare = source.slice(source.indexOf('function rememberDrafting'), source.indexOf('function rememberSetting'));
   assert.match(prepare, /rememberSetting\(configFile,'drafting',asked===null\|\|asked==='auto'\?null:asked\)/, 'the choice is kept for the next load');
-  assert.match(prepare, /drafts\?\.needed!==true\)return/, 'only what Control says is needed is downloaded: DFlash2 for Auto and DFlash2, nothing for MTP and Off');
+  assert.match(prepare, /drafts\?\.needed!==true\|\|args\.downloadDrafter!==true\)return/, 'only what Control says is needed, and only when the person asked (#7918: a Load never downloads a drafter by itself)');
   assert.match(prepare, /control\.draftingFetch\(/);
   assert.match(prepare, /catch\(error\)\{if\(job\.state==='running'\)\{job\.drafterNote=error\.message;/, 'a failed download leaves the MTP and the job says so');
-  assert.match(source, /await prepareDrafter\(job,args,cfg,configFile,drafts,\{noSplit\}\)/);
-  assert.match(source, /drafts\?\.mtp_needed===true&&\(args\.values\?\.drafting!==undefined\|\|\(drafts\.split===true\|\|args\.firstLoad===true\)&&[\s\S]*?\{[\s\S]*?await installMtpLayer/, 'a switch to the MTP fetches its layer once, from the Models screen own Load (and a plain Auto load when the plan says split, or the first load after a setup)');
+  assert.match(source, /const preparing=prepareDrafter\(job,args,cfg,configFile,drafts,\{noSplit\}\);[\s\S]*?await preparing;/);
+  assert.match(source, /args\.downloadDrafter===true&&drafts\?\.mtp_needed===true&&\(args\.values\?\.drafting!==undefined\|\|\(drafts\.split===true\|\|args\.firstLoad===true\)&&[\s\S]*?\{[\s\S]*?await installMtpLayer/, 'a switch to the MTP fetches its layer once, from the Models screen own Load (and a plain Auto load when the plan says split, or the first load after a setup)');
   assert.match(source, /async function noteDrafting\(job,instance,key\)/);
   assert.match(source, /instance\.status='ready';instance\.phase='idle';await noteDrafting\(job,instance,key\)/);
-  assert.match(source, /typeof choice==='string'&&typeof control\.draftingPlan==='function'/, 'the plan lists the drafter Control says is needed');
-  assert.match(source, /drafting:cfg\.drafting\?\?'auto'/, 'the installed model reports its saved choice');
+  assert.match(source, /typeof choice\s*===\s*'string'\s*&&\s*typeof control\.draftingPlan\s*===\s*'function'/, 'the plan lists the drafter Control says is needed');
+  assert.match(source, /drafting:!isNativeStrata\(cfg\)&&cfg\.mtp===false\?'off':cfg\.drafting\?\?'auto'/, 'the installed model reports its saved choice');
 });
 
 test('every sentence of the Drafting choice is in the catalog in all nine languages, with the same slots', () => {
@@ -124,14 +124,15 @@ test('the Drafting dropdown exists only where there is something to choose: Qwen
   assert.deepEqual(draftingChoices('qwen', true), all);
   assert.deepEqual(draftingChoices('gyro', true), all);
   assert.deepEqual(draftingChoices('unsloth', true), all, "Unsloth's quantizations are the same weights (DFlash2 measured on UD-Q4_K_XL)");
-  for (const family of ['coder', 'swift', 'nvfp4', 'qwen36', undefined]) assert.equal(draftingChoices(family, true), null, `${family}, served`);
+  assert.deepEqual(draftingChoices('coder', true), all, 'the Coder has the dropdown (owner 2026-12-15: Auto = DFlash2 + menu)');
+  for (const family of ['swift', 'nvfp4', 'qwen36', undefined]) assert.equal(draftingChoices(family, true), null, `${family}, served`);
   // the app learns it from Control, once, and false until Control answers
   const host = read('../server/native-control.mjs');
   assert.match(host, /dflash2:dflash2Served===true,dflash2Support,dflash2Selq4,dflash2Split\}/);
   assert.match(host, /dflash2Served=p\.serves===true/);
   assert.match(host, /function probeDrafting\(\)\{if\(!packaged\|\|dflash2Served!==null/);
   const screen = read('../src/components/NativeModels.tsx');
-  assert.match(screen, /\{tr\(draftingChoices \? <div className="native-choice__col">/, 'no choices: no column');
+  assert.ok(screen.includes('{draftChoices && <DrafterPicker'), 'no choices: no column');
 });
 
 test('Settings > Native engine settings hides the Drafting row where it has no choice; no row is kept for one model only', () => {
@@ -143,10 +144,10 @@ test('Settings > Native engine settings hides the Drafting row where it has no c
 
 test('the DFlash2 drafter is fetched only by the Models screen own Load: a restart, a tuning run or any other load never downloads', () => {
   const source = read('../server/native-control.mjs');
-  const prepare = source.slice(source.indexOf('async function prepareDrafter'), source.indexOf('function rememberSetting'));
+  const prepare = source.slice(source.indexOf('function rememberDrafting'), source.indexOf('function rememberSetting'));
   assert.match(prepare, /asked===undefined\|\|drafts\?\.needed!==true/, 'no explicit choice in this job: return before any fetch');
   const loadScreen = read('../src/components/NativeModels.tsx');
-  assert.match(loadScreen, /\.\.\.\(draftingChoices \? \{ values: \{ drafting \} \} : \{\}\)/, 'the screen passes the choice only when it showed the dropdown');
+  assert.match(loadScreen, /\.\.\.\(draftingChoices \? \{ values: \{ drafting \} \} : isLingSelected && \(lingMtp !== \(installed\?\.lingMtp \?\? 'auto'\) \|\| lingSkip !== \(installed\?\.lingSkip \?\? 'off'\)\) \? \{ values: \{ \.\.\.\(lingMtp !== \(installed\?\.lingMtp \?\? 'auto'\) \? \{ ling_mtp: lingMtp \} : \{\}\), \.\.\.\(lingSkip !== \(installed\?\.lingSkip \?\? 'off'\) \? \{ ling_skip: lingSkip \} : \{\}\) \} \} : (?:isQ4Selected && .*? \} \} : )?\{\}\)/, 'the screen passes the choice only when it showed the dropdown');
   const tune = source.slice(source.indexOf("const loaded=await loadEngine(job,{model:args.model,multiple:false"), source.indexOf("const loaded=await loadEngine(job,{model:args.model,multiple:false") + 140);
   assert.doesNotMatch(tune, /values:/, 'the tuning run loads without a choice');
 });
@@ -178,7 +179,7 @@ test('one drafter per run: Auto is DFlash2 where the engine has it, the same wor
 
 test('a new install fetches only the drafter it will use; the fit and the slot estimates use the drafter chosen', async () => {
   const source = read('../server/native-control.mjs');
-  assert.match(source, /'gguf_dir','drafter','mtp'\]/);
+  assert.match(source, /'gguf_dir','gguf_files','prepared_beside','drafter','mtp','tier']/);
   assert.match(source, /resolveDrafter\(args\.drafting,args\.family,dflash2Served,dflash2Split\);if\(d==='dflash2'\)args=\{\.\.\.args,drafter:'dflash2'\}/, 'DFlash2: the installer leaves the MTP layer out');
   const { chooseParallel, MTP_VRAM_GB, DFLASH2_VRAM_GB } = await import('../server/native-parallel.mjs');
   assert.deepEqual([MTP_VRAM_GB, DFLASH2_VRAM_GB], [1.08, 0.89]);
@@ -248,14 +249,14 @@ test('where the all-cards split engine takes the start, Auto is the MTP in the l
   }
   const source = read('../server/native-control.mjs');
   assert.match(source, /dflash2Split=p\.split===true/, 'the probe reads the plan word');
-  assert.match(source, /drafts\?\.mtp_needed===true&&\(args\.values\?\.drafting!==undefined\|\|\(drafts\.split===true\|\|args\.firstLoad===true\)&&\(config\.drafting==null\|\|String\(config\.drafting\)\.toLowerCase\(\)==='auto'\)\)/,
+  assert.match(source, /args\.downloadDrafter===true&&drafts\?\.mtp_needed===true&&\(args\.values\?\.drafting!==undefined\|\|\(drafts\.split===true\|\|args\.firstLoad===true\)&&\(config\.drafting==null\|\|String\(config\.drafting\)\.toLowerCase\(\)==='auto'\)\)/,
     'a plain Auto load fetches the draft layer when the plan says split (or it is the first load after a setup); a saved explicit choice is left alone');
   assert.match(read('../src/lib/native.ts'), /dflash2Split\?:boolean/);
 });
 
 test('the MTP fetch the app makes names the folder of the model own files, so the installer never downloads the model again', () => {
   const source = read('../server/native-control.mjs');
-  assert.match(source, /async function installMtpLayer\(job,args,config\)\{[\s\S]*?const native=\(\(\)=>\{const a=\(config\.args\?\?\[\]\)\.map\(String\),i=a\.indexOf\('--native'\)[\s\S]*?install\(job,\{family:fam\.family,model:size\.model,drafter:'mtp',vision:args\.vision\?\?\(config\.vision\?'yes':'no'\),\.\.\.\(native\?\{gguf_dir:dirname\(native\)\}:\{\}\)\}\)/);
+  assert.match(source, /async function installMtpLayer\(job,args,config,\{keepRunning=false\}=\{\}\)\{[\s\S]*?const native=\(\(\)=>\{const a=\(config\.args\?\?\[\]\)\.map\(String\),i=a\.indexOf\('--native'\)[\s\S]*?install\(job,\{family:fam\.family,model:size\.model,drafter:'mtp',vision:args\.vision\?\?\(config\.vision\?'yes':'no'\),context:[^}]*?,\.\.\.\(mtpSourceDir\(config,native\)\?\{gguf_dir:mtpSourceDir\(config,native\)\}:\{\}\)(,\.\.\.\(keepRunning\?\{drafterOnly:true\}:\{\}\))?\}\)/);
 });
 
 test('0.2.10.1: the app plans and fetches like the Terminal (no --no-split), and Auto on a computer where Control says split is the MTP in the label and the fit', async () => {

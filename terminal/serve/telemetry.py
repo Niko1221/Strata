@@ -252,7 +252,35 @@ class _Amd:
                 "pcie_width_max": cap, "pcie_path": "%d/%d" % (read, len(hops))}
 
 
+    # Runtime power management: an idle amdgpu card suspends (~20 W less on an R9700) 5 s after its last access, and every
+    # sysfs read restarts that timer, so a once-a-second sampler kept every idle card awake for the life of the server
+    # (with the model unloaded too).  power/runtime_status and runtime_usage are PCI core files: reading them never wakes
+    # or touches the card, so they are read first:
+    #   - suspended: the card is idle; util 0, power/temp/VRAM unknown, nothing else is read;
+    #   - awake but held by no one (runtime_usage 0): read at most every IDLE_READ_S (longer than the 5 s autosuspend
+    #     delay) so the card can fall asleep between two readings; the last reading is reused in between;
+    #   - held (an engine has it) or no runtime-PM files (no Linux runtime PM, the tests' trees): read every sample.
+    IDLE_READ_S = 12.0
+
+    def _rpm(self):
+        pm = os.path.join(self.dev or "", "power")
+        return _Amd._read(pm, "runtime_status"), self._int(os.path.join(pm, "runtime_usage"))
+
     def read(self):
+        status, usage = self._rpm()
+        last = getattr(self, "_last", None)
+        if status in ("suspended", "suspending"):
+            out = {k: v for k, v in (last or {}).items() if k in ("mem_total", "power_limit") or k.startswith("pcie_")}
+            out.update({"util": 0, "mem_used": None, "temp": None, "power": None})
+            return out
+        if status == "active" and usage == 0 and last is not None and \
+                time.monotonic() - getattr(self, "_last_at", 0.0) < self.IDLE_READ_S:
+            return dict(last)
+        out = self._read_all()
+        self._last, self._last_at = dict(out), time.monotonic()
+        return out
+
+    def _read_all(self):
         own = self.dev or ""      # (#4884) a box with no amdgpu sysfs device (Windows): None readings, never a TypeError
         out = {"util": self._int(os.path.join(own, "gpu_busy_percent")),
                "mem_used": self._int(os.path.join(own, "mem_info_vram_used")),
@@ -378,7 +406,7 @@ class _AmdWin:
 
     STALL_LIMIT = 60   # consecutive 1 s samples with identical util+power before the stream is restarted
 
-    def __init__(self, index=0):
+    def __init__(self, index=0, hip_names=None):
         self.adl = _Adl()
         self.lib = self.adl.lib
         self.ctx = None
@@ -387,13 +415,15 @@ class _AmdWin:
         self.dev_code = None
         self.display_name = None
         self.integrated = False
+        self.note = None
         self.device = ctypes.c_uint(0)
         self.data = None
         self._stall = 0
         self._sig = None
+        self._bus_gen_max = None   # the highest slot-link generation PMLog's BUS_SPEED reported (see _adl_link)
         if self.lib is not None:
             try:
-                self._setup(index)
+                self._setup(index, hip_names)
             except Exception:  # noqa: BLE001 - a driver that answers oddly leaves the reader off, never the server down
                 self.adapter = None
 
@@ -403,7 +433,7 @@ class _AmdWin:
         except (AttributeError, OSError, ctypes.ArgumentError):
             return None
 
-    def _setup(self, index):
+    def _setup(self, index, hip_names=None):
         ctx = ctypes.c_void_p()
         if self._call("ADL2_Main_Control_Create", self.adl.ALLOC, 1, ctypes.byref(ctx)) != 0:
             return
@@ -417,7 +447,20 @@ class _AmdWin:
             return
         cards = _adl_cards(buf, count)
         self.card_count = len(cards)
-        pick = _pick_card([c[2] for c in cards], index, [c["name"] for c in windows_amd_cards()])
+        names = [c[2] for c in cards]
+        registry = windows_amd_cards(hip_names=hip_names)
+        # `hip_names`: the cards the HIP runtime itself enumerates, in its own order, when the server could ask the engine
+        # package (server.hip_device_names) - a card the runtime cannot run (an older AMD generation beside a 7900 XTX) is
+        # not in that list, so the Monitor's number lines up with the engine's, not the registry's (#7900XTX + RX 550: the
+        # registry lists two cards, HIP enumerates one, and the registry's order put the old card first).
+        pick = _pick_card(names, index, hip_names or [c["name"] for c in registry])
+        if pick is None:
+            # The HIP number matches no card the runtime enumerates: read the registry's biggest card rather than nothing -
+            # the Monitor showed a dead tile instead of the card that runs.
+            pick = _biggest_card_row(names, registry)
+            if pick is not None:
+                self.note = ("HIP device %d matches no card the runtime enumerates; reading the registry's biggest card instead (%s)"
+                             % (index, cards[pick][2]))
         if pick is None:
             return
         self.adapter, self.dev_code, self.display_name, self.integrated = cards[pick]
@@ -489,6 +532,7 @@ class _AmdWin:
             self.ctx = None
         self.adapter = None
         self.card_count = 0
+        self.note = None
 
     def __del__(self):
         try:
@@ -504,7 +548,7 @@ class _AmdWin:
         if d is None:
             self._start_pmlog()
             d = self._read_pmlog()
-        lanes = None
+        lanes = bus = None
         if d is not None:
             def val(sid):
                 s = d.sensors[sid]
@@ -523,6 +567,9 @@ class _AmdWin:
             lim = val(self.adl.S_TOTAL_POWERLIMIT)
             out["power_limit"] = float(lim) if lim else None
             lanes = val(self.adl.S_BUS_LANES)
+            bus = _bus_gen(val(self.adl.S_BUS_SPEED))
+            if bus is not None:
+                self._bus_gen_max = max(bus, self._bus_gen_max or 0)
         used = ctypes.c_int(0)
         if self._call("ADL2_Adapter_DedicatedVRAMUsage_Get", self.ctx, ctypes.c_int(self.adapter), ctypes.byref(used)) == 0 \
                 and used.value > 0:
@@ -534,7 +581,7 @@ class _AmdWin:
         # an integrated Radeon has no PCIe slot: Device Manager still records an internal x16 link for it (Strix Halo: Gen4 x16), which
         # is not a link the Monitor should show
         if not self.integrated:
-            out.update(_adl_link(_dm_link_map().get(self.dev_code or ""), lanes))
+            out.update(_adl_link(_dm_link_map().get(self.dev_code or ""), lanes, bus, self._bus_gen_max))
         self._watch_stall(out)
         return out
 
@@ -560,22 +607,58 @@ def _pick_card(adl_names, index, hip_names):
     return index if 0 <= index < len(adl_names) else None
 
 
-def _adl_link(dm, lanes):
-    """The link fields from Device Manager's (current speed, current width, max speed, max width) of the card and PMLog's
-    BUS_LANES.  PMLog's BUS_SPEED is the GPU's internal bus (power-saved to Gen4 at idle), so the generation is Device
-    Manager's; Device Manager's CurrentLinkWidth reports the slot's capability, so the width is BUS_LANES.  None for a
-    field that cannot be read (an APU's on-die GPU has no PCIe link)."""
+def _biggest_card_row(adl_names, registry_cards):
+    """The ADL row of the registry's card with the most VRAM: the Monitor's fallback when HIP's number cannot be matched to a
+    row (#7900XTX beside an older AMD card - the runtime skips the old one, so its number points at nothing).  None when the
+    registry names no card with a size, or no ADL row carries that name."""
+    sized = [c for c in registry_cards if c.get("vram_bytes")]
+    if not sized:
+        return None
+    biggest = max(sized, key=lambda c: c["vram_bytes"])
+    want = biggest["name"].strip().lower()
+    rows = [r for r, n in enumerate(adl_names) if n.strip().lower() == want]
+    return rows[0] if len(rows) == 1 else None
+
+
+def _bus_gen(value):
+    """PMLog's BUS_SPEED as a PCIe generation: the sensor counts from 0 (0 = Gen1 ... 4 = Gen5).  Measured on an RX 9070 XT in a
+    Gen4 slot (Ryzen 5000 root port): 3 at idle and under load, with the engine's PCIe probe at 28 GB/s (Gen4 x16).  None for no
+    or an implausible value."""
+    if value is None or not 0 <= value <= 5:
+        return None
+    return int(value) + 1
+
+
+def _adl_link(dm, lanes, bus_gen=None, bus_gen_max=None):
+    """The link fields from Device Manager's (current speed, current width, max speed, max width[, behind a switch]) of the card
+    and PMLog's BUS_LANES / BUS_SPEED.  Device Manager's CurrentLinkWidth reports the slot's capability, so the width is BUS_LANES.
+
+    The generation is Device Manager's - unless the card sits behind its own PCIe switch (an RX 9070 XT: the GPU hangs off an
+    on-board downstream port, the switch's upstream port goes to the slot; Device Manager's DeviceType 10 and 9 above the GPU).  Device Manager then reports the GPU's link to that
+    switch, which is the card's own Gen5 whatever slot it is in (an RX 9070 XT in a Gen4 slot read "Gen5 x16"), and Windows
+    records no link speed for the switch ports.  PMLog's BUS_SPEED is the slot link in that case: it is the current
+    generation (it may drop while the card idles, like NVML's), the highest one seen so far is the generation the link
+    reaches, and Device Manager's number stays aside as `pcie_own_gen` (the card's own capability, as on Linux).
+    None for a field that cannot be read (an APU's on-die GPU has no PCIe link)."""
     out = {}
     if dm:
-        cur_speed, _cur_width, max_speed, max_width = dm
+        cur_speed, _cur_width, max_speed, max_width = dm[:4]
+        behind_switch = len(dm) > 4 and bool(dm[4])
         out["pcie_gen"] = cur_speed or None
         out["pcie_gen_max"] = max_speed or None
         out["pcie_width_max"] = max_width or None
+        if behind_switch and bus_gen is not None:
+            reach = bus_gen_max or bus_gen
+            if max_speed:
+                reach = min(reach, max_speed)
+            out["pcie_gen"] = min(bus_gen, reach)
+            out["pcie_gen_max"] = reach
+            out["pcie_own_gen"] = max_speed or cur_speed or None
     out["pcie_width"] = lanes or None
     return out
 
 
-_DM_LINK = None        # {DEV code: (current speed, current width, max speed, max width)} from Device Manager, once read
+_DM_LINK = None        # {DEV code: (current speed, current width, max speed, max width, behind its own switch)} from Device Manager, once read
 _DM_LINK_RETRY = 0.0   # a failed query is retried after this monotonic time, not on every 1-second sample
 _DM_LINK_STARTED = False
 _DM_LINK_LOCK = threading.Lock()
@@ -599,34 +682,118 @@ def _dm_link_map():
     return _DM_LINK if _DM_LINK is not None else {}
 
 
+def _dm_link_native() -> dict:
+    """Native Win32 cfgmgr32.dll query for present Display adapters' PCIe link properties and upstream switch topology (#12270).
+    Returns {DEV_HEX_UPPER: (cur_speed, cur_width, max_speed, max_width, sw)} with zero PowerShell spawns."""
+    if os.name != "nt":
+        return {}
+
+    class _Guid(ctypes.Structure):
+        _fields_ = [("Data1", ctypes.c_ulong), ("Data2", ctypes.c_ushort), ("Data3", ctypes.c_ushort), ("Data4", ctypes.c_ubyte * 8)]
+
+    class _DevPropKey(ctypes.Structure):
+        _fields_ = [("fmtid", _Guid), ("pid", ctypes.c_ulong)]
+
+    def _key(d1, d2, d3, d4, pid):
+        k = _DevPropKey()
+        k.fmtid.Data1, k.fmtid.Data2, k.fmtid.Data3 = d1, d2, d3
+        for idx, b in enumerate(d4):
+            k.fmtid.Data4[idx] = b
+        k.pid = pid
+        return k
+
+    pci = (0x3AB22E31, 0x8264, 0x4B4E, (0x9A, 0xF5, 0xA8, 0xD2, 0xD8, 0xE3, 0x3E, 0x62))
+    k_parent = _key(0x4340A6C5, 0x93FA, 0x4706, (0x97, 0x2C, 0x7B, 0x64, 0x80, 0x08, 0xA5, 0xA7), 8)  # DEVPKEY_Device_Parent
+    k_type = _key(*pci, 1)    # DEVPKEY_PciDevice_DeviceType
+    k_cspd = _key(*pci, 9)    # DEVPKEY_PciDevice_CurrentLinkSpeed
+    k_cwid = _key(*pci, 10)   # DEVPKEY_PciDevice_CurrentLinkWidth
+    k_mspd = _key(*pci, 11)   # DEVPKEY_PciDevice_MaxLinkSpeed
+    k_mwid = _key(*pci, 12)   # DEVPKEY_PciDevice_MaxLinkWidth
+
+    cm = ctypes.WinDLL("cfgmgr32")
+    cm.CM_Get_Device_ID_List_SizeW.argtypes = [ctypes.POINTER(ctypes.c_ulong), ctypes.c_wchar_p, ctypes.c_ulong]
+    cm.CM_Get_Device_ID_List_SizeW.restype = ctypes.c_ulong
+    cm.CM_Get_Device_ID_ListW.argtypes = [ctypes.c_wchar_p, ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong]
+    cm.CM_Get_Device_ID_ListW.restype = ctypes.c_ulong
+    cm.CM_Locate_DevNodeW.argtypes = [ctypes.POINTER(ctypes.c_ulong), ctypes.c_wchar_p, ctypes.c_ulong]
+    cm.CM_Locate_DevNodeW.restype = ctypes.c_ulong
+    cm.CM_Get_DevNode_PropertyW.argtypes = [
+        ctypes.c_ulong, ctypes.POINTER(_DevPropKey), ctypes.POINTER(ctypes.c_ulong),
+        ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong), ctypes.c_ulong,
+    ]
+    cm.CM_Get_DevNode_PropertyW.restype = ctypes.c_ulong
+
+    cls_guid = "{4d36e968-e325-11ce-bfc1-08002be10318}"
+    flags = 0x200 | 0x100  # CM_GETIDLIST_FILTER_CLASS | CM_GETIDLIST_FILTER_PRESENT
+    raw = ""
+    for _ in range(2):
+        sz = ctypes.c_ulong(0)
+        if cm.CM_Get_Device_ID_List_SizeW(ctypes.byref(sz), cls_guid, flags) != 0 or sz.value == 0:
+            return {}
+        buf = ctypes.create_unicode_buffer(sz.value)
+        rc = cm.CM_Get_Device_ID_ListW(cls_guid, buf, sz.value, flags)
+        if rc == 0:
+            raw = ctypes.wstring_at(buf, sz.value)
+            break
+        if rc != 0x1A:
+            return {}
+
+    def _get_u32(dn, key):
+        pt, bsz, val = ctypes.c_ulong(0), ctypes.c_ulong(4), ctypes.c_uint32(0)
+        if cm.CM_Get_DevNode_PropertyW(dn, ctypes.byref(key), ctypes.byref(pt), ctypes.byref(val), ctypes.byref(bsz), 0) == 0 and pt.value == 7:
+            return int(val.value)
+        return None
+
+    def _get_str(dn, key):
+        pt, bsz = ctypes.c_ulong(0), ctypes.c_ulong(0)
+        cm.CM_Get_DevNode_PropertyW(dn, ctypes.byref(key), ctypes.byref(pt), None, ctypes.byref(bsz), 0)
+        if bsz.value <= 2:
+            return None
+        b = ctypes.create_string_buffer(bsz.value)
+        if cm.CM_Get_DevNode_PropertyW(dn, ctypes.byref(key), ctypes.byref(pt), b, ctypes.byref(bsz), 0) == 0:
+            return b.raw.decode("utf-16-le", errors="ignore").rstrip("\0")
+        return None
+
+    out = {}
+    for iid in (entry for entry in raw.split("\0") if entry):
+        match = re.search(r"DEV_([0-9A-Fa-f]{4})", iid)
+        if not match:
+            continue
+        dn = ctypes.c_ulong(0)
+        if cm.CM_Locate_DevNodeW(ctypes.byref(dn), iid, 0) != 0:
+            continue
+        vals = [_get_u32(dn, k) for k in (k_cspd, k_cwid, k_mspd, k_mwid)]
+        if any(v is None for v in vals):
+            continue
+        # DEVPKEY_PciDevice_DeviceType 10 = downstream, 9 = upstream switch port: GPU behind a switch on its own board
+        sw = 0
+        parent = _get_str(dn, k_parent)
+        if parent:
+            pdn = ctypes.c_ulong(0)
+            if cm.CM_Locate_DevNodeW(ctypes.byref(pdn), parent, 0) == 0:
+                tp = _get_u32(pdn, k_type)
+                grand = _get_str(pdn, k_parent)
+                tg = None
+                if grand:
+                    gdn = ctypes.c_ulong(0)
+                    if cm.CM_Locate_DevNodeW(ctypes.byref(gdn), grand, 0) == 0:
+                        tg = _get_u32(gdn, k_type)
+                if tp == 10 and tg == 9:
+                    sw = 1
+        out[match.group(1).upper()] = (vals[0], vals[1], vals[2], vals[3], sw)
+    return out
+
+
 def _dm_link_query():
-    """The Device Manager query behind _dm_link_map, in its own thread, with no console window (CREATE_NO_WINDOW)."""
+    """The Device Manager query behind _dm_link_map, via native cfgmgr32.dll ctypes (zero PowerShell)."""
     global _DM_LINK, _DM_LINK_RETRY, _DM_LINK_STARTED
-    ps = ("Get-PnpDevice -Class Display -ErrorAction SilentlyContinue | Where-Object { $_.Status -ne 'Not Connected' } | "
-          "ForEach-Object { $id = $_.InstanceId; if ($id -match 'DEV_([0-9A-Fa-f]{4})') { $dev = $matches[1] } else { return }; "
-          "$v = foreach ($k in 'CurrentLinkSpeed','CurrentLinkWidth','MaxLinkSpeed','MaxLinkWidth') { "
-          "(Get-PnpDeviceProperty -InstanceId $id -KeyName ('DEVPKEY_PciDevice_' + $k) -ErrorAction SilentlyContinue).Data }; "
-          "Write-Output ('DEV_' + $dev + ' ' + ($v -join ' ')) }")
     try:
-        done = subprocess.run(["powershell", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", ps], capture_output=True,
-                              text=True, timeout=20, stdin=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-    except (OSError, subprocess.SubprocessError):
+        m = _dm_link_native()
+    except (OSError, AttributeError, ValueError):
         _DM_LINK_RETRY = time.monotonic() + 60
         _DM_LINK_STARTED = False
         return
-    m = {}
-    for line in (done.stdout or "").splitlines():
-        parts = line.split()
-        if len(parts) == 5 and parts[0].startswith("DEV_"):
-            try:
-                m[parts[0][4:].upper()] = tuple(int(x) for x in parts[1:])
-            except ValueError:
-                continue
-    if not m and done.returncode != 0:
-        _DM_LINK_RETRY = time.monotonic() + 60
-        _DM_LINK_STARTED = False
-        return
-    _DM_LINK = m
+    _DM_LINK = {str(k).upper(): tuple(int(x) for x in v) for k, v in (m or {}).items()}
 
 
 def metal_working_set():
@@ -1064,7 +1231,7 @@ class _Metal:
 # ------------------------------------------------------------------------------------------------ Intel Arc
 #: the cards setup names by PCI id (sycl/setup_intel.py INTEL_ARC; the same table as sycl/serve/xe_telemetry.py)
 ARC_NAMES = {"e223": "Arc Pro B70", "e221": "Arc Pro B60", "e211": "Arc Pro B60", "e20b": "Arc B580", "e20c": "Arc B570",
-             "e212": "Arc B50", "56a0": "Arc A770", "56a1": "Arc A750", "56a2": "Arc A580", "56a5": "Arc A380",
+             "e212": "Arc B50", "56a0": "Arc A770", "56a1": "Arc A750", "56be": "Arc A750E", "56a2": "Arc A580", "56a5": "Arc A380",
              "56a6": "Arc A310", "5690": "Arc A770M",
              # #6448: Panther Lake's GPU, built into the processor (not in setup's table); the ids as hwdata's pci.ids names them
              "b080": "Arc B390", "b082": "Arc B390", "b084": "Arc Pro B390", "b086": "Arc Pro B390",
@@ -1186,7 +1353,7 @@ class _Zes:
 
 class _Intel:
     """#5353: an Intel Arc card's readings from sysfs, for every route that starts serve/server.py (the packaged Terminal and app,
-    the container), not only sycl/serve/server_intel.py. The discrete Intel cards in sysfs order (as setup numbers them): the xe
+    the container), not only sycl/serve/server_intel.py. The discrete Intel cards in numeric DRM-card order: the xe
     driver's (a tile0 folder) and the i915 driver's (an Arc A-series has a hwmon; an integrated Intel GPU has neither, so a UHD
     iGPU beside the card is not taken for it). Temperature (xe's "pkg" sensor, else temp1), power (from the energy counter between
     two readings), power limit and the PCIe link are world-readable sysfs. #5988 (PR #5994, Rob Riggs): VRAM and PCIe traffic from
@@ -1264,10 +1431,16 @@ class _Intel:
     def _stat(self):
         try:
             import json
-            with open(self._stat_path or self.STAT) as f:
+            with open(getattr(self, "_stat_path", None) or self.STAT) as f:
                 st = json.load(f)
-            return st if time.time() - float(st.get("ts", 0)) < 15 else None
-        except (OSError, ValueError, TypeError):
+            if time.time() - float(st.get("ts", 0)) >= 15:
+                return None
+            pci = getattr(self, "pci", "") or (os.path.basename(self.dev) if getattr(self, "dev", None) else "")
+            cards = st.get("cards")
+            if isinstance(cards, dict):
+                return cards.get(pci) if pci else st
+            return st if (not pci or st.get("pci") in (None, pci)) else None
+        except (OSError, ValueError, TypeError, AttributeError):
             return None
 
     def name(self):
@@ -1414,34 +1587,201 @@ class _Intel:
         return out
 
 
-def gpu_reader(index=0, amd=False):
+class _IntelWin:
+    """An Intel Arc card's live VRAM readings on Windows 10/11 via DXGI IDXGIAdapter3::QueryVideoMemoryInfo (pure ctypes,
+    no third-party DLLs). Matches discrete Intel adapters (VendorId == 0x8086, DedicatedVideoMemory >= 4 GiB) first, and
+    falls back to unified-memory Intel Arc iGPUs (DedicatedVideoMemory < 1 GiB, SharedSystemMemory >= 2 GiB, #4712)."""
+
+    def __init__(self, index=0):
+        self.display_name = None
+        self.mem_total = None
+        self._luid = None
+        self.unified = False
+        self._ok = False
+        if os.name != "nt" or sys.platform != "win32":
+            return
+        try:
+            cards = self._query_cards()
+            if 0 <= index < len(cards):
+                self.display_name, self.mem_total, self._luid, _used, self.unified = cards[index]
+                self._ok = True
+        except Exception:  # noqa: BLE001
+            self._ok = False
+
+    @staticmethod
+    def _classify_adapter(vendor_id: int, device_id: int, flags: int, desc_name: str,
+                          dedicated_bytes: int, shared_bytes: int):
+        """Returns (total_bytes, unified) or None if not a supported Intel GPU adapter."""
+        if vendor_id != 0x8086 or (flags & 2):
+            return None
+        if dedicated_bytes >= (4 << 30):
+            return int(dedicated_bytes), False
+        if dedicated_bytes < (1 << 30) and shared_bytes >= (2 << 30):
+            did = f"{device_id:04x}"
+            if did in ARC_NAMES or "arc" in desc_name.lower() or (0x6400 <= device_id <= 0x64FF) or device_id == 0x7D51:
+                return int(shared_bytes), True
+        return None
+
+    @staticmethod
+    def _query_cards():
+        class GUID(ctypes.Structure):
+            _fields_ = [("Data1", ctypes.c_uint32), ("Data2", ctypes.c_uint16), ("Data3", ctypes.c_uint16), ("Data4", ctypes.c_ubyte * 8)]
+
+        class LUID(ctypes.Structure):
+            _fields_ = [("LowPart", ctypes.c_uint32), ("HighPart", ctypes.c_int32)]
+
+        class DXGI_ADAPTER_DESC1(ctypes.Structure):
+            _fields_ = [
+                ("Description", ctypes.c_wchar * 128),
+                ("VendorId", ctypes.c_uint32),
+                ("DeviceId", ctypes.c_uint32),
+                ("SubSysId", ctypes.c_uint32),
+                ("Revision", ctypes.c_uint32),
+                ("DedicatedVideoMemory", ctypes.c_size_t),
+                ("DedicatedSystemMemory", ctypes.c_size_t),
+                ("SharedSystemMemory", ctypes.c_size_t),
+                ("AdapterLuid", LUID),
+                ("Flags", ctypes.c_uint32),
+            ]
+
+        class DXGI_QUERY_VIDEO_MEMORY_INFO(ctypes.Structure):
+            _fields_ = [
+                ("Budget", ctypes.c_uint64),
+                ("CurrentUsage", ctypes.c_uint64),
+                ("AvailableForReservation", ctypes.c_uint64),
+                ("CurrentReservation", ctypes.c_uint64),
+            ]
+
+        dxgi = ctypes.windll.dxgi
+        iid_fac1 = GUID(0x770AAE78, 0xF26F, 0x4DBA, (ctypes.c_ubyte * 8)(0xA8, 0x29, 0x25, 0x3C, 0x83, 0xD1, 0xB3, 0x87))
+        iid_ad3 = GUID(0x645967A4, 0x1392, 0x4310, (ctypes.c_ubyte * 8)(0xA7, 0x98, 0x80, 0x53, 0xCE, 0x3E, 0x93, 0xFD))
+        fac = ctypes.c_void_p()
+        dxgi.CreateDXGIFactory1.argtypes = [ctypes.POINTER(GUID), ctypes.POINTER(ctypes.c_void_p)]
+        dxgi.CreateDXGIFactory1.restype = ctypes.c_long
+        if dxgi.CreateDXGIFactory1(ctypes.byref(iid_fac1), ctypes.byref(fac)) < 0 or not fac.value:
+            return []
+
+        def vtbl_fn(ptr, slot, restype, *argtypes):
+            vt = ctypes.cast(ptr, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
+            return ctypes.WINFUNCTYPE(restype, ctypes.c_void_p, *argtypes)(vt[slot])
+
+        release_fac = vtbl_fn(fac, 2, ctypes.c_ulong)
+        enum_ad1 = vtbl_fn(fac, 12, ctypes.c_long, ctypes.c_uint, ctypes.POINTER(ctypes.c_void_p))
+        discrete, integrated = [], []
+        try:
+            idx = 0
+            while idx < 32:
+                ad1 = ctypes.c_void_p()
+                if enum_ad1(fac, idx, ctypes.byref(ad1)) < 0 or not ad1.value:
+                    break
+                idx += 1
+                release_ad1 = vtbl_fn(ad1, 2, ctypes.c_ulong)
+                try:
+                    desc = DXGI_ADAPTER_DESC1()
+                    get_desc1 = vtbl_fn(ad1, 10, ctypes.c_long, ctypes.POINTER(DXGI_ADAPTER_DESC1))
+                    if get_desc1(ad1, ctypes.byref(desc)) < 0:
+                        continue
+                    desc_name = str(desc.Description).strip() or "Intel Arc GPU"
+                    cls = _IntelWin._classify_adapter(int(desc.VendorId), int(desc.DeviceId), int(desc.Flags),
+                                                      desc_name, int(desc.DedicatedVideoMemory), int(desc.SharedSystemMemory))
+                    if cls is None:
+                        continue
+                    total_bytes, is_unified = cls
+                    used = None
+                    ad3 = ctypes.c_void_p()
+                    qi = vtbl_fn(ad1, 0, ctypes.c_long, ctypes.POINTER(GUID), ctypes.POINTER(ctypes.c_void_p))
+                    if qi(ad1, ctypes.byref(iid_ad3), ctypes.byref(ad3)) >= 0 and ad3.value:
+                        try:
+                            qmem = vtbl_fn(ad3, 14, ctypes.c_long, ctypes.c_uint, ctypes.c_int, ctypes.POINTER(DXGI_QUERY_VIDEO_MEMORY_INFO))
+                            info0 = DXGI_QUERY_VIDEO_MEMORY_INFO()
+                            if qmem(ad3, 0, 0, ctypes.byref(info0)) >= 0:
+                                used = int(info0.CurrentUsage)
+                            if is_unified:
+                                info1 = DXGI_QUERY_VIDEO_MEMORY_INFO()
+                                if qmem(ad3, 0, 1, ctypes.byref(info1)) >= 0:
+                                    used = max(used or 0, int(info1.CurrentUsage))
+                        finally:
+                            vtbl_fn(ad3, 2, ctypes.c_ulong)(ad3)
+                    entry = (desc_name, total_bytes, (desc.AdapterLuid.LowPart, desc.AdapterLuid.HighPart), used, is_unified)
+                    (integrated if is_unified else discrete).append(entry)
+                finally:
+                    release_ad1(ad1)
+        finally:
+            release_fac(fac)
+        return discrete if discrete else integrated
+
+    def ok(self):
+        return self._ok
+
+    def name(self):
+        return self.display_name or "Intel Arc GPU"
+
+    def read(self):
+        out = {"util": None, "mem_used": None, "mem_total": self.mem_total, "temp": None, "power": None, "power_limit": None}
+        if self.unified:
+            out["unified"] = True
+        if not self._ok:
+            return out
+        try:
+            for _nm, total, luid, used, is_unified in self._query_cards():
+                if luid == self._luid:
+                    out["mem_total"] = total
+                    out["mem_used"] = used
+                    if is_unified:
+                        out["unified"] = True
+                    break
+        except Exception:  # noqa: BLE001
+            pass
+        return out
+
+
+def gpu_reader(index=0, amd=False, intel=False):
     """The card's readings: NVML (NVIDIA), the amdgpu sysfs files with the AMD backend (#301), or IOKit's
     IOAccelerator registry on macOS (Metal backend).  `amd` comes first: no Mac runs the HIP backend, and the
-    tests' AMD trees are read on a Mac too.  On Linux without NVML, an Intel Arc card's sysfs readings (#5353)."""
+    tests' AMD trees are read on a Mac too.  `intel`: the SYCL backend's cards (#2001) - the Intel cards in numeric
+    DRM-card order (card2 before card10, _Intel's list), the order the engine's `--gpu N` and ZE_AFFINITY_MASK name
+    them on a machine with fewer than ten DRM cards.  On a PC with
+    an NVIDIA card beside the Arcs the SYCL engine runs on the Arc, so NVML must not answer for it: without this the
+    Monitor read the GeForce as GPU 0 and the SECOND Arc as GPU 1, and summed the two into the VRAM and power totals
+    (#9823 - the rule sycl/serve/server_intel.py's install_xe_reader already followed, now on the shared route).
+    An Intel reader with nothing to read (a container with no /sys/class/drm, an old driver) keeps the reader of the
+    other backends, as sycl/serve/server_intel.py's install_xe_reader does.
+    On Linux without NVML, an Intel Arc card's sysfs readings (#5353); on Windows without NVML, an Intel Arc card's
+    DXGI VRAM readings (_IntelWin)."""
     if amd:
         return _Amd(index)
     if sys.platform == "darwin":
         return _Metal(index)
+    if intel:
+        arc = _IntelWin(index) if (os.name == "nt" and sys.platform == "win32") else _Intel(index)
+        if arc.ok():
+            return arc
     nv = _Nvml(index)
     if not nv.ok() and sys.platform.startswith("linux"):
-        intel = _Intel(index)
-        if intel.ok():
-            return intel
+        arc = _Intel(index)
+        if arc.ok():
+            return arc
+    if not nv.ok() and os.name == "nt" and sys.platform == "win32":
+        arc = _IntelWin(index)
+        if arc.ok():
+            return arc
     return nv
 
 
-def monitor_reader(index=0, amd=False):
+def monitor_reader(index=0, amd=False, hip_names=None, intel=False):
     """The Monitor's reader (Telemetry): gpu_reader's, except that with the AMD backend on Windows, where the amdgpu sysfs reader
     has nothing to read, the driver's ADL2 (#4884), and on a Mac the Apple Silicon temperature and power when STRATA_MACOS_SENSORS=1
     (AppleSensors: private calls, so only here, never in the server's VRAM checks or the drafter's sizing).  Every other caller keeps
-    gpu_reader, so their decisions are unchanged."""
-    g = gpu_reader(index, amd)
+    gpu_reader, so their decisions are unchanged.  `hip_names`: the cards the HIP runtime itself enumerates, in its own order,
+    when the server could ask the engine package (server.hip_device_names), so the ADL2 reader's number lines up with the
+    engine's (#7900XTX + RX 550).  `intel`: the SYCL backend's card (gpu_reader)."""
+    g = gpu_reader(index, amd, intel)
     if sys.platform == "darwin" and not amd and hasattr(g, "attach_sensors"):
         sensors = apple_sensors()                    # None unless STRATA_MACOS_SENSORS=1
         if sensors is not None:
             g.attach_sensors(sensors)
     if amd and os.name == "nt" and not g.ok():
-        return _AmdWin(index)
+        return _AmdWin(index, hip_names)
     return g
 
 
@@ -1502,19 +1842,46 @@ def _norm_card(name) -> str:
     return re.sub(r"[^a-z0-9]", "", str(name).lower())
 
 
-def _dx_amd_absent() -> set:
-    """Normalized Descriptions of AMD adapters the DirectX adapter list knows but reports as not plugged in now
-    (AdapterLuid 0; the app's own host reads the same key).  The display class keeps the driver key of a card that
-    was taken out (#3892): measured on a 7900 XTX PC, a removed RX 9070 XT's key sat between the iGPU and the card
-    and took a Monitor row.  A name counts as absent only when DirectX lists it with no live twin, so a name the
-    list does not know at all is never filtered."""
+def windows_intel_cards() -> list:
+    """The Windows Intel reader's adapters, in reader order, with the matching registry driver when available."""
+    if os.name != "nt" or sys.platform != "win32":
+        return []
+    try:
+        adapters = _IntelWin._query_cards()
+    except (OSError, AttributeError):
+        return []
+    if not adapters:
+        return []
+
+    def name_key(name: str) -> str:
+        return _norm_card(re.sub(r"\((?:r|tm)\)|[®™]", "", name, flags=re.I))
+
+    registry = windows_display_adapters("intel")
+    cards = []
+    for name, total, _, _, unified in adapters:
+        matched = [row for row in registry if name_key(row["name"]) == name_key(name)]
+        versions = {row["driver"].strip() for row in matched
+                    if isinstance(row["driver"], str) and row["driver"].strip()}
+        cards.append({"name": name, "vram_bytes": total, "unified": unified,
+                      "driver": next(iter(versions)) if len(versions) == 1 else None,
+                      "aliases": tuple(row["name"] for row in matched)})
+    return cards
+
+
+def _dx_amd_lists() -> tuple:
+    """(absent, live): normalized Descriptions of the AMD adapters the DirectX adapter list (the app's own host reads
+    the same key) sorts into not plugged in now and plugged in now.  A card is absent when the list knows it with
+    AdapterLuid 0 and no live twin, live when it knows it with a nonzero one.  The display class keeps the driver key
+    of a card that was taken out: measured on a 7900 XTX PC, a removed RX 9070 XT's key sat between the iGPU and the
+    card and took a Monitor row (#3892) - and on an RX 6800 PC a removed FirePro W5100's keys sat before the card's
+    and took its row while the DirectX list did not know the W5100's name at all (#6801)."""
     if os.name != "nt":
-        return set()
+        return set(), set()
     try:
         import winreg
         root = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, _DX_ADAPTERS)
     except OSError:
-        return set()
+        return set(), set()
     live, gone = set(), set()
     i = 0
     while True:
@@ -1534,27 +1901,142 @@ def _dx_amd_absent() -> set:
             luid = int.from_bytes(bytes(luid[:8]), "little")
         if vid == 0x1002:
             (live if luid else gone).add(_norm_card(desc))
-    return gone - live
+    return gone - live, live
 
 
-def windows_amd_cards(adapters=None) -> list:
+_WIN_HIP_NAMES_CACHE: dict = {"at": 0.0, "exe": None, "names": None}
+_WIN_HIP_NAMES_TTL = 60.0
+
+_HIP_PROBE_SCRIPT = (
+    "import ctypes, os, sys\n"
+    "cands = sys.argv[1:] + ['amdhip64_7.dll', 'amdhip64_6.dll', 'amdhip64.dll']\n"
+    "for cand in cands:\n"
+    "    try:\n"
+    "        lib = ctypes.CDLL(cand)\n"
+    "    except OSError:\n"
+    "        continue\n"
+    "    cnt = ctypes.c_int(0)\n"
+    "    try:\n"
+    "        if lib.hipGetDeviceCount(ctypes.byref(cnt)) != 0 or cnt.value <= 0:\n"
+    "            continue\n"
+    "        buf = ctypes.create_string_buffer(256)\n"
+    "        names = []\n"
+    "        for i in range(cnt.value):\n"
+    "            if lib.hipDeviceGetName(buf, ctypes.c_int(256), ctypes.c_int(i)) == 0:\n"
+    "                names.append(buf.value.decode('utf-8', 'replace').strip())\n"
+    "        if names:\n"
+    "            sys.stdout.write('\\n'.join(names) + '\\n')\n"
+    "            raise SystemExit(0)\n"
+    "    except (AttributeError, OSError):\n"
+    "        continue\n"
+    "raise SystemExit(1)\n"
+)
+
+
+def _windows_hip_device_names(exe: str | None = None) -> list[str] | None:
+    """Card names in AMD HIP runtime enumeration order on Windows, cached for 60 s.
+    Only ever called when more than one AMD card is present (single-GPU PCs never reach here).
+    Runs out-of-process so amdhip64 is never loaded into the long-lived server process (no DLL lock, no VRAM context)."""
+    if os.name != "nt" or sys.platform != "win32":
+        return None
+    now = time.monotonic()
+    key = str(exe or "")
+    if _WIN_HIP_NAMES_CACHE["at"] > 0.0 and _WIN_HIP_NAMES_CACHE["exe"] == key and now - _WIN_HIP_NAMES_CACHE["at"] < _WIN_HIP_NAMES_TTL:
+        return _WIN_HIP_NAMES_CACHE["names"]
+    names = None
+    try:
+        # 1. Reuse server.hip_device_names(exe) when a strata-device.exe probe sits next to `exe`
+        if exe:
+            from serve import server as _srv
+            names = _srv.hip_device_names(exe)
+    except Exception:  # noqa: BLE001
+        names = None
+    if not names:
+        # 2. One-shot child process querying amdhip64 (next to exe first, then standard DLL search)
+        extra_dlls: list[str] = []
+        if exe:
+            try:
+                folder = os.path.dirname(os.path.abspath(str(exe)))
+                for pat in ("amdhip64_7.dll", "amdhip64_6.dll", "amdhip64.dll"):
+                    p = os.path.join(folder, pat)
+                    if os.path.isfile(p):
+                        extra_dlls.append(p)
+            except OSError:
+                pass
+        try:
+            done = subprocess.run(
+                [sys.executable, "-c", _HIP_PROBE_SCRIPT, *extra_dlls],
+                capture_output=True, stdin=subprocess.DEVNULL, text=True, timeout=10,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            if done.returncode == 0:
+                parsed = [line.strip() for line in done.stdout.splitlines() if line.strip()]
+                if parsed:
+                    names = parsed
+        except (OSError, subprocess.SubprocessError):
+            names = None
+    _WIN_HIP_NAMES_CACHE.update(at=now, exe=key, names=names)
+    return names
+
+
+def _align_amd_cards_to_hip(cards: list, hip_names: list[str] | None) -> list:
+    """Reorder a multi-card Windows AMD registry list to match HIP runtime device order.
+    Gated strictly on len(cards) > 1 so single-GPU PCs are a literal no-op.
+    Unmatched cards (e.g. a non-HIP legacy card alongside a modern GPU) are preserved after matched cards;
+    if no names match, returns `cards` unchanged."""
+    if len(cards) <= 1 or not hip_names:
+        return cards
+    used: set[int] = set()
+    ordered: list = []
+    normed = [_norm_card(c.get("name", "")) for c in cards]
+    for hname in hip_names:
+        want = _norm_card(hname)
+        if not want:
+            continue
+        match = next((i for i, n in enumerate(normed) if i not in used and n == want), None)
+        if match is None:
+            # Unambiguous substring match (e.g. "Radeon AI PRO R9700" vs "AMD Radeon AI PRO R9700")
+            cands = [i for i, n in enumerate(normed) if i not in used and n and (want in n or n in want)]
+            if len(cands) == 1:
+                match = cands[0]
+        if match is not None:
+            used.add(match)
+            ordered.append(cards[match])
+    if not ordered:
+        return cards
+    return ordered + [c for i, c in enumerate(cards) if i not in used]
+
+
+def windows_amd_cards(adapters=None, hip_names=None, exe=None) -> list:
     """The AMD cards HIP runs on, as windows_display_adapters lists them.  A Ryzen's integrated Radeon is listed too,
     and size cannot tell it apart: 512 MiB on a Ryzen 5 7600, but exactly 2 GiB on a board carrying a 7900 XTX
     (gfx1036, measured) and 43 GiB on a Strix Halo - so like _adl_cards the driver name decides, an integrated Radeon
-    being the one called "... Graphics"; an APU alone keeps it.  Driver keys of cards no longer plugged in (#3892)
-    are left out when the DirectX adapter list reports that exact name as absent."""
+    being the one called "... Graphics"; an APU alone keeps it.  Driver keys of cards no longer plugged in are left
+    out: the DirectX adapter list names every adapter Windows and Task Manager see, so when it names at least one
+    live AMD adapter, a key it does not name is a removed card's (#6801: a FirePro W5100's keys took the RX 6800's
+    row while the list did not know the name at all), and a key it names with AdapterLuid 0 is one too (#3892).
+    With no live AMD adapter to trust, only the names it marks absent are dropped.
+    When more than one AMD card is present, the list is aligned to HIP runtime order (single-GPU PCs are a no-op)."""
     cards = windows_display_adapters("amd") if adapters is None else adapters
-    gone = _dx_amd_absent()
-    if gone:
+    gone, live = _dx_amd_lists()
+    if live:
+        cards = [c for c in cards if _norm_card(c["name"]) in live] or cards
+    elif gone:
         cards = [c for c in cards if _norm_card(c["name"]) not in gone] or cards
     discrete = [c for c in cards if "graphics" not in c["name"].lower()]
-    return discrete or cards
+    cards = discrete or cards
+    if len(cards) <= 1:
+        return cards
+    if hip_names is None and adapters is None:
+        hip_names = _windows_hip_device_names(exe)
+    return _align_amd_cards_to_hip(cards, hip_names)
 
 
-def free_vram_mib(index=0, amd=False):
+def free_vram_mib(index=0, amd=False, intel=False):
     """Free VRAM of a card in MiB, or None when it cannot be read.  An integrated Intel GPU (#6448) has no VRAM of its own: its
-    free memory is what the system can still give it (_Intel.shared_free), not the size less what the engine's own clients hold."""
-    g = gpu_reader(index, amd)
+    free memory is what the system can still give it (_Intel.shared_free), not the size less what the engine's own clients hold.
+    `amd` / `intel`: the card the engine of that backend runs on (gpu_reader)."""
+    g = gpu_reader(index, amd, intel)
     if not g.ok():
         return None
     if isinstance(g, _Intel) and g.integrated:
@@ -1702,20 +2184,26 @@ def pcie_bottleneck(reads) -> dict | None:
 
 
 class Telemetry:
-    def __init__(self, extra=None, gpu_index=0, gpu_indices=None, amd=False):
+    ACTIVE_INTERVAL_S = 1.0
+    IDLE_AFTER_S = 15.0
+    IDLE_INTERVAL_S = 10.0
+    def __init__(self, extra=None, gpu_index=0, gpu_indices=None, amd=False, hip_names=None, intel=False):
         """`extra()` -> dict of more series to record each second (the server's tok/s).  `gpu_index`: the card the
         engine runs on, numbered as nvidia-smi and NVML number them (by PCI bus); `gpu_indices`: all of them when
         the model is split across several (issue #112) - the gpu_* readings are then their total (memory, power,
         PCIe traffic), mean (load) or hottest (temperature), the PCIe link fields stay card 0's, gpu_pcie_bottleneck names the
         card with the slowest link (pcie_bottleneck), and "gpus" has each card's own, its link and its power limit included.  `amd`: the
-        AMD backend's cards, numbered as HIP numbers them, read from sysfs (#301)."""
+        AMD backend's cards, numbered as HIP numbers them, read from sysfs (#301).  `hip_names`: the card names the HIP runtime
+        enumerates in its own order, so the Windows ADL2 reader lines its number up with the engine's
+        (#7900XTX + RX 550: the registry lists the old card first, HIP enumerates only the XTX).  `intel`: the SYCL
+        backend runs on the Intel cards, so the Intel reader is asked first, even where an NVIDIA card answers NVML (#9823)."""
         self.extra = extra
         self.lock = threading.Lock()
         self.now: dict = {}
         self.hist = collections.defaultdict(lambda: collections.deque(maxlen=HISTORY))
         idx = list(gpu_indices) if gpu_indices and len(gpu_indices) > 1 else [gpu_index]
-        self.gpus = [(i, monitor_reader(i, amd)) for i in idx]
-        self.gpus = [(i, g) for i, g in self.gpus if g.ok()] or self.gpus[:1]
+        readers = [(i, monitor_reader(i, amd, hip_names, intel)) for i in idx]
+        self.gpus = [(i, g) for i, g in readers if g.ok()] or readers[:1]
         self.gpu = self.gpus[0][1]
         try:
             import psutil  # noqa: F401
@@ -1728,7 +2216,7 @@ class Telemetry:
         if gpu_name is None and amd and os.name == "nt":
             # #1587: no readings for an AMD card on Windows yet, but its name (and VRAM size) are in the registry, so the
             # dashboard and strata_bench do not call the run "CPU only".  The class order is taken as HIP's order.
-            cards = windows_amd_cards()
+            cards = windows_amd_cards(hip_names=hip_names)
             win_amd = [cards[i] for i in idx if 0 <= i < len(cards)] or cards[:1]
             gpu_name = " + ".join(c["name"] for c in win_amd) if win_amd else None
         # the macOS reader knows the device's working set (the VRAM budget of the unified memory); None elsewhere
@@ -1755,6 +2243,9 @@ class Telemetry:
         }
         self._disk_prev = None
         self._stop = threading.Event()
+        self._wake = threading.Condition()
+        self._last_read = time.monotonic()
+        self._idle_wait = False
         self._thread = threading.Thread(target=self._loop, daemon=True)
         self._thread.start()
 
@@ -1822,9 +2313,22 @@ class Telemetry:
     def close(self):
         """Ends the sampler thread (a server that stops, a test's service): it used to run for the life of the process."""
         self._stop.set()
+        with self._wake:
+            self._wake.notify_all()
+
+    def _wait_next(self) -> None:
+        with self._wake:
+            if self._stop.is_set():
+                return
+            idle = (time.monotonic() - self._last_read) > self.IDLE_AFTER_S
+            self._idle_wait = idle
+            try:
+                self._wake.wait(self.IDLE_INTERVAL_S if idle else self.ACTIVE_INTERVAL_S)
+            finally:
+                self._idle_wait = False
 
     def _loop(self):
-        """One sample a second, for as long as the server lives.
+        """One sample a second while monitored, backing off to 10 s when idle (>15 s without a reader).
 
         A failing sample must not end the thread: on a machine where the GPU/psutil source is not readable
         (a CI runner, a container without NVML) the first exception used to kill the sampler outright, so
@@ -1839,7 +2343,7 @@ class Telemetry:
                 if not complained:                    # once, not once a second
                     print(f"[strata] metrics: a sample failed ({e}); the sampler keeps trying", flush=True)
                     complained = True
-                self._stop.wait(1.0)
+                self._wait_next()
                 continue
             with self.lock:
                 self.now = s
@@ -1847,9 +2351,14 @@ class Telemetry:
                           "disk_read_mb", "tok_s", "prefill_tok_s_mean"):
                     v = s.get(k)
                     self.hist[k].append(round(v, 2) if isinstance(v, float) else v)
-            self._stop.wait(1.0)
+            self._wait_next()
 
     def snapshot(self):
+        self._last_read = time.monotonic()
+        if self._idle_wait:
+            with self._wake:
+                if self._idle_wait:
+                    self._wake.notify_all()
         with self.lock:
             return {"now": dict(self.now), "history": {k: list(v) for k, v in self.hist.items()},
                     "static": dict(self.static)}

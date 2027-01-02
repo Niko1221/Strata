@@ -19,6 +19,27 @@
 
 namespace strata::kernels {
 
+// Each group owns a distinct slot; rows are contiguous in the shared input.
+inline constexpr int kKvAppendMaxGroups = 16;
+struct KvAppendQ8Groups {
+    struct Group {
+        int8_t* k_q;
+        int8_t* v_q;
+        uint16_t* k_scale;
+        uint16_t* v_scale;
+        const int32_t* page_table;
+        KvHostPools host;
+        int first;
+        int ntok;
+    } group[kKvAppendMaxGroups]{};
+    int ng = 0;
+};
+// Leave room for every other kernel argument under the 4 KiB CUDA parameter limit.
+static_assert(sizeof(KvAppendQ8Groups) + 128 < 4096);
+void kv_append_q8_groups(const KvAppendQ8Groups& groups, const int32_t* step, int step_stride,
+                         const float* kcur, const float* vcur, int cur_stride, int n_tok,
+                         const QsaShapes& shapes, void* stream);
+
 inline constexpr int KV_Q8_GROUP = 64;
 
 /// Bytes per cell (one token, one layer): K and V codes plus their scales.
@@ -42,5 +63,13 @@ void kv_append_q8_step(int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_
 void kv_gather_q8_step(const int8_t* k_q, const int8_t* v_q, const uint16_t* k_scale, const uint16_t* v_scale,
                        const int32_t* page_table, const int32_t* ids, const int32_t* step, int64_t max_ids,
                        const QsaShapes& s, uint16_t* k_scratch, uint16_t* v_scratch, void* stream);
+
+struct QsaAttnPools;  // qsa_decode_attn.hpp
+
+/// Single-launch indirect INT8/FP8 KV append across `n_tokens` slots (token `t` reads `pools_d[t]`).
+/// Bit-identical to `n_tokens` calls to `kv_append_q8_step` (VRAM-only, no host spill).
+void kv_append_q8_indirect(const QsaAttnPools* pools_d, const int32_t* steps, int step_stride,
+                           const float* kcur, const float* vcur, int cur_stride, int n_tokens,
+                           const QsaShapes& s, void* stream);
 
 }  // namespace strata::kernels

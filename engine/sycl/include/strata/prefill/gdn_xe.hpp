@@ -9,6 +9,7 @@
 #include <cstdint>
 
 #include "strata/core/geometry.hpp"
+#include "strata/kprof.hpp"
 
 namespace strata::prefill::detail {
 // the GDN shape the engine is compiled for (core/geometry.hpp): 128 / 16 / 48 / 10240 for Flash-Next.  The kernel is written for the
@@ -91,6 +92,160 @@ inline void gdn_xe_body(sycl::nd_item<1> it, float* __restrict__ state,
     }
 #pragma unroll
     for (unsigned r = 0; r < RPG; ++r) base[r * rs] = s[r];
+}
+
+// On Qwen4/Battlemage each subgroup owns four state columns. Its lanes
+// load the original Q/K rows directly and keep them through the two exact
+// FMA chains, avoiding a workgroup barrier at every prompt token.
+inline sycl::event qwen4_gdn_registers(sycl::queue& q, float* state, const float* h, const float* gate,
+                                const float* beta, float* out, int64_t T) {
+    constexpr int S = GDN_XE_S, H = GDN_XE_HV, HK = GDN_XE_HK, C = GDN_XE_C;
+    const sycl::nd_range<1> range{H * S * 4, 16};
+    return q.parallel_for(range,
+        sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<256>},
+        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+        const auto sg = it.get_sub_group();
+        const int lane = sg.get_local_linear_id(), rg = lane / 4, c = lane % 4;
+        const int tile = it.get_group_linear_id();
+        const int head = tile / (S / 4), col = (tile % (S / 4)) * 4 + c;
+        constexpr int rows = S / 4;
+        float* base = state + (rg * rows * H + head) * S + col;
+        float st[rows];
+#pragma unroll
+        for (int r = 0; r < rows; ++r) st[r] = base[r * H * S];
+        // Keep the recurrent state in registers across each group of eight steps.
+        constexpr int Tile = 8;
+        for (int64_t first = 0; first < T; first += Tile) {
+#pragma unroll
+            for (int u = 0; u < Tile; ++u) {
+                const int64_t t = first + u;
+                if (t >= T) break;
+                const float* qrow = h + t * C + (head % HK) * S + rg * rows;
+                const float* krow = qrow + HK * S;
+                const float g = sycl::native::exp(gate[t * H + head]);
+                const float b = beta[t * H + head];
+                const float value = h[t * C + (2 * HK + head) * S + col];
+                sycl::float8 keys[rows / 8], queries[rows / 8];
+#pragma unroll
+                for (int i = 0; i < rows / 8; ++i) {
+                    keys[i] = reinterpret_cast<const sycl::float8*>(krow)[i];
+                    queries[i] = reinterpret_cast<const sycl::float8*>(qrow)[i];
+                }
+                float kv = 0.f, y = 0.f;
+#pragma unroll
+                for (int r = 0; r < rows; ++r) kv = sycl::fma(st[r], keys[r / 8][r % 8], kv);
+                const float delta = (value - g * gdn_xe_sum4(sg, kv, c)) * b;
+#pragma unroll
+                for (int r = 0; r < rows; ++r) {
+                    st[r] = sycl::fma(g, st[r], keys[r / 8][r % 8] * delta);
+                    y = sycl::fma(st[r], queries[r / 8][r % 8], y);
+                }
+                const float result = gdn_xe_sum4(sg, y, c) * sycl::rsqrt(float(S));
+                if (rg == 0) out[(t * H + head) * S + col] = result;
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < rows; ++r) base[r * H * S] = st[r];
+    });
+}
+
+inline float gdn_xe_ordered_xor4(sycl::sub_group sg, float x, unsigned column) {
+    const float p1 = sycl::permute_group_by_xor(sg, x, 4);
+    const float p2 = sycl::permute_group_by_xor(sg, x, 8);
+    const float p3 = sycl::permute_group_by_xor(sg, x, 12);
+    // The first four lanes hold row group 0, so these lanes add row
+    // groups 0, 1, 2 and 3 in the original order.
+    return sycl::select_from_group(sg, x + p1 + p2 + p3, column);
+}
+
+template<int RowGroups = 4>
+inline void qwen4_gdn_pipeline(sycl::queue& q, float* state, const float* h, const float* gate,
+                               const float* beta, float* out, int T) {
+    constexpr int S = GDN_XE_S, H = GDN_XE_HV, HK = GDN_XE_HK, C = GDN_XE_C;
+    static_assert(RowGroups == 4 || RowGroups == 8);
+    constexpr int Width = 16, Columns = Width / RowGroups, Rows = S / RowGroups, Vectors = Rows / 8, Tile = 4;
+    using Vec = sycl::float8;
+    const auto range = sycl::nd_range<1>{H * S * RowGroups, Width};
+    strata::kprof::kp(&q, __FILE__, __func__, __LINE__)->parallel_for(range,
+        sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<RowGroups == 4 ? 256 : 128>},
+        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(Width)]] {
+            const auto sg = it.get_sub_group();
+            const int lane = sg.get_local_linear_id(), rg = lane / Columns, c = lane % Columns;
+            const int tile = it.get_global_linear_id() / Width;
+            const int head = tile / (S / Columns), col = tile % (S / Columns) * Columns + c;
+            const float* q_base = h + (head % HK) * S + rg * Rows;
+            const float* k_base = q_base + HK * S;
+            const float* v_base = h + (2 * HK + head) * S + col;
+            float* dst = state + (rg * Rows * H + head) * S + col;
+
+            float st[Rows];
+            Vec keys[Vectors];
+#pragma unroll
+            for (int i = 0; i < Vectors; ++i) keys[i] = reinterpret_cast<const Vec*>(k_base)[i];
+#pragma unroll
+            for (int i = 0; i < Rows; ++i) st[i] = dst[i * H * S];
+            float kv = 0.f;
+#pragma unroll
+            for (int i = 0; i < Rows; ++i) kv = sycl::fma(st[i], keys[i / 8][i % 8], kv);
+
+            auto reduce_rows = [&](float value) {
+                if constexpr (RowGroups == 4) return gdn_xe_ordered_xor4(sg, value, c);
+                // Every pair is added in the same order for each column group.
+#pragma unroll
+                for (int stride = Columns; stride < Width; stride *= 2)
+                    value += sycl::permute_group_by_xor(sg, value, stride);
+                return sycl::select_from_group(sg, value, c);
+            };
+
+            // Only the next key dot product is on the state update's critical path.
+            // Keep each output's partial sums until the tile is complete.
+            auto step = [&]<bool Full>(int first) {
+                float delayed[Tile]{};
+#pragma unroll
+                for (int u = 0; u < Tile; ++u) {
+                    const int t = first + u;
+                    if (!Full && t >= T) break;
+                    const int next = Full ? t + 1 : sycl::min(t + 1, T - 1);
+                    const float g = sycl::native::exp(gate[t * H + head]);
+                    const float b = beta[t * H + head];
+                    const float v = v_base[t * C];
+                    Vec next_keys[Vectors], queries[Vectors];
+#pragma unroll
+                    for (int i = 0; i < Vectors; ++i) {
+                        next_keys[i] = reinterpret_cast<const Vec*>(k_base + next * C)[i];
+                        queries[i] = reinterpret_cast<const Vec*>(q_base + t * C)[i];
+                    }
+                    const float delta = (v - g * reduce_rows(kv)) * b;
+                    kv = 0.f;
+                    float y = 0.f;
+                    // Each updated state element feeds both the current output
+                    // and the next key dot product, in their original FMA order.
+#pragma unroll
+                    for (int i = 0; i < Rows; ++i) {
+                        st[i] = sycl::fma(g, st[i], keys[i / 8][i % 8] * delta);
+                        y = sycl::fma(st[i], queries[i / 8][i % 8], y);
+                        kv = sycl::fma(st[i], next_keys[i / 8][i % 8], kv);
+                    }
+#pragma unroll
+                    for (int i = 0; i < Vectors; ++i) keys[i] = next_keys[i];
+                    delayed[u] = y;
+                }
+#pragma unroll
+                for (int u = 0; u < Tile; u += 2) {
+                    const float first_sum = reduce_rows(delayed[u]);
+                    const float second_sum = reduce_rows(delayed[u + 1]);
+                    const int t = first + u + rg;
+                    const float result = (rg == 0 ? first_sum : second_sum) * sycl::rsqrt(float(S));
+                    if (rg < 2 && (Full || t < T)) out[(t * H + head) * S + col] = result;
+                }
+            };
+            int first = 0;
+            for (; first + Tile < T; first += Tile) step.template operator()<true>(first);
+            // The last token needs an in-bounds key even though its next dot is unused.
+            step.template operator()<false>(first);
+#pragma unroll
+            for (int i = 0; i < Rows; ++i) dst[i * H * S] = st[i];
+        });
 }
 
 // Intel GPUs only (the caller checks gdn_xe_device).  256 GRFs a thread: an offline DG2 (acm-g10) compile of this kernel

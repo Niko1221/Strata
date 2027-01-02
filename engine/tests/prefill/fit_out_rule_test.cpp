@@ -141,6 +141,36 @@ int main() {
         }
     }
 
+    // explicit --prefill N fallback: exact fit preserved (including non-multiples of 256); otherwise step down on 256 grid
+    {
+        CHECK(fo::fit_explicit_chunk(12288, [](int64_t c) { return c <= 12288; }) == 12288);
+        CHECK(fo::fit_explicit_chunk(300, [](int64_t c) { return c <= 300; }) == 300);
+        CHECK(fo::fit_explicit_chunk(300, [](int64_t c) { return c <= 280; }) == 256);
+        CHECK(fo::fit_explicit_chunk(12288, [](int64_t c) { return c <= 10496; }) == 10496);
+        CHECK(fo::fit_explicit_chunk(8192, [](int64_t c) { return c <= 7680; }) == 7680);
+        CHECK(fo::fit_explicit_chunk(256, [](int64_t) { return false; }) == 0);
+        CHECK(fo::fit_explicit_chunk(128, [](int64_t) { return true; }) == 0);
+
+        // Non-monotone ring step-down (e.g. gfx12 ring drops from 192 to 96 slots at >= 12288):
+        // 12288 fits even though 12032 does not; walking down from 24000 must find 12288 rather than pruning past 12032.
+        auto gfx12_nonmonotone = [](int64_t c) {
+            const int64_t ring_slots = c <= 6144 ? 256 : (c < 12288 ? 192 : 96);
+            const int64_t cost_mib = (c * 45) / 1024 + ring_slots * 4;
+            return cost_mib <= 930;   // at 12288: 540 + 384 = 924 (fits); at 12544: 935 (fails); at 12032: 528 + 768 = 1296 (fails)
+        };
+        CHECK(gfx12_nonmonotone(12288) && !gfx12_nonmonotone(12544) && !gfx12_nonmonotone(12032));
+        CHECK(fo::fit_explicit_chunk(24000, gfx12_nonmonotone) == 12288);
+        CHECK(fo::fit_explicit_chunk(20480, gfx12_nonmonotone) == 12288);
+
+        int req_probes = 0;
+        const int64_t got = fo::fit_explicit_chunk(12288, [&](int64_t c) {
+            if (c == 12288) ++req_probes;
+            return c <= 10496;
+        });
+        CHECK(got == 10496);
+        CHECK(req_probes == 1);
+    }
+
     if (failed) { std::fprintf(stderr, "fit_out_rule_test: %d failed\n", failed); return 1; }
     std::printf("fit_out_rule_test: all passed\n");
     return 0;

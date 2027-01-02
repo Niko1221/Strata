@@ -25,6 +25,8 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tools"))
 import mtp_fetch as M  # noqa: E402
 
+REAL_WATCHDOG = M.Watchdog                          # FetchCase replaces it
+
 
 def shard(tensors):
     """A safetensors file: [u64 header length][JSON header][data]."""
@@ -89,8 +91,9 @@ class FetchCase(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.out = Path(self.tmp.name)
+        # No real Watchdog: a test's clock and sleep are not real, and a stalled one ends the whole pytest process (os._exit, SLOW).  WatchdogStops uses the real one.
         self.patches = [mock.patch.object(M, "SHA256", HASHES), mock.patch.object(M.time, "sleep", lambda s: None),
-                        mock.patch.object(M, "REPO", M.PINNED)]
+                        mock.patch.object(M, "REPO", M.PINNED), mock.patch.object(M, "Watchdog")]
         for p in self.patches:
             p.start()
 
@@ -107,6 +110,122 @@ class FetchCase(unittest.TestCase):
 
     def tensor(self, name):
         return (self.out / "tensors" / (name + ".bin")).read_bytes()
+
+
+class WatchdogStops(FetchCase):
+    """fetch() ends its watchdog: a leftover one ends the process that called fetch() after 5 minutes without data (exit SLOW)."""
+
+    def run_real(self, mirror):
+        made = []
+
+        def make(*args, **kwargs):
+            made.append(REAL_WATCHDOG(*args, exit_fn=lambda code: None, **kwargs))
+            return made[-1]
+
+        with mock.patch.object(M, "Watchdog", make):
+            try:
+                self.fetch(mirror)
+            finally:
+                self.assertEqual(len(made), 1)
+                made[0].join(10)
+                self.assertFalse(made[0].is_alive(), "the watchdog of a finished fetch is still running")
+
+    def test_after_a_good_fetch(self):
+        self.run_real(Mirror())
+        self.assertEqual((self.tensor("mtp.a"), self.tensor("mtp.b")), (A, B))
+
+    def test_after_a_failed_fetch(self):
+        with mock.patch.object(M, "SHA256", {"mtp.a": hashlib.sha256(B).hexdigest(), "mtp.b": hashlib.sha256(A).hexdigest()}), \
+                self.assertRaisesRegex(SystemExit, "wrong data"):
+            self.run_real(Mirror())
+
+
+class FamilyFetch(FetchCase):
+    def run_cli(self, cmd, *args, mirror=None):
+        argv = ["mtp_fetch.py", cmd, "--out", str(self.out), *args]
+        with mock.patch.object(sys, "argv", argv), mock.patch.object(M, "REPO", M.REPO), \
+                mock.patch.object(M, "exit_with_parent"), mock.patch.object(M, "lock_folder", return_value=None), \
+                mock.patch.object(M, "Watchdog"), mock.patch.object(M.netpolicy, "urlopen", mirror or Mirror()), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
+            if cmd == "verify":
+                with self.assertRaises(SystemExit) as result:
+                    M.main()
+                return result.exception.code, err.getvalue()
+            M.main()
+
+    def test_custom_modelscope_verifies_both_families_on_reuse(self):
+        env = {"STRATA_SOURCE": "ms", "MODELSCOPE_ENDPOINT": "https://mirror.invalid/prefix/"}
+        tensors = self.out / "tensors"
+        tensors.mkdir()
+        with mock.patch.dict(os.environ, env), mock.patch.object(M, "SHA256_QWEN4", HASHES), \
+                mock.patch.object(M, "SHA256", {"mtp.a": hashlib.sha256(B).hexdigest()}):
+            for family, missing in (("qwen4", 2), ("flash-next", 1)):
+                with self.subTest(family=family):
+                    code, err = self.run_cli("verify", "--family", family)
+                    self.assertEqual(code, M.BAD)
+                    self.assertEqual(err.count("missing or corrupt"), missing)
+            self.run_cli("fetch", "--family", "qwen4")
+            self.assertEqual(self.run_cli("verify", "--family", "qwen4")[0], 0)
+            self.assertEqual(self.run_cli("verify", "--family", "flash-next")[0], M.BAD)
+            (tensors / "mtp.a.bin").write_bytes(B)
+            self.assertEqual(self.run_cli("verify", "--family", "flash-next")[0], 0)
+            self.assertEqual(self.run_cli("verify", "--family", "qwen4")[0], M.BAD)
+            with self.assertRaisesRegex(SystemExit, "wrong data"):
+                self.run_cli("fetch", "--family", "qwen4", mirror=Mirror(wrong={"mtp.a"}))
+
+    def test_explicit_qwen4_modelscope_fallback_and_unpinned_overrides(self):
+        (self.out / "tensors").mkdir()
+        env = {"STRATA_SOURCE": "", "MODELSCOPE_ENDPOINT": "https://mirror.invalid", "STRATA_MTP_REVISION": "main"}
+        with mock.patch.dict(os.environ, env):
+            repo = f"https://mirror.invalid/models/{M.QWEN4_REPO}/resolve/master"
+            self.assertEqual(self.run_cli("verify", "--family", "flash-next")[0], 0)
+            self.assertEqual(self.run_cli("verify", "--repo", repo.replace("mirror", "other"))[0], 0)
+            self.assertEqual(self.run_cli("verify", "--repo", repo.replace("master", "main"))[0], 0)
+            self.assertEqual(self.run_cli("verify", "--repo", repo)[0], M.BAD)
+
+    def test_verify_without_family_reads_inventory_repo_for_qwen4(self):
+        # #8821: `mtp_fetch.py verify --out DIR` without --family/--repo inspects mtp-inventory.json's repo URL.
+        with mock.patch.object(M, "SHA256_QWEN4", HASHES), \
+                mock.patch.object(M, "SHA256", {"mtp.a": hashlib.sha256(B).hexdigest()}):
+            self.run_cli("fetch", "--family", "qwen4")
+            self.assertEqual(self.run_cli("verify")[0], 0)
+            p = self.out / "tensors" / "mtp.a.bin"
+            data = bytearray(p.read_bytes())
+            data[0] ^= 0xFF
+            p.write_bytes(bytes(data))
+            (self.out / "tensors" / "verified.json").unlink(missing_ok=True)
+            self.assertEqual(self.run_cli("verify")[0], M.BAD)
+
+
+class FallbackFetch(FetchCase):
+    def run_fetch(self, *args):
+        mirror = Mirror(wrong={"mtp.a"})
+
+        def serve(req, timeout=None):
+            if req.full_url == M.PINNED + "model.safetensors.index.json":
+                raise M.urllib.error.HTTPError(req.full_url, 404, "missing", {}, None)
+            self.assertIn("/resolve/main/", req.full_url)
+            return mirror(req, timeout)
+
+        argv = ["mtp_fetch.py", "fetch", "--out", str(self.out), *args]
+        pinned = "https://mirror.invalid/Qwen/Flash-Next/resolve/" + M.PINNED_REVISION + "/"
+        with mock.patch.object(M, "REVISION", M.PINNED_REVISION), mock.patch.object(M, "PINNED", pinned), \
+             mock.patch.object(M, "REPO", pinned), mock.patch.dict(os.environ, {"STRATA_ALLOW_UNPINNED": "1"}), \
+             mock.patch.object(sys, "argv", argv), \
+                mock.patch.object(M, "exit_with_parent"), mock.patch.object(M, "lock_folder", return_value=None), \
+                mock.patch.object(M, "Watchdog"), mock.patch.object(M.netpolicy, "urlopen", serve), \
+                mock.patch.object(M, "_PROGRESS", [None]), contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()):
+            M.main()
+
+    def test_default_fallback_rejects_wrong_bytes_from_main(self):
+        with self.assertRaisesRegex(SystemExit, "wrong data"):
+            self.run_fetch()
+        self.assertFalse((self.out / "tensors" / "mtp.a.bin").exists())
+
+    def test_custom_repo_accepts_different_bytes(self):
+        self.run_fetch("--repo", "https://mirror.invalid/user/finetune/resolve/main/")
+        self.assertNotEqual(self.tensor("mtp.a"), A)
 
 
 class Ranges(FetchCase):

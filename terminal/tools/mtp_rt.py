@@ -83,10 +83,16 @@ def main() -> int:
     d_type = int(dn_t.tensor_type)
     gu = np.asarray(gu_t.data)
     dn = np.asarray(dn_t.data)
+    # The sizes from the tensors (gu: [NE, 2*FF, row], dn: [NE, H, row]): Flash-Next's 2560/640/512 above, Qwen4-35B's
+    # 2048/512/256 - the checks below still hold either to the file's own shapes.
+    global H, FF, NE, BLOB
+    NE, FF, H = int(gu.shape[0]), int(gu.shape[1]) // 2, int(dn.shape[1])
+    BLOB = 3 * (H * FF * 18 // 64)
     exp_meta = out / "experts.txt"
     q2_0_id = int(gguf.GGMLQuantizationType.Q2_0)
     if gu_type == q2_0_id and d_type == q2_0_id:
-        assert gu.shape == (NE, 2 * FF, 720) and dn.shape == (NE, H, 180), (gu.shape, dn.shape)
+        # Q2_0 rows: 64-element blocks of 18 bytes (Flash-Next: 720 = 2560/64*18 and 180 = 640/64*18)
+        assert gu.shape == (NE, 2 * FF, H // 64 * 18) and dn.shape == (NE, H, FF // 64 * 18), (gu.shape, dn.shape)
         with open(out / "experts.bin", "wb") as f:
             for e in range(NE):
                 f.write(blob_of(gu[e], dn[e]))

@@ -248,7 +248,16 @@ def engine_flag_inventory(engine: Path, wanted: Iterable[str] | None = None) -> 
     if not flags:
         return None
     known = set(flags)
-    for flag in sorted(set(wanted or ()) - known):
+    probe_wanted = set(wanted or ())
+    # #12784: probe engine-accepted flags omitted from `--help` (or only mentioned inline) on engines that expose the parent subsystem.
+    if "--vram-elastic" in known:
+        probe_wanted.update(("--vram-reserve-mib", "--vram-reserve-later-mib", "--vram-segment-mib"))
+    if "--conversation-cache-mib" in known:
+        probe_wanted.update((
+            "--conversation-cache-slots", "--conversation-spill-dir", "--conversation-spill-persist",
+            "--conversation-spill-mib", "--conversation-spill-idle-s",
+        ))
+    for flag in sorted(probe_wanted - known):
         if engine_accepts_flag(engine, flag):
             known.add(flag)
     return sorted(known)
@@ -612,7 +621,7 @@ class Tuner:
         args: dict[str, str] = {}
         for key, value in settings.items():
             dim = by_id.get(key)
-            if dim is None or dim.benchmark_only:
+            if dim is None or dim.benchmark_only or value is None:
                 continue
             flag = dim.flags[0]
             if isinstance(value, bool):

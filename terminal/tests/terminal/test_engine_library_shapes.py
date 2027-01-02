@@ -120,7 +120,7 @@ class ShapeEngines(Base):
         self.assertIn("qwen", update_cmd._ENGINE_FAMILIES)
         self.assertNotIn("shape:Nope", update_cmd._ENGINE_FAMILIES)
         self.assertEqual(list(update_cmd._ENGINE_FAMILIES), ["qwen"], "help and errors list the Qwen family")
-        self.assertIn("deepseek", update_cmd._ENGINE_FAMILIES)   # accepted, so engine_library answers it in plain words (strata_control/retired.py)
+        self.assertIn("shape:dsv41", update_cmd._ENGINE_FAMILIES)   # DeepSeek-V4.1-Flash-1214 shape engine is active (0.2.39+)
         self.install("0.1.59")
         a = mock.Mock(components_command="engines")
         out = io.StringIO()

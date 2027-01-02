@@ -1,6 +1,6 @@
 # Several requests at once (batch slots)
 
-By default Strata serves **one request at a time**: the others wait in the server's queue. With `"parallel": N`
+By default Strata serves **one request at a time**: the others wait in the server's queue and get their turn in the order they came. With `"parallel": N`
 (the engine's `--batch N`, also spelled `--slots N`) the engine keeps up to N conversations open and decodes them
 **together**: every verify window then carries one token of each conversation, so the dense weights, the shared
 expert, the head and every routed expert two conversations share are read once per window for all of them.
@@ -13,6 +13,24 @@ It is opt-in and changes nothing when the options are absent (#465; the engine p
 (`"parallel": 2`) so the chat stays cached.** With one slot such a request replaces the cached conversation and the next turn reads the
 whole history again; the second slot holds the side request instead. On Inkling-2-Mini it costs about 164 MiB of video memory (measured at 64K
 context on an RTX PRO 5000; the slot's fixed state is the same size on a 12 GB card). The default stays one slot.
+
+**Two long conversations at once (Inkling-2-Mini, `--parallel 2`, #7226).** An agent client that alternates its main conversation with a large
+request of its own (Claude Code's auto mode sends a safety check between two steps) used to evict each chat from slot 0 on every request, so every
+request read its whole prompt again while slot 1 stayed empty. Now a request that continues nothing takes an empty or the least recently used
+slot, whatever its size, while slot 0 holds a chat of 2,048 tokens or more that was used in the last 10 minutes; both chats keep their slots. This
+also holds with the DSpark drafter, which used to prefer slot 0 for every such request. The price: the chat in slot 1 decodes without drafts (the
+drafter works in slot 0 only). With two slots a third conversation (a title request) still takes the least recently used one; `--parallel 3` keeps three.
+`STRATA_INKLING_KEEP_CHATS=0` brings back the earlier routing; `STRATA_INKLING_KEEP_IDLE_S` changes the 10 minutes.
+
+> **Measured on:** RTX A4000 16 GB, Inkling-2-Mini SQ-15, strata-inkling 0.1.67 (CUDA 13), `--parallel 2`, context 16,384, one GPU, 62 GB RAM. Workload:
+> two chats of about 2,500 tokens and a new one of about 8,700 tokens alternating, two short title requests, thinking off, temperature 0, 128 new tokens,
+> through the Strata server. Five runs per case, old and new routing alternating, drafter on and off (individual runs in the 0221 triage notes). New routing:
+> the 5 requests that could continue a chat read 2,611 to 8,861 cached tokens (old: 0 of every request); first token 2.2 to 2.4 s became 0.17 to 0.22 s at
+> 2,500 tokens and 7.4 to 7.8 s became 0.41 to 0.70 s at 8,700; the workload read 19.4K prompt tokens instead of 45.5K and its first tokens summed to 18 s
+> instead of 38 to 40 s. Decode of the chat in slot 1 against the same request in slot 0 with the old routing: 0.95 to 0.97 with the drafter off;
+> with the drafter on 0.72 on the first request, about 1.0 on the next, and 1.3 to 1.4 for the 8,700-token chat (on this card the drafter was slower than
+> no drafter at that length). Random-word text gives the drafter little to accept, so the cost on text a drafter predicts well, or on a card where DSpark
+> doubles decode speed, is not measured here.
 
 **Qwen3.6-35B-A3B** has the same option on its own engine path (`"parallel": N`, `--batch N`, `--batch-mtp`, up to 8 slots, the same
 engine protocol and the same server): its numbers, what a slot costs and where setup recommends it are in [QWEN36.md](QWEN36.md).
@@ -34,6 +52,17 @@ engine's free-memory log before using it on a smaller card. If it cannot run (on
 `--batch-groups` above 1 or with helper-GPU expert caches or `--remote-expert-opt`, a layer split with two stages on one
 GPU) the engine says so and batches as usual. RTX PRO 5000 owners measured +31% to +39% total throughput with 2 to 4
 clients on one GPU (a RX R9700 run too).
+
+**Short follow-ups on one GPU (opt-in).** With `--batch-mtp`, set `STRATA_SLOT_READ=1` in the engine's
+`env` to let a slot read the new part of a conversation it still holds. This avoids copying the whole history
+back to the main session and then into the slot again. Look for `slot_read=1` in `INFO` and `reads its
+conversation's next turn in its own windows` in the engine log. The first prompt still takes the usual path.
+
+This needs ordinary batch MTP and fixed slot KV (streaming with `--kv-resident` works).
+The KQP ring scheduler, shared pool and elastic KV slots use the usual admission.
+Pictures, pinned prefixes, logprobs and turns longer than `STRATA_SLOT_READ_MAX` new tokens (default 1024)
+use the usual admission. The slot reads at most two tokens per window. If that is slower than copying the
+history and reading in chunks, lower the limit or unset `STRATA_SLOT_READ`.
 
 **With a layer split** (e.g. `"layer_split": "24"` on two GPUs, `"parallel": 2`, `--spec 4 --mtp ...`) it works the
 same way, with the slot drafters on the **last stage's GPU** (where the solo drafter and the head are): each slot gets a
@@ -58,6 +87,8 @@ running in batch windows in the first two arms; the pipelined path of the third 
 | `--batch-mtp`, one group | **89.2** | 3, 60 | 3.3 rows, 34.6 ms, 66-67% of the proposals accepted |
 | no `--batch-mtp`, one serial group | 77.3 | 2, 40 | 2.0 rows, 23.7 ms |
 | no `--batch-mtp`, `--batch-groups` unset (the 0.1.41 default: two pipelined groups of one slot) | 77.7 | 1, 20 | one row per group step |
+
+On SYCL with 2x Arc Pro B70 and all experts in VRAM (Swift 1.5 Flash-Next IQ2_XS, `"layer_split": "26"`, `--batch 2`, `--spec 4`), `--batch-mtp` with `--batch-groups 1` against the pipelined default (`--batch-groups 2`), two greedy requests at once: 102.9 against 84.9 tok/s (prose and code) and 84.1 against 74.7 (maths and an edit), each request's text the same as alone.
 
 That is +15.4% for `--batch-mtp` against serial windows without it (95% bootstrap interval of the ratio of medians
 +12.5% to +17.9%) and +14.8% against the pipelined default; the two arms without it tie. One stream alone decodes the
@@ -182,16 +213,40 @@ ran 3-4x slower, a request alone included. `--parallel N` is honoured as asked e
   read the conversation (140 of 173).
 - **More requests than slots** wait for a free one (`/metrics` -> `live.slots` shows each slot: idle, reading or
   decoding, its tokens and tok/s; `live.running` the requests in flight).
+- **Monitor in-flight work with `live.running`.** A long solo read can report `live.state: "reading"`,
+  `live.running: 1` and `live.outside_slots: 1` while every batch slot is idle. `live.outside_slots` is the
+  in-flight count minus the number of non-idle batch slots, floored at zero. It includes requests on the
+  solo path and ones waiting for a slot.
 - **Each admission** reads the request's prompt through the usual prompt path (prompt cache and conversation
   checkpoints included) and produces its first token there; the state is then copied into the slot. Admissions
   are taken one at a time, and **the slots decode between the prompt's chunks**: after each chunk (`--prefill`,
   2048-8192 tokens) they decode for half as long as the chunk took (`STRATA_BATCH_DECODE_SHARE`, default 0.5), so
   a long prompt slows the others down instead of stopping them. The chunks are the ones one uninterrupted read
   takes, so the prompt's arithmetic is unchanged.
-- **A long prompt gives way to a short one** (#656's cooperative preemption): when a request with a prompt under
-  half as long is waiting, the server sends `BYIELD`; at its next chunk boundary the long read stops, the part read
-  so far is copied into a slot, the short request is admitted, and the long one then goes on from its slot with the
-  same chunks (at most twice per request).
+  - **Busy-aware piece cap (opt-in, one GPU):** `STRATA_BATCH_ITL_TARGET_MS=T` (for example `100`) caps both the
+    borrowed prefill layout (`lend()`) and each prefill piece on a single GPU to roughly `T` ms (`T * measured_tok_s`,
+    floored at `STRATA_BATCH_ITL_MIN_CHUNK` or `max(512, stream_floor)` and aligned to 256 tokens) only while at least
+    one slot is actively decoding; when all slots are idle, prompts borrow and read in full chunks as before. Because a
+    capped read cuts its prompt into smaller pieces, the admitted prompt's logits may differ from a full-chunk read
+    (same chunk-size reduction order as a smaller `--prefill` chunk; with `--no-prefill-borrow`, decoding slots stay
+    100% GPU-resident with unchanged arithmetic). (Latency-budget prefill sizing follows Perence's compute+BW chunk
+    sizing, MIT, and vLLM's chunked-prefill token budget, Apache-2.0.)
+  - **Two-way disjoint CUDA Green Contexts (opt-in, one GPU with `--no-prefill-borrow` + `STRATA_BATCH_CONCURRENT_READ=1`):**
+    `STRATA_GREEN_PREFILL_SMS=N` requests prefill SMs. Unset, empty or nonpositive disables the split.
+    Use `--serve` and set `--batch` to at least 2. The planner rounds up to alignment (at least 8 SMs) and caps the request
+    to leave room for decode. Check the startup log for the actual split. Decode streams and graphs use the rest.
+    `STRATA_GREEN_PREFILL_MIN_TOKENS` sets the minimum concurrent chunk size for the prefill partition (default
+    `512` tokens; zero or negative allows every eligible chunk). This needs CUDA 12.4+ headers and a driver with
+    Green Context support including `cuGreenCtxStreamCreate`. Otherwise the engine uses the default streams.
+    (Two-way disjoint partitioning follows Perence, MIT.)
+- **A long prompt gives way to a short one** (#656's cooperative preemption): when a request is waiting that has at
+  most half as many tokens to read as the one being read, the server sends `BYIELD`; at its next chunk
+  boundary the long read stops, the part read so far is copied into a slot, the short request is admitted, and the
+  long one then goes on from its slot with the same chunks. The next turn of a conversation that a free slot holds
+  counts with its new tokens only. The HTTP server allows two give-ways per request by default. To allow more, set
+  `STRATA_YIELDS_MAX` in the server process environment before startup. Use `0` to disable give-way;
+  invalid or negative values use the default. A higher limit lets more short turns through but can
+  delay a long read when short requests keep arriving.
 - **Each slot is a conversation cache.** A finished slot keeps what it holds (the prompt, the answer, and the
   checkpoint at the prompt's last turn boundary); the next turn of that conversation goes to that slot and the
   engine copies its state back (50-60 ms for a short conversation) instead of reading the history again - also for
@@ -305,7 +360,7 @@ instead of 85-92.
 The same randomised load (`soak`: three streams, cold joins of 4-64K, short questions, follow-ups of earlier joins,
 clients leaving mid-read and mid-answer; 5 minutes, the same seed) on main and in this mode: 167 and 180 requests
 answered; the longest gap inside a stream 9.8 and 1.0 s (90th percentile 8.5 and 0.7 s); the joins' TTFT median 3.8
-and 4.6 s. A request that comes during a read still waits for it, unless its prompt is under half as long (`BYIELD`).
+and 4.6 s. A request that comes during a read still waits for it, unless it has at most half as many tokens to read (`BYIELD`).
 
 A 16 GB card on each side (`--vram-reserve-mib 16600 --kv-resident 16384`, the same flags otherwise):
 
@@ -618,6 +673,8 @@ Not done: the hand-off of a batch window between stages (`§7f` of the paralleli
 this; it can emit a wrong token from time to time and is listed for later.
 
 ## Exactness
+
+For the full single-chat and spilled-card determinism promises — including unified `--deterministic` / `STRATA_REPEATABLE=1` and the per-card lossless-drafting table — see [DETERMINISM.md](DETERMINISM.md).
 
 A batch row's arithmetic is the single-token window's, so with greedy decoding **every conversation of a batch
 produces exactly the tokens it produces alone** - verified token by token for 8 concurrent conversations of 150

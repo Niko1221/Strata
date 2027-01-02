@@ -12,6 +12,8 @@ namespace strata::prefill::fp8_mxf_tc {
 bool built() { return false; }
 bool available() { return false; }
 bool wanted(int, int) { return false; }
+void want_dm_f16(bool) {}
+bool dm_f16_used() { return false; }
 
 void quantize_act(const float*, int64_t, int64_t, void*, void*) {
     std::fprintf(stderr, "fp8_mxf_tc::quantize_act: sm_120a mxf8f6f4 kernels not built\n");

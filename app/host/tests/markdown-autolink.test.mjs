@@ -16,7 +16,7 @@ const bundle = await build({
   bundle: true, write: false, platform: 'node', format: 'esm', jsx: 'automatic', external: ['katex', 'katex/dist/katex.min.css', 'react', 'react-dom', 'react-dom/server', 'react/jsx-runtime'],
   plugins: [{ name: 'stub', setup(b) {
     b.onResolve({ filter: /^\.\/ui$/ }, () => ({ path: 'ui', namespace: 'test-stub' }));
-    b.onLoad({ filter: /.*/, namespace: 'test-stub' }, () => ({ contents: 'export const IconBtn = () => null; export const Btn = () => null; export const Icon = () => null;' }));
+    b.onLoad({ filter: /.*/, namespace: 'test-stub' }, () => ({ contents: 'export const Dialog = () => null; export const IconBtn = () => null; export const Btn = () => null; export const Icon = () => null;' }));
   } }],
 });
 const { writeFileSync, mkdtempSync, rmSync } = await import('node:fs');

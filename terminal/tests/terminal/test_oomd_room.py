@@ -65,7 +65,7 @@ class MakeRoom(unittest.TestCase):
         self.assertIn("freed 419 MB of memory that still held copies", self.said[0])
         self.assertNotIn("0 GB", self.said[0])
 
-    def boxed(self, *, free, cache=3 * GIB, in_box=True, env=None):
+    def boxed(self, *, free, cache=3 * GIB, in_box=True, env=None, rootless=True, pressure=0.0, limit=None):
         """make_room as the server inside a container runs it: no user manager cgroup is visible, the figures are the host's /proc/meminfo."""
         self.cache[0] = cache
 
@@ -75,7 +75,8 @@ class MakeRoom(unittest.TestCase):
             return True
         with mock.patch.object(op, "applicable", return_value=None), mock.patch.object(op, "in_container", return_value=in_box):
             return op.make_room(["--pack", str(self.d / "pack"), "--native", str(self.model)], self.said.append, env or {}, drop=drop,
-                                cache_of=lambda: self.cache[0], free_of=lambda: free, sizes=lambda p: 40 * GIB // 3)
+                                cache_of=lambda: self.cache[0], free_of=lambda: free, sizes=lambda p: 40 * GIB // 3,
+                                rootless_of=lambda: rootless, pressure_of=lambda: pressure, limit_of=lambda: limit)
 
     def test_in_a_container_the_cache_is_dropped_when_the_free_memory_does_not_cover_the_model_plus_10_percent(self):
         # 0.2.17, rootless Podman on Ubuntu (p1004): the container is ended by the HOST's systemd-oomd while 43 GB of 62 GB were free and 17 GB held the
@@ -85,6 +86,7 @@ class MakeRoom(unittest.TestCase):
         self.assertEqual(sorted(self.dropped), ["model.gguf", "t1.bin", "t2.bin"])
         self.assertEqual(len(self.said), 1)
         self.assertIn("does not end the container", self.said[0])
+        self.assertIn("STRATA_OOMD_ROOM=0", self.said[0])
         self.assertNotIn("this desktop", self.said[0])
         self.said.clear()
         self.dropped.clear()
@@ -96,6 +98,68 @@ class MakeRoom(unittest.TestCase):
         self.assertEqual(self.boxed(free=10 * GIB, env={"STRATA_OOMD_ROOM": "0"}), 0)
         self.assertEqual(self.boxed(free=10 * GIB, in_box=False), 0, "neither below a user manager nor in a container")
         self.assertEqual(self.dropped, [])
+
+    def test_rootful_container_without_pressure_or_tight_limit_keeps_cached_pack(self):
+        # Issue #10471: rootful Docker on a 125 GB host without systemd-oomd had 49 GB pack 100% resident in page cache;
+        # MemFree < 1.1 * total caused make_room to evict the pack on every warm start (684 s cold read vs 25 s cached).
+        self.cache[0] = 49 * GIB
+        with mock.patch.object(op, "applicable", return_value=None), mock.patch.object(op, "in_container", return_value=True):
+            freed = op.make_room(
+                ["--pack", str(self.d / "pack"), "--native", str(self.model)],
+                self.said.append,
+                {},
+                drop=lambda p: (self.dropped.append(p.name), True)[1],
+                cache_of=lambda: self.cache[0],
+                free_of=lambda: 30 * GIB,
+                sizes=lambda p: 49 * GIB // 3,
+                rootless_of=lambda: False,
+                pressure_of=lambda: 0.0,
+                limit_of=lambda: None,
+            )
+        self.assertEqual(freed, 0)
+        self.assertEqual(self.dropped, [])
+        self.assertEqual(self.said, [])
+
+    def test_rootful_container_drops_when_pressured_limited_or_forced(self):
+        # Cgroup memory limit above need and no pressure: still keeps cached pack
+        self.assertEqual(self.boxed(free=30 * GIB, rootless=False, pressure=0.0, limit=64 * GIB), 0)
+        self.assertEqual(self.dropped, [])
+        # Active cgroup memory pressure: drops and mentions STRATA_OOMD_ROOM=0
+        freed = self.boxed(free=30 * GIB, rootless=False, pressure=1.5, limit=None)
+        self.assertEqual(freed, 3 * GIB)
+        self.assertEqual(sorted(self.dropped), ["model.gguf", "t1.bin", "t2.bin"])
+        self.assertIn("STRATA_OOMD_ROOM=0", self.said[-1])
+        # Cgroup memory limit below 1.1 * model size: drops
+        self.dropped.clear()
+        self.said.clear()
+        freed = self.boxed(free=30 * GIB, rootless=False, pressure=0.0, limit=42 * GIB)
+        self.assertEqual(freed, 3 * GIB)
+        self.assertEqual(sorted(self.dropped), ["model.gguf", "t1.bin", "t2.bin"])
+        # Explicit opt-in STRATA_OOMD_ROOM=1 forces drop in a rootful container
+        self.dropped.clear()
+        self.said.clear()
+        freed = self.boxed(free=30 * GIB, rootless=False, pressure=0.0, limit=None, env={"STRATA_OOMD_ROOM": "1"})
+        self.assertEqual(freed, 3 * GIB)
+        self.assertEqual(sorted(self.dropped), ["model.gguf", "t1.bin", "t2.bin"])
+
+    def test_user_namespace_and_container_pressure_helpers(self):
+        self.assertFalse(op.in_user_namespace("         0          0 4294967295\n"))
+        self.assertTrue(op.in_user_namespace("         0       1000          1\n         1     100000      65536\n"))
+        self.assertFalse(op.in_user_namespace(""))
+        cg_root = self.d / "cg"
+        cg_root.mkdir()
+        (cg_root / "memory.pressure").write_text("some avg10=2.50 avg60=1.00 avg300=0.50 total=100\n", encoding="utf-8")
+        self_cg = self.d / "self_cgroup"
+        self_cg.write_text("0::/\n", encoding="utf-8")
+        self.assertEqual(op.container_pressure(str(self_cg), cg_root), 2.50)
+        # Host path not mounted inside container falls back to the mount root
+        self_cg.write_text("0::/system.slice/docker-abc.scope\n", encoding="utf-8")
+        self.assertEqual(op.container_pressure(str(self_cg), cg_root), 2.50)
+        # Nested visible cgroup overrides root
+        nested = cg_root / "system.slice" / "docker-abc.scope"
+        nested.mkdir(parents=True)
+        (nested / "memory.pressure").write_text("some avg10=0.00 avg60=0.00 avg300=0.00 total=0\n", encoding="utf-8")
+        self.assertEqual(op.container_pressure(str(self_cg), cg_root), 0.0)
 
     def test_a_container_is_told_by_its_marker_files_or_the_container_variable(self):
         if not sys.platform.startswith("linux"):

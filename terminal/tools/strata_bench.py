@@ -70,17 +70,37 @@ BURST_MAX_TOKENS = 128
 
 
 # --------------------------------------------------------------------------------------------------------- redaction
+def all_usable_keys(value) -> list[str]:
+    """Every usable API key in `value` (single string, comma-separated list, list/tuple of keys, or `api_keys` dict),
+    dropping blanks and `"none"` (case-insensitive) so redaction covers every configured key (#ALL-03)."""
+    out: list[str] = []
+    if value is None:
+        return out
+    if isinstance(value, dict):
+        items = list(value.keys())
+    elif isinstance(value, (list, tuple, set)):
+        items = list(value)
+    else:
+        items = [value]
+    for item in items:
+        if item is None:
+            continue
+        for part in str(item).split(","):
+            text = part.strip()
+            if text and text.lower() != "none" and text not in out:
+                out.append(text)
+    return out
+
+
 def usable_key(value) -> str:
     """An API key as a client may send it: "" for nothing, blanks, or "none" in any case (the server's word for no key, #4483)."""
-    if isinstance(value, (list, tuple)):                # a config may list several keys: the first one is the client's
-        value = value[0] if value else None
-    text = "" if value is None else str(value).strip()
-    return "" if text.lower() == "none" else text
+    keys = all_usable_keys(value)
+    return keys[0] if keys else ""
 
 
-def redactor(extra: list[str] = (), key: str = ""):
-    """-> f(text) -> text with this machine's home folders, user and host names, the Strata folder, IP addresses and the
-    API key replaced.  Applied to everything that is written or printed from the server's or the machine's own text."""
+def redactor(extra: list[str] = (), key: str | list[str] | dict = ""):
+    """-> f(text) -> text with this machine's home folders, user and host names, the Strata folder, IP addresses and
+    every configured API key replaced.  Applied to everything that is written or printed from the server's or the machine's own text."""
     subs: list[tuple[re.Pattern, str, int]] = []
 
     def add(value, label, word=False, exact=False):
@@ -101,7 +121,8 @@ def redactor(extra: list[str] = (), key: str = ""):
     add(platform.node(), "<host>", True)
     for x in extra:
         add(x, "<private>", True)
-    add(usable_key(key), "<key>", word=True, exact=True)
+    for k in all_usable_keys(key):
+        add(k, "<key>", word=True, exact=True)
     subs.sort(key=lambda s: -s[2])      # by the text that is replaced: the word wrappers would make a short user name outrank the folder holding it
     path_user = re.compile(r"(?i)([A-Za-z]:)?([\\/])(Users|home)([\\/])(?!<)[^\\/\s\"':;,]+")
     ip4 = re.compile(r"\b(?:192\.168|10\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])|169\.254)\.\d{1,3}\.\d{1,3}\b")
@@ -548,11 +569,13 @@ def gpu_info_local() -> dict:
         info["cuda"] = m.group(1)
     if not gpus:
         rocm = run_cmd(["rocm-smi", "--showproductname"])
-        names = re.findall(r"Card [Ss]eries:\s*(.+)", rocm) or re.findall(r"Card [Mm]odel:\s*(.+)", rocm)
-        info["gpus"] = [{"name": n.strip(), "vram_mib": None, "driver": None} for n in names]
+        raw_names = re.findall(r"Card [Ss]eries:\s*(.+)", rocm) or re.findall(r"Card [Mm]odel:\s*(.+)", rocm)
+        # #10688: rocm-smi on Linux RDNA2 (e.g. RX 6900 XT) frequently reports "N/A"; filter placeholders so fallbacks run.
+        names = [n.strip() for n in raw_names if n.strip() and n.strip().upper() not in ("N/A", "UNKNOWN", "NONE")]
+        info["gpus"] = [{"name": n, "vram_mib": None, "driver": None} for n in names]
         v = run_cmd(["rocm-smi", "--showdriverversion"])
         m2 = re.search(r"Driver version:\s*(\S+)", v)
-        if m2:
+        if m2 and m2.group(1).upper() not in ("N/A", "UNKNOWN"):
             info["rocm_driver"] = m2.group(1)
     if not info["gpus"] and os.name != "nt":
         # ROCm 7 and newer ship `amd-smi` and no `rocm-smi`, so a Radeon wrote the server's vendor stub ("AMD
@@ -572,7 +595,7 @@ def gpu_info_local() -> dict:
         cards = []
         for e in amd_json(["--asic"]):
             name = ((e.get("asic") or {}).get("market_name") or "").strip()
-            if not name:
+            if not name or name.upper() in ("N/A", "UNKNOWN", "NONE"):
                 continue
             d = drv.get(e.get("gpu"), "")
             d = d if d.upper() not in ("", "N/A") else None
@@ -587,6 +610,17 @@ def gpu_info_local() -> dict:
                     pass
             cards.append({"name": name, "vram_mib": vram, "driver": d})
         info["gpus"] = cards
+    if not info["gpus"] and os.name != "nt":
+        # #10688: fallback to KFD topology + amdgpu.ids PCI lookup when rocm-smi/amd-smi return N/A (e.g. RDNA2).
+        try:
+            if str(ROOT) not in sys.path:
+                sys.path.insert(0, str(ROOT))
+            from strata_control import tune_machine
+            amd = tune_machine._linux_amd_gpus()
+            info["gpus"] = [{"name": g["name"], "vram_mib": g.get("vram_mib"), "driver": info.get("rocm_driver")}
+                            for g in amd if g.get("name") and str(g["name"]).upper() not in ("N/A", "UNKNOWN")]
+        except Exception:   # noqa: BLE001 - a report without the card's name is still a report
+            pass
     if not info["gpus"] and os.name == "nt":
         # #1587: Windows with only an AMD card has neither nvidia-smi nor rocm-smi; the display class in the registry
         # names the card, its VRAM and its driver (the run was labelled "CPU only" before)
@@ -633,7 +667,31 @@ def engine_build(cfg: dict | None) -> dict | None:
 
 
 QUANT = re.compile(r"(?i)(?:^|[-_.])((?:UD-)?(?:IQ\d_[A-Z]+|Q\d_[A-Z0-9_]+|Q\d_K(?:_[A-Z]+)?|IQ\d_?[A-Z]*|BF16|F16|Q\d))(?=[-_.]|$)")
-SECRET_KEY = re.compile(r"(?i)key|token|secret|password|auth")
+SECRET_KEY = re.compile(r"(?i)key|token|secret|password|auth|credential|cookie|header")
+_SAFE_ENV_PREFIXES = ("STRATA_", "HIP_", "CUDA_", "ROCR_", "ONEAPI_", "SYCL_")
+
+
+def _sanitize_nested(v):
+    """Recursively strip secret keys, arbitrary nested env/headers, and full paths from nested config values (#ALL-03)."""
+    if isinstance(v, dict):
+        cleaned = {}
+        for k, val in v.items():
+            ks = str(k)
+            if SECRET_KEY.search(ks) or ks.lower() in ("log", "cwd"):
+                continue
+            if ks.lower() == "env" and isinstance(val, dict):
+                safe_env = {ek: base_if_path(str(ev)) for ek, ev in val.items()
+                            if str(ek).startswith(_SAFE_ENV_PREFIXES) and not SECRET_KEY.search(str(ek))}
+                if safe_env:
+                    cleaned[k] = safe_env
+                continue
+            cleaned[k] = _sanitize_nested(val)
+        return cleaned
+    if isinstance(v, list):
+        return [_sanitize_nested(x) for x in v]
+    if isinstance(v, str):
+        return base_if_path(v)
+    return v
 
 
 def base_if_path(v):
@@ -643,7 +701,7 @@ def base_if_path(v):
 
 
 def config_view(cfg: dict) -> dict:
-    """The settings worth reporting, with paths cut to file names and secrets dropped."""
+    """The settings worth reporting, with paths cut to file names and secrets dropped (including nested dicts/lists)."""
     out = {}
     for k, v in cfg.items():
         if SECRET_KEY.search(k) or k in ("log", "cwd", "env"):
@@ -655,10 +713,10 @@ def config_view(cfg: dict) -> dict:
         elif isinstance(v, (str, int, float, bool)) or v is None:
             out[k] = base_if_path(v)
         elif isinstance(v, (list, dict)):
-            out[k] = json.loads(json.dumps(v))
+            out[k] = _sanitize_nested(v)
     env = cfg.get("env")
     if isinstance(env, dict):
-        out["env"] = {k: base_if_path(str(v)) for k, v in env.items() if k.startswith(("STRATA_", "HIP_", "CUDA_", "ROCR_", "ONEAPI_", "SYCL_")) and not SECRET_KEY.search(k)}
+        out["env"] = {k: base_if_path(str(v)) for k, v in env.items() if k.startswith(_SAFE_ENV_PREFIXES) and not SECRET_KEY.search(k)}
     return out
 
 
@@ -788,9 +846,24 @@ def find_configs(folder: Path = ROOT) -> list[Path]:
     return sorted(out, key=lambda p: p.stat().st_mtime, reverse=True)
 
 
+def _is_strata_health(h, *, require_loaded: bool = False) -> bool:
+    if not isinstance(h, dict):
+        return False
+    if h.get("service") == "strata":
+        return bool(h.get("loaded")) if require_loaded else True
+    # Standalone strata-nemochonk HTTP /health reports status/arch/model instead of service (PR #10401)
+    model = h.get("model")
+    return (
+        "service" not in h
+        and h.get("status") == "ok"
+        and h.get("arch") == "nemochonk"
+        and isinstance(model, str)
+        and bool(model.strip())
+    )
+
+
 def is_strata(base: str, key: str) -> bool:
-    h = try_json(base, "/health", key, 5)
-    return bool(h and h.get("service") == "strata")
+    return _is_strata_health(try_json(base, "/health", key, 5), require_loaded=False)
 
 
 def without_profile_save(cfg: dict) -> tuple[dict, bool]:
@@ -835,7 +908,7 @@ def wait_ready(base: str, key: str, proc, timeout: float, log=print) -> bool:
         if proc is not None and proc.poll() is not None:
             return False
         h = try_json(base, "/health", key, 5)
-        if h and h.get("service") == "strata" and h.get("loaded"):
+        if _is_strata_health(h, require_loaded=True):
             return True
         if time.time() - last > 30:
             log(f"  still loading ({int(time.time() - t0)} s) ...")
@@ -1118,13 +1191,14 @@ def main(argv=None) -> int:
                   "or give --url of a running server.", file=sys.stderr)
             return 2
         cfg = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
-    key = usable_key(a.api_key) or usable_key((cfg or {}).get("api_key"))
+    key = usable_key(a.api_key) or usable_key((cfg or {}).get("api_key")) or usable_key((cfg or {}).get("api_keys"))
+    redact_keys = all_usable_keys(a.api_key) + all_usable_keys((cfg or {}).get("api_key")) + all_usable_keys((cfg or {}).get("api_keys"))
     if a.url:
         base = a.url.rstrip("/")
     else:
         port = a.port or int(cfg.get("port", 8080))
         base = server_base(cfg.get("host"), port)
-    red = redactor(key=key)
+    red = redactor(key=redact_keys)
     started = False
     try:
         if is_strata(base, key):

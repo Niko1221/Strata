@@ -14,6 +14,7 @@ const cases = [
   ['Strata’s tunnel for this address is already running (PID 31), so Strata did not start a second one. Stop it first (or use it as it is), then connect again here.', 'tunnel-own-running', /tunnel for this address is already running/],
   ['GPU 2 is already used by qwen3.8-flash-next-q2_0, so this model did not fit there. Load it on another GPU, or unload qwen3.8-flash-next-q2_0 first.', 'gpu-shared', /no room for this one/],
   ['This model needs a newer engine: Gyro-S needs engine 0.1.45.1 or newer, and this one is 0.1.45. Update the engine in Settings, then try again.', 'engine-too-old', /needs a newer engine/],
+  ['The settings file for this model has a mistake, so nothing was changed. Line 4: The settings file is not valid JSON; look near line 4.', 'settings-file', /will not start until it is fixed/],
   ['The settings file for this model has a mistake, so the model was not started. Line 4: The settings file is not valid JSON; look near line 4.', 'settings-file', /settings file has a mistake/],
   ['The Cloudflare connector (cloudflared) is not installed here, and the app never downloads it while it runs. Install it from the optional connector component.', 'connector-missing', /could not find Cloudflare’s connector/],
   ['The cloudflared at /usr/bin/cloudflared is version 2021.3.0, which is too old. Strata needs 2022.1.0 or newer. Update cloudflared, then retry.', 'connector-old', /connector on this computer is too old/],
@@ -28,11 +29,16 @@ const cases = [
   ['server_exited (exit code 0xC0000022)', 'blocked', /security software stopped/],
   ['server_exited: memory guard: 5.1 GiB of RAM free is under the 6 GiB limit', 'memory', /ran low on memory/],
   ['server_exited (exit code 137): Killed', 'memory', /ran low on memory/],
+  // A held engine (serve/server.py): the memory line it quotes is about an answer, not about a start.
+  ['The engine stopped 3 times in 10 minutes. A message starts it again, at the latest from 3:31:01 PM on. CUDA error: out of memory', 'engine-held', /stopped several times, so it is not started again for now/],
+  ['503: the GPU reported a fatal error 3 times in 10 minutes, so the engine is not started again (the last: fatal GPU error: device lost).', 'engine-held', /stopped several times, so it is not started again for now/],
   ['Engine stopped (exit 3). Open diagnostics or reload.', 'start-failed', /model stopped while starting\./],
   ['Loading took more than five minutes. Check the engine log and free memory.', 'slow-load', /taking too long/],
   ['No engine for this PC was found in C:/x/components: the component folder holds no engine package. The app never downloads an engine while it starts or serves.', 'engine-missing', /engine for this computer isn’t installed yet/],
   ['cannot reach huggingface.co (<urlopen error [Errno 11001] getaddrinfo failed>)', 'network', /couldn’t reach the internet/],
   ['sha256 mismatch for Qwen3.8-Flash-Next-00001-of-00002.gguf', 'integrity', /safety check/],
+  ['The engine package failed its integrity check, so it was not started: 0.1.84 windows-x86_64-hip: amdhip64_7.dll does not match its recorded SHA-256 (expected 6c0aabc7ef78, found 4ed19044a21c). Repair or reinstall the engine component with Update engine in the app\'s Settings or `strata update` in the Terminal (`strata install` also works); the app never downloads one while it runs.', 'engine-damaged', /installed engine is damaged/],  // #10186: not "isn’t installed yet" and not "a downloaded file"
+  ['server_exited (exit code 2): strata generate: native embedding: per_layer_token_embd.weight is Q4_1, not one of IQ4_NL, Q5_0, Q5_1, Q8_0, Q4_0, BF16', 'ple-format', /word-table shard.*format the engine cannot read/],     // #10210: a custom GGUF whose PLE shard is Q4_1
   ['The agent component (DeepSeek Harness) is not installed.', 'assistant-missing', /coding assistant isn’t installed/],
   ['component-missing', 'assistant-missing', /coding assistant/],
   ['Strata Control did not answer within 60 s (models list).', 'control', /couldn’t read its own components/],
@@ -69,7 +75,7 @@ test('a DeepSeek model of an earlier Strata: Control’s own words, the folder a
 });
 
 test('an ordinary sentence is left as it is and gets no Details', () => {
-  const f = plainFailure('Some model files are missing. Use Download / repair to restore them.');
+  const f = plainFailure('Some model files are missing. Open the model in Models and load it there to get them again.');
   assert.equal(f.kind, 'plain');
   assert.equal(f.detail, undefined);
 });
@@ -98,7 +104,7 @@ test('missing model files are named, in every language, with a next step (#3478)
     [['C:', 'models', 'Qwen3.6-35B-A3B-UD-Q4_K_XL-00002-of-00003.gguf'].join(String.fromCharCode(92)), '/data/models/mmproj-F16.gguf']);
   assert.deepEqual(names, ['Qwen3.6-35B-A3B-UD-Q4_K_XL-00002-of-00003.gguf', 'mmproj-F16.gguf', 'the engine program', 'Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf']);
   const error = missingFilesError('qwen36-q4', names);
-  assert.match(error.message, /missing: Qwen3\.6-35B-A3B-UD-Q4_K_XL-00002-of-00003\.gguf, mmproj-F16\.gguf, the engine program, Qwen3\.6-35B-A3B-UD-Q4_K_XL\.gguf\. Use Download/);
+  assert.match(error.message, /missing: Qwen3\.6-35B-A3B-UD-Q4_K_XL-00002-of-00003\.gguf, mmproj-F16\.gguf, the engine program, Qwen3\.6-35B-A3B-UD-Q4_K_XL\.gguf\. Open the model in Models/);
   assert.match(error.details[0], /Missing for qwen36-q4: /);
   const more = missingFilesError('m', ['a.gguf', 'b.gguf', 'c.gguf', 'd.gguf', 'e.gguf', 'f.gguf']);
   assert.match(more.message, /a\.gguf, b\.gguf, c\.gguf, d\.gguf and 2 more\./);
@@ -193,5 +199,13 @@ test('the engine-failure sentences and next steps are translated in all nine lan
     const id = Object.entries(catalogs.en).find(([, v]) => v === text)?.[0];
     assert.ok(id, `"${text}" has a catalog key`);
     for (const l of languages) if (l !== 'en') assert.ok(catalogs[l][id] && catalogs[l][id] !== text, `${l}: "${text}" is translated`);
+  }
+});
+
+test('chat connection failures keep diagnostics without suggesting a download retry', () => {
+  for (const raw of ['Could not reach the model API.', 'The model API timed out.', 'ECONNREFUSED']) {
+    assert.equal(chatFailure(raw).message, 'The model server did not respond.');
+    assert.equal(chatFailure(raw).detail, raw);
+    assert.equal(plainFailure(raw).kind, 'network');
   }
 });

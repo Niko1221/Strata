@@ -102,6 +102,21 @@ def save(text: str) -> Path | None:
         return None
 
 
+def saved_at() -> float | None:
+    """When the saved account was written (seconds since the epoch), or None."""
+    try:
+        return report_path().stat().st_mtime
+    except OSError:
+        return None
+
+
+def failed(why: str) -> str:
+    """The account of a tune that stopped on an error: saved in place of the earlier one, so a report is never an older tune's numbers."""
+    return (f"This tune stopped before it finished: {why}\n"
+            "Nothing was saved and your settings were not changed.\n"
+            "Next: Run the tune again; if it stops the same way, send the first line to support.\n")
+
+
 def read() -> str | None:
     try:
         return report_path().read_text(encoding="utf-8")

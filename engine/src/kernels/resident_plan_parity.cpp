@@ -10,6 +10,7 @@
 // sets *plan_err).
 // Every word of the plan the host pool would read is compared with memcmp. GPU, synthetic, no model.
 #include "strata/core/device_hits_plan.hpp"
+#include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 
 #include <cuda_runtime.h>
@@ -44,7 +45,7 @@ int main() {
     int32_t *d_ids, *d_res, *d_plan;
     unsigned long long* d_off;
     uint32_t* d_skip;
-    ck(cudaMalloc(&d_ids, 128 * 4), "ids");
+    ck(cudaMalloc(&d_ids, 256 * 4), "ids");
     ck(cudaMalloc(&d_res, NE * 4), "res");
     ck(cudaMalloc(&d_off, 1024 * 8), "off");
     ck(cudaMalloc(&d_plan, plan_words * 4), "plan");
@@ -179,6 +180,90 @@ int main() {
                 if (!ok) {
                     std::printf("    *** resident_hits_plan pct=%d n=%d use_off=%d differs ***\n", pct, n, use_off);
                     ++bad;
+                }
+            }
+        }
+    }
+
+    // PR 7310: resident_plan(allow_partial = true) (the autonomous window's primary plan) and peer_plan (the second card's own plan) against
+    // the host replay of "group only the resident routed experts, first occurrence first" (strata::core::build_device_hits_plan), across
+    // 0%, 35%, 75%, 100% residency.  allow_partial still rings `skip` (the window never waits for a host plan); peer_plan writes the
+    // compact arrays the peer's grouped kernel reads: dst = 0..entries-1, tok = entry / k, out_row = the entry's row in the host rows.
+    {
+        int32_t *d_pstart, *d_pcount, *d_pdst, *d_ptok, *d_prow;
+        unsigned long long* d_pptr;
+        ck(cudaMalloc(&d_pptr, (capx + 1) * 8), "pptr");
+        ck(cudaMalloc(&d_pstart, (capx + 2) * 4), "pstart");
+        ck(cudaMalloc(&d_pcount, 4 * 4), "pcount");
+        ck(cudaMalloc(&d_pdst, (capx + 1) * 4), "pdst");
+        ck(cudaMalloc(&d_ptok, (capx + 1) * 4), "ptok");
+        ck(cudaMalloc(&d_prow, (capx + 1) * 4), "prow");
+        for (int pct : {0, 35, 75, 100}) {
+            std::vector<int32_t> res_part(NE, -1);
+            for (int e = 0; e < NE; ++e)
+                if (pct == 100 || (pct > 0 && (int) (rng() % 100) < pct)) res_part[e] = res[e];
+            ck(cudaMemcpy(d_res, res_part.data(), NE * 4, cudaMemcpyHostToDevice), "res_ap");
+            for (int n : {1, 10, 37, 80, (int) capx}) {
+                if (n > capx) continue;
+                std::vector<int32_t> ids(n);
+                for (int i = 0; i < n; ++i) ids[i] = (int32_t) (rng() % (pct == 100 ? 512 : 48)) * (pct == 100 ? 1 : 5);
+                ck(cudaMemcpy(d_ids, ids.data(), n * 4, cudaMemcpyHostToDevice), "ids_ap");
+                for (int use_off = 0; use_off < 2; ++use_off) {
+                    std::vector<int32_t> ref_plan(plan_words, 0);
+                    strata::core::build_device_hits_plan(ids.data(), n, K, res_part.data(), NE, (uintptr_t) cache_base,
+                                                         use_off ? off.data() : nullptr, blob, ref_plan.data(), capx);
+                    const int groups = ref_plan[0];
+                    const int entries = ref_plan[1];
+                    const int32_t* rdst = ref_plan.data() + 4 + capx + 1;
+                    // allow_partial
+                    ck(cudaMemset(d_plan, 0xAB, plan_words * 4), "fill_ap");
+                    ck(cudaMemset(d_skip, 0, 4), "skip_ap");
+                    k::resident_plan(d_ids, n, K, d_res, NE, cache_base, use_off ? d_off : nullptr, blob, d_plan, capx, d_skip, 7u, nullptr,
+                                     nullptr, true);
+                    ck(cudaDeviceSynchronize(), "sync_ap");
+                    std::vector<int32_t> got(plan_words);
+                    ck(cudaMemcpy(got.data(), d_plan, plan_words * 4, cudaMemcpyDeviceToHost), "got_ap");
+                    uint32_t skip = 0;
+                    ck(cudaMemcpy(&skip, d_skip, 4, cudaMemcpyDeviceToHost), "skip_ap_r");
+                    const int32_t* gdst = got.data() + 4 + capx + 1;
+                    bool ok = skip == 7u && std::memcmp(got.data(), ref_plan.data(), 3 * 4) == 0 &&
+                              std::memcmp(got.data() + 4, ref_plan.data() + 4, (size_t) (groups + 1) * 4) == 0 &&
+                              std::memcmp(gdst, rdst, (size_t) entries * 4) == 0 &&
+                              std::memcmp(gdst + capx, rdst + capx, (size_t) entries * 4) == 0 &&
+                              std::memcmp(got.data() + ptr_off, ref_plan.data() + ptr_off, (size_t) groups * 8) == 0 &&
+                              got[(size_t) (ptr_off + 4 * capx)] == entries;
+                    ++cases;
+                    if (!ok) {
+                        std::printf("    *** resident_plan allow_partial pct=%d n=%d use_off=%d skip=%u differs ***\n", pct, n, use_off, skip);
+                        ++bad;
+                    }
+                    // peer_plan
+                    ck(cudaMemset(d_pstart, 0xAB, (capx + 2) * 4), "fill_pp");
+                    ck(cudaMemset(d_pdst, 0xAB, (capx + 1) * 4), "fill_pp2");
+                    ck(cudaMemset(d_prow, 0xAB, (capx + 1) * 4), "fill_pp3");
+                    k::peer_plan(d_ids, n, K, d_res, NE, cache_base, use_off ? d_off : nullptr, blob, d_pptr, d_pstart, d_pcount, d_pdst, d_ptok,
+                                 d_prow, nullptr);
+                    ck(cudaDeviceSynchronize(), "sync_pp");
+                    std::vector<int32_t> pstart(capx + 2), pcount(4), pdst(capx + 1), ptok(capx + 1), prow(capx + 1);
+                    std::vector<unsigned long long> pptr(capx + 1);
+                    ck(cudaMemcpy(pstart.data(), d_pstart, (capx + 2) * 4, cudaMemcpyDeviceToHost), "pstart_r");
+                    ck(cudaMemcpy(pcount.data(), d_pcount, 16, cudaMemcpyDeviceToHost), "pcount_r");
+                    ck(cudaMemcpy(pdst.data(), d_pdst, (capx + 1) * 4, cudaMemcpyDeviceToHost), "pdst_r");
+                    ck(cudaMemcpy(ptok.data(), d_ptok, (capx + 1) * 4, cudaMemcpyDeviceToHost), "ptok_r");
+                    ck(cudaMemcpy(prow.data(), d_prow, (capx + 1) * 4, cudaMemcpyDeviceToHost), "prow_r");
+                    ck(cudaMemcpy(pptr.data(), d_pptr, (capx + 1) * 8, cudaMemcpyDeviceToHost), "pptr_r");
+                    bool pok = pcount[0] == groups && pcount[1] == entries &&
+                               std::memcmp(pstart.data(), ref_plan.data() + 4, (size_t) (groups + 1) * 4) == 0 &&
+                               std::memcmp(ptok.data(), rdst + capx, (size_t) entries * 4) == 0 &&
+                               std::memcmp(prow.data(), rdst, (size_t) entries * 4) == 0 &&
+                               std::memcmp(pptr.data(), ref_plan.data() + ptr_off, (size_t) groups * 8) == 0;
+                    for (int i = 0; i < entries; ++i) pok = pok && pdst[i] == i;
+                    ++cases;
+                    if (!pok) {
+                        std::printf("    *** peer_plan pct=%d n=%d use_off=%d (groups %d entries %d, got %d / %d) differs ***\n", pct, n, use_off,
+                                    groups, entries, pcount[0], pcount[1]);
+                        ++bad;
+                    }
                 }
             }
         }

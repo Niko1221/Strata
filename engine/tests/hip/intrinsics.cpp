@@ -1,6 +1,7 @@
 // Numerical parity for the CUDA intrinsics supplied by the HIP compatibility layer.
 #include <hip/hip_runtime.h>
 #include "strata/hip_compat/intrinsics.hpp"
+#include "strata/kernels/dp4a.hpp"
 
 #include <cstdint>
 #include <cstdio>
@@ -69,6 +70,14 @@ __global__ void intrinsic_probe(int* integer_results, float* float_shuffle, doub
 // on every sign and overflow combination (the compare's second operand keeps two lanes of the first).
 constexpr int kPermCases = 1024;
 constexpr int kPermResults = 4;
+
+// strata_bytesum2 (dp4a.hpp; v_sad_u8 on gfx1010): every pair of the edge bytes 0x00 0x7f 0x80 0xff, then random pairs
+constexpr int kSumCases = 131072;
+__global__ void bytesum_probe(const uint32_t* inputs, int* results) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < kSumCases) results[i] = strata_bytesum2(static_cast<int>(inputs[2 * i]), static_cast<int>(inputs[2 * i + 1]));
+}
+
 __global__ void byte_perm_probe(const uint32_t* inputs, uint32_t* results) {
     const int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
     if (i >= kPermCases) return;
@@ -222,6 +231,44 @@ int main() {
     CHECK(hipFree(device_perm_results));
     CHECK(hipFree(device_perm_inputs));
 
+    {   // strata_bytesum2 against the bytes' sum
+        static uint32_t sum_inputs[kSumCases * 2];
+        const uint32_t edge[4] = {0x00u, 0x7fu, 0x80u, 0xffu};
+        uint32_t rs = 0x2545f491u;
+        for (int i = 0; i < kSumCases; ++i) {
+            for (int k = 0; k < 2; ++k) {
+                uint32_t v = 0;
+                if (i < 65536) {
+                    for (int lane = 0; lane < 4; ++lane) v |= edge[(i >> (2 * (4 * k + lane))) & 3] << (8 * lane);
+                } else {
+                    rs ^= rs << 13; rs ^= rs >> 17; rs ^= rs << 5;
+                    v = rs;
+                }
+                sum_inputs[2 * i + k] = v;
+            }
+        }
+        uint32_t* device_sum_inputs = nullptr;
+        int* device_sums = nullptr;
+        CHECK(hipMalloc(reinterpret_cast<void**>(&device_sum_inputs), sizeof(sum_inputs)));
+        CHECK(hipMalloc(reinterpret_cast<void**>(&device_sums), kSumCases * sizeof(int)));
+        CHECK(hipMemcpy(device_sum_inputs, sum_inputs, sizeof(sum_inputs), hipMemcpyHostToDevice));
+        hipLaunchKernelGGL(bytesum_probe, dim3(kSumCases / 256), dim3(256), 0, 0, device_sum_inputs, device_sums);
+        CHECK(hipDeviceSynchronize());
+        static int sums[kSumCases];
+        CHECK(hipMemcpy(sums, device_sums, sizeof(sums), hipMemcpyDeviceToHost));
+        int bad = 0;
+        for (int i = 0; i < kSumCases; ++i) {
+            int want = 0;
+            for (int lane = 0; lane < 4; ++lane)
+                want += signed_byte(sum_inputs[2 * i], lane) + signed_byte(sum_inputs[2 * i + 1], lane);
+            bad += sums[i] != want;
+        }
+        if (bad) std::fprintf(stderr, "strata_bytesum2: %d of %d sums differ\n", bad, kSumCases);
+        ok = ok && bad == 0;
+        CHECK(hipFree(device_sums));
+        CHECK(hipFree(device_sum_inputs));
+    }
+
     CHECK(hipFree(device_ballot));
     CHECK(hipFree(device_dot_inputs));
     CHECK(hipFree(device_double_shuffle));
@@ -231,6 +278,6 @@ int main() {
         std::fprintf(stderr, "HIP intrinsic parity failed (ballot 0x%08x)\n", ballot);
         return 1;
     }
-    std::puts("HIP intrinsics parity OK: dynamic signed dot4/overflow, byte permute, packed integer boundaries, wave32 shuffles, shared-memory exchange, ballot and sleep");
+    std::puts("HIP intrinsics parity OK: dynamic signed dot4/overflow, signed byte sums, byte permute, packed integer boundaries, wave32 shuffles, shared-memory exchange, ballot and sleep");
     return 0;
 }

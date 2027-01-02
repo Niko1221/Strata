@@ -282,11 +282,11 @@ class Calibrate(unittest.TestCase):
         self.assertEqual(envs[-2:], [{CAL.SH_STREAM: "0"}, {CAL.SH_STREAM: "1"}])
         self.assertEqual(starts[-1], starts[-2])                      # the same args for both: only the variable differs
         self.assertGreater(res["report"]["tok_s"], 52.0)              # the reported speed is the fork's
-        flat, _, _ = run(1.02)                                        # within noise: the default stays
-        self.assertEqual(flat["env"], {})
+        flat, _, _ = run(1.02)                                        # within noise: explicit 0 keeps main stream
+        self.assertEqual(flat["env"], {CAL.SH_STREAM: "0"})
         self.assertEqual(set(flat["report"]["sh_stream"]), {"0", "1"})
         slower, _, _ = run(0.80)
-        self.assertEqual(slower["env"], {})
+        self.assertEqual(slower["env"], {CAL.SH_STREAM: "0"})
         cuda, _, envs = run(1.50, hip=False)                          # not AMD: no step, no engine variable
         self.assertEqual(cuda["env"], {})
         self.assertNotIn("sh_stream", cuda["report"])
@@ -298,7 +298,7 @@ class Calibrate(unittest.TestCase):
                 raise RuntimeError("out of memory")
             return FakeEngine(args, lambda f, p, w: 50.0, 6)
         res = CAL.measure(BASE, [[1, 2, 3]] * 3, start, say=lambda *_: None, hip=True)
-        self.assertEqual(res["env"], {})
+        self.assertEqual(res["env"], {CAL.SH_STREAM: "0"})
         self.assertIn(f"{CAL.SH_STREAM}=1", res["report"]["failed_starts"])
 
     def test_engine_death_during_a_fork_measurement_keeps_the_run(self):
@@ -309,7 +309,7 @@ class Calibrate(unittest.TestCase):
                 e.dies = True
             return e
         res = CAL.measure(BASE, [[1, 2, 3]] * 3, start, say=lambda *_: None, hip=True)
-        self.assertEqual(res["env"], {})
+        self.assertEqual(res["env"], {CAL.SH_STREAM: "0"})
         self.assertEqual(list(res["report"]["sh_stream"]), ["0"])
         self.assertIn(f"{CAL.SH_STREAM}=1", res["report"]["failed_starts"])
 
@@ -610,6 +610,63 @@ class SetupIntegration(unittest.TestCase):
             self.assertEqual(self.S.main(), 0)
         self.assertIn("this PC is NOT tuned: the tuning failed (the reason is above); the model keeps the default "
                       "settings", out.getvalue())
+
+
+class ComponentExeResolution(unittest.TestCase):
+    def test_run_resolves_component_references_for_engine_vision_and_args(self):
+        from strata_control import engine_component
+        expanded, started, visions, arg_exes = [], [], [], []
+
+        def fake_expand(ref, cfg=None, **_):
+            expanded.append(ref)
+            return "/resolved/strata-vision" if "vision" in ref else "/resolved/strata"
+
+        class FakeVision:
+            def __init__(self, vcfg, **_):
+                visions.append(vcfg["exe"])
+
+            def shutdown(self):
+                pass
+
+        def fake_engine(exe, args, **_):
+            started.append(exe)
+            return object()
+
+        def fake_engine_args(cfg, exe=None):
+            arg_exes.append(exe)
+            return list(cfg["args"])
+
+        server = type("Server", (), {"StrataEngine": staticmethod(fake_engine), "Vision": FakeVision,
+                                     "child_env": staticmethod(lambda c: {}), "vision_env": staticmethod(lambda c, e: {}),
+                                     "engine_args": staticmethod(fake_engine_args)})
+        tokenizer = type("ST", (), {"Tokenizer": lambda *a: type("T", (), {"encode": lambda s, t, **k: [0]})()})
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / "vocab.json").write_text(json.dumps({"a": 0}))
+            (root / "merges.txt").write_text("")
+            (root / "token_type.json").write_text(json.dumps([1]))
+            cfg = {"exe": "component:strata-engine", "args": list(BASE), "tokenizer": d, "cwd": d,
+                   "vision": {"exe": "component:strata-engine/strata-vision", "model": "m.gguf", "mmproj": "v.gguf", "gpu": True}}
+            with mock.patch.object(engine_component, "expand", side_effect=fake_expand), \
+                    mock.patch.dict(sys.modules, {"serve.server": server, "strata_tokenizer": tokenizer}), \
+                    mock.patch.object(CAL, "measure", lambda args, ids, se, *a, **k: se(args) and {"settings": {}, "report": {}}), \
+                    mock.patch.object(CAL, "host_worker_extras", return_value=[]):
+                CAL.run(cfg)
+        self.assertEqual(expanded, ["component:strata-engine", "component:strata-engine/strata-vision"])
+        self.assertEqual(started, ["/resolved/strata"])
+        self.assertEqual(visions, ["/resolved/strata-vision"])
+        self.assertEqual(arg_exes, ["/resolved/strata"])
+
+    def test_engine_args_resolves_component_reference(self):
+        from strata_control import engine_component
+        from serve import server
+        seen = []
+        cfg = {"args": list(BASE), "exe": "component:strata-engine"}
+        with mock.patch.object(engine_component, "expand", return_value="/resolved/strata") as exp, \
+                mock.patch.object(server, "engine_args", side_effect=lambda c, exe=None: seen.append(exe) or list(c["args"])):
+            CAL.engine_args(cfg)
+        exp.assert_called_once_with("component:strata-engine", cfg)
+        self.assertEqual(seen, ["/resolved/strata"])
 
 
 if __name__ == "__main__":

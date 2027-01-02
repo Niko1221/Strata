@@ -50,3 +50,26 @@ test('no model: Send says so plainly, shows a running download, and stays quiet 
   assert.equal(noModelNotice({ instances: [], jobs: [] }, { libraryLoaded: true }), null);
   assert.equal(noModelNotice({ instances: [], jobs: [{ kind: 'benchmark', state: 'running' }] }).title, 'No model is loaded');
 });
+
+// 0.2.28 (owner): the picture file always downloads with the model and the box only decides use. A Qwen4 .strata tier on NVIDIA / AMD loads whatever the box says; its engine reads pictures later.
+test('a Qwen4 model whose engine cannot read pictures yet: the load worked, attaching a picture says it comes later (one line, nothing to open)', () => {
+  const state = native(false);
+  state.instances[0].visionReady = false;
+  const r = pictureStatus(state, null, null);
+  assert.equal(r.ok, false);
+  assert.equal(r.why, 'local-cannot');
+  assert.equal(r.openModels, false);
+  assert.equal(r.message, 'Picture reading for this version comes later.');
+  state.instances[0].visionReady = true;                                                            // an engine that reads them: the ordinary rule
+  assert.equal(pictureStatus(state, null, null).why, 'local-off');
+  state.instances[0].vision = true;
+  assert.equal(pictureStatus(state, null, null).ok, true);
+});
+
+test('the host says the same line when a picture is sent to such a model', async () => {
+  const { readFileSync } = await import('node:fs');
+  const src = readFileSync(new URL('../server/index.mjs', import.meta.url), 'utf8');
+  assert.match(src, /if\(!selected\.vision\)return error\(res,409,selected\.visionReady===false\?'Picture reading for this version comes later\.'/);
+  const control = readFileSync(new URL('../server/native-control.mjs', import.meta.url), 'utf8');
+  assert.match(control, /\.\.\.\(isQwen4\(cfg\)\?\{visionReady:qwen4VisionReadyFor\(cfg,undefined,controlPictures\(args\.model\)\)\}:\{\}\),/);   // Control's word (the catalog row's images), the frozen table only as the default
+});

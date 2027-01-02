@@ -79,6 +79,8 @@ def plan(args: Any, user: Any, cards: list[dict], mtp_off: bool = False) -> tupl
     when nothing changed.  `user` is the config's "user_args"; `cards` the cards the run uses (exactly two to qualify);
     `mtp_off` is the config's "mtp": false.  `args` is not changed in place."""
     out = [str(a) for a in args] if isinstance(args, list) else []
+    if len(cards) == 1 and is_battlemage(cards[0].get("driver", ""), cards[0].get("devid", "")) and "--mtp" not in out:
+        return _single_card_no_draft(out, user)
     if not exactly_two_battlemage(cards) or mtp_off:
         return out, ""
     if "--mtp" not in out:                                  # the pipeline needs the draft layer
@@ -92,6 +94,23 @@ def plan(args: Any, user: Any, cards: list[dict], mtp_off: bool = False) -> tupl
     return out, ("Two Arc B-series cards: --spec 2 instead of 4. With both cards working on neighbouring windows the engine "
                  "answers as a 2-token window anyway, and --spec 2 is about 20% faster here. To keep your own value, put "
                  "\"--spec\" and its number in the config's \"user_args\".")
+
+
+def _single_card_no_draft(out: list[str], user: Any) -> tuple[list[str], str]:
+    """One Arc B-series card and no draft layer (the Intel engine has none: only the suffix drafter proposes tokens): --spec 4
+    becomes --spec 2. A verify window costs about the same at 2 and at 6 tokens on a B70 (30 ms per window, Coder IQ1_M, every
+    expert in VRAM), and without a draft layer the 3 extra draft slots are rarely right, so the 2-token window gives the
+    most tokens per second: 50.4 against 42.7 tok/s (median of 7 prompts, 2 against 4; 2 won on every prompt).  The
+    answers of different window sizes can differ at a near-tie, as they already do between today's --spec 3 and 4."""
+    if any(user_args.flag_of(g) == "--spec" for g in user_args.groups(user)):
+        return out, ""
+    i = _spec_group(out)
+    if i < 0 or out[i] != SETUP_DEFAULT_SPEC:
+        return out, ""
+    out[i] = TWO_CARD_SPEC
+    return out, ("One Arc B-series card without a draft layer: --spec 2 instead of 4. A verify window costs about the same at 2 and at "
+                 "6 tokens here and the extra draft slots are rarely right, so --spec 2 is faster (on a B70: 50 against 43 tok/s). "
+                 "To keep your own value, put \"--spec\" and its number in the config's \"user_args\".")
 
 
 def apply_for_launch(cfg: dict, sysfs: list[dict] | None = None) -> str:

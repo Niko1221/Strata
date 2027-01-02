@@ -1,0 +1,132 @@
+{
+ "seed": 20261204,
+ "tokenizer": true,
+ "prompts": [
+  {
+   "id": "toolcall-1k",
+   "kind": "toolcall",
+   "size": "1k",
+   "target_tokens": 1024,
+   "approx_prompt_tokens": 892,
+   "max_new": 320,
+   "note": "expected: <tool_call>{\"name\": \"book_trip\", \"arguments\": {...}}</tool_call>; 4 other tools pad the prompt"
+  },
+  {
+   "id": "toolcall-8k",
+   "kind": "toolcall",
+   "size": "8k",
+   "target_tokens": 8192,
+   "approx_prompt_tokens": 8096,
+   "max_new": 320,
+   "note": "expected: <tool_call>{\"name\": \"book_trip\", \"arguments\": {...}}</tool_call>; 61 other tools pad the prompt"
+  },
+  {
+   "id": "extract-1k",
+   "kind": "extract",
+   "size": "1k",
+   "target_tokens": 1024,
+   "approx_prompt_tokens": 1015,
+   "max_new": 2048,
+   "note": "9 orders in the document"
+  },
+  {
+   "id": "extract-8k",
+   "kind": "extract",
+   "size": "8k",
+   "target_tokens": 8192,
+   "approx_prompt_tokens": 8296,
+   "max_new": 2048,
+   "note": "98 orders in the document"
+  },
+  {
+   "id": "array-1k",
+   "kind": "array",
+   "size": "1k",
+   "target_tokens": 1024,
+   "approx_prompt_tokens": 1036,
+   "max_new": 2048,
+   "note": "200 records asked, cut by max_new"
+  },
+  {
+   "id": "array-8k",
+   "kind": "array",
+   "size": "8k",
+   "target_tokens": 8192,
+   "approx_prompt_tokens": 8201,
+   "max_new": 2048,
+   "note": "200 records asked, cut by max_new"
+  },
+  {
+   "id": "table-1k",
+   "kind": "table",
+   "size": "1k",
+   "target_tokens": 1024,
+   "approx_prompt_tokens": 1031,
+   "max_new": 2048,
+   "note": "27 rows"
+  },
+  {
+   "id": "table-8k",
+   "kind": "table",
+   "size": "8k",
+   "target_tokens": 8192,
+   "approx_prompt_tokens": 8174,
+   "max_new": 2048,
+   "note": "222 rows"
+  },
+  {
+   "id": "count-1k",
+   "kind": "count",
+   "size": "1k",
+   "target_tokens": 1024,
+   "approx_prompt_tokens": 992,
+   "max_new": 1024,
+   "note": "1..600"
+  },
+  {
+   "id": "count-8k",
+   "kind": "count",
+   "size": "8k",
+   "target_tokens": 8192,
+   "approx_prompt_tokens": 8123,
+   "max_new": 1024,
+   "note": "1..600"
+  },
+  {
+   "id": "csv-1k",
+   "kind": "csv",
+   "size": "1k",
+   "target_tokens": 1024,
+   "approx_prompt_tokens": 997,
+   "max_new": 1024,
+   "note": "freshly computed numbers"
+  },
+  {
+   "id": "csv-8k",
+   "kind": "csv",
+   "size": "8k",
+   "target_tokens": 8192,
+   "approx_prompt_tokens": 8111,
+   "max_new": 1024,
+   "note": "freshly computed numbers"
+  },
+  {
+   "id": "free-1k",
+   "kind": "free",
+   "size": "1k",
+   "target_tokens": 1024,
+   "approx_prompt_tokens": 993,
+   "max_new": 512,
+   "note": "free text control"
+  },
+  {
+   "id": "free-8k",
+   "kind": "free",
+   "size": "8k",
+   "target_tokens": 8192,
+   "approx_prompt_tokens": 8126,
+   "max_new": 512,
+   "note": "free text control"
+  }
+ ]
+}

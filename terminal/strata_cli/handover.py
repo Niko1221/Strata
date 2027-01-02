@@ -24,9 +24,23 @@ ENV_OFF = "STRATA_NO_HANDOVER"
 ENV_CHECKOUT = "STRATA_HANDOVER_IN_CHECKOUT"         # tests only: allow a hand-over from a source checkout
 
 
+def checkout_root(folder: Path | None = None) -> Path | None:
+    """The git checkout the Terminal in "folder" (default: this one) runs from, or None for an installed bundle or a release archive.  The Terminal lives in <checkout>/terminal, so
+    its own folder has no .git: the checkout is the folder above it, found by the engine/ folder beside terminal/ (an install that sits inside somebody else's repository is not taken
+    for one).  One rule for the hand-over and for strata_cli/bench_facts.py (#6312)."""
+    folder = Path(folder) if folder is not None else Path(__file__).resolve().parents[1]
+    if (folder / ".git").exists():
+        return folder
+    parent = folder.parent
+    if folder.name == "terminal" and (parent / ".git").exists() and (parent / "engine").is_dir():
+        return parent
+    return None
+
+
 def running_from_checkout() -> bool:
-    """True when this Terminal runs from a git checkout (the source route) rather than an installed bundle."""
-    return (Path(__file__).resolve().parents[1] / ".git").exists()
+    """True when this Terminal runs from a git checkout (the source route) rather than an installed bundle.  It used to look for .git in terminal/ only, which a checkout never has
+    (.git is one folder up), so a source checkout was handed over to the newer installed Control after all."""
+    return checkout_root() is not None
 _FOLDER = re.compile(r"^[\w.+-]+$")
 _VERSION = re.compile(r"^[0-9]+(\.[0-9]+){1,3}(-[0-9A-Za-z][0-9A-Za-z.]*)?$")     # 0.2.2, or a pre-release such as 0.2.2-rc1
 

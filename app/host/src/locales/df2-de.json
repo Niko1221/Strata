@@ -21,5 +21,14 @@
  "df20": "Vorausraten: aus (den Karten fehlte Speicher)",
  "df21": "Auf Ihrem Mac war DFlash2 bei diesem Modell in unseren Tests schneller als MTP.",
  "df22": "DFlash2 ist auf dieser Grafikkarte vorerst standardmäßig aus; wählen Sie es unter „Vorausraten“ aus, um es zu nutzen.",
- "df23": "Vorausraten: keines in parallelen Plätzen (ein Token pro Anfrage und Schritt); eine einzelne Anfrage rät weiterhin voraus"
+ "df23": "Vorausraten: keines in parallelen Plätzen (ein Token pro Anfrage und Schritt); eine einzelne Anfrage rät weiterhin voraus",
+ "df24": "DFlash2-Drafter herunterladen ({0} GB) für schnellere Antworten",
+ "df25": "Der DFlash2-Drafter ist heruntergeladen. Das Modell behält seinen aktuellen Drafter, bis es neu geladen wird.",
+ "df26": "Neu laden, um DFlash2 zu nutzen",
+ "df27": "DFlash2 gibt es für diese AMD-Karte noch nicht.",
+ "df28": "DFlash2 gibt es für den Mac noch nicht.",
+ "df29": "DFlash2 ist auf Karten, die älter als die RTX-20-Serie sind, noch nicht getestet.",
+ "df30": "Diese Engine kann DFlash2 noch nicht ausführen; aktualisieren Sie die Engine.",
+ "df31": "DFlash2 ist auf dieser Karte noch nicht verfügbar.",
+ "df32": "DFlash2 ist auf dieser Karte meist langsamer als MTP."
 }

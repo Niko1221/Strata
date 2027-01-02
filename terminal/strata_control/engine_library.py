@@ -1,7 +1,8 @@
 """The engines installed on this computer: list them, switch to any of them, delete one. Local only: nothing here downloads.
 
-One truth for the app (Settings > Engine) and the Terminal (`strata components engines | use | remove | rollback`). Updates keep every older
-engine (strata_control/updater.py), so a person can go back to an older engine to test something and return to the newest later.
+One truth for the app (Settings > Engine) and the Terminal (`strata components engines | use | remove | rollback`). Updates keep the active
+engine and one previous version (`strata_control/updater.py`) and automatically prune older ones, so a person can switch back to the previous
+engine in Settings > Engine and return to the newest later.
 
 The Qwen engine (every model): packages in ``<components>/engine/<version>-<platform>-<backend>[-<variant>]/``. What a start runs is the pinned
 package (``.updates/state.json`` engine.pinned), else the newest that fits this PC (engine_component.resolve).  The engine of a model shape has the
@@ -95,7 +96,22 @@ def _process_uses(folder: Path) -> bool:
         return False
 
 
-def _qwen_entries(ctx: "updater.Context", root: Path | None = None, component_id: str = ec.COMPONENT_ID, family: str = QWEN) -> list[dict]:
+_ORIGINAL_PROCESS_USES = _process_uses
+
+
+def _probe_hardware_once(ctx: "updater.Context") -> tuple[list[str], str | None, list[str]]:
+    """Probe CUDA/HIP archs and NVIDIA driver once per list_engines() call instead of repeating per shape family (#12311)."""
+    wanted = ctx.hardware.get("backend")
+    other_makes = frozenset(m for m in (ctx.hardware.get("makes") or []) if m in updater.GPU_MAKES and m != wanted)
+    seen = {wanted, *other_makes}
+    cuda_here = ec.cuda_archs_present() if "cuda" in seen else []
+    driver_here = ec.nvidia_driver_version() if "cuda" in seen else None
+    hip_here = ec.hip_archs_present() if "hip" in seen else []
+    return cuda_here, driver_here, hip_here
+
+
+def _qwen_entries(ctx: "updater.Context", root: Path | None = None, component_id: str = ec.COMPONENT_ID, family: str = QWEN,
+                  hw_probes: tuple[list[str], str | None, list[str]] | None = None) -> list[dict]:
     """The Qwen engine's packages; with root, component_id and family those of a model shape's engine (the same package layout and checks)."""
     root = ctx.components if root is None else root
     found, problems = ec.scan(root, component_id)
@@ -103,10 +119,10 @@ def _qwen_entries(ctx: "updater.Context", root: Path | None = None, component_id
     runtime = ctx.hardware.get("runtime") or ec.runtime_version()
     target = ctx.hardware.get("platform") or host_platform()
     other_makes = frozenset(m for m in (ctx.hardware.get("makes") or []) if m in updater.GPU_MAKES and m != wanted)
-    seen = {wanted, *other_makes}
-    cuda_here = ec.cuda_archs_present() if "cuda" in seen else []
-    driver_here = ec.nvidia_driver_version() if "cuda" in seen else None
-    hip_here = ec.hip_archs_present() if "hip" in seen else []
+    if hw_probes is not None:
+        cuda_here, driver_here, hip_here = hw_probes
+    else:
+        cuda_here, driver_here, hip_here = _probe_hardware_once(ctx)
     try:
         active = ec.resolve(root, backend=wanted, full=False, runtime=ctx.hardware.get("runtime"), component_id=component_id).root.name
     except ec.EngineMissing:
@@ -136,9 +152,13 @@ def _qwen_entries(ctx: "updater.Context", root: Path | None = None, component_id
 
 # ----------------------------------------------------------------------------------------------- the list
 
-def _decorate(rows: list[dict], serving: bool) -> None:
+def _decorate(rows: list[dict], serving: bool, busy_paths: set[str] | None = None) -> None:
+    use_batch = busy_paths is not None and _process_uses is _ORIGINAL_PROCESS_USES
     for row in rows:
-        busy = _process_uses(Path(row["path"]))
+        if use_batch:
+            busy = os.path.normcase(os.path.abspath(row["path"])) in busy_paths
+        else:
+            busy = _process_uses(Path(row["path"]))
         row["running"] = busy
         if row["active"]:
             row["can_delete"], row["delete_blocked"], row["blocked_code"] = False, "This is the engine in use. Switch to another one first.", "active"
@@ -156,10 +176,18 @@ def list_engines(ctx: "updater.Context") -> dict:
         serving = bool(ctx.serving())
     except Exception:                                   # noqa: BLE001
         serving = False
-    qwen = _qwen_entries(ctx)
-    shapes = _shape_families(ctx)
-    for rows in (qwen, *(f["engines"] for f in shapes)):
-        _decorate(rows, serving)
+    hw_probes = _probe_hardware_once(ctx)
+    qwen = _qwen_entries(ctx, hw_probes=hw_probes)
+    shapes = _shape_families(ctx, hw_probes=hw_probes)
+    all_groups = [qwen, *(f["engines"] for f in shapes)]
+    busy_paths: set[str] | None = None
+    if _process_uses is _ORIGINAL_PROCESS_USES:
+        try:
+            busy_paths = folder_use.in_use_folders([row["path"] for rows in all_groups for row in rows])
+        except Exception:                               # noqa: BLE001
+            busy_paths = set()
+    for rows in all_groups:
+        _decorate(rows, serving, busy_paths=busy_paths)
         rows.sort(key=lambda r: (ec._version_key(r["version"]), r["folder"]), reverse=True)
     families = [{"family": QWEN, "title": TITLES[QWEN], "engines": qwen}]
     families += shapes                                  # none on a PC that never had a model of another shape: the list is what it was
@@ -167,7 +195,7 @@ def list_engines(ctx: "updater.Context") -> dict:
             "total_bytes": sum(r["bytes"] for fam in families for r in fam["engines"]), "serving": serving}
 
 
-def _shape_families(ctx: "updater.Context") -> list[dict]:
+def _shape_families(ctx: "updater.Context", hw_probes: tuple[list[str], str | None, list[str]] | None = None) -> list[dict]:
     """One family per model shape whose engine is installed here (shape_engine.py: <components>/shapes/<shape>/engine/), each with its packages."""
     out = []
     try:
@@ -175,7 +203,7 @@ def _shape_families(ctx: "updater.Context") -> list[dict]:
     except Exception:                                   # noqa: BLE001 - a shapes folder that cannot be read lists nothing, as before
         return []
     for shape in shapes:
-        rows = _qwen_entries(ctx, shape_engine.root(shape, ctx.components), shape_engine.component_id(shape), SHAPE_PREFIX + shape)
+        rows = _qwen_entries(ctx, shape_engine.root(shape, ctx.components), shape_engine.component_id(shape), SHAPE_PREFIX + shape, hw_probes=hw_probes)
         if rows:
             out.append({"family": SHAPE_PREFIX + shape, "shape": shape, "title": None, "engines": rows})
     return out
@@ -245,6 +273,8 @@ def _use_shape(ctx: "updater.Context", shape: str, folder: str) -> dict:
             return None
     before = picked()
     if before == folder:
+        if _pin_on_the_newest(updater.State(base), base, ctx.hardware, folder, component_id=cid):
+            return {"component": cid, "family": family, "status": "switched", "changed": True, "automatic": True, "from": target.version, "to": target.version, "folder": folder}
         return {"component": cid, "family": family, "status": "already", "changed": False, "to": target.version, "folder": folder}
     try:
         signing.ensure_component_verifier()
@@ -293,6 +323,26 @@ def _use_qwen(ctx: "updater.Context", folder: str) -> dict:
     return use_qwen_unlocked(ctx, updater.State(ctx.components), folder)
 
 
+def _pin_on_the_newest(state: "updater.State", base: Path, hardware: dict, folder: str, *, component_id: str | None = None, runtime=None) -> bool:
+    """The engine in use is `folder` and the pin names it too: drop the pin when a start picks the same package without it (it is the newest, so it follows updates again).
+    True when a pin was dropped; the pin stays (and False is returned) when without it another package would be picked."""
+    section = state.section("engine")
+    if section.get("pinned") != folder:
+        return False
+    section.pop("pinned", None)
+    state.save()
+    try:
+        kwargs = {"component_id": component_id} if component_id else {}
+        picked = ec.resolve(base, backend=hardware.get("backend"), full=True, runtime=hardware.get("runtime"), **kwargs).root.name
+    except ec.EngineMissing:
+        picked = None
+    if picked == folder:
+        return True
+    section["pinned"] = folder
+    state.save()
+    return False
+
+
 def use_qwen_unlocked(ctx: "updater.Context", state: "updater.State", folder: str) -> dict:
     """The switch itself, for a caller that already holds the update lock (the update that finds its engine already installed)."""
     found, _ = ec.scan(ctx.components)
@@ -301,6 +351,8 @@ def use_qwen_unlocked(ctx: "updater.Context", state: "updater.State", folder: st
         raise updater.UpdateError("that engine is not installed (it may have been deleted already)", 2)
     current, _why = updater.installed_engine(ctx.components, ctx.hardware)
     if current is not None and current.root.name == folder:
+        if _pin_on_the_newest(state, ctx.components, ctx.hardware, folder):     # `use newest` after a rollback that left the pin on the newest engine: the pin goes, updates are followed again
+            return {"component": "engine", "family": QWEN, "status": "switched", "changed": True, "automatic": True, "from": target.version, "to": target.version, "folder": folder}
         return {"component": "engine", "family": QWEN, "status": "already", "changed": False, "to": target.version, "folder": folder}
     try:
         signing.ensure_component_verifier()

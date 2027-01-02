@@ -38,6 +38,20 @@ inline int64_t nv_chunk_ceiling_for_vram(const char* env, bool defaults026, uint
     return nv_chunk_ceiling(env, defaults026);
 }
 
+/// The VRAM the #5199 rule above reads.  By default the smallest visible card: a layer split or a helper expert cache
+/// (--expert-cache-device1..3) lends prompt buffers from every card.  With --peer-device and neither of those, the prompt
+/// chunk's loan comes out of the main card's cache only (the peer keeps its slots: its prompt buffers are optional and
+/// the peer prompt route is skipped when they do not fit), so the main card's VRAM decides: a main card over the line
+/// takes the raise whatever the peer's size, and a main card at or under it keeps 8192 whatever the peer's size.
+/// `vram[i]`: device i's total bytes (0 = unknown, skipped); returns 0 when nothing is known.
+inline uint64_t nv_chunk_vram_basis(const uint64_t* vram, int n, int main_dev, bool main_card_only) noexcept {
+    if (main_card_only && main_dev >= 0 && main_dev < n && vram[main_dev] > 0) return vram[main_dev];
+    uint64_t lo = 0;
+    for (int i = 0; i < n; ++i)
+        if (vram[i] > 0) lo = lo == 0 ? vram[i] : (vram[i] < lo ? vram[i] : lo);
+    return lo;
+}
+
 /// Compute capability 8.0 and up, and 7.0 (Volta, measured, see above).  Turing (7.5) and Pascal (6.x) were not measured: they keep 8192.
 /// `min_major` / `min_minor`: the lowest compute capability among the visible cards (the lowest minor of the lowest major).
 inline bool nv_chunk_card_ok(int min_major, int min_minor) noexcept { return min_major >= 8 || (min_major == 7 && min_minor == 0); }

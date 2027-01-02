@@ -52,6 +52,7 @@ test('the notices name the servers, one sentence per reason, in the catalog word
   assert.match(notices[1].message, /no program or web address: e\.$/);
   assert.notEqual(notices[0].code, notices[1].code);
   assert.deepEqual(mcpSkippedNotices([]), []);
+  assert.match(mcpSkippedNotices([{ name: 'jira', why: 'lost' }])[0].message, /cannot be reached.*: jira\. The reason stands in Settings/);
   // every sentence is in the catalog of every language (src/locales/tools-<lang>.json)
   for (const lang of ['en', 'de', 'es', 'pt', 'ru', 'ja', 'ko', 'fr', 'zh']) {
     const catalog = JSON.parse(await readFile(new URL(`../src/locales/tools-${lang}.json`, import.meta.url), 'utf8'));

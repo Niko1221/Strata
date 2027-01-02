@@ -25,19 +25,27 @@ Based on #630 by CC-David-CC (the item/event assembler, namespace tools, call_id
 from __future__ import annotations
 
 import base64
+from collections import OrderedDict
 import copy
 import json
 import re
+import threading
 import time
 import uuid
 
-from serve.frontend import Event, _late_system_to_user, _parts_of, cut_arguments, declared_parameters, effort_kwargs
+from serve.frontend import Event, WRITTEN_CALLS, _late_system_to_user, _name_tool_results, _parts_of, cut_arguments, declared_parameters, effort_kwargs, safe_json_dumps
 
 ENCRYPTED_PREFIX = "strata.r1:"                   # our own reasoning replay strings; others' are ignored
 HOSTED_TOOLS = ("web_search", "web_search_preview", "file_search", "computer_use_preview", "computer_use",
                 "code_interpreter", "image_generation", "local_shell", "mcp", "tool_search")
 CLIENT_TOOL_SEARCH = "tool_search"                # the template name of a client-side tool_search (it has none)
 CALL_ITEMS = ("function_call", "custom_tool_call", "tool_search_call")
+# T2c (spec item 2): the request key the custom tool grammar entries ride on (see request_tools).  The
+# route hands it to constrain.grammar() as {"type": "custom_calls", "entries": <this list>} and builds
+# Constraint(..., custom_calls=True) - it does NOT go through format_of (there the type is unknown and
+# the request would fall to the bare-call branch).  An underscore key: never echoed in a response, and
+# the engine's sampling merge ignores it the way it ignores the constraint's own key.
+CUSTOM_CALLS_KEY = "_strata_custom_calls"
 
 
 class ResponsesError(ValueError):
@@ -237,8 +245,16 @@ def input_messages(req: dict) -> list[dict]:
                 raise ResponsesError(f"unknown message role {role!r}", param + ".role")
             content = _content(item.get("content"), param + ".content")
             if role == "assistant":
-                turn(content if isinstance(content, str) else "".join(
-                    p.get("text", "") for p in content if p.get("type") == "text"))
+                text = content if isinstance(content, str) else "".join(
+                    p.get("text", "") for p in content if p.get("type") == "text")
+                if open_turn is not None and open_turn.get("tool_calls") and not thinking:
+                    # #11839: assistant text between a turn's calls and their outputs joins that turn
+                    # (e.g. LiteLLM's Anthropic-to-Responses adapter emits function_call before text),
+                    # keeping tool outputs adjacent to their calls for naming and call-order sorting.
+                    if text:
+                        open_turn["content"] = f"{open_turn['content']}\n{text}" if open_turn["content"] else text
+                else:
+                    turn(text)
             else:
                 open_turn = None
                 thinking.clear()
@@ -332,7 +348,8 @@ def input_messages(req: dict) -> list[dict]:
 def _order_tool_results(messages):
     """The template places tool results by position: each run of tool messages is put in the order of the calls of
     the assistant turn before it (a client may send the results in the order they finished), then the private call
-    ids are dropped."""
+    ids are dropped (Inkling: after each result has been given the name of its call, #7051)."""
+    _name_tool_results(messages)
     i = 0
     while i < len(messages):
         if messages[i]["role"] != "tool":
@@ -349,7 +366,10 @@ def _order_tool_results(messages):
     for m in messages:
         m.pop("_call_id", None)
         for c in m.get("tool_calls") or []:
-            c.pop("_call_id", None)
+            fn = c.get("function") or {}
+            got = WRITTEN_CALLS.lookup_call(c.pop("_call_id", None), fn.get("name"), fn.get("arguments"))
+            if got:
+                c["_written"], c["_order"] = got
 
 
 def _declare(tool, param, tools, names, namespace=None, ns_description=""):
@@ -408,7 +428,11 @@ def _declare_tools(given, prefix, tools, names, skipped, ns_descriptions=None):
 
 
 def request_tools(req: dict):
-    """-> (template tools or None, {template name: (namespace, name, kind)}, names of hosted tools left out)."""
+    """-> (template tools or None, {template name: (namespace, name, kind)}, names of hosted tools left out).
+
+    A custom tool with a grammar also records its entry ({name, definition}) under CUSTOM_CALLS_KEY on
+    `req` (T2c): the same request dict the route later passes as the sampling dict, so the constraint
+    route finds the entries there and binds them through constrain.grammar()'s custom_calls branch."""
     tools, names, skipped = [], {}, []
     given = req.get("tools") or []
     if not isinstance(given, list):
@@ -419,9 +443,29 @@ def request_tools(req: dict):
              if isinstance(item, dict) and item.get("type") == "additional_tools" and isinstance(item.get("tools"), list)
              for t in item["tools"]]
     _declare_tools(list(given) + extra, "tools", tools, names, skipped)
-    choice = req.get("tool_choice")
-    if choice == "none":
-        return None, names, skipped
+    # T2c (spec item 2, 80f762180): a custom tool's grammar also binds its call body - the entries ride
+    # on the request (the same dict the route passes as the sampling dict) for the constraint route to
+    # hand to constrain.grammar()'s custom_calls branch; no custom grammar: no key at all, the request
+    # shape stays exactly as it was.
+    entries = []
+    stack = [t for t in list(given) + extra if isinstance(t, dict)]
+    while stack:
+        item = stack.pop(0)
+        tool, namespace = item if isinstance(item, tuple) else (item, None)
+        kind = tool.get("type")
+        if kind == "namespace":
+            stack += [(m, tool.get("name")) for m in tool.get("tools") or [] if isinstance(m, dict)]
+            continue
+        if kind != "custom":
+            continue
+        fmt = tool.get("format") or {}
+        if isinstance(fmt, dict) and fmt.get("type") == "grammar" and isinstance(fmt.get("definition"), str):
+            flat = f"{namespace}.{tool.get('name')}" if namespace else tool.get("name")
+            entries.append({"name": flat, "definition": fmt["definition"]})
+    if entries:
+        req[CUSTOM_CALLS_KEY] = entries
+    # #8649 / #7546: tool_choice "none" keeps its tools too: the prompt stays the conversation's cached prefix;
+    # the route reads no calls (parse_tools=False) and bans the dialect's opener instead of hiding the tools.
     return tools or None, names, skipped
 
 
@@ -551,10 +595,30 @@ def thread_title_events(req: dict, model: str):
 # client_metadata["x-codex-turn-metadata"] (a JSON string, Codex 0.140 and later): `request_kind` and the
 # conversation's `session_id` and `thread_id` (a sub-agent shares its parent's session, not its thread; a fork gets
 # its own).  `prompt_cache_key` is not used: it groups requests for caching, and Codex gives sub-agents and ephemeral
-# forks their parent's.  A request without that metadata is rendered as sent and changes nothing.  One entry, replaced
-# by each prompt of a Codex conversation: nothing grows, and a compaction of any other conversation finds a different
-# (session_id, thread_id) and renders its request as sent.  Lost (a restart): the prompt is read again, as without it.
-_kept_prompt_tools = (None, None)                    # ((session_id, thread_id), its prompt's tools as JSON or None)
+# forks their parent's.  A request without that metadata is rendered as sent and changes nothing.  Up to
+# _KEPT_PROMPT_TOOLS_MAX conversations (and _KEPT_PROMPT_TOOLS_MAX_BYTES total serialized JSON) are kept in a
+# thread-safe LRU keyed by (session_id, thread_id), so parallel Codex sessions (--parallel >= 2) do not evict each
+# other's compaction tools while memory stays strictly bounded and any unknown conversation renders as sent.  Lost
+# (a restart): the prompt is read again, as without it.
+_KEPT_PROMPT_TOOLS_MAX = 64
+_KEPT_PROMPT_TOOLS_MAX_BYTES = 16 * 1024 * 1024
+_kept_prompt_tools = (None, None)                    # latest ((session_id, thread_id), its prompt's tools as JSON or None)
+_kept_prompt_tools_lru: OrderedDict[tuple[str, str], str | None] = OrderedDict()
+_kept_prompt_tools_bytes = 0
+_kept_prompt_tools_lock = threading.Lock()
+
+
+def _kept_entry_bytes(kept: str | None) -> int:
+    return len(kept.encode("utf-8")) if kept is not None else 0
+
+
+def _reset_kept_prompt_tools():
+    """Clear the cached compaction prompt tools across all conversations (used by tests)."""
+    global _kept_prompt_tools, _kept_prompt_tools_bytes
+    with _kept_prompt_tools_lock:
+        _kept_prompt_tools_lru.clear()
+        _kept_prompt_tools_bytes = 0
+        _kept_prompt_tools = (None, None)
 
 
 def _codex_turn(req: dict):
@@ -575,8 +639,14 @@ def prompt_tools(req: dict, tools):
     """-> the tools the prompt is rendered with: request_tools' `tools`, or for a Codex compaction request without
     tools the ones its own conversation's last prompt was rendered with (so its prompt starts as that one did)."""
     kind, conversation = _codex_turn(req)
-    owner, kept = _kept_prompt_tools
-    if kind != "compaction" or conversation is None or owner != conversation or kept is None or req.get("tools"):
+    if kind != "compaction" or conversation is None or req.get("tools"):
+        return tools
+    with _kept_prompt_tools_lock:
+        if conversation not in _kept_prompt_tools_lru:
+            return tools
+        kept = _kept_prompt_tools_lru[conversation]
+        _kept_prompt_tools_lru.move_to_end(conversation)
+    if kept is None:
         return tools
     return json.loads(kept)                          # a fresh copy: the kept one is nobody's to change
 
@@ -585,12 +655,26 @@ def prompt_made(req: dict, tools):
     """The prompt of `req` was rendered with `tools` and goes to the engine: a Codex request that is not a compaction
     leaves its conversation and those tools for that conversation's compaction. A thread-title turn is another
     session Codex sends beside the real one, and it does not replace this entry."""
-    global _kept_prompt_tools
+    global _kept_prompt_tools, _kept_prompt_tools_bytes
     if (_turn_body(req) or {}).get("thread_source") == "thread_title":
         return
     kind, conversation = _codex_turn(req)
     if conversation is not None and kind != "compaction":
-        _kept_prompt_tools = (conversation, json.dumps(tools) if tools else None)
+        kept = json.dumps(tools) if tools else None
+        entry_bytes = _kept_entry_bytes(kept)
+        with _kept_prompt_tools_lock:
+            prev = _kept_prompt_tools_lru.pop(conversation, None)
+            _kept_prompt_tools_bytes -= _kept_entry_bytes(prev)
+            if entry_bytes > _KEPT_PROMPT_TOOLS_MAX_BYTES:
+                _kept_prompt_tools = (conversation, None)
+                return
+            _kept_prompt_tools_lru[conversation] = kept
+            _kept_prompt_tools_bytes += entry_bytes
+            while (len(_kept_prompt_tools_lru) > _KEPT_PROMPT_TOOLS_MAX or
+                   _kept_prompt_tools_bytes > _KEPT_PROMPT_TOOLS_MAX_BYTES):
+                _, evicted = _kept_prompt_tools_lru.popitem(last=False)
+                _kept_prompt_tools_bytes -= _kept_entry_bytes(evicted)
+            _kept_prompt_tools = (conversation, kept)
 
 
 def text_format(req: dict):
@@ -664,6 +748,7 @@ class Assembler:
         self.prompt_tokens = prompt_tokens
         self.seq = 0
         self.item = None                             # the open output item
+        self._chunks: list[str] = []                 # buffered text deltas for the open item (O(N) flush)
         self.json_text = []                          # structured output: the answer, held until it is checked
         self.called = False                          # a tool call was made: this turn is not the final answer
         reasoning = req.get("reasoning") if isinstance(req.get("reasoning"), dict) else {}
@@ -686,8 +771,53 @@ class Assembler:
         self.seq += 1
         return e
 
+    @staticmethod
+    def _clone_part(part: dict) -> dict:
+        cloned = dict(part)
+        if "annotations" in cloned:
+            cloned["annotations"] = list(cloned["annotations"])
+        if "logprobs" in cloned:
+            cloned["logprobs"] = list(cloned["logprobs"])
+        return cloned
+
+    @classmethod
+    def _clone_item(cls, item: dict) -> dict:
+        cloned = dict(item)
+        if "content" in cloned:
+            cloned["content"] = [cls._clone_part(p) for p in cloned["content"]]
+        if "summary" in cloned:
+            cloned["summary"] = list(cloned["summary"])
+        if isinstance(cloned.get("arguments"), dict):
+            cloned["arguments"] = copy.deepcopy(cloned["arguments"])
+        return cloned
+
+    def _flush_text(self) -> None:
+        """Materialize buffered deltas into the open item before reading or closing it."""
+        if not self._chunks or self.item is None:
+            return
+        chunk = "".join(self._chunks)
+        self._chunks.clear()
+        kind = self.item["type"]
+        if kind in ("message", "reasoning"):
+            part = self.item["content"][0]
+            part["text"] = part["text"] + chunk if part["text"] else chunk
+        elif kind == "function_call":
+            self.item["arguments"] = self.item["arguments"] + chunk if self.item["arguments"] else chunk
+
     def snapshot(self) -> dict:
-        return copy.deepcopy(self.response)
+        self._flush_text()
+        # Static request-echo fields (`tools`, `text`, `metadata`, `tool_choice`) are never mutated by Assembler;
+        # clone only the mutable response fields so each snapshot avoids deep-copying large tool schema lists.
+        snap = dict(self.response)
+        snap["output"] = [self._clone_item(it) for it in self.response["output"]]
+        snap["reasoning"] = dict(self.response["reasoning"])
+        err = self.response["error"]
+        snap["error"] = dict(err) if isinstance(err, dict) else err
+        inc = self.response["incomplete_details"]
+        snap["incomplete_details"] = dict(inc) if isinstance(inc, dict) else inc
+        usage = self.response["usage"]
+        snap["usage"] = copy.deepcopy(usage) if usage is not None else None
+        return snap
 
     def start(self) -> list[dict]:
         return [self.event("response.created", response=self.snapshot()),
@@ -700,12 +830,13 @@ class Assembler:
     def _open(self, item) -> list[dict]:
         self.response["output"].append(item)
         self.item = item
-        out = [self.event("response.output_item.added", output_index=self.index, item=copy.deepcopy(item))]
+        self._chunks.clear()
+        out = [self.event("response.output_item.added", output_index=self.index, item=self._clone_item(item))]
         if item["type"] == "message":
             part = {"type": "output_text", "text": "", "annotations": [], "logprobs": []}
             item["content"].append(part)
             out.append(self.event("response.content_part.added", item_id=item["id"], output_index=self.index,
-                                  content_index=0, part=copy.deepcopy(part)))
+                                  content_index=0, part=self._clone_part(part)))
         return out
 
     @property
@@ -713,17 +844,18 @@ class Assembler:
         return len(self.response["output"]) - 1
 
     def close(self, status=None) -> list[dict]:
-        item, self.item = self.item, None
-        if item is None:
+        if self.item is None:
             return []
-        at, out = self.response["output"].index(item), []
+        self._flush_text()
+        item, self.item = self.item, None
+        at, out = self.index, []
         item["status"] = status or ("incomplete" if item["type"] in CALL_ITEMS else "completed")
         if item["type"] == "message":
             part = item["content"][0]
             out += [self.event("response.output_text.done", item_id=item["id"], output_index=at, content_index=0,
                                text=part["text"], logprobs=[]),
                     self.event("response.content_part.done", item_id=item["id"], output_index=at, content_index=0,
-                               part=copy.deepcopy(part))]
+                               part=self._clone_part(part))]
         elif item["type"] == "reasoning":
             text = item["content"][0]["text"]
             out.append(self.event("response.reasoning_text.done", item_id=item["id"], output_index=at,
@@ -737,7 +869,7 @@ class Assembler:
         elif item["type"] == "custom_tool_call":
             out.append(self.event("response.custom_tool_call_input.done", item_id=item["id"], output_index=at,
                                   input=item["input"]))
-        out.append(self.event("response.output_item.done", output_index=at, item=copy.deepcopy(item)))
+        out.append(self.event("response.output_item.done", output_index=at, item=self._clone_item(item)))
         return out
 
     def feed(self, ev: Event) -> list[dict]:
@@ -750,7 +882,7 @@ class Assembler:
                 out += self.close()
                 out += self._open({"id": new_id("rs"), "type": "reasoning", "status": "in_progress", "summary": [],
                                    "content": [{"type": "reasoning_text", "text": ""}]})
-            self.item["content"][0]["text"] += ev.text
+            self._chunks.append(ev.text)
             out.append(self.event("response.reasoning_text.delta", item_id=self.item["id"], output_index=self.index,
                                   content_index=0, delta=ev.text))
         elif kind == "content":
@@ -764,7 +896,7 @@ class Assembler:
                 out += self.close()
                 out += self._open({"id": new_id("msg"), "type": "message", "status": "in_progress",
                                    "role": "assistant", "content": []})
-            self.item["content"][0]["text"] += ev.text
+            self._chunks.append(ev.text)
             out.append(self.event("response.output_text.delta", item_id=self.item["id"], output_index=self.index,
                                   content_index=0, delta=ev.text, logprobs=[]))
         elif kind == "tool_start":
@@ -776,7 +908,8 @@ class Assembler:
             if item is None or item.get("call_id") != ev.call.id:
                 return out
             if item["type"] == "function_call":         # a custom tool's input is sent whole, at its end
-                item["arguments"] += ev.text
+                if ev.text:
+                    self._chunks.append(ev.text)
                 out.append(self.event("response.function_call_arguments.delta", item_id=item["id"],
                                       output_index=self.index, delta=ev.text))
         elif kind == "tool_call":
@@ -787,12 +920,12 @@ class Assembler:
                 out += self._open(self._call_item(ev))
                 item = self.item
                 if item["type"] == "function_call":
-                    item["arguments"] = json.dumps(ev.call.arguments, ensure_ascii=False)
+                    item["arguments"] = safe_json_dumps(ev.call.arguments, ensure_ascii=False)
                     out.append(self.event("response.function_call_arguments.delta", item_id=item["id"],
                                           output_index=self.index, delta=item["arguments"]))
             if item["type"] == "custom_tool_call":
                 value = ev.call.arguments.get("input") if isinstance(ev.call.arguments, dict) else None
-                item["input"] = value if isinstance(value, str) else json.dumps(ev.call.arguments, ensure_ascii=False)
+                item["input"] = value if isinstance(value, str) else safe_json_dumps(ev.call.arguments, ensure_ascii=False)
                 out.append(self.event("response.custom_tool_call_input.delta", item_id=item["id"],
                                       output_index=self.index, delta=item["input"]))
             elif item["type"] == "tool_search_call":    # the client reads an object, sent whole: no argument deltas
@@ -882,6 +1015,7 @@ class Assembler:
     def failed(self, message: str, code: str = "server_error") -> dict:
         """response.failed: an error after the stream started (the HTTP status is already sent)."""
         if self.item is not None:
+            self._flush_text()
             self.item["status"] = "incomplete"
             self.item = None
         self.response["status"] = "failed"

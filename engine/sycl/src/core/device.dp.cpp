@@ -252,6 +252,69 @@ hipError_t mem_get_info(size_t* free_bytes, size_t* total_bytes) {
 }  // namespace strata::hip_compat
 #endif
 
+#if defined(_WIN32) && !defined(STRATA_USE_HIP)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <dxgi1_4.h>
+#include <atomic>
+#include <cstdlib>
+#include <cwchar>
+
+namespace strata::sycl_win_dxgi {
+inline bool query_intel_vram(const std::string& sycl_name, size_t& budget_bytes, size_t& used_bytes, size_t& dedicated_bytes) {
+    budget_bytes = used_bytes = dedicated_bytes = 0;
+    using CreateFactory = HRESULT(WINAPI*)(REFIID, void**);
+    static HMODULE dxgi = LoadLibraryW(L"dxgi.dll");
+    const auto create = dxgi ? reinterpret_cast<CreateFactory>(reinterpret_cast<void*>(GetProcAddress(dxgi, "CreateDXGIFactory1"))) : nullptr;
+    IDXGIFactory1* factory = nullptr;
+    if (!create || FAILED(create(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory))) || !factory) return false;
+    bool found = false;
+    size_t best_ded = 0;
+    for (UINT idx = 0;; ++idx) {
+        IDXGIAdapter1* ad1 = nullptr;
+        if (factory->EnumAdapters1(idx, &ad1) == DXGI_ERROR_NOT_FOUND || !ad1) break;
+        DXGI_ADAPTER_DESC1 desc{};
+        if (SUCCEEDED(ad1->GetDesc1(&desc)) && desc.VendorId == 0x8086 &&
+            (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) == 0) {
+            char narrow[256] = {};
+            size_t k = 0;
+            for (; k < 127 && desc.Description[k] != 0; ++k)
+                narrow[k] = (desc.Description[k] < 128) ? static_cast<char>(desc.Description[k]) : '?';
+            narrow[k] = '\0';
+            const bool name_match = !sycl_name.empty() && narrow[0] != '\0' &&
+                                    (sycl_name.find(narrow) != std::string::npos || std::string(narrow).find(sycl_name) != std::string::npos);
+            IDXGIAdapter3* ad3 = nullptr;
+            DXGI_QUERY_VIDEO_MEMORY_INFO local{};
+            if (SUCCEEDED(ad1->QueryInterface(__uuidof(IDXGIAdapter3), reinterpret_cast<void**>(&ad3))) && ad3) {
+                if (SUCCEEDED(ad3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &local)) && local.Budget > 0) {
+                    if (name_match || !found || desc.DedicatedVideoMemory > best_ded) {
+                        budget_bytes = static_cast<size_t>(local.Budget);
+                        used_bytes = static_cast<size_t>(local.CurrentUsage);
+                        dedicated_bytes = static_cast<size_t>(desc.DedicatedVideoMemory);
+                        best_ded = dedicated_bytes;
+                        found = true;
+                    }
+                }
+                ad3->Release();
+            }
+            if (name_match && found) {
+                ad1->Release();
+                break;
+            }
+        }
+        ad1->Release();
+    }
+    factory->Release();
+    return found;
+}
+}  // namespace strata::sycl_win_dxgi
+#endif
+
 namespace strata::core {
 
 std::string gpu_arch_problem(int ordinal) {
@@ -307,7 +370,7 @@ DeviceInfo device_info(int ordinal) {
 #if defined(STRATA_USE_HIP)
         throw CudaError(std::string("no HIP device is present; this engine was compiled for ") + STRATA_HIP_ARCHS, -1);
 #else
-        throw CudaError("no CUDA device is present; Strata needs an NVIDIA GPU (RTX 20 series or newer)", -1);
+        throw CudaError("no Intel GPU (SYCL / Level Zero) device is present; check Intel Arc / Graphics drivers", -1);
 #endif
     }
     if (ordinal < 0 || ordinal >= count) {
@@ -340,14 +403,36 @@ DeviceInfo device_info(int ordinal) {
     d.multi_processor_count = p.get_max_compute_units();
 
     size_t free_b = 0, total_b = 0;
-    /*
-    DPCT1106: 'cudaMemGetInfo' was migrated with the Intel extensions for
-    device information which may not be supported by all compilers or runtimes.
-    You may need to adjust the code.
-    */
-    check(DPCT_CHECK_ERROR(
-              dpct::get_current_device().get_memory_info(free_b, total_b)),
-          "cudaMemGetInfo");
+    const dpct::err0 mem_rc = DPCT_CHECK_ERROR(dpct::get_current_device().get_memory_info(free_b, total_b));
+#if defined(_WIN32) && !defined(STRATA_USE_HIP)
+    {
+        static const bool budget_off = [] {
+            const char* v = std::getenv("STRATA_WDDM_BUDGET");
+            return v != nullptr && std::atoi(v) == 0;
+        }();
+        size_t dx_budget = 0, dx_used = 0, dx_ded = 0;
+        if (strata::sycl_win_dxgi::query_intel_vram(d.name, dx_budget, dx_used, dx_ded)) {
+            if (mem_rc != 0 || total_b == 0) {
+                total_b = dx_ded > 0 ? dx_ded : dx_budget;
+                free_b = dx_budget > dx_used ? (dx_budget - dx_used) : 0;
+            } else if (!budget_off && dx_budget > 0 && dx_budget < total_b) {
+                const size_t withheld = total_b - dx_budget;
+                static std::atomic<bool> said{false};
+                if (!said.exchange(true)) {
+                    std::fprintf(stderr, "strata: Windows budgets %llu of this card's %llu MiB for this process; "
+                                         "free VRAM is counted within that (STRATA_WDDM_BUDGET=0: off)\n",
+                                 (unsigned long long) (dx_budget >> 20), (unsigned long long) (total_b >> 20));
+                }
+                free_b = free_b > withheld ? (free_b - withheld) : 0;
+            }
+        } else if (mem_rc != 0) {
+            total_b = p.get_global_mem_size();
+            free_b = total_b > (512ull << 20) ? (total_b - (512ull << 20)) : total_b;
+        }
+    }
+#else
+    check(mem_rc, "cudaMemGetInfo");
+#endif
     d.free_bytes = free_b;
     d.total_bytes = total_b;
 

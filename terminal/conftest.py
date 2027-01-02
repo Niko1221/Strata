@@ -21,6 +21,39 @@ def _fresh_host_memory():
     yield
     forget()
 
+
+@_pytest.fixture(autouse=True)
+def _fresh_backend_cache():
+    """#12714: isolate engine_component's in-process and on-disk backend probe cache between tests."""
+    def clear():
+        try:
+            from strata_control import engine_component
+            engine_component._BACKEND_CACHE.clear()
+            path = engine_component._backend_disk_file(os.environ)
+            if path.is_file():
+                path.unlink()
+        except Exception:
+            pass
+    clear()
+    yield
+    clear()
+
+@_pytest.fixture(autouse=True)
+def _launch_keeps_no_feed_in_tests(request):
+    """`strata launch` on an Intel PC reads and keeps the signed feed once (strata_control/feed_models.keep_feed): a test that simulates an Intel PC must not reach the network. The tests of keep_feed itself (test_feed_models.py) call the real one."""
+    if request.module.__name__.rsplit('.', 1)[-1] == 'test_feed_models':
+        yield
+        return
+    try:
+        from unittest import mock
+        from strata_control import feed_models
+    except ImportError:
+        yield
+        return
+    with mock.patch.object(feed_models, 'keep_feed', return_value=False):
+        yield
+
+
 @_pytest.fixture(autouse=True)
 def _no_language_of_the_box():
     """The draft vocabulary follows the computer's languages (strata_control/drafting.py auto_vocab): a test that starts the drafter must not depend on the language, regional format or keyboards of the

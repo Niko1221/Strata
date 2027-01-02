@@ -18,6 +18,7 @@ from unittest import mock
 
 from strata_cli import update_cmd
 from strata_control import engine_component as ec, engine_library as lib, feed as feedmod, updater
+from strata_control.targets import host_platform
 from tests.terminal import update_fixture as fx
 from tests.terminal.test_updater import UpdaterCase
 
@@ -96,8 +97,8 @@ class MixedPcEngines(UpdaterCase):
     """The installed engines on the two-card PC: the CUDA engine the PC picked first, and the hip-rx6000 one installed with --backend amd."""
 
     def setUp(self):
-        if fx.local_family()["backend"] != "cuda":
-            fx.cuda_pc(self)                                # (#4138) these cases are about CUDA (and AMD) packages: on a Mac they speak about a Linux PC
+        if fx.local_family()["backend"] != "cuda" or host_platform() == "linux-aarch64":
+            fx.cuda_pc(self)                                # (#4138) these cases are about CUDA (and AMD) packages: on a Mac they speak about a Linux PC; a DGX Spark takes no AMD engine
         super().setUp()
         cuda = self.install_current("0.1.60")
         # the hip-rx6000 package: the stub CUDA package with an AMD manifest (the packager wants a real AMD stage, its hipBLASLt version)

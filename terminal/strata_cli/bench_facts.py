@@ -226,7 +226,7 @@ def nvidia_gpus() -> tuple[list[dict], str | None, str | None]:
 
 
 def other_gpus() -> tuple[list[dict], str | None]:
-    """AMD (rocm-smi, or the Windows registry), Apple silicon: -> (cards, driver version)."""
+    """AMD, Windows Intel Arc or Apple silicon: -> (cards, driver version)."""
     cards, driver = [], None
     rocm = run_cmd(["rocm-smi", "--showproductname"])
     names = re.findall(r"Card [Ss]eries:\s*(.+)", rocm) or re.findall(r"Card [Mm]odel:\s*(.+)", rocm)
@@ -239,10 +239,11 @@ def other_gpus() -> tuple[list[dict], str | None]:
         try:
             if str(ROOT) not in sys.path:
                 sys.path.insert(0, str(ROOT))
-            from serve.telemetry import windows_amd_cards
-            found = windows_amd_cards()
+            from serve.telemetry import windows_amd_cards, windows_intel_cards
+            found = windows_amd_cards() or windows_intel_cards()
             cards = [{"device_index": i, "name": c["name"], "memory_bytes": c.get("vram_bytes") or None,
-                      "memory_kind": "dedicated", "power_limit_w": None} for i, c in enumerate(found)]
+                      "memory_kind": "shared" if c.get("unified") else "dedicated", "power_limit_w": None,
+                      "aliases": c.get("aliases", ()), "driver": c.get("driver")} for i, c in enumerate(found)]
             driver = next((c.get("driver") for c in found if c.get("driver")), None)
         except Exception:                               # noqa: BLE001 - a report without the card's name is still a report
             pass
@@ -374,10 +375,13 @@ def hardware(why: Why, *, selected: list[int], served_gpu: str | None, model_dir
     cards, driver, cuda = nvidia_gpus()
     if not cards:
         cards, driver = other_gpus()
+    def reports(card, name):
+        return name == card["name"] or name in card.get("aliases", ())
+
     if selected:
         cards = [c for c in cards if c["device_index"] in selected] or cards
     elif len(cards) > 1 and served_gpu:
-        named = [c for c in cards if c["name"] == served_gpu]
+        named = [c for c in cards if reports(c, served_gpu)]
         cards = named[:1] or cards[:1]
     served = [n for n in (served_gpu or "").split(" + ") if n and n != "?"]
     # the amdgpu driver's product_name is empty on some cards (gfx1201 among them), so the server falls back to a bare
@@ -385,7 +389,7 @@ def hardware(why: Why, *, selected: list[int], served_gpu: str | None, model_dir
     stub = re.compile(r"(?i)^(amd radeon|advanced micro devices(,? inc\.?)?|nvidia( corporation)?|intel"
                       r"( corporation)?)( graphics)?$")
     if served and cards and not all(stub.match(n) for n in served) \
-            and not all(n in {c["name"] for c in cards} for n in served):
+            and not all(any(reports(c, n) for c in cards) for n in served):
         # the server reads cards the local tools do not list (another vendor's, or a different numbering)
         cards = [{"device_index": i, "name": n, "memory_bytes": None, "memory_kind": "dedicated", "power_limit_w": None}
                  for i, n in enumerate(served)]
@@ -393,6 +397,8 @@ def hardware(why: Why, *, selected: list[int], served_gpu: str | None, model_dir
     if not cards and served:
         cards = [{"device_index": i, "name": n, "memory_bytes": None, "memory_kind": "dedicated", "power_limit_w": None}
                  for i, n in enumerate(served)]
+    if cards and "driver" in cards[0]:
+        driver = next((c["driver"] for c in cards if c.get("driver")), None)
     gpus = []
     for i, card in enumerate(cards):
         gpus.append({k: card.get(k) for k in ("device_index", "name", "memory_bytes", "memory_kind", "power_limit_w")})
@@ -438,10 +444,17 @@ def os_info() -> dict:
     return {"name": name or sysinfo.system(), "version": sysinfo.release()}
 
 
+def checkout_root(folder: Path = ROOT) -> Path | None:
+    """The git checkout this client runs from, or None for a release archive (the one rule of strata_cli/handover.py; #6312)."""
+    from strata_cli import handover
+    return handover.checkout_root(folder)
+
+
 def git_commit(folder: Path = ROOT) -> str | None:
     """The full commit of this checkout, or the COMMIT file a release archive carries; None for neither."""
-    if (folder / ".git").exists():
-        out = run_cmd(["git", "-C", str(folder), "rev-parse", "HEAD"]).strip().lower()
+    checkout = checkout_root(folder)
+    if checkout is not None:
+        out = run_cmd(["git", "-C", str(checkout), "rev-parse", "HEAD"]).strip().lower()
         if HEX40.match(out):
             return out
     try:
@@ -482,7 +495,7 @@ def software(why: Why, machine: dict, *, engine_version: str | None, build_optio
     drivers = [{"name": "gpu-driver", "version": machine["driver"]}] if machine.get("driver") else []
     block = {"os": os_info(), "drivers": drivers or None, "runtime": runtime or None,
              "strata_commit": commit, "engine_version": engine_version,
-             "build_kind": "source" if (ROOT / ".git").exists() else "release",
+             "build_kind": "source" if checkout_root() is not None else "release",
              "runner_commit": commit, "build_options": build_options}
     if not drivers:
         why.add("/software/drivers", "no GPU driver version was reported by the local tools")

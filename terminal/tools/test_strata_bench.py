@@ -229,6 +229,48 @@ class RedactionTests(unittest.TestCase):
         self.assertEqual(B.detect_quant(v), "IQ3_XXS")
         self.assertNotIn("hunter2", json.dumps(v))
 
+    def test_config_view_scrubs_nested_mcp_servers_and_multi_key_redaction_all03(self):
+        cfg = {
+            "exe": "/opt/strata/strata",
+            "api_key": ["sk-first-secret-alpha", "sk-second-secret-beta"],
+            "api_keys": {"sk-third-secret-gamma": {"max_concurrent": 2}},
+            "mcp_servers": {
+                "github": {
+                    "command": "/home/alice/bin/mcp-github",
+                    "args": ["--config", "/home/alice/.secret/cfg.json"],
+                    "headers": {"Authorization": "Bearer ghp_nested_secret_9999"},
+                    "env": {
+                        "GITHUB_PAT": "ghp_env_secret_8888",
+                        "OPENAI_API_KEY": "sk-nested-openai-7777",
+                        "STRATA_LOG_LEVEL": "info",
+                        "STRATA_AUTH_TOKEN": "tok-must-drop",
+                    },
+                    "auth_token": "tok-direct-drop",
+                },
+            },
+        }
+        v = B.config_view(cfg)
+        dumped = json.dumps(v)
+        for leaked in (
+            "sk-first-secret-alpha", "sk-second-secret-beta", "sk-third-secret-gamma",
+            "ghp_nested_secret_9999", "ghp_env_secret_8888", "sk-nested-openai-7777",
+            "tok-must-drop", "tok-direct-drop", "/home/alice",
+        ):
+            self.assertNotIn(leaked, dumped, leaked)
+        self.assertEqual(v["mcp_servers"]["github"]["command"], "mcp-github")
+        self.assertEqual(v["mcp_servers"]["github"]["args"], ["--config", "cfg.json"])
+        self.assertEqual(v["mcp_servers"]["github"]["env"], {"STRATA_LOG_LEVEL": "info"})
+
+        # Multi-key list, comma-separated string, and api_keys dict are ALL redacted (not just index 0)
+        red = B.redactor(key=B.all_usable_keys(cfg["api_key"]) + B.all_usable_keys(cfg["api_keys"]))
+        sample = "k1=sk-first-secret-alpha k2=sk-second-secret-beta k3=sk-third-secret-gamma"
+        scrubbed = red(sample)
+        for k in ("sk-first-secret-alpha", "sk-second-secret-beta", "sk-third-secret-gamma"):
+            self.assertNotIn(k, scrubbed)
+        self.assertEqual(scrubbed.count("<key>"), 3)
+        red_csv = B.redactor(key="sk-csv-one, sk-csv-two")
+        self.assertEqual(red_csv("a sk-csv-one b sk-csv-two"), "a <key> b <key>")
+
 
 class ReportTests(unittest.TestCase):
     def setUp(self):
@@ -463,6 +505,28 @@ class AgentCorpusLayoutTests(unittest.TestCase):
         diff = B.compare_table(base, other)
         self.assertIn("agent corpus: repo_docs (aaaa1111bbbb) -> generated (cccc2222dddd)", diff)
         self.assertIn("not directly comparable", diff)
+
+
+    def test_health_check_accepts_direct_strata_nemochonk_server(self):
+        # PR #10401: direct strata-nemochonk /health returns {"status":"ok","arch":"nemochonk","model":"..."} without "service":"strata" or "loaded":true
+        with mock.patch.object(B, "try_json", return_value={"status": "ok", "arch": "nemochonk", "model": "NemoChonk-Nano-95B-A7B-Ultra", "backend": "cuda"}):
+            self.assertTrue(B.is_strata("http://127.0.0.1:8080", ""))
+            self.assertTrue(B.wait_ready("http://127.0.0.1:8080", "", None, 5))
+        with mock.patch.object(B, "try_json", return_value={"service": "strata", "loaded": True}):
+            self.assertTrue(B.is_strata("http://127.0.0.1:8080", ""))
+            self.assertTrue(B.wait_ready("http://127.0.0.1:8080", "", None, 5))
+        for bad in (
+            {"status": "loading", "arch": "nemochonk", "model": "name"},
+            {"status": "ok", "arch": "nemochonk"},
+            {"status": "ok", "arch": "nemochonk", "model": "   "},
+            {"status": "ok", "arch": "nemochonk", "model": 123},
+            {"status": "ok", "service": "other", "arch": "nemochonk", "model": "name"},
+            {"status": "ok", "arch": "other", "model": "name"},
+            {"status": "ok"},
+            [],
+        ):
+            with mock.patch.object(B, "try_json", return_value=bad):
+                self.assertFalse(B.is_strata("http://127.0.0.1:8080", ""), bad)
 
 
 if __name__ == "__main__":

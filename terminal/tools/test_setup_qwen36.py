@@ -160,13 +160,21 @@ class InstallOwnPath(unittest.TestCase):
         self.assertEqual(self.cfg["gpu"], [1, 0])
         a = self.cfg["args"]
         self.assertEqual(a[a.index("--peer-device") + 1], "1")
-        # one card, or a Flash-Next --kv: neither is written
-        rc, out = self.install(model="UD-Q4_K_XL", vision="no", kv="int8")
+        # One card and no format override leave both flags out.
+        rc, out = self.install(model="UD-Q4_K_XL", vision="no")
         self.assertNotIn("--peer-device", self.cfg["args"])
         self.assertNotIn("--kv", self.cfg["args"])
         rc, out = self.install(model="UD-Q4_K_XL", vision="no", multi=[0, 1, 2])   # three cards: one card, said
         self.assertNotIn("--peer-device", self.cfg["args"])
         self.assertIn("runs on one GPU", out)
+
+    def test_explicit_kv_aliases_write_q36_formats(self):
+        for requested, expected in (("int8", "fp8"), ("q4_0", "fp4")):
+            with self.subTest(requested=requested):
+                rc, out = self.install(model="UD-Q4_K_XL", vision="no", kv=requested)
+                self.assertEqual(rc, 0, out)
+                args = self.cfg["args"]
+                self.assertEqual(args[args.index("--kv") + 1], expected)
 
     def test_installs_the_pinned_file_and_writes_the_config(self):
         rc, out = self.install(model="UD-Q4_K_XL", vision="no")
@@ -204,6 +212,32 @@ class InstallOwnPath(unittest.TestCase):
         self.assertEqual([c for c in self.calls if c[0] == "get"], [])
         self.assertIn(("sha", "Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf"), self.calls)
         self.assertIn(("sha", "mmproj-F16.gguf"), self.calls)
+
+    def test_gguf_dir_without_a_picture_reader_installs_with_pictures_off(self):
+        # the app sends vision=yes by default; a folder of the person's own model file (LM Studio, a download) has no mmproj: that stopped the install
+        # ("mmproj-F16.gguf is missing: put it in ... or drop --gguf-dir").  Pictures are optional: one warning, pictures off, the model installs.
+        folder = self.root / "own"
+        folder.mkdir()
+        (folder / "Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf").write_text("x")
+        with mock.patch.object(setup, "free_gb", lambda p: 1.0):
+            rc, out = self.install(model="UD-Q4_K_XL", vision="cpu", gguf_dir=str(folder))
+        self.assertEqual(rc, 0, out)
+        self.assertIn("pictures are off", out)
+        self.assertNotIn("--vision", self.cfg["args"])
+        self.assertNotIn("vision", self.cfg)
+        self.assertEqual([c for c in self.calls if c[0] == "get"], [])
+
+    def test_a_picture_reader_that_cannot_be_fetched_does_not_stop_the_model(self):
+        def fetch(url, dst, what=None):
+            if what == "vision encoder":
+                raise SystemExit(1)                              # download() ended with fail()
+            self.calls.append(("get", url, dst))
+        with mock.patch.object(setup, "download", fetch):
+            rc, out = self.install(model="UD-Q4_K_XL", vram=24.0)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("pictures are off", out)
+        self.assertNotIn("vision", self.cfg)
+        self.assertIn(("sha", "Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf"), self.calls)
 
     def test_gguf_dir_without_the_file_still_says_it_is_missing(self):
         folder = self.root / "empty"

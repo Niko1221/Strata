@@ -67,7 +67,9 @@ ALLOWED = {
     # spill 12 / 12 at 80 registers under __launch_bounds__(256)
     "strata::kernels::native_gu_amd_kernel": {"sm_120": (16, 0)},
     # spill 12 / 24 (sm_86), 16 / 32 (sm_120) at 64 registers under __launch_bounds__(256), no local array
-    "strata::kernels::native_gu_fused_kernel": {"sm_120": (8, 0), "sm_86": (8, 0)},
+    # STRATA_IQ_SUB64 (NV64_SUB16, mode 7 / 8), CUDA 13.2: sm_120 allowance raised from STACK 8 to 24 (measured): the
+    # IQ2_S 16-lane instance spills 28 / 80 at 64 registers, as main's <22, 256, false, false, true> already does (24 bytes)
+    "strata::kernels::native_gu_fused_kernel": {"sm_120": (24, 0), "sm_86": (8, 0)},
     # spill 8 / 4 at 48 registers (sm_86), 8 / 8 at 80 (sm_120) under __launch_bounds__(256), no local array
     "strata::kernels::native_gu_lds_kernel": {"sm_120": (8, 0), "sm_86": (8, 0)},
     # int32_t my[10]: the lane's selected expert ids (no spill)
@@ -79,6 +81,13 @@ ALLOWED = {
     "strata::kernels::{anonymous}::attn_chunk_kernel_pre75": {"sm_86": (8, 0)},
     # float qr[G][8] (G = 12): the thread's query rows (no spill; sm_120 keeps them in registers)
     "strata::kernels::{anonymous}::attn_chunk_slots_kernel": {"sm_86": (384, 0)},
+    # same attn_chunk_body qr[G][8] (256 B on q4_lite G=8, 384 B on flash_next G=12; 400 B on sm_75<1>; 0 on sm_120)
+    "strata::kernels::{anonymous}::attn_chunk_slots64_kernel": {"sm_75": (400, 0), "sm_86": (384, 0)},
+    # pre75 64-slot mirror of attn_chunk_kernel_pre75 (8 B stack on sm_75<3,2,false>, 0 on sm_86/89/120)
+    "strata::kernels::{anonymous}::attn_chunk_slots64_pre75_kernel": {"sm_75": (8, 0)},
+    # NQ = 2 only: spill 20 / 20 at 80 registers (sm_86), 8 / 8 at 96 (sm_120, sm_121) under __launch_bounds__(DX_T = 128),
+    # no local array; measured with CUDA 13.2 once STRATA_SELECT_LONG's kernels were built for every CUDA card (SM60 build only before)
+    "strata::kernels::{anonymous}::block_scores_dx_kernel": {"sm_120": (8, 0), "sm_121": (8, 0), "sm_86": (24, 0)},
     # spill 4 / 4 at 80 registers under __launch_bounds__(SCORE_WARPS * 32 = 256); its qr[NQ][IDX_HEADS] /
     # qv[IDX_HEADS][8] stay in registers
     "strata::kernels::{anonymous}::block_scores_rows_kernel": {"sm_120": (8, 0)},
@@ -138,7 +147,10 @@ ALLOWED = {
     "strata::kernels::{anonymous}::native_down_kernel": {"sm_86": (8, 0)},
     # int off[GRP_NC] / float s[GRP_NC] (GRP_NC = 4): per-entry token offsets and partial sums, plus spill 16 / 16
     # (sm_86), 12 / 12 (sm_120)
-    "strata::kernels::{anonymous}::native_down_multi_kernel": {"sm_120": (48, 0), "sm_86": (64, 0)},
+    # STRATA_IQ_SUB64 (NV16_SUB8), CUDA 13.2: sm_86 allowance raised from STACK 64 to 96, sm_120 from 48 to 64
+    # (measured): the 8-lane IQ down instances keep 64 bytes of arrays, and on sm_86 IQ2_XS spills up to 20 / 40 and IQ3_S 40 / 64 at
+    # 64 registers
+    "strata::kernels::{anonymous}::native_down_multi_kernel": {"sm_120": (64, 0), "sm_86": (96, 0)},
     # spill 4 / 4 at 80 (sm_86) / 48 (sm_120) registers under __launch_bounds__(256), no local array
     "strata::kernels::{anonymous}::native_gu_kernel": {"sm_120": (8, 0), "sm_86": (8, 0)},
     # const int off[1..4] / float s[1..4] per entry group; since v0.2.2 the 8-lane trellis rows (TG 144 / 145, STAGE_GRID)
@@ -205,7 +217,7 @@ _INT3_ALLOWED = {
     # Spark sm_121 (never measured before)
     "strata::kernels::native_gu_amd_kernel": {"sm_121": (8, 0)},
     # Spark sm_121 (never measured before)
-    "strata::kernels::native_gu_fused_kernel": {"sm_121": (8, 0)},
+    "strata::kernels::native_gu_fused_kernel": {"sm_121": (24, 0)},
     # sm_120 already at v0.2.9
     "strata::kernels::route_resident_k": {"sm_120": (40, 0)},
     # Spark sm_121 (never measured before)
@@ -245,7 +257,7 @@ _INT3_ALLOWED = {
     # sm_120 already at v0.2.9
     "strata::kernels::{anonymous}::native_down_kernel": {"sm_120": (8, 0)},
     # Spark sm_121 (never measured before)
-    "strata::kernels::{anonymous}::native_down_multi_kernel": {"sm_121": (48, 0)},
+    "strata::kernels::{anonymous}::native_down_multi_kernel": {"sm_121": (64, 0)},
     # sm_120 already at v0.2.9
     "strata::kernels::{anonymous}::native_gu_kernel": {"sm_120": (24, 0)},
     # Spark sm_121 (never measured before)
@@ -300,6 +312,7 @@ _SM89_ALLOWED = {
     "strata::kernels::{anonymous}::attn_chunk_kernel": {"sm_89": (384, 0)},
     "strata::kernels::{anonymous}::attn_chunk_kernel_pre75": {"sm_89": (8, 0)},
     "strata::kernels::{anonymous}::attn_chunk_slots_kernel": {"sm_89": (384, 0)},
+    "strata::kernels::{anonymous}::attn_chunk_slots64_kernel": {"sm_89": (384, 0)},
     "strata::kernels::{anonymous}::block_scores_simt_kernel": {"sm_89": (8, 0)},
     "strata::kernels::{anonymous}::block_topk_reg_kernel": {"sm_89": (96, 0)},
     "strata::kernels::{anonymous}::copy_kernel": {"sm_89": (88, 0)},

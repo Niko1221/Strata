@@ -90,6 +90,37 @@ CASES = {
     "a_stray_closer_not_before_the_wrapper_stays": (
         body("Bash", P + "command" + GT + "\nprintf x\n" + PE + "\n</b> and more\n" + PE),
         ("Bash", {"command": "printf x\n" + PE + "\n</b> and more"})),
+    # `<parameter ...>` elements of the value itself: their `</parameter>` does not end it
+    "xml_elements_stay": (
+        body("Bash", P + "command" + GT + "\n<s>\n  <parameter name=\"a\">1</parameter>\n  <parameter name=\"b\">2</parameter>\n</s>\n" + PE
+             + "\n" + P + "description" + GT + "\nd\n" + PE),
+        ("Bash", {"command": "<s>\n  <parameter name=\"a\">1</parameter>\n  <parameter name=\"b\">2</parameter>\n</s>", "description": "d"})),
+    "an_element_that_ends_the_value_stays": (
+        body("Bash", P + "command" + GT + "\n<c><parameter>\n<n>x</n>\n</parameter></c>\n" + PE
+             + "\n" + P + "description" + GT + "\n<parameter name=\"a\">1</parameter>\n" + PE),
+        ("Bash", {"command": "<c><parameter>\n<n>x</n>\n</parameter></c>", "description": "<parameter name=\"a\">1</parameter>"})),
+    "a_quoted_invoke_stays": (
+        body("Bash", P + "command" + GT + "\n<parameter=k>\nv\n</parameter>\nor\n<parameter name=\"a\">1</parameter>\n</invoke>\nend\n" + PE),
+        ("Bash", {"command": "<parameter=k>\nv\n</parameter>\nor\n<parameter name=\"a\">1</parameter>\n</invoke>\nend"})),
+    # ... but a tag that is only named is no element, and the damaged followers still end the value
+    "a_mention_then_a_closer_written_again": (
+        body("Bash", P + "command" + GT + "\nuse <parameter> tags\n" + PE + "\n" + PE),
+        ("Bash", {"command": "use <parameter> tags"})),
+    "a_self_closing_tag_then_a_closer_written_again": (
+        body("Bash", P + "command" + GT + "\n<parameter name=\"a\"/>\n" + PE + "\n" + PE),
+        ("Bash", {"command": "<parameter name=\"a\"/>"})),
+    "a_mention_then_a_named_parameter": (
+        body("Bash", P + "command" + GT + "\n<parameter> tags\n" + PE + "\n<parameter name=\"description\">d</parameter>"),
+        ("Bash", {"command": "<parameter> tags", "description": "d"})),
+    "a_mention_then_a_stub_and_the_next_parameter": (
+        body("Bash", P + "command" + GT + "\n<parameter> tags\n" + PE + "\n</x>\n" + P + "description" + GT + "\nd\n" + PE),
+        ("Bash", {"command": "<parameter> tags", "description": "d"})),
+    "a_mention_then_an_opener_and_the_next_parameter": (
+        body("Bash", P + "command" + GT + "\n<parameter> tags\n" + PE + "\n<parameter name=\"b\">\n" + P + "description" + GT + "\nd\n" + PE),
+        ("Bash", {"command": "<parameter> tags", "description": "d"})),
+    "elements_and_no_closer_of_the_value": (
+        body("Bash", P + "command" + GT + "\n<c>\n<s>\n<parameter name=\"a\">1</parameter>\n<parameter name=\"b\">\n2\n</parameter>\n</s>\n</c>"),
+        ("Bash", {"command": "<c>\n<s>\n<parameter name=\"a\">1</parameter>\n<parameter name=\"b\">\n2\n</parameter>\n</s>\n</c>"})),
     "a_spaced_name_is_the_name": (
         body("Read", P + " file_path  " + GT + "\n/d/f\n" + PE),
         ("Read", {"file_path": "/d/f"})),
@@ -108,6 +139,30 @@ class Followers(unittest.TestCase):
                         if stream:
                             streamed = "".join(e.text for e in evs if e.kind == "tool_args")
                             self.assertEqual(json.loads(streamed), want[1], streamed)
+
+    def test_a_damaged_end_before_the_next_call(self):
+        mention, element, done = "<parameter> tags", "<parameter name=\"a\">1</parameter>\n", "\n" + FE + "\n" + CE + "\n"
+        for value, want in ((mention + "\n" + PE + "\n</invoke>\n" + CE + "\n", mention),
+                            (mention + "\n" + PE + "\n</x>" + done, mention),
+                            ("<c>\n" + element + "</c>" + done, "<c>\n<parameter name=\"a\">1"),        # its closer left out: cut, but the next call is read
+                            ("<c>\n<s>\n" + element + element + "</s>\n</c>" + done, "<c>\n<s>\n" + element + element + "</s>\n</c>")):
+            text = (CS + "\n" + F + "Bash" + GT + "\n" + P + "command" + GT + "\n" + value
+                    + body("Grep", P + "pattern" + GT + "\nx\n" + PE + "\n" + P + "path" + GT + "\nd\n" + PE))
+            for stream in (False, True):
+                for step in (1, 5, len(text)):
+                    with self.subTest(value, stream=stream, step=step):
+                        evs = run(text, stream, step)
+                        calls = [e.call.arguments for e in evs if e.kind == "tool_call"]
+                        self.assertEqual(calls, [{"command": want}, {"pattern": "x", "path": "d"}])
+                        if stream:
+                            streamed = "".join(e.text for e in evs if e.kind == "tool_args")
+                            self.assertEqual(json.loads("[" + streamed.replace("}{", "},{") + "]"), calls, streamed)
+
+    def test_a_value_with_elements_streams_as_it_arrives(self):
+        p = OutputParser(thinking=False, tools=SCHEMAS, stream_tools=True, recover=True)
+        text = CASES["xml_elements_stay"][0]
+        evs = [e for c in text[:text.index("</parameter>\n</s>")] for e in p.feed(c)]
+        self.assertIn('name=\\"b\\"', "".join(e.text for e in evs if e.kind == "tool_args"))
 
     def test_prose_that_shows_the_forms_stays_text(self):
         text = "Write `</parameter>` then `</invoke>` or `<=limit>` in your notes; `<parameter name=\"x\">` too."

@@ -90,6 +90,16 @@ test('larger eligible histories use bounded batches and keep their original orde
   assert.deepEqual(ids, ids.toSorted((a, b) => a - b));
 });
 
+test('a summary that a model wrote stays whole through all later selections, or the model writes the next one', async t => {
+  const { config } = await server(t), checkpoint = (...texts) => ({ role: 'user', source: { kind: 'compact-checkpoint' }, content: ['FRAMING\n\n<compacted-summary>', ...texts, '</compacted-summary>'].map(text => ({ type: 'text', text })) });
+  const summary = n => '## Files\n' + Array.from({ length: n }, (_, i) => `- src/part${i}.js: FINDING-${i} the function part${i}() loses the last row, line ${i * 7 + 12}.`).join('\n'), kept = text => new Set(text.match(/FINDING-\d+ /g)).size;
+  const work = k => Array.from({ length: 10 }, (_, i) => message('tool', `const a${i} = ${k}; // error\n`.repeat(200)));
+  let text = summary(24); const sizes = [];
+  for (let k = 0; k < 4; k++) { const result = await optimizeContext(config, { maxTokens: 4096, messages: [checkpoint(text), message('user', 'Go on.'), ...work(k), instructions] }); text = result.text; assert.equal(kept(text), 24, `selection ${k + 1}: ${result.reason}`); sizes.push(text.length); assert.doesNotMatch(text, /FRAMING/); }
+  assert.ok(text.includes(JSON.stringify(summary(24))), 'word for word, quoted once'); assert.ok(sizes[3] < 8192, sizes.join());
+  assert.equal((await optimizeContext(config, { maxTokens: 4096, messages: [checkpoint(summary(160)), message('user', 'Go on.'), ...work(0), instructions] })).reason, 'protected-history-budget');
+});
+
 test('an exact match survives a missed model selection and remains quoted data', async t => {
   const { config } = await server(t, (body, res) => {
     const { excerpts } = JSON.parse(body.messages[1].content);
@@ -143,7 +153,10 @@ const harness = !!process.env.STRATA_HARNESS_DIR && resolveHarness({ env: proces
 test('the real Harness lands the selected evidence through /compact and reuses it on the next turn', { skip: !harness }, async t => {
   const { config, calls } = await server(t);
   const window = 65536;
-  const worker = await startScriptedWorker({ window, charsPerToken: 3, chunkDelayMs: 1 });
+  // The scripted model repeats the first 120 characters of the read result, which begin with the file's absolute path: under /tmp on Linux (47 characters here) the
+  // evidence on the file's first line was cut to "12 pass" and the test failed on every Linux run (0.2.24 AppImage Harness and the Windows one alike). The
+  // evidence must not depend on how long the temp path is, so the worker repeats 240 (a temp path of up to about 160 characters).
+  const worker = await startScriptedWorker({ window, charsPerToken: 3, chunkDelayMs: 1, echoChars: 240 });
   const dir = mkdtempSync(join(tmpdir(), 'strata-optimizer-harness-'));
   writeFileSync(join(dir, 'report.txt'), 'FINAL_TEST_EVIDENCE: 12 passed.\n' + 'routine output\n'.repeat(400));
   let selected = config;

@@ -46,6 +46,14 @@ function isPullItem(item, context) {
   return Boolean(context.payload.pull_request || item.pull_request);
 }
 
+function pullDiffStats(pr) {
+  if (!pr || typeof pr.changed_files !== 'number') return null;
+  return {
+    files: pr.changed_files,
+    lines: (pr.additions || 0) + (pr.deletions || 0),
+  };
+}
+
 // issues: opened/edited/reopened, pull_request_target: opened/edited/reopened
 async function intake({ github, context, core }) {
   const { owner, repo } = context.repo;
@@ -58,7 +66,14 @@ async function intake({ github, context, core }) {
   const isPull = isPullItem(item, context);
   const labels = labelNames(item);
   const hasLabel = labels.includes(LABEL);
-  const res = check.checkItem({ isPull, title: item.title, body: item.body, labels, mode: 'intake' });
+  let diffStats = isPull ? pullDiffStats(item) : null;
+  if (isPull && diffStats === null && github.rest.pulls && github.rest.pulls.get) {
+    try {
+      const pr = (await github.rest.pulls.get({ owner, repo, pull_number: item.number })).data;
+      diffStats = pullDiffStats(pr);
+    } catch (e) { /* best effort */ }
+  }
+  const res = check.checkItem({ isPull, title: item.title, body: item.body, labels, mode: 'intake', diffStats });
   core.info('check ' + (isPull ? 'PR' : 'issue') + ' #' + item.number + ': ' + (res.ok ? 'ok' : res.missing.join(' | ')));
 
   if (res.ok) {
@@ -104,7 +119,14 @@ async function reopen({ github, context, core }) {
 
   // The bot reads the live item, not the possibly stale event copy.
   const live = (await github.rest.issues.get({ owner, repo, issue_number: issue.number })).data;
-  const res = check.checkItem({ isPull, title: live.title, body: live.body, labels: labelNames(live), mode: 'reopen' });
+  let pr = null;
+  if (isPull && github.rest.pulls && github.rest.pulls.get) {
+    try {
+      pr = (await github.rest.pulls.get({ owner, repo, pull_number: live.number })).data;
+    } catch (e) { /* best effort */ }
+  }
+  const diffStats = isPull ? pullDiffStats(pr) : null;
+  const res = check.checkItem({ isPull, title: live.title, body: live.body, labels: labelNames(live), mode: 'reopen', diffStats });
   core.info('reopen check #' + live.number + ': ' + (res.ok ? 'ok' : res.missing.join(' | ')));
 
   if (!res.ok) {
@@ -120,13 +142,7 @@ async function reopen({ github, context, core }) {
     }
   }
   await removeLabel(github, context, live.number);
-  let extra = '';
-  if (isPull) {
-    try {
-      const pr = (await github.rest.pulls.get({ owner, repo, pull_number: live.number })).data;
-      if (pr.mergeable_state === 'dirty') extra = '\n\nIt has conflicts with main now: please rebase it.';
-    } catch (e) { /* best effort */ }
-  }
+  const extra = pr && pr.mergeable_state === 'dirty' ? '\n\nIt has conflicts with main now: please rebase it.' : '';
   await say(check.reopenOkComment(isPull) + extra);
 }
 
@@ -161,4 +177,4 @@ async function sweep({ github, context, core }) {
   }
 }
 
-module.exports = { intake, reopen, sweep, LABEL, STALE_DAYS };
+module.exports = { intake, reopen, sweep, pullDiffStats, LABEL, STALE_DAYS };

@@ -20,13 +20,25 @@ test('back at the bottom the chat follows again, by wheel, key, drag or the jump
   assert.equal(f.followAfterScroll(f.FOLLOW_SLACK + 1, false, 10_000), false);
 });
 
+test('a passive scroll clamp or gentle upward scroll during streaming does not resume following', () => {
+  const pastInput = f.INPUT_WINDOW_MS + 1;
+  assert.equal(f.followAfterScroll(0, false, pastInput, true), false);
+  assert.equal(f.followAfterScroll(0, true, pastInput, true), true);
+  // gentle -16px trackpad scroll up sets wasFollowing=false with msSinceInput<=INPUT_WINDOW_MS and lands inside FOLLOW_SLACK
+  assert.equal(f.followAfterScroll(16, false, 20, true), false);
+  assert.equal(f.followAfterScroll(f.FOLLOW_SLACK, false, f.INPUT_WINDOW_MS, true), false);
+  assert.equal(f.followAfterScroll(f.FOLLOW_SLACK + 1, false, f.INPUT_WINDOW_MS, true), false);
+  assert.equal(f.followAfterScroll(0, false, pastInput, false), true);
+  assert.equal(f.PILL_DISTANCE, 64);
+});
+
 test('the page growing under a following reader does not make the chat let go', () => {
   // no input from the reader for a while, a few lines of the answer arrived: keep following
   assert.equal(f.followAfterScroll(80, true, 5_000), true);
   // a reader who had let go stays away while the answer grows
   assert.equal(f.followAfterScroll(80, false, 5_000), false);
   // far away whatever moved it (a scrollbar drag or a jump)
-  assert.equal(f.followAfterScroll(f.PILL_DISTANCE + 1, true, 5_000), false);
+  assert.equal(f.followAfterScroll(f.DETACH_DISTANCE + 1, true, 5_000), false);
 });
 
 test('the chat screen uses the reader-driven rule, not the 120 px band', async () => {
@@ -35,7 +47,8 @@ test('the chat screen uses the reader-driven rule, not the 120 px band', async (
   assert.match(chat, /followAfterScroll\(/);
   assert.match(chat, /onWheel=/);
   // sending a message still brings the reader to it, even from far up
-  assert.match(chat, /pinned\.current \|\| sent/);
+  assert.match(chat, /if \(sent \|\| \(pinned\.current && !page\.newer\)\)\s*scrollToLatest\(\)/);
+  assert.match(chat, /pinned\.current = !page\.newer && followAfterScroll\(/, 'the bottom of an older page is not the latest message');
   // an upward wheel on a transcript that cannot scroll must not switch following off
   assert.match(chat, /wheelLeavesBottom\(e\.deltaY\) && e\.currentTarget\.scrollTop > 0/);
 });

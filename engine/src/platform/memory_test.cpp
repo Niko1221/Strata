@@ -101,6 +101,37 @@ int file_tier_prefers_direct_cases() {
     return fail;
 }
 
+#if defined(_WIN32)
+// #8918: a region that does not start on a page, longer than the 1 GiB pieces it is unlocked in. Every piece must be unlocked,
+// and trim_resident must take the pages out of the working set.
+int unlock_unaligned_region() {
+    const uint64_t piece = 1ull << 30, tail = 2ull << 20, skew = 1312;
+    uint8_t* m = (uint8_t*) VirtualAlloc(nullptr, (SIZE_T) (piece + tail), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (m == nullptr) { std::printf("unlock_unaligned_region: skipped (no memory)\n"); return 0; }
+    const strata::platform::LockResult r = strata::platform::lock_resident(m + skew, piece + tail - skew);
+    if (!r.ok || r.locked_bytes != piece + tail - skew) {
+        std::printf("unlock_unaligned_region: skipped (%s)\n", r.note.c_str());
+        VirtualFree(m, 0, MEM_RELEASE);
+        return 0;
+    }
+    auto page = [&](uint64_t off) {
+        PSAPI_WORKING_SET_EX_INFORMATION i{};
+        i.VirtualAddress = m + off;
+        QueryWorkingSetEx(GetCurrentProcess(), &i, sizeof i);
+        return i.VirtualAttributes;
+    };
+    const uint64_t last = piece + tail - 4096;
+    const bool locked = page(0).Locked && page(last).Locked;
+    strata::platform::unlock_resident(m + skew, piece + tail - skew);
+    const bool unlocked = !page(0).Locked && !page(last).Locked;
+    strata::platform::trim_resident(m + skew, piece + tail - skew);
+    const bool trimmed = !page(0).Valid && !page(last).Valid;
+    VirtualFree(m, 0, MEM_RELEASE);
+    std::printf("unlock_unaligned_region: locked=%d unlocked=%d trimmed=%d\n", (int) locked, (int) unlocked, (int) trimmed);
+    return !(locked && unlocked && trimmed);
+}
+#endif
+
 int main() {
     int fail_keeps = file_cache_keeps_cases() | file_tier_prefers_direct_cases();
     const uint64_t bytes = 256ull << 20;
@@ -119,6 +150,7 @@ int main() {
     GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof pmc);
     std::printf("working set %llu MiB\n", (unsigned long long) (pmc.WorkingSetSize >> 20));
     fail |= pmc.WorkingSetSize < bytes;
+    fail |= unlock_unaligned_region();
 #endif
     strata::platform::unlock_resident(p, bytes);
     std::free(p);

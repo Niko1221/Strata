@@ -350,7 +350,9 @@ public:
         int dir_idx = -1;
         uint64_t last_use = 0;
         hipEvent_t ready_ev = nullptr;
+        hipEvent_t use_ev = nullptr;
         bool dma_in_flight = false;
+        bool use_recorded = false;
     };
 
     ~HipHybridController() { release(); }
@@ -362,8 +364,15 @@ public:
         is_uma_ = is_uma;
         slot_stride_ = (max_exp_bytes + 63u) & ~size_t(63u);
 
-        if (hipStreamCreateWithFlags(&dma_stream_, hipStreamNonBlocking) != hipSuccess) {
-            err = "hybrid: failed to create dma_stream";
+        if (hipStreamCreateWithFlags(&dma_stream_, hipStreamNonBlocking) != hipSuccess ||
+            hipStreamCreateWithFlags(&d2h_stream_, hipStreamNonBlocking) != hipSuccess ||
+            hipEventCreateWithFlags(&ev_route_done_, hipEventDisableTiming) != hipSuccess ||
+            hipEventCreateWithFlags(&ev_d2h_done_, hipEventDisableTiming) != hipSuccess ||
+            hipEventCreateWithFlags(&ev_step_exps_, hipEventDisableTiming) != hipSuccess ||
+            hipEventCreateWithFlags(&ev_hy_copied_[0], hipEventDisableTiming) != hipSuccess ||
+            hipEventCreateWithFlags(&ev_hy_copied_[1], hipEventDisableTiming) != hipSuccess) {
+            err = "hybrid: failed to create dma/d2h streams";
+            release();
             return false;
         }
         // Double-buffered GPU staging for chunked prefill Matrix-Core expert streaming!
@@ -385,6 +394,7 @@ public:
                 slots_.resize(n_slots);
                 for (int i = 0; i < n_slots; ++i) {
                     (void)hipEventCreateWithFlags(&slots_[i].ready_ev, hipEventDisableTiming);
+                    (void)hipEventCreateWithFlags(&slots_[i].use_ev, hipEventDisableTiming);
                 }
             }
         }
@@ -409,9 +419,11 @@ public:
         const int nd = std::max(D, 2304);
         const unsigned flags = hipHostMallocCoherent | hipHostMallocMapped;
         if (hipHostMalloc(&h_x_,     static_cast<size_t>(nb) * nd * sizeof(float), flags) != hipSuccess ||
-            hipHostMalloc(&h_y_,     static_cast<size_t>(nb) * nd * sizeof(float), flags) != hipSuccess ||
+            hipHostMalloc(&h_y_[0],  static_cast<size_t>(nb) * nd * sizeof(float), flags) != hipSuccess ||
+            hipHostMalloc(&h_y_[1],  static_cast<size_t>(nb) * nd * sizeof(float), flags) != hipSuccess ||
             hipHostMalloc(&h_ids_,   static_cast<size_t>(nb) * top_k * sizeof(int32_t), flags) != hipSuccess ||
             hipHostMalloc(&h_ws_,    static_cast<size_t>(nb) * top_k * sizeof(float), flags) != hipSuccess ||
+            hipHostMalloc(&h_step_exps_, 128u * sizeof(GpuExpertDesc), flags) != hipSuccess ||
             strata::hip_uma::alloc_gpu_buffer(d_step_exps_, 128u * sizeof(GpuExpertDesc), is_uma_) != hipSuccess ||
             strata::hip_uma::alloc_gpu_buffer(d_cpu_y_, static_cast<size_t>(nb) * nd * sizeof(float), is_uma_) != hipSuccess) {
             free_doorbell();
@@ -422,26 +434,47 @@ public:
         return true;
     }
 
-    // Check if dir_idx is ready right now in the elastic VRAM cache ring (zero stall!).
-    // Returns device pointer if resident & DMA complete, else nullptr.
-    const uint8_t* probe_ready(int dir_idx) noexcept {
+    // Check if dir_idx is ready right now in the elastic VRAM cache ring.
+    // Returns device pointer if resident, else nullptr.
+    // #12288: In deterministic mode (!async_poll), use non-blocking GPU-side hipStreamWaitEvent(compute_stream)
+    // instead of host-blocking hipEventSynchronize so CPU expert pool launches immediately in parallel!
+    const uint8_t* probe_ready(int dir_idx, hipStream_t compute_stream = nullptr) noexcept {
         if (!active_ || dir_idx < 0 || dir_idx >= static_cast<int>(dir_to_slot_.size())) return nullptr;
         const int s = dir_to_slot_[dir_idx];
         if (s < 0) return nullptr;
         auto& sl = slots_[s];
         if (sl.dma_in_flight) {
-            // #6671: wait for the copy by default (see ink_hip_promote_policy.h); STRATA_INK_PROMOTE_ASYNC=1 polls (timing dependent)
+            // #6671: deterministic placement by default; STRATA_INK_PROMOTE_ASYNC=1 polls (timing dependent)
             static const bool async_poll = ink_hip::ink_hip_promote_async_poll();
             if (async_poll) {
                 if (hipEventQuery(sl.ready_ev) != hipSuccess) return nullptr;
+                sl.dma_in_flight = false;
+            } else if (compute_stream != nullptr) {
+                if (hipEventQuery(sl.ready_ev) == hipSuccess) {
+                    sl.dma_in_flight = false;
+                } else {
+                    (void)hipStreamWaitEvent(compute_stream, sl.ready_ev, 0);
+                }
             } else {
                 if (hipEventSynchronize(sl.ready_ev) != hipSuccess) return nullptr;
+                sl.dma_in_flight = false;
             }
-            sl.dma_in_flight = false;
         }
         sl.last_use = ++clock_;
         ++cache_hits_;
         return d_cache_ring_.dev_ptr + static_cast<size_t>(s) * slot_stride_;
+    }
+
+    // Record that compute_stream finished reading any cache slot used in this MoE layer so future
+    // LRU evictions on dma_stream_ wait in hardware before overwriting that slot.
+    void mark_cache_used(int dir_idx, hipStream_t compute_stream) noexcept {
+        if (!active_ || !compute_stream || dir_idx < 0 || dir_idx >= static_cast<int>(dir_to_slot_.size())) return;
+        const int s = dir_to_slot_[dir_idx];
+        if (s < 0) return;
+        auto& sl = slots_[s];
+        if (sl.use_ev && hipEventRecord(sl.use_ev, compute_stream) == hipSuccess) {
+            sl.use_recorded = true;
+        }
     }
 
     // Predictive async DMA prefetch into LRU elastic VRAM slot (triggered for 3x-loop core experts & hot RAM experts!)
@@ -458,19 +491,15 @@ public:
         // Promote immediately on 3x-loop core passes (pass 0/1 -> will repeat in pass 1/2!) OR when hot (freq >= 1.8)
         if (!is_core_loop_repeat && decayed_freq_[dir_idx] < 1.8f) return;
 
-        // Pick an idle LRU slot (skip slots whose DMA is still in flight)
+        // #12288: In deterministic mode (!async_poll), choose the LRU victim purely by routing history
+        // WITHOUT calling hipEventSynchronize on every slot in the ring (which stalled CPU+GPU on every layer!).
+        static const bool async_poll = ink_hip::ink_hip_promote_async_poll();
         int victim = -1;
         uint64_t oldest = UINT64_MAX;
         for (int i = 0; i < static_cast<int>(slots_.size()); ++i) {
             auto& sl = slots_[i];
-            if (sl.dma_in_flight) {
-                // the victim must not depend on which copies happen to be done: wait (STRATA_INK_PROMOTE_ASYNC=1 skips the running ones)
-                static const bool async_poll = ink_hip::ink_hip_promote_async_poll();
-                if (async_poll) {
-                    if (hipEventQuery(sl.ready_ev) != hipSuccess) continue;
-                } else {
-                    if (hipEventSynchronize(sl.ready_ev) != hipSuccess) continue;
-                }
+            if (async_poll && sl.dma_in_flight) {
+                if (hipEventQuery(sl.ready_ev) != hipSuccess) continue;
                 sl.dma_in_flight = false;
             }
             if (sl.dir_idx < 0) { victim = i; break; }
@@ -479,6 +508,12 @@ public:
         if (victim < 0) return;
 
         auto& vsl = slots_[victim];
+        // Wait only on the chosen victim's prior compute read (non-blocking GPU-side wait on dma_stream_).
+        // Prior DMA on dma_stream_ is already strictly FIFO-ordered before the new hipMemcpyAsync!
+        if (vsl.use_recorded && vsl.use_ev) {
+            (void)hipStreamWaitEvent(dma_stream_, vsl.use_ev, 0);
+            vsl.use_recorded = false;
+        }
         if (vsl.dir_idx >= 0) dir_to_slot_[vsl.dir_idx] = -1;
         vsl.dir_idx = dir_idx;
         vsl.last_use = ++clock_;
@@ -528,12 +563,45 @@ public:
     uint64_t prefetches_issued() const noexcept { return prefetches_issued_; }
 
     float* h_x() noexcept { return static_cast<float*>(h_x_); }
-    float* h_y() noexcept { return static_cast<float*>(h_y_); }
+    float* h_y(int idx = 0) noexcept { return static_cast<float*>(h_y_[idx & 1]); }
     int32_t* h_ids() noexcept { return static_cast<int32_t*>(h_ids_); }
     float* h_ws() noexcept { return static_cast<float*>(h_ws_); }
     float* d_cpu_y() noexcept { return reinterpret_cast<float*>(d_cpu_y_.dev_ptr); }
+    GpuExpertDesc* h_step_exps() noexcept { return static_cast<GpuExpertDesc*>(h_step_exps_); }
     GpuExpertDesc* d_step_exps() noexcept { return reinterpret_cast<GpuExpertDesc*>(d_step_exps_.dev_ptr); }
     hipStream_t dma_stream() noexcept { return dma_stream_; }
+    hipStream_t d2h_stream() noexcept { return d2h_stream_; }
+    hipEvent_t ev_route_done() noexcept { return ev_route_done_; }
+    hipEvent_t ev_d2h_done() noexcept { return ev_d2h_done_; }
+    hipEvent_t ev_hy_copied(int idx) noexcept { return ev_hy_copied_[idx & 1]; }
+    void wait_step_exps_ready() noexcept {
+        if (step_exps_used_ && ev_step_exps_) {
+            (void)hipEventSynchronize(ev_step_exps_);
+            step_exps_used_ = false;
+        }
+    }
+    void mark_step_exps_copied(hipStream_t st) noexcept {
+        if (ev_step_exps_) {
+            (void)hipEventRecord(ev_step_exps_, st);
+            step_exps_used_ = true;
+        }
+    }
+    int next_hy_slot() noexcept {
+        const int s = hy_cur_;
+        hy_cur_ ^= 1;
+        if (hy_used_[s] && ev_hy_copied_[s]) {
+            (void)hipEventSynchronize(ev_hy_copied_[s]);
+            hy_used_[s] = false;
+        }
+        return s;
+    }
+    void mark_hy_copied(int s, hipStream_t st) noexcept {
+        const int i = s & 1;
+        if (ev_hy_copied_[i]) {
+            (void)hipEventRecord(ev_hy_copied_[i], st);
+            hy_used_[i] = true;
+        }
+    }
     HybridCpuExpertPool& pool() noexcept { return cpu_pool_; }
 
     void release() {
@@ -543,6 +611,19 @@ public:
             (void)hipStreamDestroy(dma_stream_);
             dma_stream_ = nullptr;
         }
+        if (d2h_stream_) {
+            (void)hipStreamSynchronize(d2h_stream_);
+            (void)hipStreamDestroy(d2h_stream_);
+            d2h_stream_ = nullptr;
+        }
+        if (ev_route_done_) { (void)hipEventDestroy(ev_route_done_); ev_route_done_ = nullptr; }
+        if (ev_d2h_done_)   { (void)hipEventDestroy(ev_d2h_done_);   ev_d2h_done_ = nullptr; }
+        if (ev_step_exps_)  { (void)hipEventDestroy(ev_step_exps_);  ev_step_exps_ = nullptr; }
+        step_exps_used_ = false;
+        for (int i = 0; i < 2; ++i) {
+            if (ev_hy_copied_[i]) { (void)hipEventDestroy(ev_hy_copied_[i]); ev_hy_copied_[i] = nullptr; }
+            hy_used_[i] = false;
+        }
         for (int i = 0; i < 2; ++i) {
             if (stage_ev_[i]) { (void)hipEventDestroy(stage_ev_[i]); stage_ev_[i] = nullptr; }
             if (compute_ev_[i]) { (void)hipEventDestroy(compute_ev_[i]); compute_ev_[i] = nullptr; }
@@ -550,6 +631,7 @@ public:
         }
         for (auto& sl : slots_) {
             if (sl.ready_ev) (void)hipEventDestroy(sl.ready_ev);
+            if (sl.use_ev) (void)hipEventDestroy(sl.use_ev);
         }
         slots_.clear();
         strata::hip_uma::free_gpu_buffer(d_cache_ring_);
@@ -561,10 +643,12 @@ public:
 
 private:
     void free_doorbell() {
-        if (h_x_)   { (void)hipHostFree(h_x_);   h_x_ = nullptr; }
-        if (h_y_)   { (void)hipHostFree(h_y_);   h_y_ = nullptr; }
-        if (h_ids_) { (void)hipHostFree(h_ids_); h_ids_ = nullptr; }
-        if (h_ws_)  { (void)hipHostFree(h_ws_);  h_ws_ = nullptr; }
+        if (h_x_)    { (void)hipHostFree(h_x_);    h_x_ = nullptr; }
+        if (h_y_[0]) { (void)hipHostFree(h_y_[0]); h_y_[0] = nullptr; }
+        if (h_y_[1]) { (void)hipHostFree(h_y_[1]); h_y_[1] = nullptr; }
+        if (h_ids_)  { (void)hipHostFree(h_ids_);  h_ids_ = nullptr; }
+        if (h_ws_)   { (void)hipHostFree(h_ws_);   h_ws_ = nullptr; }
+        if (h_step_exps_) { (void)hipHostFree(h_step_exps_); h_step_exps_ = nullptr; }
         strata::hip_uma::free_gpu_buffer(d_step_exps_);
         strata::hip_uma::free_gpu_buffer(d_cpu_y_);
         db_cap_B_ = db_cap_D_ = 0;
@@ -574,6 +658,14 @@ private:
     bool is_uma_ = false;
     size_t slot_stride_ = 0;
     hipStream_t dma_stream_ = nullptr;
+    hipStream_t d2h_stream_ = nullptr;
+    hipEvent_t ev_route_done_ = nullptr;
+    hipEvent_t ev_d2h_done_ = nullptr;
+    hipEvent_t ev_step_exps_ = nullptr;
+    bool step_exps_used_ = false;
+    hipEvent_t ev_hy_copied_[2]{};
+    bool hy_used_[2]{false, false};
+    int hy_cur_ = 0;
     strata::hip_uma::GpuBuffer d_stage_[2];
     hipEvent_t stage_ev_[2]{};
     hipEvent_t compute_ev_[2]{};
@@ -587,9 +679,10 @@ private:
 
     int db_cap_B_ = 0, db_cap_D_ = 0;
     void* h_x_ = nullptr;
-    void* h_y_ = nullptr;
+    void* h_y_[2]{nullptr, nullptr};
     void* h_ids_ = nullptr;
     void* h_ws_ = nullptr;
+    void* h_step_exps_ = nullptr;
     strata::hip_uma::GpuBuffer d_step_exps_;
     strata::hip_uma::GpuBuffer d_cpu_y_;
     HybridCpuExpertPool cpu_pool_;

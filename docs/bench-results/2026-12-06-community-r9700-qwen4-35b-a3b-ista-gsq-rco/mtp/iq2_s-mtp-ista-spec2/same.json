@@ -1,0 +1,178 @@
+[
+ {
+  "first_token_s": 0.215,
+  "tokens": 177,
+  "tok_s_after_first": 143.14,
+  "total_s": 1.44,
+  "server_timings": {
+   "cache_n": 0,
+   "prompt_n": 41,
+   "prompt_ms": 201.6,
+   "prompt_per_token_ms": 4.917,
+   "prompt_per_second": 203.4,
+   "predicted_n": 177,
+   "predicted_ms": 1240.6,
+   "predicted_per_token_ms": 7.009,
+   "predicted_per_second": 142.7,
+   "draft_n": 94,
+   "draft_n_accepted": 84
+  },
+  "text": "```python\ndef is_prime(n):\n    if n < 2:\n        return False\n    if n == 2:\n        return True\n    if n % 2 == 0:\n        return False\n    for i in range(3, int(n**0.5) + 1, 2):\n        if n % i == 0:\n            return False\n    return True\n\n\n# Test\nassert is_prime(2) == True\nassert is_prime(3) == True\nassert is_prime(4) == False\nassert is_prime(17) == True\nassert is_prime(1) == False\nassert is_prime(0) == False\nassert is_prime(97) == True\nassert is_prime(100) == False\nprint(\"All tests passed.\")\n```",
+  "id": "s1-code",
+  "pass_": 1
+ },
+ {
+  "first_token_s": 0.245,
+  "tokens": 182,
+  "tok_s_after_first": 130.81,
+  "total_s": 1.63,
+  "server_timings": {
+   "cache_n": 0,
+   "prompt_n": 38,
+   "prompt_ms": 231.7,
+   "prompt_per_token_ms": 6.097,
+   "prompt_per_second": 164.0,
+   "predicted_n": 182,
+   "predicted_ms": 1395.0,
+   "predicted_per_token_ms": 7.665,
+   "predicted_per_second": 130.5,
+   "draft_n": 96,
+   "draft_n_accepted": 75
+  },
+  "text": "A refrigerator keeps food cold through a continuous refrigeration cycle. A compressor compresses a refrigerant gas (such as Freon or a modern alternative), raising its pressure and temperature. This hot, compressed gas flows through condenser coils on the outside of the unit, where it releases heat to the surrounding air and condenses into a liquid. The liquid refrigerant then passes through an expansion valve, which rapidly drops its pressure, causing it to cool dramatically. This cold refrigerant circulates through evaporator coils inside the refrigerator compartment, absorbing heat from the interior air and food. The now-gaseous refrigerant returns to the compressor, and the cycle repeats. A fan helps distribute the cooled air evenly throughout the compartment. By constantly removing heat from inside and expelling it outside, the system maintains a stable low temperature—typically around 3–4°C—slowing bacterial growth and keeping food fresh.",
+  "id": "s2-prose",
+  "pass_": 1
+ },
+ {
+  "first_token_s": 0.321,
+  "tokens": 156,
+  "tok_s_after_first": 139.37,
+  "total_s": 1.43,
+  "server_timings": {
+   "cache_n": 0,
+   "prompt_n": 54,
+   "prompt_ms": 307.8,
+   "prompt_per_token_ms": 5.7,
+   "prompt_per_second": 175.4,
+   "predicted_n": 156,
+   "predicted_ms": 1123.3,
+   "predicted_per_token_ms": 7.201,
+   "predicted_per_second": 138.9,
+   "draft_n": 79,
+   "draft_n_accepted": 74
+  },
+  "text": "## Trip Duration: 3 hours 35 minutes\n\n**Steps:**\n\n1. **Hours:** From 09:40 to 13:40 would be 4 hours, but we only need to go to 13:15.\n2. **Break it down:**\n   - 09:40 → 10:00 = 20 minutes\n   - 10:00 → 13:00 = 3 hours\n   - 13:00 → 13:15 = 15 minutes\n3. **Add them up:** 3 hours + 20 min + 15 min = **3 hours 35 minutes**",
+  "id": "s3-math",
+  "pass_": 1
+ },
+ {
+  "first_token_s": 0.229,
+  "tokens": 81,
+  "tok_s_after_first": 147.2,
+  "total_s": 0.77,
+  "server_timings": {
+   "cache_n": 0,
+   "prompt_n": 37,
+   "prompt_ms": 215.0,
+   "prompt_per_token_ms": 5.811,
+   "prompt_per_second": 172.1,
+   "predicted_n": 81,
+   "predicted_ms": 554.5,
+   "predicted_per_token_ms": 6.846,
+   "predicted_per_second": 146.1,
+   "draft_n": 40,
+   "draft_n_accepted": 39
+  },
+  "text": "1. Hydrogen (H)\n2. Helium (He)\n3. Lithium (Li)\n4. Beryllium (Be)\n5. Boron (B)\n6. Carbon (C)\n7. Nitrogen (N)\n8. Oxygen (O)\n9. Fluorine (F)\n10. Neon (Ne)",
+  "id": "s4-list",
+  "pass_": 1
+ },
+ {
+  "first_token_s": 0.222,
+  "tokens": 177,
+  "tok_s_after_first": 142.75,
+  "total_s": 1.45,
+  "server_timings": {
+   "cache_n": 0,
+   "prompt_n": 41,
+   "prompt_ms": 208.3,
+   "prompt_per_token_ms": 5.08,
+   "prompt_per_second": 196.8,
+   "predicted_n": 177,
+   "predicted_ms": 1244.1,
+   "predicted_per_token_ms": 7.029,
+   "predicted_per_second": 142.3,
+   "draft_n": 91,
+   "draft_n_accepted": 83
+  },
+  "text": "```python\ndef is_prime(n):\n    if n < 2:\n        return False\n    if n == 2:\n        return True\n    if n % 2 == 0:\n        return False\n    for i in range(3, int(n**0.5) + 1, 2):\n        if n % i == 0:\n            return False\n    return True\n\n\n# Test\nassert is_prime(2) == True\nassert is_prime(3) == True\nassert is_prime(4) == False\nassert is_prime(17) == True\nassert is_prime(1) == False\nassert is_prime(0) == False\nassert is_prime(97) == True\nassert is_prime(100) == False\nprint(\"All tests passed.\")\n```",
+  "id": "s1-code",
+  "pass_": 2
+ },
+ {
+  "first_token_s": 0.244,
+  "tokens": 182,
+  "tok_s_after_first": 126.91,
+  "total_s": 1.67,
+  "server_timings": {
+   "cache_n": 0,
+   "prompt_n": 38,
+   "prompt_ms": 231.1,
+   "prompt_per_token_ms": 6.082,
+   "prompt_per_second": 164.4,
+   "predicted_n": 182,
+   "predicted_ms": 1436.8,
+   "predicted_per_token_ms": 7.895,
+   "predicted_per_second": 126.7,
+   "draft_n": 96,
+   "draft_n_accepted": 75
+  },
+  "text": "A refrigerator keeps food cold through a continuous refrigeration cycle. A compressor compresses a refrigerant gas (such as Freon or a modern alternative), raising its pressure and temperature. This hot, compressed gas flows through condenser coils on the outside of the unit, where it releases heat to the surrounding air and condenses into a liquid. The liquid refrigerant then passes through an expansion valve, which rapidly drops its pressure, causing it to cool dramatically. This cold refrigerant circulates through evaporator coils inside the refrigerator compartment, absorbing heat from the interior air and food. The now-gaseous refrigerant returns to the compressor, and the cycle repeats. A fan helps distribute the cooled air evenly throughout the compartment. By constantly removing heat from inside and expelling it outside, the system maintains a stable low temperature—typically around 3–4°C—slowing bacterial growth and keeping food fresh.",
+  "id": "s2-prose",
+  "pass_": 2
+ },
+ {
+  "first_token_s": 0.311,
+  "tokens": 156,
+  "tok_s_after_first": 145.8,
+  "total_s": 1.37,
+  "server_timings": {
+   "cache_n": 0,
+   "prompt_n": 54,
+   "prompt_ms": 297.3,
+   "prompt_per_token_ms": 5.506,
+   "prompt_per_second": 181.6,
+   "predicted_n": 156,
+   "predicted_ms": 1074.4,
+   "predicted_per_token_ms": 6.887,
+   "predicted_per_second": 145.2,
+   "draft_n": 77,
+   "draft_n_accepted": 74
+  },
+  "text": "## Trip Duration: 3 hours 35 minutes\n\n**Steps:**\n\n1. **Hours:** From 09:40 to 13:40 would be 4 hours, but we only need to go to 13:15.\n2. **Break it down:**\n   - 09:40 → 10:00 = 20 minutes\n   - 10:00 → 13:00 = 3 hours\n   - 13:00 → 13:15 = 15 minutes\n3. **Add them up:** 3 hours + 20 min + 15 min = **3 hours 35 minutes**",
+  "id": "s3-math",
+  "pass_": 2
+ },
+ {
+  "first_token_s": 0.229,
+  "tokens": 81,
+  "tok_s_after_first": 147.36,
+  "total_s": 0.77,
+  "server_timings": {
+   "cache_n": 0,
+   "prompt_n": 37,
+   "prompt_ms": 215.9,
+   "prompt_per_token_ms": 5.835,
+   "prompt_per_second": 171.4,
+   "predicted_n": 81,
+   "predicted_ms": 553.9,
+   "predicted_per_token_ms": 6.838,
+   "predicted_per_second": 146.2,
+   "draft_n": 40,
+   "draft_n_accepted": 39
+  },
+  "text": "1. Hydrogen (H)\n2. Helium (He)\n3. Lithium (Li)\n4. Beryllium (Be)\n5. Boron (B)\n6. Carbon (C)\n7. Nitrogen (N)\n8. Oxygen (O)\n9. Fluorine (F)\n10. Neon (Ne)",
+  "id": "s4-list",
+  "pass_": 2
+ }
+]

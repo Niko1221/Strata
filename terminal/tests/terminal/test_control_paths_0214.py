@@ -49,6 +49,45 @@ class ControlPaths(unittest.TestCase):
         self.assertIn("control_paths.repoint(cfg)", src[at:at + 400])
         json.dumps(control_paths.repoint({"cwd": "x"}))
 
+    def test_sanitize_for_save_replaces_ephemeral_mount_with_stable_control(self):
+        """#11152: writing a shared run config from an AppImage replaces /tmp/.mount_* with the stable Control."""
+        stable = _control(self.root, "stable")
+        mount = "/tmp/.mount_stratadBFnoc/usr/lib/Strata/control"
+        cfg = {
+            "cwd": mount,
+            "args": ["--native", "/data/m/a.gguf", "--expert-profile", mount + "/data/expert-profile.bin"],
+            "model_name": "Qwen",
+        }
+        out = control_paths.sanitize_for_save(cfg, stable=stable)
+        self.assertEqual(out["cwd"], str(stable))
+        self.assertEqual(out["args"][3], str(stable / "data" / "expert-profile.bin"))
+        self.assertFalse(control_paths.is_ephemeral_mount(out["cwd"]))
+        self.assertFalse(any(control_paths.is_ephemeral_mount(a) for a in out["args"]))
+
+    def test_cfg_paths_resolves_gone_appimage_mount_paths(self):
+        """#11152: cfg_paths.resolve_config repairs gone /tmp/.mount_* paths during strata serve."""
+        from unittest import mock
+        from strata_control import cfg_paths
+
+        stable = _control(self.root, "active-ctrl")
+        gone = "/tmp/.mount_stratadBFnoc/usr/lib/Strata/control"
+        cfg = {
+            "cwd": gone,
+            "args": ["--native", "/data/m/a.gguf", "--expert-profile", gone + "/data/expert-profile.bin"],
+        }
+        with mock.patch.object(cfg_paths, "_active_control", return_value=stable):
+            repaired, found, lost = cfg_paths.resolve_config(cfg)
+        self.assertEqual(repaired["cwd"], str(stable))
+        self.assertEqual(repaired["args"][3], str(stable / "data" / "expert-profile.bin"))
+        self.assertEqual(len(found), 2)
+        self.assertEqual(lost, [])
+
+    def test_server_repoints_stale_control_paths_on_load(self):
+        """#11152: direct serve/server.py --config repoints stale AppImage mount paths."""
+        src = (Path(control_paths.__file__).parent.parent / "serve" / "server.py").read_text(encoding="utf-8")
+        at = src.index('cfg = parse_config_text(config_bytes.decode("utf-8-sig"), a.config)')
+        self.assertIn("control_paths.repoint(cfg)", src[at:at + 400])
+
 
 if __name__ == "__main__":
     unittest.main()

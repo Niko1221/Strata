@@ -5,10 +5,30 @@
  * "Details" for experts. Strings are fixed so every language has them.
  */
 import { tr } from './i18n';
+import { appModeKnown } from './app-mode';
 
 export interface PlainFailure { message: string; next?: string; detail?: string; kind: string }
+export interface PlainFailureOptions { platform?: string }
 
-interface Rule { kind: string; match: RegExp; message: string | ((m: RegExpMatchArray) => string); next?: string; detail?: (m: RegExpMatchArray, raw: string) => string | undefined }
+interface Rule {
+  kind: string;
+  match: RegExp;
+  message: string | ((m: RegExpMatchArray, opts?: PlainFailureOptions) => string);
+  next?: string | ((m: RegExpMatchArray, opts?: PlainFailureOptions) => string);
+  detail?: (m: RegExpMatchArray, raw: string) => string | undefined;
+}
+
+function isWindowsPlatform(override?: string): boolean {
+  const raw = String(
+    override
+    ?? appModeKnown()?.platform
+    ?? (typeof navigator !== 'undefined' ? (navigator.platform || navigator.userAgent) : '')
+    ?? (typeof process !== 'undefined' ? process.platform : '')
+  ).trim();
+  if (!raw) return true;
+  if (/darwin|macintosh|\bmac|linux|x11|freebsd/i.test(raw)) return false;
+  return /^(?:win32|win64|windows)\b|\bwindows\b/i.test(raw);
+}
 
 const MEMORY = 'The model stopped while starting, most likely because the PC ran low on memory.';
 const MEMORY_NEXT = 'Close other programs and try again, or choose “Leave room for my work”. In Expert mode you can also turn on the low-RAM option, so part of the model is read from the SSD.';
@@ -25,6 +45,8 @@ const RULES: Rule[] = [
   // [DRAFT] translations: these sentences stay English in every language (no locale key yet) until the owner has read the wording list; then
   // the next step and the two templated sentences get keys in the nine bundles.
   { kind: 'deepseek-retired', match: /(\S.*? is a DeepSeek model\. This version of Strata no longer runs DeepSeek models, so it was not started\.(?: Its files are still on this computer: .+? in .+?\. Nothing was changed or deleted\.)?)/, message: m => m[1], next: 'Choose a Qwen model to run instead. If you no longer need the DeepSeek files, you can delete that folder to free the space.' },
+  // The server does not start its crashing engine again for ten minutes (serve/server.py, native-control.mjs). The reason it quotes ("out of memory") is about an answer, not about a start.
+  { kind: 'engine-held', match: /(?:stopped|fatal error) \d+ times in \d+ minutes|engine stopped several times, so it is not started/i, message: 'The engine stopped several times, so it is not started again for now.', next: 'Unload the model and load it again, or send your message again in ten minutes. If the engine stops again, open Details to see why.' },
   // The engine stopped while it was answering, and strata serve restarts it on the next request (EngineDied, a fatal ERR line such as a
   // verify timeout): its texts said 'timed out' or carried an exit code, so the rules below took them for a download without internet
   // or a crash at start (coordinator's review of 11-16; wording approved then). Ahead of those rules; the engine's line stays under Details.
@@ -34,11 +56,16 @@ const RULES: Rule[] = [
   // A chat error that is an engine's own line no rule knows (see chatFailure): its own sentence, matched again when ErrorNotice reads it.
   { kind: 'engine-error-answering', match: /^The model ran into a problem while answering\.$/, message: ENGINE_PROBLEM, next: ENGINE_PROBLEM_NEXT },
   // The host names the files it could not find (#3478). The sentence with the names is a template in every language: tr() fills it.
-  { kind: 'model-files-missing', match: /Some model files are missing: (.+?)\. Use Download/i, message: m => `These model files are missing: ${m[1]}.`, next: 'Press Download & load again to fetch them. Files that are already there are kept. If the same files are listed again, open Details and share them when you ask for help.' },
+  { kind: 'model-files-missing', match: /Some model files are missing: (.+?)\. Open the model/i, message: m => `These model files are missing: ${m[1]}.`, next: 'Open the model in Models and load it there to fetch them. Files that are already there are kept. If the same files are listed again, open Details and share them when you ask for help.' },
   { kind: 'tunnel-own-running', match: /Strata’s tunnel for this address is already running \(PID/i, message: 'Strata’s tunnel for this address is already running.', next: 'Stop it first, or use it as it is, then connect again here.' },
   { kind: 'gpu-shared', match: /GPU \d+ is already used by .*, so this model did not fit there/i, message: 'Another model on the same graphics card left no room for this one.', next: 'Load it on a different GPU, or unload the other model first.' },
   { kind: 'gpu-no-code', match: /none of this computer.s graphics cards has code in this Strata engine|not an architecture this Strata engine was compiled for/i, message: 'This Strata engine has no code for the graphics card it tried to use.', next: 'Pick another card under Run on, or open Details to see which cards were found and what the engine is built for.' },
+  // #10186: Control refused to start an engine whose files are not what its signed manifest says (a corrupt or partial download). The repair is the update.
+  { kind: 'engine-damaged', match: /engine package failed its integrity check/i, message: 'The installed engine is damaged (a file is missing or changed), so it was not started.', next: 'Open Settings, About and press Update engine: Strata downloads a clean copy from its signed feed, checks it and replaces the damaged one. Your models and settings are kept.' },
+  // #10210: the engine refuses a model whose word table (the PLE shard, e.g. a custom GGUF quantized as Q4_1) is in a format it cannot read: it said so in its log, the person saw only a failed load.
+  { kind: 'ple-format', match: /per_layer_token_embd\.weight (?:is|has type) [A-Za-z0-9_]+/i, message: 'This model’s word-table shard (per_layer_token_embd.weight) is stored in a format the engine cannot read.', next: 'Open Details to see the format and the ones the engine accepts, then use a shard of the model in one of those formats for that table (the official shard works).' },
   { kind: 'engine-too-old', match: /needs a newer engine: .* needs engine/i, message: 'This model needs a newer engine.', next: 'Update the engine (Settings, About), then try again.' },
+  { kind: 'settings-file', match: /settings file for this model has a mistake, so nothing/i, message: 'Your settings file has a mistake, so the model will not start until it is fixed.', next: 'Open the settings file under Expert settings, fix the line shown under Details, then load the model again.' },
   { kind: 'settings-file', match: /settings file for this model has a mistake/i, message: 'Your settings file has a mistake, so the model was not started.', next: 'Open the settings file under Expert settings, fix the line shown under Details, then load the model again.' },
   { kind: 'connector-missing', match: /connector \(cloudflared\) is not installed/i, message: 'Strata could not find Cloudflare’s connector (cloudflared) on this computer.', next: 'Install cloudflared (with your package manager, or from Cloudflare’s website), then press Retry setup. Strata finds it on your PATH and in the usual places.' },
   { kind: 'connector-old', match: /cloudflared at .* is version .* too old/i, message: 'The Cloudflare connector on this computer is too old.', next: 'Update cloudflared to a newer version, then press Retry setup.' },
@@ -51,7 +78,17 @@ const RULES: Rule[] = [
   { kind: 'dll-bad', match: /0xC000007B|3221225595|-1073741701|0xC0000142|3221225794|0xC000012F|bad image/i, message: 'The engine could not start because one of its program files does not fit this computer or is damaged.', next: 'Reinstall Strata or press Repair. If it keeps happening, update your graphics driver.' },
   { kind: 'cpu-unsupported', match: /0xC000001D|3221225501|illegal instruction|SIGILL/i, message: 'The engine needs a newer processor feature than this computer has.', next: 'Open Details and share them when you ask for help.' },
   { kind: 'crash', match: /0xC0000005|3221225477|0xC0000409|3221226505|segmentation fault|SIGSEGV|exit code 139/i, message: 'The engine crashed while starting.', next: 'Restart the PC and try again. If it keeps happening, update your graphics driver and open Details when you ask for help.' },
-  { kind: 'blocked', match: /0xC0000022|3221225506|\bEACCES\b|\bEPERM\b|operation not permitted/i, message: 'Windows or your security software stopped the engine from starting.', next: 'Allow Strata in your security software, then try again.' },
+  { kind: 'blocked', match: /0xC0000022|3221225506/i, message: 'Windows or your security software stopped the engine from starting.', next: 'Allow Strata in your security software, then try again.' },
+  {
+    kind: 'blocked',
+    match: /\bEACCES\b|\bEPERM\b|operation not permitted/i,
+    message: (_m, opts) => isWindowsPlatform(opts?.platform)
+      ? 'Windows or your security software stopped the engine from starting.'
+      : 'The system did not allow Strata to run or access the engine files.',
+    next: (_m, opts) => isWindowsPlatform(opts?.platform)
+      ? 'Allow Strata in your security software, then try again.'
+      : 'Check file permissions and mount options for your Strata and model folders, then try again.',
+  },
   { kind: 'file-missing', match: /\bENOENT\b|no such file or directory|cannot find the (?:file|path)|0x80070002|exit code 127|file not found/i, message: 'Strata could not find a file it needs to start the engine.', next: 'Reinstall Strata or press Repair.' },
   // The engine says it in its own log (the start error carries the last lines): no room left on the card after the weights and the conversation cache (#3723).
   { kind: 'vram', match: /no VRAM is left|not enough (?:free )?(?:VRAM|graphics memory|GPU memory|video memory)|out of (?:VRAM|GPU memory|video memory)|VRAM (?:is )?(?:full|exhausted)/i, message: 'The model did not fit in your graphics card’s memory.', next: 'Lower the conversation context, or set Context memory to Q4 in Expert settings, then try again.' },
@@ -68,12 +105,14 @@ const RULES: Rule[] = [
 ];
 
 /** The message as a person should read it, its next step, and the original text for the Details disclosure. */
-export function plainFailure(raw: string | null | undefined): PlainFailure {
+export function plainFailure(raw: string | null | undefined, opts?: PlainFailureOptions): PlainFailure {
   const text = unwrapErrorPayload(String(raw ?? '').replace(/^\s*Fixture:\s*/i, '').trim());
   for (const rule of RULES) {
     const m = text.match(rule.match);
     if (!m) continue;
-    return { kind: rule.kind, message: typeof rule.message === 'function' ? rule.message(m) : rule.message, next: rule.next, detail: rule.detail ? rule.detail(m, text) : text };
+    const message = typeof rule.message === 'function' ? rule.message(m, opts) : rule.message;
+    const next = typeof rule.next === 'function' ? rule.next(m, opts) : rule.next;
+    return { kind: rule.kind, message, next, detail: rule.detail ? rule.detail(m, text) : text };
   }
   return { kind: 'plain', message: text.replace(/^./, c => c.toUpperCase()) };
 }
@@ -114,13 +153,15 @@ function unwrapErrorPayload(text: string): string {
  */
 export function chatFailure(raw: string | null | undefined): PlainFailure {
   const f = plainFailure(raw);
+  // A chat transport failure has no download to resume.
+  if (f.kind === 'network') return { kind: 'model-network', message: 'The model server did not respond.', detail: f.detail };
   if (f.kind !== 'plain') return f;
   const text = unwrapErrorPayload(String(raw ?? '').trim());
   return /^(?:(?:HTTP\s+)?5\d\d\b:?\s*)?[a-z]/.test(text) ? { kind: 'engine-error-answering', message: ENGINE_PROBLEM, next: ENGINE_PROBLEM_NEXT, detail: text } : f;
 }
 
 /** Translated copy of a failure, ready to show. */
-export function plainFailureText(raw: string | null | undefined) {
-  const f = plainFailure(raw);
+export function plainFailureText(raw: string | null | undefined, opts?: PlainFailureOptions) {
+  const f = plainFailure(raw, opts);
   return { ...f, message: tr(f.message), next: f.next ? tr(f.next) : undefined };
 }

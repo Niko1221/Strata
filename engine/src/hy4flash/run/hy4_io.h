@@ -44,12 +44,29 @@ public:
         return true;
 #endif
     }
+    void set_drop_cache(bool on) {
+#ifndef _WIN32
+        fadv_dontneed_ = on;
+#else
+        (void)on;
+#endif
+    }
+    void drop_all_cache() const {
+#if !defined(_WIN32) && defined(POSIX_FADV_DONTNEED)
+        if (fd_ >= 0) posix_fadvise(fd_, 0, 0, POSIX_FADV_DONTNEED);
+#endif
+    }
     void close() {
 #ifdef _WIN32
         if (h_ != INVALID_HANDLE_VALUE && h_) CloseHandle(h_);
         h_ = INVALID_HANDLE_VALUE;
 #else
-        if (fd_ >= 0) ::close(fd_);
+        if (fd_ >= 0) {
+#if defined(POSIX_FADV_DONTNEED)
+            if (fadv_dontneed_) posix_fadvise(fd_, 0, 0, POSIX_FADV_DONTNEED);
+#endif
+            ::close(fd_);
+        }
         fd_ = -1;
 #endif
     }

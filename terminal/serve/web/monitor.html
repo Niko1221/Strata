@@ -1,38 +1,229 @@
 <!doctype html>
-<html lang="en" data-theme="dark">
+<html lang="en">
 <head>
-<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Strata API Monitor</title>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<title>API Monitor · Strata</title>
 <link rel="icon" href="/web/favicon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="/web/tokens.css">
+<link rel="stylesheet" href="/web/components.css">
+<script>
+  // Respect the OS on first paint even when storage is disabled.
+  {
+    let choice;
+    try { choice = localStorage.getItem("strata.theme"); } catch {}
+    document.documentElement.dataset.theme = choice === "light" || choice === "dark" ? choice :
+      matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+  }
+</script>
 <style>
-*{box-sizing:border-box}body{margin:0;background:var(--st-bg);color:var(--st-ink);font:15px/1.5 var(--st-font)}
-button,input,select{font:inherit}button{cursor:pointer;color:inherit;background:var(--st-surface-2);border:1px solid var(--st-line);border-radius:9px;padding:8px 13px}button:hover{border-color:var(--st-accent)}button:disabled{opacity:.4;cursor:default}button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid var(--st-focus);outline-offset:3px}[hidden]{display:none!important}
-header{height:70px;padding:0 32px;display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid var(--st-line);background:var(--st-surface)}.brand{font-size:23px;font-weight:700;letter-spacing:-.5px}.brand span{font-size:13px;font-weight:400;margin-left:14px;color:var(--st-ink-muted)}main{max-width:1560px;margin:auto;padding:28px 32px}.top{display:flex;align-items:center;justify-content:space-between;gap:24px}h1{margin:0;font-size:29px;letter-spacing:-.7px}h2{font-size:17px;margin:0}.sub,.muted{color:var(--st-ink-muted)}.sub{margin:4px 0 0}.controls{display:flex;gap:8px;flex-wrap:wrap}.primary{background:var(--st-accent);color:var(--st-accent-ink);border-color:transparent}.notice{margin-top:16px;padding:10px 14px;background:var(--st-danger-tint);color:var(--st-danger-text);border-radius:9px}.cards{display:grid;grid-template-columns:2fr repeat(3,1fr);gap:14px;margin:24px 0}.card{padding:18px 20px;border:1px solid var(--st-line);border-radius:13px;background:var(--st-surface)}.label{font-size:12px;color:var(--st-ink-muted);text-transform:uppercase;letter-spacing:.8px}.value{font-size:28px;font-weight:500;line-height:1.4;margin-top:3px}.model{font:12px var(--st-font-mono);overflow-wrap:anywhere;margin-top:4px;color:var(--st-ink-muted)}.dot{display:inline-block;width:9px;height:9px;border-radius:100%;background:var(--st-ink-muted);margin-right:9px}.loaded .dot{background:var(--st-accent)}.busy .dot{background:var(--st-warn)}.panel{border:1px solid var(--st-line);border-radius:14px;background:var(--st-surface);overflow:hidden}.panel-bar{padding:15px 20px;border-bottom:1px solid var(--st-line);display:flex;align-items:center;justify-content:space-between;gap:12px}.filters{display:flex;gap:8px}input,select{color:inherit;border:1px solid var(--st-line);background:var(--st-bg);padding:7px 10px;border-radius:8px}#search{width:190px}.workspace{display:grid;grid-template-columns:minmax(340px,38%) minmax(0,1fr);min-height:480px}.requests{border-right:1px solid var(--st-line);max-height:650px;overflow:auto}.request{display:block;width:100%;border:0;border-bottom:1px solid var(--st-line-soft);border-radius:0;padding:15px 20px;text-align:left;background:transparent}.request.selected{background:var(--st-accent-tint);box-shadow:inset 3px 0 var(--st-accent)}.request:hover{background:var(--st-surface-2)}.row{display:flex;justify-content:space-between;gap:12px}.endpoint{font:12px var(--st-font-mono);margin:8px 0 5px;overflow-wrap:anywhere}.tag{font-size:11px;border-radius:5px;padding:2px 6px;background:var(--st-surface-2);color:var(--st-ink-muted)}.tag.completed{color:var(--st-accent-text);background:var(--st-accent-tint)}.tag.error{color:var(--st-danger-text);background:var(--st-danger-tint)}.tag.loading,.tag.generating,.tag.queued{color:var(--st-warn-text);background:var(--st-warn-tint)}.small{font-size:12px;color:var(--st-ink-muted)}.detail{min-width:0;padding:20px}.empty{padding:70px 24px;text-align:center;color:var(--st-ink-muted)}.empty strong{display:block;color:var(--st-ink);font-size:18px;margin-bottom:6px}.detail-title{font:13px var(--st-font-mono)}.facts{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin:18px 0}.fact{background:var(--st-bg);border-radius:8px;padding:9px 11px}.fact span{font-size:11px;color:var(--st-ink-muted);display:block}.fact b{font-weight:500;font-size:16px}.tabs{display:flex;align-items:center;gap:5px;border-bottom:1px solid var(--st-line);padding-bottom:10px}.tabs button{padding:6px 10px;border-color:transparent;background:transparent;font-size:13px}.tabs button[aria-selected=true]{background:var(--st-surface-2);color:var(--st-accent-text)}.tabs #copy{margin-left:auto;border-color:var(--st-line)}pre{margin:14px 0 0;padding:15px;background:var(--st-bg);border:1px solid var(--st-line-soft);border-radius:9px;font:12px/1.6 var(--st-font-mono);white-space:pre-wrap;overflow-wrap:anywhere;max-height:400px;overflow:auto;min-height:180px}.detail-error{margin:12px 0;padding:10px 12px;border-radius:8px;background:var(--st-danger-tint);color:var(--st-danger-text);font-size:12px;overflow-wrap:anywhere}footer{margin-top:14px;font-size:12px;color:var(--st-ink-muted);display:flex;justify-content:space-between;gap:20px}#auth{margin-top:16px;padding:14px;display:flex;gap:10px;align-items:center}#auth input{flex:1;max-width:400px}
-@media(max-width:950px){.cards{grid-template-columns:repeat(2,1fr)}.workspace{grid-template-columns:1fr}.requests{border-right:0;border-bottom:1px solid var(--st-line);max-height:260px}.top{align-items:flex-start}.brand span{display:none}}@media(max-width:600px){main{padding:20px 14px}header{padding:0 16px}.top{flex-direction:column;gap:14px}.cards{gap:8px}.card{padding:12px}.value{font-size:23px}.panel-bar{align-items:flex-start;flex-direction:column}#search{width:160px}.facts{grid-template-columns:repeat(2,1fr)}footer{flex-direction:column;gap:4px}}
+[hidden]{display:none!important}
+body{font-size:15px;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+header.st-header{height:auto;min-height:60px;padding-block:calc(8px + env(safe-area-inset-top)) 8px;gap:8px;
+  padding-inline:max(env(safe-area-inset-left),clamp(14px,2.4vw,36px)) max(env(safe-area-inset-right),clamp(14px,2.4vw,36px))}
+.st-input{height:38px;border-radius:10px}
+main{width:min(100%,1440px);margin:auto;padding:clamp(18px,3vw,40px) max(env(safe-area-inset-right),3vw) max(env(safe-area-inset-bottom),24px) max(env(safe-area-inset-left),3vw)}
+h1,h2,p{margin:0}h1{font-size:clamp(24px,3vw,31px);letter-spacing:-.035em;font-weight:600;line-height:1.2}
+h2{font-size:18px;font-weight:550;letter-spacing:-.02em}
+.row,.bar,.filters,.label,.tabs,#auth{display:flex;align-items:center;gap:10px}
+.row,.bar{justify-content:space-between}
+.small,footer,.label,.model,.note{font-size:13px;color:var(--st-ink-muted)}
+.panel{border:1px solid var(--st-line);border-radius:var(--st-r-md);background:var(--st-surface);box-shadow:var(--st-sh-card);overflow:hidden}
+#auth{padding:14px;flex-wrap:wrap;margin-top:16px}
+#auth label{flex:1 1 270px}#auth label span{display:block}
+#api-key{flex:2 1 210px;max-width:440px}
+#auth:not([hidden]),#selection:not([hidden]),#copy-result:not(:empty){animation:reveal var(--st-dur) var(--st-ease)}
+@keyframes reveal{from{opacity:0;transform:translateY(3px)}}
+.notice{color:var(--st-danger-text);background:var(--st-danger-tint);border-radius:10px;font-size:14px;padding:10px 14px;margin-top:14px}
+.cards{display:grid;grid-template-columns:1.35fr 1fr 1fr 1fr;margin:22px 0}
+.card{padding:18px clamp(14px,2vw,26px);min-width:0}
+.card+.card{border-left:1px solid var(--st-line-soft)}
+.label{font-weight:500;gap:7px}.value{font-size:clamp(22px,2.4vw,30px);letter-spacing:-.035em;font-weight:550;line-height:1.35;margin:5px 0 2px}
+.value .dot{display:inline-block;width:8px;height:8px;margin-right:10px;vertical-align:middle;border-radius:50%;background:var(--st-ink-muted)}
+.loaded .dot{background:var(--st-accent)}
+.busy .dot{background:var(--st-warn)}
+.bar,.detail{padding:18px 22px}
+.bar{border-bottom:1px solid var(--st-line-soft)}
+.filters{gap:8px;min-width:0}#search{width:212px}
+.workspace{display:grid;grid-template-columns:minmax(305px,33%) minmax(0,1fr)}
+#requests{border-right:1px solid var(--st-line);max-height:clamp(410px,61vh,780px);overflow:auto;min-width:0;scroll-padding-block:5px}
+#requests .small{display:block;line-height:1.55}
+#empty-label{max-width:28ch}
+.request{font:inherit;cursor:pointer;display:block;width:100%;padding:14px 20px;text-align:left;background:transparent;color:inherit;border:0;border-bottom:1px solid var(--st-line-soft);transition:background var(--st-dur) var(--st-ease)}
+.request:focus-visible{outline-offset:-3px}
+.request:hover{background:var(--st-surface-2)}
+.request[aria-pressed=true]{background:color-mix(in srgb,var(--st-ink) 7%,var(--st-surface));box-shadow:inset 3px 0 var(--st-ink-muted)}
+.request .row{font-size:14px;font-weight:500}
+.endpoint,.detail-title{font:13px/1.5 var(--st-font-mono)}
+.endpoint{display:block;color:var(--st-ink-soft);margin:5px 0 2px}
+.tag{display:inline-flex;align-items:center;gap:6px;color:var(--st-ink-muted);font-size:13px;font-weight:450;text-transform:capitalize}
+.tag:before{content:"";width:6px;height:6px;border-radius:50%;background-color:var(--st-ink-muted);flex:none}
+.tag.completed:before{background-color:var(--st-accent)}
+.tag.loading:before,.tag.queued:before,.tag.generating:before{background-color:var(--st-warn)}
+.tag.error,.tag.disconnected{color:var(--st-danger-text)}.tag.error:before,.tag.disconnected:before{background-color:currentColor}
+.empty{display:grid;justify-items:center;align-content:center;gap:9px;color:var(--st-ink-muted);font-size:14px;min-height:240px;padding:24px;text-align:center}
+.empty strong{color:var(--st-ink);font-size:18px;letter-spacing:-.01em;font-weight:500}
+.empty p{max-width:34ch}
+.detail{min-width:0;scroll-margin-top:12px}
+#no-selection{height:100%}#no-selection .st-icon{width:34px;height:34px;margin-bottom:3px}
+#detail-heading>div{min-width:0}
+#detail-status{margin-left:auto;flex:none}
+#detail-message:not(:empty){padding:20px 0}
+#detail-error{margin-bottom:14px}
+#close-detail .compact{display:none}
+.facts{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:16px;margin:18px 0;padding:16px 0;border-block:1px solid var(--st-line-soft)}
+.fact span{font-size:13px;color:var(--st-ink-muted);display:block}.fact b{font-size:17px;font-weight:500}
+.tabs{gap:3px;flex-wrap:wrap}
+.tabs button{background:transparent;color:var(--st-ink-muted);padding-inline:10px}
+.tabs button[aria-selected=true],.tabs button:hover{background:var(--st-surface-2);color:var(--st-ink)}
+.content-head{margin:6px 0 10px}.note{flex:1}
+pre{margin:0;padding:15px;background:var(--st-bg);border-radius:10px;font:13px/1.65 var(--st-font-mono);white-space:pre-wrap;overflow-wrap:anywhere;max-height:clamp(160px,35vh,360px);overflow:auto;min-height:140px}
+#copy{flex:none;padding-inline:10px}
+#copy-result{margin-left:auto}
+#copy-result:empty{display:none}
+#content:focus-visible{outline-offset:-2px}
+footer{padding:14px 4px 0}
+@media(min-width:881px){#requests{height:100%}.workspace{min-height:clamp(390px,56vh,720px)}}
+@media(max-width:880px){
+ .workspace{display:block}#requests{border:0;max-height:none}.detail{min-height:min(480px,95dvh)}
+ .workspace.inspecting #requests,.workspace:not(.inspecting) .detail{display:none}
+ .cards{grid-template-columns:repeat(2,minmax(0,1fr));margin:16px 0}
+ .card:nth-child(3){border-left:0}.card:nth-child(n+3){border-top:1px solid var(--st-line-soft)}
+ .bar{flex-wrap:wrap}
+ .request:hover{background:transparent}
+ #close-detail{width:auto;padding-inline:10px;background:var(--st-surface-2);color:var(--st-ink)}
+ #close-detail .compact{display:inline}
+ #close-detail .st-icon{display:none}
+}
+@media(max-width:660px){
+ main{padding-inline:max(12px,env(safe-area-inset-left)) max(12px,env(safe-area-inset-right))}
+ .bar,.detail,.request{padding:14px}
+ .card{padding:12px}.label,.small,.model,.fact span,.tag{font-size:12px}.value{margin-top:4px}
+ .filters{width:100%}#search{width:0;flex:1}
+ .st-input{font-size:16px;padding-inline:9px}
+ .facts{gap:9px;margin:12px 0;padding:12px 0;grid-template-columns:repeat(2,minmax(0,1fr))}
+ .fact b{font-size:15px}.tabs{gap:0}.tabs button{padding-inline:7px;font-size:13px}
+ .tabs{width:100%}.note{font-size:12px}
+ .content-head{margin:5px 0;gap:6px;flex-wrap:wrap}
+ #copy-result:not(:empty){order:3;flex-basis:100%}
+ #copy{background:transparent;box-shadow:none;border:0}
+ #detail-heading{display:grid;grid-template-columns:1fr auto;gap:2px 6px}
+ #close-detail{grid-column:2;grid-row:1/3}
+ #detail-status{margin-left:0}
+}
+@media(max-width:370px){
+  .tabs button{padding-inline:5px}
+  .tabs #tab-response .wide{display:none}
+}
+@media(pointer:coarse){.st-btn,.st-input{height:44px}.st-btn--icon{width:44px}}
+@media(prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}.st-btn:active{transform:none}}
 </style>
 <script defer src="/web/monitor.js"></script>
 </head>
 <body>
-<header><div class="brand">Strata <span>Local inference</span></div><div class="controls"><button id="key">API key</button><button id="theme" aria-label="Switch color theme">Light / dark</button></div></header>
+<header class="st-header">
+  <div class="st-header__brand"><svg viewBox="0 0 48 48" width="30" height="30" fill="currentColor" aria-hidden="true">
+    <rect x="11" y="9" width="26" height="7" rx="3.5"/><rect x="5" y="20.5" width="38" height="7" rx="3.5" fill="#10b981"/><rect x="11" y="32" width="26" height="7" rx="3.5"/>
+  </svg>strata</div>
+  <span class="st-header__spacer"></span>
+  <button class="st-btn st-btn--secondary" id="key" aria-controls="auth" aria-expanded="false">API key</button>
+</header>
 <main>
-<div class="top"><div><h1>API Monitor</h1><p class="sub">Model status and every request, in one place.</p></div><div class="controls"><button id="load" class="primary" disabled>Load model</button><button id="unload" disabled>Unload model</button></div></div>
-<div id="error" class="notice" role="status" hidden></div>
-<form id="auth" class="panel" hidden><label for="api-key">API key</label><input id="api-key" type="password" autocomplete="off" placeholder="Only needed if the server has a key"><button class="primary">Connect</button></form>
-<div class="cards">
-<div class="card"><div class="label">Model</div><div id="model-state" class="value"><span class="dot"></span><span id="loaded">Connecting…</span></div><div id="model" class="model">127.0.0.1:5001/v1</div></div>
-<div class="card"><div class="label">Requests retained</div><div id="count" class="value">—</div><div id="active" class="small">Waiting for server</div></div>
-<div class="card"><div class="label">Last wall-clock</div><div id="wall" class="value">—</div><div class="small">Includes queue and model loading</div></div>
-<div class="card"><div class="label">Average decode speed</div><div id="speed" class="value">—</div><div class="small">Run average · tokens / second</div></div>
-</div>
-<section class="panel"><div class="panel-bar"><h2>Requests</h2><div class="filters"><input id="search" aria-label="Filter requests" placeholder="Search ID or endpoint"><select id="filter" aria-label="Request status"><option value="all">All statuses</option><option value="active">Active</option><option value="completed">Completed</option><option value="error">Errors</option></select></div></div>
-<div class="workspace"><div id="requests" class="requests" aria-label="Request list"></div><div class="detail">
-<div id="no-selection" class="empty"><strong>Inspect a request</strong>Select a request to see its input, output, and timings.</div>
-<div id="selection" hidden><div class="row"><div id="detail-title" class="detail-title"></div><span id="detail-status" class="tag"></span></div><div id="detail-time" class="small"></div>
-<div class="facts"><div class="fact"><span>Wall-clock</span><b id="detail-wall">—</b></div><div class="fact"><span>Model load</span><b id="detail-load">—</b></div><div class="fact"><span>Queue wait</span><b id="detail-queue">—</b></div><div class="fact"><span>First token</span><b id="detail-first">—</b></div><div class="fact"><span>Prompt tokens</span><b id="detail-prompt">—</b></div><div class="fact"><span>Output tokens</span><b id="detail-tokens">—</b></div><div class="fact"><span>Decode speed</span><b id="detail-speed">—</b></div><div class="fact"><span>Response format</span><b id="detail-format">—</b></div></div>
-<div id="detail-error" class="detail-error" hidden></div><div class="tabs" role="tablist" aria-label="Request content"><button role="tab" data-pane="input" aria-selected="true">Input</button><button role="tab" data-pane="output" aria-selected="false">Output</button><button role="tab" data-pane="reasoning" aria-selected="false">Reasoning</button><button role="tab" data-pane="response" aria-selected="false">API response</button><button id="copy">Copy</button></div>
-<div id="content-note" class="small" style="margin-top:10px"></div><pre id="content" role="tabpanel" aria-label="Request content"></pre></div>
-</div></div></section>
-<footer><span>Last 100 requests kept in memory until restart. Inputs and outputs stay on this machine.</span><span id="updated">Connecting…</span></footer>
+  <div class="row">
+    <div><h1>API Monitor</h1><p id="updated" class="small">Connecting…</p></div>
+    <button class="st-btn st-btn--secondary" id="load" disabled>Load model</button>
+    <button class="st-btn st-btn--secondary" id="unload" disabled hidden>Unload model</button>
+  </div>
+  <div id="error" class="notice" role="status" hidden></div>
+  <form id="auth" class="panel" hidden>
+    <label for="api-key">Server API key<span class="small">Stored for this tab. Leave blank to clear.</span></label>
+    <input id="api-key" class="st-input" type="password" autocomplete="off" spellcheck="false" autocapitalize="off" placeholder="API key">
+    <button class="st-btn st-btn--secondary">Connect</button>
+  </form>
+  <div class="panel cards">
+    <div class="card">
+      <div class="label"><svg class="st-icon st-icon--sm" aria-hidden="true"><use href="/web/sprite.svg#i-layers"/></svg>Model</div>
+      <div id="model-state" class="value"><span class="dot"></span><span id="loaded" role="status">Connecting…</span></div>
+      <div id="model" class="model">—</div>
+    </div>
+    <div class="card">
+      <div class="label"><svg class="st-icon st-icon--sm" aria-hidden="true"><use href="/web/sprite.svg#i-activity"/></svg>Requests</div>
+      <div id="count" class="value">—</div><div id="active" class="small">Waiting for server</div>
+    </div>
+    <div class="card">
+      <div class="label"><svg class="st-icon st-icon--sm" aria-hidden="true"><use href="/web/sprite.svg#i-clock"/></svg>Last request</div>
+      <div id="wall" class="value">—</div><div class="small">Includes queue and load</div>
+    </div>
+    <div class="card">
+      <div class="label"><svg class="st-icon st-icon--sm" aria-hidden="true"><use href="/web/sprite.svg#i-gauge"/></svg>Avg. decode</div>
+      <div id="speed" class="value">—</div><div class="small">Tokens per second</div>
+    </div>
+  </div>
+  <section class="panel" aria-labelledby="requests-title">
+    <div class="bar" id="request-bar">
+      <div><h2 id="requests-title">Requests</h2><p class="small">Opening a request reveals its input and output.</p></div>
+      <div class="filters">
+        <input id="search" class="st-input" type="search" autocomplete="off" aria-label="Filter by ID, endpoint or model" placeholder="Search">
+        <select id="filter" class="st-input" aria-label="Request status">
+          <option value="all">All statuses</option><option value="active">Active</option>
+          <option value="completed">Completed</option><option value="error">Errors</option>
+        </select>
+      </div>
+    </div>
+    <div id="workspace" class="workspace">
+      <div id="requests" role="group" aria-label="Request list">
+        <div class="empty" id="no-results">
+          <span id="empty-label" role="status">Connecting…</span>
+          <button type="button" class="st-btn st-btn--secondary" id="reset-filters" hidden>Clear filters</button>
+        </div>
+      </div>
+      <div class="detail" id="detail">
+        <div id="no-selection" class="empty">
+          <svg class="st-icon" aria-hidden="true"><use href="/web/sprite.svg#i-panel"/></svg>
+          <strong>Inspect a request</strong><p>Choose a request to check timings, token counts and the model’s response.</p>
+        </div>
+        <div id="selection" hidden>
+          <div class="row" id="detail-heading">
+            <div><div id="detail-title" class="detail-title"></div><div id="detail-time" class="small"></div></div>
+            <span id="detail-status" class="tag"></span>
+            <button id="close-detail" class="st-btn st-btn--icon" aria-label="Back to requests" title="Close request (Esc)">
+              <span class="compact">Back</span>
+              <svg class="st-icon" aria-hidden="true"><use href="/web/sprite.svg#i-x"/></svg>
+            </button>
+          </div>
+          <p id="detail-message" role="status" class="small"></p>
+          <div id="detail-body" hidden>
+            <div class="facts">
+              <div class="fact"><span>Wall-clock</span><b id="detail-wall"></b></div>
+              <div class="fact"><span>Model load</span><b id="detail-load"></b></div>
+              <div class="fact"><span>Queue wait</span><b id="detail-queue"></b></div>
+              <div class="fact"><span>First token</span><b id="detail-first"></b></div>
+              <div class="fact"><span>Prompt tokens</span><b id="detail-prompt"></b></div>
+              <div class="fact"><span>Output tokens</span><b id="detail-tokens"></b></div>
+              <div class="fact"><span>Decode (tok/s)</span><b id="detail-speed"></b></div>
+              <div class="fact"><span>Response format</span><b id="detail-format"></b></div>
+            </div>
+            <div id="detail-error" class="notice" hidden></div>
+            <div class="tabs" role="tablist" aria-label="Request content">
+              <button class="st-btn" role="tab" data-pane="input" id="tab-input" aria-controls="content" aria-selected="true">Input</button>
+              <button class="st-btn" role="tab" data-pane="output" id="tab-output" aria-controls="content" aria-selected="false">Output</button>
+              <button class="st-btn" role="tab" data-pane="reasoning" id="tab-reasoning" aria-controls="content" aria-selected="false">Reasoning</button>
+              <button class="st-btn" role="tab" data-pane="response" id="tab-response" aria-controls="content" aria-selected="false" aria-label="API response"><span><span class="wide">API </span>Response</span></button>
+            </div>
+            <div class="row content-head">
+              <div class="note" id="content-note"></div>
+              <span class="small" role="status" id="copy-result"></span>
+              <button class="st-btn st-btn--secondary" id="copy" disabled>
+                <svg class="st-icon st-icon--sm" aria-hidden="true"><use href="/web/sprite.svg#i-copy"/></svg>Copy
+              </button>
+            </div>
+            <pre id="content" tabindex="0" role="tabpanel" aria-labelledby="tab-input" aria-describedby="content-note"></pre>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+  <footer>Strata keeps the last 100 requests in memory until the server restarts.</footer>
 </main>
-</body></html>
+</body>
+</html>

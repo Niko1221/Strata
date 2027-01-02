@@ -17,7 +17,6 @@ const shot = async name => { await page.screenshot({ path: join(SHOTS, `${name}.
 const idle = async (ms = 600000) => page.waitForFunction(() => document.documentElement.dataset.streaming !== 'true', null, { timeout: ms });
 try {
   await page.goto(`${BASE}/#/chat`); await page.waitForTimeout(2000);
-  const skip = page.getByText('Go straight to the app'); if (await skip.count()) { await skip.click(); await page.waitForTimeout(500); }
   for (const [mode, label] of [['manual', 'Manual'], ['plan', 'Plan'], ['bypass', 'Bypass permissions']]) {
     await page.getByRole('button', { name: 'New chat' }).first().click(); await page.waitForTimeout(600);
     await page.getByRole('button', { name: /Choose model/ }).first().click(); await page.waitForTimeout(300);

@@ -13,15 +13,19 @@
 #ifndef STRATA_XH16_DECL
 #define STRATA_XH16_DECL
 // STRATA_METAL_F16 (function constant 25): the window's x also as half planes, after the float planes and S16:
-// [3][plane] halves - raw (IQ4_XS), x * 4^-(i % 4) (Q2_0), x * 2^-8 at odd i (the K-quants); idx = t * n + d, jj = d % 16
+// [3][plane] halves - raw (IQ4_XS / Q8_0 / Q6_K), x * 4^-(i % 4) (Q2_0), x * 2^-8 at odd i (the K-quants); idx = t * n + d, jj = d % 16
 constant bool XH16 [[function_constant(25)]];
 constant bool xh16 = is_function_constant_defined(XH16) && XH16;
+constant bool XH16_RAW [[function_constant(26)]];
+constant bool xh16_raw_only = is_function_constant_defined(XH16_RAW) && XH16_RAW;
 static inline void put_x16(device float* xp, uint plane, uint idx, uint jj, float v) {
     device half* xh = (device half*)(xp + 4 * plane + plane / 16);
-    const float q2b[4] = {1.0f, 0.25f, 0.0625f, 0.015625f};
     xh[idx] = half(v);
-    xh[plane + idx] = half(v * q2b[jj & 3]);
-    xh[2 * plane + idx] = half((jj & 1) ? v * 0.00390625f : v);
+    if (!xh16_raw_only) {
+        const float q2b[4] = {1.0f, 0.25f, 0.0625f, 0.015625f};
+        xh[plane + idx] = half(v * q2b[jj & 3]);
+        xh[2 * plane + idx] = half((jj & 1) ? v * 0.00390625f : v);
+    }
 }
 #endif
 
@@ -466,6 +470,15 @@ static inline void put_signed4(thread float* q, uint g, uint s) {
     q[2] = (s & 4) ? -float(v[2]) : float(v[2]);
     q[3] = (s & 8) ? -float(v[3]) : float(v[3]);
 }
+#if defined(STRATA_Q4_LITE)
+static inline void put_signed4h(thread half* q, uint g, uint s) {
+    const uchar4 v = as_type<uchar4>(g);
+    q[0] = (s & 1) ? -half(v[0]) : half(v[0]);
+    q[1] = (s & 2) ? -half(v[1]) : half(v[1]);
+    q[2] = (s & 4) ? -half(v[2]) : half(v[2]);
+    q[3] = (s & 8) ? -half(v[3]) : half(v[3]);
+}
+#endif
 
 // IQ3_XXS: 256 = 8 x 32; unit = half of a 32 (two grid pairs).
 template <> inline float deq<T_IQ3_XXS>(device const uchar* b, int ui, thread float* q, threadgroup const uint* tab) {

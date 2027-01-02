@@ -30,11 +30,52 @@ LockResult lock_resident_ranges(const std::vector<std::pair<void*, uint64_t>>& r
 /// Undo lock_resident for the same region (best effort).
 void unlock_resident(void* p, uint64_t bytes);
 
+/// Windows: take an UNLOCKED region's pages out of the process working set, so clean file pages count as available RAM
+/// (they stay cached on the standby list).  unlock_resident alone leaves them in the working set.  Elsewhere a no-op:
+/// an unlocked file page already counts as available there.
+void trim_resident(void* p, uint64_t bytes);
+
 /// #243, Windows: the GPU's shared (non-local) memory budget and this process's use of it, from DXGI
 /// (IDXGIAdapter3::QueryVideoMemoryInfo, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL) for the adapter whose LUID is the
 /// 8 bytes at `luid` (cudaDeviceProp::luid).  Page-locked host memory the GPU maps is charged there.  False (and
 /// `why` says so) when the query is not possible - always elsewhere than Windows.
 bool gpu_shared_memory_budget(const void* luid, uint64_t& budget, uint64_t& usage, std::string& why);
+
+/// Q4-11 (#8221/#9270), Windows: compare this process's DXGI shared (non-local) GPU memory usage against the host
+/// memory the engine pinned/registered itself.  Excess >= 100 MiB indicates WDDM paged device VRAM allocations (such
+/// as the draft head or expert cache) into system RAM, which causes multi-fold decode slowdown until restart.
+struct SharedGpuSpillover {
+    bool spilled = false;
+    uint64_t usage_bytes = 0;      ///< DXGI NON_LOCAL CurrentUsage
+    uint64_t budget_bytes = 0;     ///< DXGI NON_LOCAL Budget
+    uint64_t expected_bytes = 0;   ///< host memory the engine pinned/registered itself
+    uint64_t excess_bytes = 0;     ///< usage_bytes - expected_bytes (0 when usage <= expected)
+};
+
+inline constexpr uint64_t kSharedGpuSpilloverThresholdBytes = 100ull << 20;
+
+inline SharedGpuSpillover evaluate_shared_gpu_spillover(
+    uint64_t usage_bytes, uint64_t budget_bytes, uint64_t expected_pinned_bytes,
+    uint64_t threshold_bytes = kSharedGpuSpilloverThresholdBytes) noexcept {
+    SharedGpuSpillover r{};
+    r.usage_bytes = usage_bytes;
+    r.budget_bytes = budget_bytes;
+    r.expected_bytes = expected_pinned_bytes;
+    if (usage_bytes > expected_pinned_bytes) {
+        r.excess_bytes = usage_bytes - expected_pinned_bytes;
+        r.spilled = r.excess_bytes >= threshold_bytes;
+    }
+    return r;
+}
+
+inline bool check_shared_gpu_spillover(
+    const void* luid, uint64_t expected_pinned_bytes, SharedGpuSpillover& out, std::string& why,
+    uint64_t threshold_bytes = kSharedGpuSpilloverThresholdBytes) {
+    uint64_t budget = 0, usage = 0;
+    if (!gpu_shared_memory_budget(luid, budget, usage, why)) return false;
+    out = evaluate_shared_gpu_spillover(usage, budget, expected_pinned_bytes, threshold_bytes);
+    return true;
+}
 
 /// The machine's physical RAM in bytes (0 when unknown).
 uint64_t total_physical_memory();

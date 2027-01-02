@@ -105,7 +105,7 @@ test('malformed or unexpected dependencies fail before writing', t => {
 
 test('a repeated patch rejects already-changed bytes without writing again', t => {
   const f = patched(t), before = readFileSync(f.file);
-  assert.throws(() => patchStagedHarnessBudget(f.root), /unexpected simple-options.js SHA-256/);
+  assert.throws(() => patchStagedHarnessBudget(f.root), /unexpected dist\/api\/simple-options\.js SHA-256/);
   assert.deepEqual(readFileSync(f.file), before);
 });
 

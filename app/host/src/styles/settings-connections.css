@@ -1,0 +1,193 @@
+/* Shared by the Settings and Models entry points. Use the same dialog, controls and motion tokens. */
+.settings-models .provider-card {
+  border-block-start: 1px solid var(--ui-rule);
+  padding: var(--ui-gap) var(--settings-row-inset, var(--ui-inset));
+  min-width: 0;
+}
+.settings-models .provider-card__text strong { font-weight: 500; }
+.settings-models .provider-address {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: start;
+}
+/* Keep the privacy note and its shield on the same row at every width. */
+.settings-models .field:has(> .field__control > .st-icon:only-child) { flex-wrap: nowrap; }
+.settings-models .field .field__control:has(> .st-icon:only-child),
+.settings-models .field:has([data-add-provider]) .field__control {
+  width: auto;
+  max-width: 100%;
+}
+.settings-editor .provider-editor {
+  padding: 0;
+  gap: var(--ui-gap);
+}
+.provider-dialog .provider-editor > .st-tabs {
+  display: flex;
+  width: 100%;
+}
+.provider-editor > .st-tabs .st-tab {
+  flex: 1;
+  white-space: normal;
+  height: auto;
+  min-height: 36px;
+  padding-block: 6px;
+}
+.provider-dialog .dialog-actions .st-btn--ghost { margin-inline-end: auto; }
+.provider-destination, .provider-control {
+  display: flex;
+  align-items: center;
+  gap: var(--st-s-3);
+}
+.provider-destination {
+  overflow-wrap: anywhere;
+  font-weight: 500;
+}
+.provider-destination p, .provider-editor p { margin: 0; }
+.provider-destination p { font-weight: 400; }
+.provider-destination > .st-icon {
+  color: var(--st-ink-muted);
+  flex-shrink: 0;
+}
+.provider-options > summary {
+  display: flex;
+  gap: var(--st-s-1);
+  align-items: center;
+  list-style: none;
+  padding-block: var(--st-s-1);
+}
+.provider-options > summary::-webkit-details-marker { display: none; }
+.provider-options > summary .st-icon {
+  transform: rotate(-90deg);
+  transition: transform var(--st-t-control) var(--st-ease-standard);
+}
+.provider-options:dir(rtl) > summary .st-icon { transform: rotate(90deg); }
+.provider-options[open] > summary .st-icon { transform: none; }
+.provider-dialog .provider-models { gap: var(--st-s-4); padding-top: var(--st-s-5); margin-top: var(--st-s-1); border-top-color: var(--ui-rule); }
+.provider-dialog .provider-models > h3 { margin: 0; }
+.provider-models .provider-manual { padding-top: var(--st-s-3); margin-top: var(--st-s-1); border-top: 1px solid var(--ui-rule); }
+.provider-selected-list {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--ui-rule);
+  border-radius: var(--ui-radius);
+  background: var(--ui-field);
+  overflow: hidden;
+}
+.provider-dialog .provider-selected {
+  min-width: 0;
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 12px 14px;
+}
+.provider-dialog .provider-selected + .provider-selected {
+  border-top: 1px solid var(--ui-rule);
+}
+.provider-dialog .provider-selected > .st-icon {
+  margin-top: 3px;
+  color: var(--st-ink-soft);
+  flex: none;
+}
+.provider-dialog .provider-selected > span {
+  display: grid;
+  gap: 5px;
+  min-width: 0;
+  flex: 1;
+}
+.provider-dialog .provider-selected .row {
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  margin-top: 2px;
+  color: var(--st-ink-soft);
+}
+.provider-dialog .provider-selected .st-btn--icon {
+  flex: none;
+  margin-top: -2px;
+}
+.provider-dialog .provider-model-row { min-width: 0; }
+.provider-dialog .provider-editor .provider-model-list {
+  border-radius: var(--ui-radius);
+  border-color: var(--ui-rule);
+  background: var(--ui-field);
+  overscroll-behavior: contain;
+}
+.provider-dialog .provider-selected strong { font-weight: 500; line-height: 1.35; }
+.provider-dialog .provider-selected small { margin-top: 0; color: var(--st-ink-muted); }
+.provider-dialog .provider-editor .provider-manual {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 172px), 1fr));
+  gap: 12px 14px;
+}
+.mcp-kv-group {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.mcp-kv-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.mcp-kv-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.3fr) auto;
+  gap: 8px;
+  align-items: center;
+}
+.provider-dialog .provider-manual > .st-btn { grid-column: 1; margin-top: 2px; }
+
+.provider-choice__custom-wrap {
+  margin-bottom: var(--st-s-4);
+}
+.provider-choice__list {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(158px, 100%), 1fr));
+  gap: 2px var(--st-s-2);
+  max-height: min(34dvh, 280px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.provider-choice__item {
+  display: flex;
+  align-items: center;
+  gap: var(--st-s-3);
+  padding: 10px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  border: 0;
+  background: transparent;
+  color: var(--st-ink);
+  font: inherit;
+  text-align: start;
+  border-radius: var(--st-r-item);
+  cursor: pointer;
+  transition: background-color var(--st-t-micro) var(--st-ease-standard);
+}
+.provider-choice__item > svg { flex: none; }
+.provider-choice__custom {
+  width: 100%;
+  border: 1px solid var(--ui-rule);
+  border-radius: var(--st-r-md);
+  padding: 10px 12px;
+  margin-bottom: var(--st-s-4);
+}
+.provider-choice__custom > span {
+  flex: 1;
+  min-width: 0;
+}
+.provider-choice__custom strong { display: block; font-weight: 500; line-height: 1.3; }
+.provider-choice__custom > svg:last-child { transform: rotate(-90deg); }
+[dir="rtl"] .provider-choice__custom > svg:last-child { transform: rotate(90deg); }
+.provider-choice__custom small {
+  display: block;
+  color: var(--st-ink-muted);
+  margin-top: 2px;
+  line-height: 1.35;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.provider-choice__item:hover { background: var(--st-fill-hover); }
+.provider-choice__item:focus-visible { outline: 2px solid var(--st-ink-muted); outline-offset: -2px; }

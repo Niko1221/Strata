@@ -1,16 +1,20 @@
-# cmake/strata_ggml.cmake - where the engine's ggml comes from: the tree vendored in third_party/strata-ggml (default, no download), or -DSTRATA_GGML_DIR=<llama.cpp>.
+# cmake/strata_ggml.cmake - where ggml comes from in a TEST build: the tree vendored in third_party/strata-ggml, or -DSTRATA_ORACLE_GGML_DIR=<llama.cpp / fork checkout>.
+# A release engine builds no ggml at all (see CMakeLists.txt); the oracle option exists for the parity tests and is refused without STRATA_BUILD_TESTS.
 #
 # Every block below is a macro: it runs in the scope of the caller (CMakeLists.txt calls it where the block used to be), so variables, targets and
 # their order are those of the single-file CMakeLists.txt it was cut from (cleanup 5.4; the build graph is identical).
 
-# which ggml tree the engine builds from: the vendored third_party/strata-ggml, or the -DSTRATA_GGML_DIR override (repo_root: the checkout)
+# which ggml tree a test build compiles as its oracle: the vendored third_party/strata-ggml, or the -DSTRATA_ORACLE_GGML_DIR checkout (repo_root: the checkout)
 macro(strata_ggml_resolve repo_root)
 if(DEFINED CACHE{GGML_CCACHE})
   option(GGML_CCACHE "ggml: use ccache if available" ON)
 endif()
-set(STRATA_GGML_DIR "" CACHE PATH "llama.cpp checkout to take ggml from instead of the vendored third_party/strata-ggml (empty: the vendored tree)")
-if(STRATA_GGML_DIR)
-  set(_strata_ggml_root "${STRATA_GGML_DIR}")
+set(STRATA_ORACLE_GGML_DIR "" CACHE PATH "test oracle only: a llama.cpp (or fork) checkout to compile ggml from instead of the vendored third_party/strata-ggml; needs STRATA_BUILD_TESTS=ON, never part of a release build")
+if(STRATA_ORACLE_GGML_DIR AND NOT STRATA_BUILD_TESTS AND NOT STRATA_SYCL_PARITY)
+  message(FATAL_ERROR "STRATA_ORACLE_GGML_DIR is a test oracle: it needs -DSTRATA_BUILD_TESTS=ON (or STRATA_SYCL_PARITY on SYCL); a release build links no ggml")
+endif()
+if(STRATA_ORACLE_GGML_DIR)
+  set(_strata_ggml_root "${STRATA_ORACLE_GGML_DIR}")
 else()
   get_filename_component(_strata_ggml_root "${repo_root}/third_party/strata-ggml" ABSOLUTE)   # (normalised: sycl/ and metal/ pass <repo>/sycl/..)
 endif()

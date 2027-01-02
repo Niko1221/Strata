@@ -556,8 +556,9 @@ int main(int argc, char** argv) {
     }
     std::vector<float> w_kn((size_t) IDXD);
     for (auto& x : w_kn) x = 1.0f + 0.1f * rnd(1.0);
-    std::vector<float> cos_tab((size_t) (2000 * S.n_rot / 2)), sin_tab(cos_tab.size());
-    strata::kernels::build_rope_table((int) S.n_rot, THETA, 2000, cos_tab.data(), sin_tab.data());
+    constexpr int kSparseCells = 2100;  // the largest position used below is the start of the final sparse block
+    std::vector<float> cos_tab((size_t) (kSparseCells * S.n_rot / 2)), sin_tab(cos_tab.size());
+    strata::kernels::build_rope_table((int) S.n_rot, THETA, kSparseCells, cos_tab.data(), sin_tab.data());
     Dev<float> dw_kn, dcos, dsin;
     dw_kn.put(w_kn);
     dcos.put(cos_tab);
@@ -973,7 +974,7 @@ int main(int argc, char** argv) {
     // ================= 6. the whole layer at n_kv = 2100, so the selection is genuinely sparse =============
     int64_t width = 0;
     {
-        const int64_t T = 2100;                      // > 2051, so `width` really truncates
+        const int64_t T = kSparseCells;              // > 2051, so `width` really truncates
         width = strata::kernels::qsa_selection_width(T, S);
         std::vector<float> pk((size_t) T * NKV * HD), pv((size_t) T * NKV * HD), praw((size_t) T * IDXD);
         std::vector<std::vector<double>> k16((size_t) T), v16((size_t) T);

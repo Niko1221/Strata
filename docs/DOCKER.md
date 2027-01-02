@@ -21,8 +21,9 @@ Docker on a **Mac** has no access to the Mac's graphics chip (no Metal): use the
 | NVIDIA **GTX 10 (Pascal), Tesla P100, V100 (Volta)**, or any NVIDIA card whose driver is **575 to 579** | `0.2.20-cuda12` | NVIDIA driver **575 or newer**, the same toolkit |
 | AMD **RX 9000** series and Radeon AI PRO R9700 (RDNA 4, gfx1200 / gfx1201) | `0.2.20-rocm-gfx120x` | the `amdgpu` kernel driver (Linux 6.8+) |
 | AMD **RX 7000** series (RDNA 3, gfx1100 / gfx1101 / gfx1102) | `0.2.20-rocm-gfx110x` | the `amdgpu` kernel driver |
+| AMD **RX 6000** series (RDNA 2, gfx1030 / gfx1031 / gfx1032) | `0.2.20-rocm-gfx103x` | the `amdgpu` kernel driver |
 | AMD **Ryzen AI Max** ("Strix Halo", Radeon 8060S, gfx1151) | `0.2.20-rocm-gfx1151` | the `amdgpu` kernel driver |
-| AMD **Ryzen AI 300 / 7040 / 8040** (Radeon 890M / 880M / 780M, gfx1150 / gfx1103) | `0.2.20-rocm-igpu` (when published for a release, else [build it](#build-it-yourself)) | the `amdgpu` kernel driver |
+| AMD **Ryzen AI 300 / 7040 / 8040** (Radeon 890M / 880M / 860M / 840M / 780M, gfx1150 / gfx1152 / gfx1103) | `0.2.20-rocm-igpu` (when published for a release, else [build it](#build-it-yourself)) | the `amdgpu` kernel driver |
 | Intel **Arc** A-series and B-series (including Arc Pro B70) | `0.2.20-sycl` (if no image exists for a release, [build it](#build-it-yourself)) | the `i915` or `xe` kernel driver; **prepared model files** (see [Intel](#intel-arc)) |
 
 **Measured on:** the 0.2.16 images (engine 0.1.62), pulled with Podman. Size on disk: `cuda13` 1.32 GB, `cuda12` 1.65 GB,
@@ -77,7 +78,7 @@ docker run -d --name strata --device /dev/dri --group-add $(getent group render 
 
 Every `0.2.20` image bundles all three engines (`strata`, `strata-hy4`, and `strata-inkling`), so switching model families only changes `FAMILY` and `MODEL` (or use `:latest-<flavor>` to track the newest release):
 
-- **Inkling-2-Mini (Strata native `.strata` or Unsloth Dynamic GGUF):** set `FAMILY=inkling-2-mini` with `MODEL=SQ-10`, `SQ-15`, or `SQ-20` (native `.strata`), or an Unsloth GGUF size such as `UD-Q4_K_XL`:
+- **Inkling-2-Mini (Strata native `.strata`, GSQ-RCO or Unsloth GGUF):** set `FAMILY=inkling-2-mini` with `MODEL=SQ-20`, `SQ-15`, or `SQ-10` (native `.strata`), `GSQ-RCO-IQ3_S`, or `UD-Q4_K_XL`:
 
   ```sh
   docker run -d --name strata --gpus all -p 127.0.0.1:8080:8080 \
@@ -138,15 +139,17 @@ screens; leave out what you do not care about.
 
 | Variable | What it does | Default |
 | --- | --- | --- |
-| `MODEL` | model size: `IQ2_XS`, `IQ3_XXS`, `IQ3_S`, `Q2_0`, `UD-Q4_K_XL`, `SQ-10` / `SQ-15` / `SQ-20` (Inkling-2-Mini), `SQ-64` / `SQ-96` / `SQ-128` (Hy4-Flash), ... ([MODELS.md](MODELS.md)) | Strata picks what suits the card, and says so in the log |
+| `MODEL` | model size: `IQ2_XS`, `IQ3_XXS`, `IQ3_S`, `Q2_0`, `UD-Q4_K_XL`, `SQ-20` / `SQ-15` / `SQ-10`, `GSQ-RCO-IQ3_S`, `UD-Q4_K_XL` (Inkling-2-Mini), `SQ-64` / `SQ-96` / `SQ-128` (Hy4-Flash), ... ([MODELS.md](MODELS.md)) | Strata picks what suits the card, and says so in the log |
 | `FAMILY` | `qwen`, `qwen36`, `hy4-flash`, `inkling-2-mini`, `unsloth`, `gyro`, `coder`, `swift`, `nvfp4`; use `qwen` for the original ISTA-DASLab packs | installer recommendation; may differ by hardware |
 | `MODEL_PATH` | model files you already have: a folder or one `.gguf`, `.strata`, or Hugging Face `.safetensors` file/folder, **inside the container** (mount it with `-v`, `:ro` is fine) | download |
 | `ALLOW_DOWNLOAD` | `1`: go on and download the model although model files of the older layout were left unread in `/data/models` (see [From the older image](#from-the-older-image)) | stop |
 | `CONTEXT` | how much text it remembers at once: `32k`, `64k`, `128k`, `256k` or a number | the largest that fits |
 | `PARALLEL` | requests answered at the same time, 1 to 8 | fitted to the card |
 | `VISION` | `off`, `on` (the model reads pictures), `gpu`, `cpu`; the picture-reader file (about 0.9 GB) is downloaded with the model | `off` |
+| `VISION_TOKENS` | maximum image tokens per picture when the separate picture reader is on, for example `1024` for small print. More tokens take longer to read | keep the reader budget |
 | `KV` | conversation memory format: `int8`, `q4_0` (half the memory), `k8v4`, `fp16` | `int8` |
-| `DRAFTING` | which drafter guesses ahead: `auto`, `mtp`, `dflash2` or `off` | `auto` |
+| `DRAFTING` | which drafter guesses ahead: `auto` (uses a drafter that is already in `/data`; a start never downloads one), `mtp` or `dflash2` (named: downloaded once, at the start that asks for it), `off` | `auto` |
+| `LOOP` | Loop (2 steps), Qwen4-35B-A3B only: `on` runs the model's recurrent-depth pass twice per word (the Loop file, 147 MB, is downloaded once); `off` turns it off and clears an earlier `on` from the saved preset. Another family ignores it (one line in the log). Left out: the preset keeps what it has, Off on a first start | `off` |
 | `DRAFT_VOCAB` | which tokens the drafter may guess: `cjk` (with Chinese, Japanese and Korean), `en`, `cyrillic`, `fr`, `latin` or `arabic` (each with English and code) | picked from the container's languages, else `cjk` |
 | `GPU` / `GPUS` | card numbers as the monitor lists them, `0` or `0,1`; empty or `all` = the engine's choice. Changing it later makes the model's run settings again (the files stay) | all that fit |
 | `GPU_ROLES` | a role for each card, `1=main,0=helper` (`main`, `helper`, `off`; cards you do not name are off; not together with `GPU` / `GPUS`). Passed to `launch --gpu-roles`; see [MULTI_GPU.md](MULTI_GPU.md) | none |
@@ -155,6 +158,7 @@ screens; leave out what you do not care about.
 | `TUNE_ALLOW_SMALL` | `1` passes `--tune-allow-small` to `launch` (allow tuning on a small card) | `0` |
 | `PORT` | the port inside the container | `8080` |
 | `PRESET` | the preset name in `/data` | `docker` |
+| `ALLOW_ENGINE_UPDATE` | `1` lets the container fetch a newer engine from the update feed (by default containers keep their bundled image engine and record the version in `/data/state/engine-version.json`) | `0` |
 | `STRATA_SET` | advanced engine settings, space separated, like `strata launch --set` (`"prefill=65536 STRATA_PIN_BY_NEED=1"`) | none |
 
 The route tail skip (skipping rarely used parts of the model) is off in the container, as everywhere. `STRATA_SET="STRATA_ROUTE_TAIL_SKIP=7"` turns it on;

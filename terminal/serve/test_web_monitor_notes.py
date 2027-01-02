@@ -78,7 +78,7 @@ class GpuNote(unittest.TestCase):
 
     def test_about_shows_the_reason_beside_a_named_gpu(self):
         app = (WEB / "app.js").read_text(encoding="utf-8")
-        script = (STUBS + "const rows = {}; const facts = (el, r) => { rows[el.id] = r; }; const projectionText = () => null;\n"
+        script = (STUBS + "const rows = {}; const facts = (el, r) => { rows[el.id] = r; }; const projectionText = () => null; const health = {};\n"
                   "globalThis.location = {origin: 'http://127.0.0.1:8080'};\n" + function_source(app, "renderAbout") +
                   f"renderAbout({{}}, {json.dumps(self.MAC_HW)}, {json.dumps(self.MAC_ST)});\n"
                   "console.log(JSON.stringify(rows['facts-hw'].find(r => r[0] === 'GPU')[1]));")

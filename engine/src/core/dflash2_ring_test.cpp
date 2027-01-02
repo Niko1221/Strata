@@ -23,6 +23,14 @@
 #include <string>
 #include <vector>
 
+#ifdef _WIN32
+static void set_env_var(const char* name, const char* val) { _putenv_s(name, val); }
+static void unset_env_var(const char* name) { _putenv_s(name, ""); }
+#else
+static void set_env_var(const char* name, const char* val) { setenv(name, val, 1); }
+static void unset_env_var(const char* name) { unsetenv(name); }
+#endif
+
 using strata::core::Dflash2Drafter;
 
 namespace {
@@ -32,7 +40,7 @@ void check(bool ok, const char* what) {
     if (!ok) ++g_fail;
 }
 
-constexpr int kTap = 12800;   // 5 taps x 2560
+// Tap width and KV geometry come from the loaded pack (n_taps * n_embd, n_layers, n_kv_heads).
 
 float tap_value(uint32_t lineage, int64_t pos, int i) {
     uint32_t x = (uint32_t) pos * 2654435761u ^ (uint32_t) i * 40503u ^ lineage * 97531u;
@@ -44,12 +52,13 @@ float tap_value(uint32_t lineage, int64_t pos, int i) {
 int32_t token_of(uint32_t lineage, int64_t pos) { return (int32_t) (1000 + ((uint32_t) pos * 7919u + lineage * 104729u) % 50000u); }
 
 bool feed(Dflash2Drafter& d, float* dev, uint32_t lineage, int64_t from, int64_t to, std::string& err) {
-    std::vector<float> h((size_t) 256 * kTap);
+    const int tap_w = d.n_taps() * d.n_embd();
+    std::vector<float> h((size_t) 256 * (size_t) tap_w);
     for (int64_t p0 = from; p0 < to; p0 += 256) {
         const int64_t n = std::min<int64_t>(256, to - p0);
         for (int64_t r = 0; r < n; ++r)
-            for (int i = 0; i < kTap; ++i) h[(size_t) r * kTap + (size_t) i] = tap_value(lineage, p0 + r, i);
-        if (cudaMemcpy(dev, h.data(), (size_t) n * kTap * 4, cudaMemcpyHostToDevice) != cudaSuccess) { err = "upload"; return false; }
+            for (int i = 0; i < tap_w; ++i) h[(size_t) r * (size_t) tap_w + (size_t) i] = tap_value(lineage, p0 + r, i);
+        if (cudaMemcpy(dev, h.data(), (size_t) n * (size_t) tap_w * 4, cudaMemcpyHostToDevice) != cudaSuccess) { err = "upload"; return false; }
         if (!d.context(dev, n, p0, err)) return false;
         std::vector<int32_t> tk((size_t) n);
         for (int64_t r = 0; r < n; ++r) tk[(size_t) r] = token_of(lineage, p0 + r);
@@ -64,12 +73,13 @@ std::vector<int32_t> ids_of(uint32_t lineage, int64_t n) {
     return v;
 }
 
-// bytes of slot s of layer l: K and V, 8 heads x 128 floats
-bool slot_equal(const std::vector<float>& a, const std::vector<float>& b, int slot) {
-    const size_t per = (size_t) Dflash2Drafter::kRing * 8 * 128;
-    for (int l = 0; l < 5; ++l)
+// bytes of slot s of layer l: K and V, n_kv_heads x 128 floats
+bool slot_equal(const Dflash2Drafter& d, const std::vector<float>& a, const std::vector<float>& b, int slot) {
+    const int nkv = d.n_kv_heads(), nl = d.n_layers();
+    const size_t per = (size_t) Dflash2Drafter::kRing * (size_t) nkv * 128;
+    for (int l = 0; l < nl; ++l)
         for (int kv = 0; kv < 2; ++kv)
-            for (int h = 0; h < 8; ++h) {
+            for (int h = 0; h < nkv; ++h) {
                 const size_t off = ((size_t) l * 2 + (size_t) kv) * per + ((size_t) h * Dflash2Drafter::kRing + (size_t) slot) * 128;
                 if (std::memcmp(&a[off], &b[off], 128 * 4) != 0) return false;
             }
@@ -87,25 +97,53 @@ int count_bad(Dflash2Drafter& d, const std::vector<float>& ref, int64_t lo, int6
     for (int64_t p = lo; p < hi; ++p) {
         const int slot = (int) (p % Dflash2Drafter::kRing);
         if ((tags[(size_t) slot] & 0xFFFFFFFFll) != p || tags[(size_t) slot] < 0) { ++*wrong_tag; ++bad; continue; }
-        if (!slot_equal(now, ref, slot)) ++bad;
+        if (!slot_equal(d, now, ref, slot)) ++bad;
     }
     return bad;
 }
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (argc < 2) { std::printf("usage: dflash2_ring_test PACK [device]\n"); return 2; }
+    if (argc < 2) { std::printf("usage: dflash2_ring_test PACK [device] | dflash2_ring_test --unit\n"); return 2; }
+    if (std::strcmp(argv[1], "--unit") == 0) {
+        std::printf("dflash2_ring_test --unit (image-hash prefix key #10884)\n");
+        const int64_t P = 4227, N = 4232;
+        const std::vector<int32_t> same_ids = ids_of(1, N);
+        const std::vector<int32_t> diff_ids = ids_of(2, N);
+        const Dflash2Drafter::ImageKey imgA[1] = {{128, 0x1111222233334444ull}};
+        const Dflash2Drafter::ImageKey imgB[1] = {{128, 0xAAAABBBBCCCCDDDDull}};
+        const Dflash2Drafter::ImageKey img2A[2] = {{128, 0x1111222233334444ull}, {512, 0x5555666677778888ull}};
+        const Dflash2Drafter::ImageKey img2B[2] = {{128, 0x1111222233334444ull}, {512, 0x9999000011112222ull}};
+        check(Dflash2Drafter::prefix_lcp_with_images(same_ids.data(), N, imgA, 1, same_ids.data(), P, imgA, 1) == P,
+              "identical token IDs + identical image hash -> full LCP");
+        check(Dflash2Drafter::prefix_lcp_with_images(same_ids.data(), N, imgA, 1, same_ids.data(), P, imgB, 1) == 128,
+              "identical token IDs + different image hash at pos 128 -> LCP truncated at 128");
+        check(Dflash2Drafter::prefix_lcp_with_images(same_ids.data(), N, imgA, 1, same_ids.data(), P, nullptr, 0) == 128,
+              "identical token IDs + missing image key at pos 128 -> LCP truncated at 128");
+        check(Dflash2Drafter::prefix_lcp_with_images(same_ids.data(), N, nullptr, 0, same_ids.data(), P, imgA, 1) == 128,
+              "missing incoming image key vs cached image key at pos 128 -> LCP truncated at 128");
+        check(Dflash2Drafter::prefix_lcp_with_images(same_ids.data(), N, img2A, 2, same_ids.data(), P, img2B, 2) == 512,
+              "matching first image at 128 + differing second image at 512 -> LCP truncated at 512");
+        check(Dflash2Drafter::prefix_lcp_with_images(same_ids.data(), N, img2A, 2, same_ids.data(), P, img2A, 2) == P,
+              "two identical images -> full LCP");
+        check(Dflash2Drafter::prefix_lcp_with_images(same_ids.data(), N, imgA, 1, diff_ids.data(), P, imgA, 1) == 0,
+              "differing token ID at pos 0 -> LCP 0 even with identical image hash");
+        std::printf(g_fail == 0 ? "dflash2_ring_test: ok\n" : "dflash2_ring_test: FAILED\n");
+        return g_fail == 0 ? 0 : 1;
+    }
     const int device = argc > 2 ? std::atoi(argv[2]) : 0;
     const bool log_off_run = std::getenv("STRATA_DF2_RING_LOG") != nullptr && std::getenv("STRATA_DF2_RING_LOG")[0] == '0';
     cudaSetDevice(device);
     std::string err;
     const int64_t P = 4227, N = 4232;   // the resumed prefix and the prompt (the agent prompt's numbers)
     float* dev = nullptr;
-    cudaMalloc((void**) &dev, (size_t) 256 * kTap * 4);
     std::printf("dflash2_ring_test%s\n", log_off_run ? " (STRATA_DF2_RING_LOG=0)" : "");
 
     auto fresh = [&](Dflash2Drafter& d) -> bool {
         if (!d.load(argv[1], device, err)) { std::printf("load: %s\n", err.c_str()); return false; }
+        if (dev == nullptr && cudaMalloc((void**) &dev, (size_t) 256 * (size_t) d.n_taps() * (size_t) d.n_embd() * 4) != cudaSuccess) {
+            std::printf("cudaMalloc dev failed\n"); return false;
+        }
         return true;
     };
     std::vector<float> ref;
@@ -187,10 +225,10 @@ int main(int argc, char** argv) {
     }
     {   // ---- 5 evicted
         std::printf("5 evicted (stash budget 0)\n");
-        setenv("STRATA_DF2_LOG_MIB", "0", 1);
+        set_env_var("STRATA_DF2_LOG_MIB", "0");
         Dflash2Drafter d;
         if (!fresh(d)) return 2;
-        unsetenv("STRATA_DF2_LOG_MIB");
+        unset_env_var("STRATA_DF2_LOG_MIB");
         if (!feed(d, dev, 1, 0, P, err)) return 2;
         const std::vector<int32_t> idsB = ids_of(2, 3000);
         bool cold = false;
@@ -201,6 +239,34 @@ int main(int argc, char** argv) {
         d.begin_request(ids.data(), N, P, &cold);
         std::printf("    stash hits %lld, rebuilt %lld, missing %lld, cold %d\n", (long long) d.ring_stats.stash_hits, (long long) d.last_rebuilt, (long long) d.last_missing, (int) cold);
         check(cold && d.last_missing > 0 && d.last_rebuilt == 0, "no log of the lineage: cold, the missing rows are reported");
+    }
+    {   // ---- 6 image-hash prefix key (A24.5 #10884): identical token IDs with different image hashes MUST NOT cross-match
+        std::printf("6 image-hash prefix key (#10884)\n");
+        const std::vector<int32_t> same_ids = ids_of(1, N);
+        const Dflash2Drafter::ImageKey imgA[1] = {{128, 0x1111222233334444ull}};
+        const Dflash2Drafter::ImageKey imgB[1] = {{128, 0xAAAABBBBCCCCDDDDull}};
+        check(Dflash2Drafter::prefix_lcp_with_images(same_ids.data(), same_ids.size(), imgA, 1, same_ids.data(), P, imgA, 1) == P,
+              "identical token IDs + identical image hash -> full LCP");
+        check(Dflash2Drafter::prefix_lcp_with_images(same_ids.data(), same_ids.size(), imgA, 1, same_ids.data(), P, imgB, 1) == 128,
+              "identical token IDs + different image hash at pos 128 -> LCP truncated at 128");
+        check(Dflash2Drafter::prefix_lcp_with_images(same_ids.data(), same_ids.size(), imgA, 1, same_ids.data(), P, nullptr, 0) == 128,
+              "identical token IDs + missing image key at pos 128 -> LCP truncated at 128");
+        Dflash2Drafter d;
+        if (!fresh(d)) return 2;
+        bool cold = false;
+        d.begin_request(same_ids.data(), N, 0, &cold, imgA, 1);
+        if (!feed(d, dev, 1, 0, P, err)) return 2;
+        // Same token IDs, different image B -> MUST miss (cold start), never reuse image A's ring!
+        cold = false;
+        d.begin_request(same_ids.data(), N, P, &cold, imgB, 1);
+        check(cold && d.last_rebuilt == 0, "different image hash with identical tokens does NOT reuse image A's ring");
+        if (!feed(d, dev, 2, 0, P, err)) return 2;
+        // Return to image A -> MUST hit stash and rebuild image A's exact ring!
+        cold = true;
+        d.begin_request(same_ids.data(), N, P, &cold, imgA, 1);
+        int wt = 0;
+        const int bad = count_bad(d, ref, N - 2047, P, &wt);
+        check(!cold && d.last_swapped && bad == 0, "returning to image A swaps in image A's exact stashed ring");
     }
     std::printf(g_fail == 0 ? "dflash2_ring_test: ok\n" : "dflash2_ring_test: FAILED\n");
     return g_fail == 0 ? 0 : 1;

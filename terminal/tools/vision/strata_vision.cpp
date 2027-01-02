@@ -31,6 +31,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <new>
 #include <string>
 
 int main(int argc, char** argv) {
@@ -71,6 +72,10 @@ int main(int argc, char** argv) {
             const std::string t = next();
             if (t != "mtmd" && t != "own" && t != "auto") { std::fprintf(stderr, "--tower takes own or auto\n"); return 2; }
             if (t == "mtmd") std::fprintf(stderr, "strata-vision: --tower mtmd is no longer read; Strata's picture reader runs\n");
+        }
+        else if (a == "-h" || a == "--help") {
+            std::printf("usage: strata-vision --mmproj <mmproj.gguf> [--model <model.gguf>] [--gpu] [--threads N] [--max-tokens N] [--min-tokens N] [--version]\n");
+            return 0;
         }
         else if (a == "--version") {
 #ifdef STRATA_VISION_HIP
@@ -137,5 +142,17 @@ int main(int argc, char** argv) {
         }
     }
 #endif
-    return strata_vit::own_reader_run(o);
+    // an allocation that fails ends in words, not in a crash code (0xC0000409 on Windows): the server passes an ERR line on, and starts the
+    // CPU reader where this was the GPU one.  On Windows the usual cause is the commit limit (RAM + page file) while RAM is still free.
+    try {
+        return strata_vit::own_reader_run(o);
+    } catch (const std::bad_alloc&) {
+#if defined(_WIN32)
+        std::printf("ERR the picture reader ran out of memory (Windows has too little of its RAM + page file limit left: close programs or raise the page file)\n");
+#else
+        std::printf("ERR the picture reader ran out of memory\n");
+#endif
+        std::fflush(stdout);
+        return 1;
+    }
 }

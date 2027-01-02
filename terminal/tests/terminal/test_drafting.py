@@ -6,6 +6,7 @@ from __future__ import annotations
 import http.server
 import importlib.util
 import json
+import os
 import sys
 import tempfile
 import threading
@@ -15,7 +16,7 @@ from unittest import mock
 
 from strata_cli.launch import settings as S
 from strata_cli.launch.runner import derive_config
-from strata_control import acquisition, drafting, drafting_fetch
+from strata_control import acquisition, drafting, drafting_fetch, glimmer_family, glimmer_fit
 from tests.terminal.launch_support import run_cli
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -340,7 +341,7 @@ class EngineArguments(unittest.TestCase):
         self.assertEqual(self.apply(c).drafter, "dflash2", "a drafter chosen by name is the person's later word")
 
     def test_another_model_is_left_alone(self):
-        c = self.cfg(model_name="qwen3.8-flash-next-coder-iq3_xxs")
+        c = self.cfg(model_name="qwen3.8-flash-next-nvfp4-nvfp4")          # (the Coder under Auto on a measured card runs DFlash2: test_drafting_coder_named.py)
         d = self.apply(c)
         self.assertEqual((d.drafter, d.note, c["args"]), ("mtp", "", self.args))
         c = self.cfg(model_name="qwen3.8-flash-next-swift-iq2_xs", drafting="dflash2", args=[*self.args, "--draft", "dflash2", "--draft-model", "/p"])   # (the Coder named: test_drafting_coder_named.py)
@@ -445,6 +446,31 @@ class EngineArguments(unittest.TestCase):
         self.assertIn("--draft", args, "Auto on an Intel launcher still gets a drafter decision")
         self.assertEqual(args[args.index("--draft") + 1], "dflash2", "the check read the binary, not the launcher script")
 
+    def test_the_intel_binary_is_found_from_the_checkout_root(self):
+        """#9691: strata-sycl.sh lives at <checkout>/engine/sycl/serve/strata-sycl.sh and runs STRATA_SYCL_BIN from
+        <checkout>. Both the default docs build (build-sycl-aot/strata) and setup_intel.py's engine/build-sycl-aot/strata
+        must resolve to the binary so Auto selects DFlash2."""
+        from serve.server import engine_args
+        self.pack()
+        self.layer()
+        script = self.data / "engine" / "sycl" / "serve" / "strata-sycl.sh"
+        script.parent.mkdir(parents=True)
+        script.write_text("#!/bin/sh\n", encoding="utf-8")
+        payload = (b"MZ\x00\x00 strata generate: --draft dflash2 drafts without the MTP layer and needs "
+                   b"--draft-model PACK, --spec 2 or more and --mtp-draft-vocab FILE (or --mtp DIR) "
+                   b"\x00--draft-fallback\x00")
+        for rel, env in (("build-sycl-aot/strata", {}), ("engine/build-sycl-aot/strata", {"STRATA_SYCL_BIN": "engine/build-sycl-aot/strata"})):
+            with self.subTest(rel), mock.patch.dict(os.environ, {}, clear=False), \
+                 mock.patch("serve.server.drafting_vram_mib", return_value=None), \
+                 mock.patch.object(drafting, "data_dir_of", return_value=self.data):
+                os.environ.pop("STRATA_SYCL_BIN", None)
+                binary = self.data / rel
+                binary.parent.mkdir(parents=True, exist_ok=True)
+                binary.write_bytes(payload)
+                args = engine_args(self.cfg(env=env), exe=str(script))
+                self.assertIn("--draft", args)
+                self.assertEqual(args[args.index("--draft") + 1], "dflash2")
+
     def test_data_folder_of_an_argument_list(self):
         self.assertEqual(drafting.data_dir_of(["--pack", "/d/packs/x"]), Path("/d"))
         self.assertEqual(drafting.data_dir_of(["--mtp", "/d/mtp/rt"]), Path("/d"))
@@ -529,6 +555,8 @@ class UnslothAndTheOtherFlashNextFiles(unittest.TestCase):
                 for mode in (None, "auto", "dflash2"):
                     if mode == "dflash2" and "-coder-" in name:
                         continue                                    # #5240: the Coder named DFlash2 runs it (test_drafting_coder_named.py)
+                    if "-coder-" in name and drafting.auto_dflash2_named(backend, archs, name):
+                        continue                                    # the Coder under Auto on a measured card runs DFlash2 (AUTO_DFLASH2_NAMED, test_drafting_coder_named.py)
                     with tempfile.TemporaryDirectory() as tmp:
                         cfg, data, mtp = self.run_config(name, tmp, mode)
                         original = list(cfg["args"])
@@ -755,6 +783,18 @@ class WhatTheEngineSaid(unittest.TestCase):
                          "Drafting: MTP (DFlash2 is for Qwen3.8-Flash-Next only)")
         self.assertEqual(drafting.engine_info(["--mtp", "/m"]), {"drafting": "mtp", "drafting_note": ""})
         self.assertEqual(drafting.engine_info(["--spec", "4"]), {"drafting": "off", "drafting_note": ""})
+        self.assertEqual(drafting.engine_info(["--draft", "dfly", "--draft-max", "4"])["drafting"], "dfly")
+        self.assertEqual(drafting.engine_info(["--draft", "dfly", "--draft-max", "0"])["drafting"], "off")
+
+    def test_glimmer_names_its_drafter_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            model, draft = Path(tmp) / "GSQ-RCO-IQ3_XXS.gguf", Path(tmp) / glimmer_family.DFLASH_FILE
+            model.touch()
+            draft.touch()
+            for wanted, drafter in ((True, "dflash2"), (False, "off")):
+                args = glimmer_fit.launch_plan(model, 16.0, 32.0, build="GSQ-RCO-IQ3_XXS", draft_path=draft, draft=wanted)
+                self.assertEqual("--draft" in args, wanted)
+                self.assertEqual(drafting.engine_info(args), {"drafting": drafter, "drafting_note": ""})
 
     def test_summary_line(self):
         self.assertEqual(drafting.summary_line(drafting.Decision("auto", "mtp")), "Drafting: MTP")
@@ -788,7 +828,7 @@ class TerminalFlag(unittest.TestCase):
     def test_the_flag_is_listed_planned_copyable_and_saved_in_the_launch_config(self):
         code, out, _ = run_cli(["launch", "--help"])
         self.assertIn("--drafting", out)
-        self.assertIn("auto|mtp|dflash2|off", out)
+        self.assertIn("auto|mtp|dflash2|dfly|off", out)
         cfg = derive_config(self.BASE, S.LaunchSettings(drafting="dflash2"), bool_flags=frozenset())
         self.assertEqual(cfg["drafting"], "dflash2")
         self.assertNotIn("drafting", derive_config(self.BASE, S.LaunchSettings(), bool_flags=frozenset()), "Auto writes nothing: nobody chose")
@@ -1074,7 +1114,10 @@ class TheDownloadPlanListsIt(unittest.TestCase):
                 self.assertIn("mtp", kinds, "the MTP is chosen: its layer is the download, DFlash2's is not")
                 self.assertNotIn("mtp", [p["kind"] for p in auto.download_plan()["parts"]], "one drafter per run: a new install fetches only the one it will use")
                 other = Runner(S.LaunchSettings(family="coder", model="IQ1_M", context=32768, vision="off"), catalog=catalog(HW_12))
-                self.assertNotIn("dflash2", [p["kind"] for p in other.download_plan()["parts"]], "Auto on the Coder is the MTP: not offered")
+                if drafting.auto_dflash2_named("cuda", ["sm_120"], family="coder"):          # the RTX 5070 (sm_120) is a measured card: Auto on the Coder is DFlash2 there
+                    self.assertIn("dflash2", [p["kind"] for p in other.download_plan()["parts"]], "Auto on the Coder on a measured card: DFlash2's drafter is the download")
+                else:
+                    self.assertNotIn("dflash2", [p["kind"] for p in other.download_plan()["parts"]], "Auto on the Coder is the MTP: not offered")
 
 
 if __name__ == "__main__":

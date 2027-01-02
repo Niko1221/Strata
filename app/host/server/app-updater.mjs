@@ -24,16 +24,75 @@ export function createAppUpdater({ env = process.env, fetcher = fetch, sleep = m
     const response = await fetcher(`${base}${path}`, { method, headers: { authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(timeoutMs) });
     let body = null;
     try { body = await response.json(); } catch { /* no body */ }
-    if (!response.ok) throw new Error(body?.error ?? `${fallback} (${response.status}).`);
+    if (!response.ok) throw Object.assign(new Error(body?.error ?? `${fallback} (${response.status}).`), { status: response.status });
     return body;
   }
+  /** The shell says an update is already running (409): an earlier press, or a job of an earlier host, started it. It is joined, not failed. */
+  const alreadyRunning = error => error?.status === 409 && /already running/i.test(String(error?.message ?? ''));
   return {
+    tray: (flags) => flags ? call(`/shell/tray?${new URLSearchParams(flags)}`, 'POST', 5000) : call('/shell/tray', 'GET', 5000),
+    windowState: () => call('/shell/window', 'GET', 5000, 'The Strata window state is unavailable'),
+    windowAction: (action) => call(`/shell/window?${new URLSearchParams({ action })}`, 'POST', 5000, 'The Strata window could not run that action'),
     openHelper: (sessionId, helperId, name) => call(
       `/shell/helper?${new URLSearchParams({ sessionId, helperId, name })}`, 'POST', 10_000,
       'The Strata app could not open the helper window',
     ),
-    /** { available, version, current, notes } from the shell's updater (signature-verified metadata). */
+    openMonitorWindow: () => call(
+      '/shell/monitor-window', 'POST', 10_000,
+      'The Strata app could not open the monitor window',
+    ),
+    setAutoStart: (enabled) => call(
+      `/shell/autostart?enabled=${enabled === true ? '1' : '0'}`, 'POST', 5000,
+      'Strata could not update its login startup setting',
+    ),
+    /** { available, version, current, notes } from the shell's updater (separately signed review, if available). */
     check: () => call('/app-update/check'),
+    /**
+     * Download and minisign-verify the app update into memory without stopping the host or exiting,
+     * so models and active chats keep running until the download is 100% ready.
+     */
+    async download({ packageId, onProgress = () => {}, signal = null, pollMs = 500 } = {}) {
+      /* A download that an earlier try left running in the shell answers 409 "already running" for as long as it runs: before, every press of Update failed with that
+         sentence until the app was restarted. The running download is the one wanted, so its progress is followed instead. */
+      let initial = null;
+      try { initial = await call('/app-update/download' + (packageId ? '?package=' + encodeURIComponent(packageId) : ''), 'POST'); }
+      catch (error) { if (!alreadyRunning(error)) throw error; }
+      if (initial?.state === 'staged' || initial?.state === 'done') return initial;
+      for (;;) {
+        if (signal?.aborted) throw new Error('The app update was stopped.');
+        const status = await call('/app-update/status', 'GET', 15_000);
+        onProgress(status);
+        if (status.state === 'error') throw new Error(status.error ?? 'The app update download failed.');
+        if (status.state === 'staged' || status.state === 'done') return status;
+        await sleep(pollMs);
+      }
+    },
+    /**
+     * Apply a previously downloaded (`staged`) app update and restart Strata.
+     */
+    async apply({ packageId, onProgress = () => {}, signal = null, pollMs = 500, restartGraceMs = 20_000, now = () => Date.now() } = {}) {
+      try { await call('/app-update/apply' + (packageId ? '?package=' + encodeURIComponent(packageId) : ''), 'POST'); }
+      catch (error) { if (!alreadyRunning(error)) throw error; /* an install is already going on in the shell: follow it */ }
+      let lostAt = null;
+      for (;;) {
+        if (signal?.aborted) throw new Error('The app update was stopped.');
+        let status;
+        try {
+          status = await call('/app-update/status', 'GET', 15_000);
+          lostAt = null;
+        } catch (error) {
+          if (!connectionLost(error)) throw error;
+          lostAt ??= now();
+          if (now() - lostAt >= restartGraceMs) throw error;
+          await sleep(pollMs);
+          continue;
+        }
+        onProgress(status);
+        if (status.state === 'error') throw new Error(status.error ?? 'The app update failed.');
+        if (status.state === 'done') return status;
+        await sleep(pollMs);
+      }
+    },
     /**
      * Download, verify and install the app update. Resolves when the shell reports it finished; on Windows the installer ends
      * the app first, so the host may be stopped before this returns.

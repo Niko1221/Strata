@@ -44,13 +44,14 @@ const LOOP_DURATION_OK = new Set([
 
 /** The only infinite animations allowed, and why. */
 const INFINITE_OK = new Set([
-  'st-slide',  // indeterminate progress
-  'st-pulse',  // busy dot
-  'st-typing', // assistant is composing
-  'st-blink',  // text caret
-  'st-scan',   // hardware probe sweep (first run only)
-  'st-spin',   // install stage spinner
-  'st-ripple', // "ready" ring, first run only
+  'st-slide',   // indeterminate progress
+  'st-pulse',   // busy dot & live thinking icon
+  'st-typing',  // assistant pre-token breathing orb
+  'st-blink',   // text caret
+  'st-scan',    // hardware probe sweep (first run only)
+  'st-spin',    // install stage spinner
+  'st-ripple',  // "ready" ring, first run only
+  'st-shimmer', // live reasoning label pulse
 ]);
 
 /** Layout properties that must never be transitioned (they thrash layout). */
@@ -58,24 +59,34 @@ const LAYOUT_PROPS = ['width', 'height', 'top', 'left', 'right', 'bottom', 'marg
 
 /**
  * Surfaces allowed to carry a material. Every one of them overlays content that
- * moves underneath; anything else would pay for a compositor pass and show
- * nothing.
+ * moves underneath or samples the shell's ambient light field.
  */
 const BLUR_ALLOWED = new Set([
   '.main__head',
+  '.chat-toolbar', // floating chat header over scrolling transcript
   '.focusbar',
   '.composer',
+  '.composer .st-composer', // floating composer capsule over scrolling transcript
+  '.folderchip', // floating workspace folder pill above composer capsule
   '.slashmenu',
+  '.composerwrap .slashmenu',
   '.select__pop',
   '.menu',
   '.telepop',
   '.scrim',
   ".scrim[data-open='true']", // the same scrim, once it is showing
   '.dialog-scrim', // the sheet's scrim: it frosts the whole working screen
+  '.dialog-surface', // modal sheet (sibling of .dialog-scrim, never nested)
+  '.modal', // command palette sheet (sibling of .scrim, never nested)
   '.config-savebar', // floating commit controls
   '.mobile-bar', // compact navigation controls
   '.st-toast--toned',
   '.nav', // the navigation layer over the ambient depth layer
+  ".app[data-nav-open='true'] > .nav", // compact/mobile slide-over navigation sheet
+  '.jumplatest', // floating scroll control over moving transcript
+  '.quote-selection', // floating quote pill over transcript
+  '.pdf-controls', // floating PDF zoom/page capsule over rendered page canvas
+  '.vb-cursor__tag', // floating virtual cursor label over live browser screencast
 ]);
 
 /**
@@ -84,39 +95,54 @@ const BLUR_ALLOWED = new Set([
  * added a second edge next to the hairline.
  */
 const ELEVATION_ALLOWED = new Set([
+  '.main', // elevated inset workspace stage beside frosted navigation rail
+  '.main__head', // floating frosted glass page header over scrolling content
+  '.chat-toolbar', // floating frosted glass chat header over scrolling transcript
   '.modal',
   '.dialog-surface', // modal content sheet
   '.message-overflow[open] > div', // floating message menu
   '.app[data-nav-open=\'true\'] > .nav', // dismissible navigation sheet
   '.st-tab[aria-checked=\'true\']', // selected segmented control
+  '.st-tab[aria-selected=\'true\']', // selected segmented tab
+  '.editor-tabs button[aria-selected=\'true\']', // selected editor tab
+  '.composer .st-composer', // floating composer input bar
+  '.composer .st-composer:focus-within', // focused floating composer input bar
+  '.folderchip', // floating workspace folder pill above composer capsule
   '.nav-new', // primary action affordance
   '.nav-new.st-btn--primary', // the same affordance, with its accent recipe
   '.st-drawer.sheet',
   '.slashmenu',
+  '.composerwrap .slashmenu',
   '.select__pop',
   '.menu',
   '.telepop',
-  '.setup__panel',
-  '.setupmodal__surface',
   '.st-tablewrap',
   '.st-toast--toned',
   // The jump-to-latest pill sits above a scrolling transcript, so it genuinely
   // overlaps moving content — the same test the other entries pass.
   '.jumplatest',
+  '.rz__jump', // floating jump-to-latest pill inside open reasoning stream
   '.quote-selection', // the Quote button that floats beside selected words (#4785)
+  '.pdf-controls', // floating PDF zoom/page capsule over rendered page canvas
+  '.preview-resize-handle__grip', // tactile resize handle thumb floating on split divider
   '.st-btn--primary', // the accent fill's own lift
   '.st-slider::-webkit-slider-thumb', // a control affordance: the thumb needs to read against its track
   '.st-toggle::after', // same: the knob needs to read against its track
   '.family-switch button[aria-selected="true"]', // a selected segmented control, like .st-tab
   '.native-choice__col .native-resource-choice button[data-selected="true"]', // same
+  '.vb-viewport', // framed live browser viewport stage
+  '.vb-cursor__tag', // floating virtual cursor label pill over live browser frame
+  '.vb-vp-btn[data-active=\'true\']', // selected viewport preset pill
+  '.nav-update-btn', // elevated neutral Liquid Glass update pill in sidebar footer
+  '.artifact-card', // compact deliverable card in chat
 ]);
 
-/**
- * Controls, which Liquid Glass specifies as capsules. A control is something you
- * press or type into; a surface is something content sits on, and those stay on
- * the kit's 8/14/20/24 scale.
- */
-const CAPSULE_CONTROLS = ['.st-btn', '.st-input', '.st-tab', '.navitem', '.navsession', '.slashmenu__item', '.treerow'];
+// Controls are rounded rectangles. Only compact icon buttons and switches stay fully round.
+const CONTROL_RADII = {
+  control: ['.st-btn', '.st-input', '.st-tabs', '.select__trigger'],
+  item: ['.st-tab', '.navitem', '.navsession', '.slashmenu__item', '.treerow'],
+  pill: ['.st-btn--icon', '.st-toggle'],
+};
 
 /** Literal colours that are deliberate and documented. */
 const DOCUMENTED_LITERALS = ['#05261b', '#12c68e', '#0a7a55'];
@@ -210,7 +236,8 @@ function scanStylesheet(file, css) {
     // Values must be a --st-material-* token: that is what collapses the blur
     // under reduced transparency, so gating cannot be forgotten.
     if (prop === 'backdrop-filter' || prop === '-webkit-backdrop-filter') {
-      if (!/^var\(--st-material-(thin|regular|thick)\)( !important)?$/.test(value) && !(selector === '.scrim' && value === 'none !important')) {
+      if (/^none( !important)?$/.test(value)) continue;
+      if (!/^var\(--st-material-(thin|regular|thick)\)( !important)?$/.test(value)) {
         fail(file, n, `blur must use a --st-material-* token (it carries the gating): "${value}"`);
       }
       if (!BLUR_ALLOWED.has(selectorForLine)) {
@@ -267,19 +294,19 @@ for (const file of ['tokens.css', 'components.css']) {
   if (!existsSync(join(KIT_COPY, file))) fail('kit', 0, `${file} is missing from src/styles/kit (restore it from git)`);
 }
 
-// Which selectors have been given the capsule radius. Checked across the whole
-// cascade: a control is a capsule wherever the rule that says so lives.
-const capsuled = new Set();
-{
-  const rules = allAppCss.replace(/\/\*[\s\S]*?\*\//g, '');
-  for (const [, sel, body] of rules.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
-    if (!/border-radius:\s*var\(--st-r-pill\)/.test(body)) continue;
-    for (const part of sel.split(',')) capsuled.add(part.trim());
+// Check the last base declaration in load order, including grouped rules.
+const radii = new Map();
+for (const [, selectors, body] of allAppCss.replace(/\/\*[\s\S]*?\*\//g, '').matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
+  for (const [, radius] of body.matchAll(/(?:^|;)\s*border-radius:\s*([^;}]+)/g)) {
+    for (const selector of selectors.split(',')) radii.set(selector.trim(), radius.trim());
   }
 }
-for (const c of CAPSULE_CONTROLS) {
-  if (!capsuled.has(c)) {
-    fail('app.css', 0, `${c} is a control but not a capsule — Liquid Glass specifies capsule-shaped controls`);
+for (const [kind, selectors] of Object.entries(CONTROL_RADII)) {
+  const expected = 'var(--st-r-' + kind + ')';
+  for (const selector of selectors) {
+    if (radii.get(selector) !== expected) {
+      fail('app.css', 0, `${selector} should use ${expected}, found ${radii.get(selector) ?? 'no base radius'}`);
+    }
   }
 }
 
@@ -373,7 +400,7 @@ for (const name of referenced) {
   for (const file of [...readdirSync(join(ROOT, 'src'), { recursive: true })].filter((f) => /\.tsx?$/.test(String(f)))) {
     const full = join(ROOT, 'src', String(file));
     if (!statSync(full).isFile()) continue;
-    for (const m of readFileSync(full, 'utf8').matchAll(/setProperty\(\s*['"`](--st-[a-z0-9-]+)/g)) declared.add(m[1]);
+    for (const m of readFileSync(full, 'utf8').matchAll(/(?:setProperty|\bstyle)\(\s*['"`](--st-[a-z0-9-]+)/g)) declared.add(m[1]);
   }
   const used = new Map();
   for (const m of all.matchAll(/var\((--st-[a-z0-9-]+)/g)) {
@@ -394,7 +421,7 @@ for (const u of used) {
 }
 const SCALE = ['--st-t-micro', '--st-t-control', '--st-t-local', '--st-t-surface', '--st-t-choreo'];
 notes.push(`motion scale: ${SCALE.filter((t) => tokens.has(t)).length}/5 tokens declared, ${used.size} in use`);
-notes.push(`kit copy: in sync with ../ui`);
+notes.push(`kit copy: required stylesheets present`);
 
 /* ------------------------------------------------------------------ report -- */
 
@@ -402,10 +429,10 @@ const keyframes = (css.match(/@keyframes/g) ?? []).length;
 notes.push(`keyframes: ${keyframes} (was 23 before consolidation)`);
 notes.push(`materials: ${BLUR_ALLOWED.size} approved surfaces, all token-gated`);
 notes.push(`elevation: ${ELEVATION_ALLOWED.size} floating surfaces, ${(css.match(/var\(--st-sh-(card|bar|pop)\)/g) ?? []).length} shadow uses`);
-notes.push(`capsules: ${CAPSULE_CONTROLS.length}/${CAPSULE_CONTROLS.length} controls, surfaces untouched`);
+notes.push(`control geometry: ${Object.values(CONTROL_RADII).flat().length} base selectors checked`);
 notes.push(`icons: ${referenced.size} referenced, all present in a ${symbols.size}-symbol sprite`);
 notes.push(`dropdowns: no native <select> in src/`);
-notes.push(`classes: every class a component uses is defined in a stylesheet`);
+notes.push(`classes: checked static class names against stylesheets`);
 
 if (failures.length) {
   console.log(`ui audit: ${failures.length} failure(s)\n`);

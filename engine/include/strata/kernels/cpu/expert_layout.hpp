@@ -6,6 +6,9 @@
 // expert blob - the arena, the VRAM tier, the prompt path, the CPU pool, the GPU window - asks this table.
 #pragma once
 
+#if defined(STRATA_HAVE_Q4S)
+#include "strata/core/q4s_header.hpp"
+#endif
 #include "strata/kernels/cpu/expert.hpp"
 #include "strata/kernels/cpu/native_expert.hpp"
 
@@ -29,6 +32,33 @@ struct ExpertLayout {
     /// and up in shard 3 (native_experts.txt v4, the `gate,up,down` shard column).
     std::vector<std::string> gguf_file;
     int version = 0;                      ///< native_experts.txt's header version (0 = none given)
+#if defined(STRATA_HAVE_Q4S)
+    bool sk = false;                      ///< v6: per-expert Q4S (.strata Section 4) slabs with 256-B header
+    std::vector<strata::core::Q4sExpertMeta> q4s_meta;  ///< n_layers * n_expert entries when sk == true
+    std::vector<uint64_t> ebytes;         ///< n_layers * n_expert: kQ4sHeaderBytes + body_bytes when sk == true
+    std::vector<uint64_t> eoff;           ///< n_layers * n_expert: cumulative offsets when sk == true
+    uint64_t max_blob = BLOB;
+    uint64_t total = 0;                   ///< experts.bin size (or sum of ebytes when sk == true)
+
+    uint64_t blob_bytes(int64_t layer) const { return native ? bytes[(size_t) layer] : (uint64_t) BLOB; }
+    uint64_t blob_bytes(int64_t layer, int64_t expert) const {
+        if (sk && layer >= 0 && layer < n_layers && expert >= 0 && expert < n_expert)
+            return ebytes[(size_t) layer * (size_t) n_expert + (size_t) expert];
+        return blob_bytes(layer);
+    }
+    uint64_t layer_offset(int64_t layer) const {
+        return native ? offset[(size_t) layer] : (uint64_t) layer * (uint64_t) n_expert * (uint64_t) BLOB;
+    }
+    uint64_t blob_offset(int64_t layer, int64_t expert) const {
+        if (sk && layer >= 0 && layer < n_layers && expert >= 0 && expert < n_expert)
+            return eoff[(size_t) layer * (size_t) n_expert + (size_t) expert];
+        return layer_offset(layer) + (uint64_t) expert * blob_bytes(layer);
+    }
+    const strata::core::Q4sExpertMeta* q4s_meta_of(int64_t layer, int64_t expert) const {
+        if (!sk || layer < 0 || layer >= n_layers || expert < 0 || expert >= n_expert) return nullptr;
+        return &q4s_meta[(size_t) layer * (size_t) n_expert + (size_t) expert];
+    }
+#else
     uint64_t max_blob = BLOB;
     uint64_t total = 0;                   ///< experts.bin size
 
@@ -39,6 +69,7 @@ struct ExpertLayout {
     uint64_t blob_offset(int64_t layer, int64_t expert) const {
         return layer_offset(layer) + (uint64_t) expert * blob_bytes(layer);
     }
+#endif
 };
 
 /// Plan v0.3 P6: whether this CPU (and its OS) runs the AVX-512 kernels (F, BW, VL, VNNI, VBMI).  Probed in a
@@ -81,6 +112,9 @@ bool cpu_gather_fast();
 /// cpu_gather_fast() and the CALLING THREAD runs on a performance core: CPUID 1Ah core type 40h on a hybrid CPU (its
 /// E-cores, 20h, gather slower than they assemble).  Probed once per thread: the pool pins each worker to one core.
 bool cpu_gather_fast_here();
+/// Whether this is a Zen 5 desktop CPU (AMD family 1Ah, models 40h-4Fh: Granite Ridge / Fire Range), for defaults
+/// measured on a Ryzen 9 9950X only.  STRATA_FORCE_ISA answers no; STRATA_CPU_ZEN5=1 / 0 forces the answer.
+bool cpu_zen5_desktop();
 /// Whether the AVX-2 expert kernels take their AVX-VNNI forms (vpdpwssd / vpdpbusd: Alder Lake, Sapphire Rapids and
 /// later, P- and E-cores alike; the same integer sums): cpu_avx2_ok() and CPUID 7.1:EAX[4], not capped by
 /// STRATA_FORCE_ISA, and not an older-CPU build (STRATA_ISA_FLOOR, which stays on its floor and AVX2).
@@ -110,6 +144,14 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
 /// written only when some layer's roles are in different shards (every other pack stays v3, byte for byte).
 /// v5 = v4 plus `hadamard.txt` beside it: Hadamard-folded experts (hadamard.hpp), written only for such models,
 /// so an engine that cannot rotate the activations refuses the pack instead of running it wrong.
+#if defined(STRATA_HAVE_Q4S)
+/// v6 = per-expert Q4S (.strata Section 4) slabs (`sk <layer> <expert> <gu_code> <dn_code> <dn_off> <body_bytes> [sxd_off]`),
+/// read only by the builds that compile the Qwen4 .strata route (STRATA_HAVE_Q4S); every other build reads up to v5, as before.
+#endif
+#if defined(STRATA_HAVE_Q4S)
+inline constexpr int kExpertLayoutVersion = 6;
+#else
 inline constexpr int kExpertLayoutVersion = 5;
+#endif
 
 }  // namespace strata::kernels::cpu

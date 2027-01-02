@@ -11,7 +11,7 @@
 namespace strata::core {
 
 /// Is the current device an integrated GPU (dpct's integrated flag, Level Zero's ZE_DEVICE_PROPERTY_FLAG_INTEGRATED)?
-/// STRATA_UMA=1 / =0 overrides the answer for every device.  Linux only: false elsewhere.
+/// STRATA_UMA=1 / =0 overrides the answer for every device.  Linux (/proc/meminfo) and Windows (GlobalMemoryStatusEx).
 bool device_unified_memory();
 
 /// The headroom kept free for the rest of the system on such a GPU: STRATA_UMA_HEADROOM_GIB, default 6 GiB.
@@ -24,6 +24,11 @@ bool uma_memory(uint64_t& available, uint64_t& pooled);
 
 /// What the model may still take: available + pooled - headroom, at most `total_b` (0 = no cap).
 size_t uma_free_bytes(size_t total_b);
+
+/// Opt-in, single-device Windows UMA cache mapped from multiple physical Level Zero allocations.
+bool sycl_fixed_expert_cache_enabled();
+/// The expert allocator's limit. With the fixed arena, use Windows budgeting and physical RAM headroom.
+size_t expert_cache_available_bytes();
 
 /// STRATA_UMA's value: 1 plans the GPU as an integrated one, 0 as a card, -1 (unset or empty) leaves it to the device.
 inline int uma_override(const char* v) { return v != nullptr && v[0] != '\0' ? (v[0] != '0' ? 1 : 0) : -1; }

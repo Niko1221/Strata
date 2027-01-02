@@ -26,8 +26,8 @@ import stage_tuning  # noqa: E402
 #: (platform, variant) -> (archs of the package, hipBLASLt version it bundles, architectures that must carry a table)
 PACKAGES = {
     ("windows-x86_64", "rx9070"): (("gfx1200", "gfx1201"), 100500, {"gfx1201"}),
-    ("windows-x86_64", "rdna3"): (("gfx1100", "gfx1101", "gfx1102", "gfx1151"), 100500, {"gfx1100", "gfx1151"}),
-    ("linux-x86_64", "rx9070"): (("gfx1200", "gfx1201"), 100200, set()),                    # no table for 1.2.0 on RDNA4 (docs/AMD_HIP.md)
+    ("windows-x86_64", "rdna3"): (("gfx1100", "gfx1101", "gfx1102", "gfx1151"), 100500, {"gfx1100", "gfx1101", "gfx1151"}),
+    ("linux-x86_64", "rx9070"): (("gfx1200", "gfx1201"), 100200, {"gfx1201"}),              # the R9700 work's gfx1201 table for 1.2.0 (c14c976c62); "auto" leaves it unused (AUTO_ARCHS), "on" uses it
     ("linux-x86_64", "rx7900"): (("gfx1100", "gfx1101", "gfx1102"), 100200, {"gfx1100"}),
     ("linux-x86_64", "halo"): (("gfx1151",), 100401, {"gfx1151"}),
     # 0.2.2 RX 6000 packages: hipBLASLt ships no gfx1030 / gfx1031 kernels at any version, so no table, plain hipBLAS
@@ -141,31 +141,45 @@ class Decision(TempDir):
             self.assertIsNotNone(ht.resolve(pkg, ["gfx1201"], environ={ht.SWITCH: word}).path, word)
 
     def test_auto_follows_the_one_constant_and_says_what_is_available(self):
-        pkg = fake_package(self.root)
+        pkg = fake_package(self.root, tables=(("gfx1102", 100500),))
         with mock.patch.object(ht, "AUTO_USES_TABLE", False):
-            d = ht.resolve(pkg, ["gfx1201"], environ=AUTO)
+            d = ht.resolve(pkg, ["gfx1102"], environ=AUTO)
             self.assertIsNone(d.path)
-            self.assertIn("gfx1201-hipblaslt-100500.txt", d.message)
+            self.assertIn("gfx1102-hipblaslt-100500.txt", d.message)
             self.assertIn(f"{ht.SWITCH}=on", d.message)
             self.assertEqual(ht.mode(AUTO), "auto")
         with mock.patch.object(ht, "AUTO_USES_TABLE", True):
-            d = ht.resolve(pkg, ["gfx1201"], environ=AUTO)
-            self.assertEqual(d.path, pkg / "tuning" / "gfx1201-hipblaslt-100500.txt")
-            self.assertIsNone(ht.resolve(pkg, ["gfx1201"], environ={ht.SWITCH: "off"}).path)
+            d = ht.resolve(pkg, ["gfx1102"], environ=AUTO)
+            self.assertEqual(d.path, pkg / "tuning" / "gfx1102-hipblaslt-100500.txt")
+            self.assertIsNone(ht.resolve(pkg, ["gfx1102"], environ={ht.SWITCH: "off"}).path)
 
     def test_the_default_is_the_owners_decision(self):
-        """A table changes the bits of the prompt's dense GEMMs (notes-021-hip.md); the owner chose: on by default for Strix Halo only."""
+        """X4: packaged hipBLASLt tables are auto-enabled for measured RDNA3 / Strix Halo / RDNA4 (gfx1200/gfx1201) archs."""
         self.assertFalse(ht.AUTO_USES_TABLE)
-        self.assertEqual(ht.AUTO_ARCHS, ("gfx1151", "gfx1150", "gfx1103"))
+        self.assertEqual(ht.AUTO_ARCHS, ("gfx1151", "gfx1150", "gfx1103", "gfx1100", "gfx1101", "gfx1200", "gfx1201"))
 
-    def test_auto_uses_the_table_on_strix_halo_only(self):
-        for arch, used in (("gfx1151", True), ("gfx1201", False), ("gfx1100", False)):
+    def test_auto_uses_the_table_on_measured_archs(self):
+        for arch, used in (("gfx1151", True), ("gfx1201", True), ("gfx1200", True), ("gfx1100", True), ("gfx1101", True), ("gfx1102", False)):
             root = self.root / arch
             root.mkdir()
             pkg = fake_package(root, tables=((arch, 100500),))
             d = ht.resolve(pkg, [arch], environ=AUTO)
             self.assertEqual(d.path is not None, used, (arch, d.message))
             self.assertIsNone(ht.resolve(pkg, [arch], environ={ht.SWITCH: "off"}).path)
+
+    def test_count_tuning_rows_and_zero_row_stage_gate(self):
+        tdir = self.root / "tbl"
+        tdir.mkdir()
+        empty_tbl = tdir / "gfx1201-hipblaslt-100500.txt"
+        empty_tbl.write_text("# comment\nSTRATA_HIPBLASLT_TUNING_V1 gfx1201 100500\n", encoding="utf-8")
+        self.assertEqual(ht.count_tuning_rows(empty_tbl), (0, 0))
+        with self.assertRaises(SystemExit):
+            ht.stage_tables(self.root / "out_empty", ["gfx1201"], 100500, tdir)
+        q4_tbl = tdir / "gfx1200-hipblaslt-100500.txt"
+        q4_tbl.write_text("STRATA_HIPBLASLT_TUNING_V1 gfx1200 100500\nbf16 2048 4096 2048 4096 66130\nf16 10240 2560 10240 4096 135625\n", encoding="utf-8")
+        self.assertEqual(ht.count_tuning_rows(q4_tbl), (2, 1))
+        staged = ht.stage_tables(self.root / "out_ok", ["gfx1200"], 100500, tdir)
+        self.assertEqual(staged, ["gfx1200-hipblaslt-100500.txt"])
 
     def test_gfx1103_auto_requires_cwsr_disabled_on_linux(self):
         pkg = fake_package(self.root, version=100401, tables=(("gfx1103", 100401),))
@@ -253,9 +267,9 @@ class Apply(TempDir):
         from serve import server
         pkg = fake_package(self.root)
         (pkg / "strata").write_text("x", encoding="utf-8")
-        cfg = {"exe": "component:strata-engine", "backend": "hip"}
+        cfg = {"exe": "component:strata-engine"}
         out = io.StringIO()
-        with mock.patch.object(server.engine_component, "expand", return_value=str(pkg / "strata")), \
+        with mock.patch.object(server.engine_component, "expand_with_backend", return_value=(str(pkg / "strata"), "hip")), \
                 mock.patch.object(ht, "present_archs", return_value=["gfx1201"]), \
                 mock.patch.dict(os.environ, {}, clear=False), contextlib.redirect_stdout(out):
             os.environ.pop(ht.SWITCH, None)
@@ -295,7 +309,8 @@ class PackageContents(TempDir):
     def test_the_missing_report_names_the_architectures_without_a_table(self):
         left = ht.missing_report(("gfx1100", "gfx1101", "gfx1102"), 100200, TABLES)
         self.assertEqual(sorted(left), ["gfx1101", "gfx1102"])
-        self.assertEqual(ht.missing_report(("gfx1201",), 100200, TABLES), {"gfx1201": [100202, 100500]})
+        self.assertEqual(ht.missing_report(("gfx1201",), 100401, TABLES), {"gfx1201": [100200, 100202, 100500]})
+        self.assertEqual(ht.missing_report(("gfx1201",), 100200, TABLES), {})
 
     def test_every_table_in_the_repo_has_a_header_that_matches_its_name(self):
         tables = ht.tables_in(TABLES)
@@ -326,7 +341,7 @@ class PackageContents(TempDir):
         stage = self.root / "stage"
         stage.mkdir()
         with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as caught:
-            stage_tuning.main(["--stage", str(stage), "--archs", "gfx1201", "--version", "100200", "--expect", "gfx1201"])
+            stage_tuning.main(["--stage", str(stage), "--archs", "gfx1201", "--version", "100401", "--expect", "gfx1201"])          # no gfx1201 table for 1.4.1
         self.assertIn("gfx1201", str(caught.exception))
 
     def test_stage_tuning_refuses_a_rocm_whose_version_it_cannot_read(self):
@@ -417,7 +432,7 @@ class SetupFindsThePackageTable(TempDir):
             os.environ.pop(ht.SWITCH, None)
             self.assertEqual(setup.hipblaslt_table("gfx1201", [], 100500, [pkg / "tuning"]), pkg / "tuning" / "gfx1201-hipblaslt-100500.txt")
             self.assertEqual(setup.hipblaslt_table("gfx1201", [], 100500), TABLES / "gfx1201-hipblaslt-100500.txt")
-            self.assertIsNone(setup.hipblaslt_table("gfx1201", [], 100200, [pkg / "tuning"]))      # no table for 1.2.0: warned, plain
+            self.assertIsNone(setup.hipblaslt_table("gfx1201", [], 100401, [pkg / "tuning"]))      # no table for 1.4.1: warned, plain
             os.environ[ht.SWITCH] = "off"
             self.assertIsNone(setup.hipblaslt_table("gfx1201", [], 100500, [pkg / "tuning"]))
         self.assertTrue(any("no hipBLASLt tuning table" in str(line) for line in seen))

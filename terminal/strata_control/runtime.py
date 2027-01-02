@@ -320,7 +320,8 @@ def _child_present(child: dict, written: float | None = None) -> bool:
 
 def _host_lease_active(name: str) -> bool:
     path, _, _ = _paths(name)
-    descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    # #10627: open read-write because NFS with local_lock=none translates exclusive flock() to POSIX fcntl write lock (EBADF on O_RDONLY).
+    descriptor = os.open(path, os.O_RDWR | getattr(os, "O_NOFOLLOW", 0))
     try:
         if not _lock_file(descriptor, exclusive=True):
             return True
@@ -336,7 +337,7 @@ def _recover_stale(name: str, *, wait: float) -> bool:
     if state is None:
         return False
     state_path, socket_path, _ = _paths(name)
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)      # #10627: exclusive lock on NFS requires O_RDWR
     descriptor = os.open(state_path, flags)
     try:
         if os.fstat(descriptor).st_ino != state_path.lstat().st_ino:
@@ -561,6 +562,39 @@ def _check_start_candidate(name: str, expected_profile_revision: str | None,
     return plan, digest
 
 
+def _nonempty_api_key(path: Path):
+    """Return the non-empty manual api_key (or api_key_env ref) from a run config JSON, or None if unset/empty/'none' (#12528, #12675)."""
+    try:
+        cfg = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(cfg, dict):
+        return None
+    raw = cfg.get("api_key")
+    if isinstance(raw, str):
+        s = raw.strip()
+        if s and s.lower() != "none":
+            return raw
+    if isinstance(raw, list) and any(isinstance(x, str) and x.strip() for x in raw):
+        return list(raw)
+    env_ref = cfg.get("api_key_env")
+    if isinstance(env_ref, str) and env_ref.strip():
+        return ("env", env_ref.strip())
+    return None
+
+
+def _assert_api_key_intact(source_path: Path, expected_key) -> None:
+    """Fail closed if any pre-start config rewrite blanked or altered a non-empty manual api_key (#12528)."""
+    if expected_key is None:
+        return
+    current = _nonempty_api_key(source_path)
+    if current != expected_key:
+        raise ProfileError(
+            f"refusing to start: api_key in {source_path.name} was unexpectedly cleared or modified before start",
+            6,
+        )
+
+
 def _repair_config_paths(name: str) -> tuple[str | None, str | None]:
     """Before a start: every path of the saved run configs that names a version folder of Strata's own that an update removed (the Control bundle
     that ran setup: cwd, --expert-profile; an engine package: the picture reader, library folders) is pointed at the current
@@ -610,8 +644,65 @@ DIE_WITH_MISSES = 3         # consecutive looks, a second apart, at a process th
 STATUS_RPC_TIMEOUT = 10.0   # seconds one status question may take; a busy owner is asked again until the start's wait is over (#5177)
 VERIFY_BUDGET = 180.0       # seconds an engine that says it is up may take to answer its first token, whatever is left of the load wait (#5177 #5059)
 STOP_KILL_GRACE = 8.0       # seconds past shutdown_timeout the host waits for its server to end before it kills the tree (Host._stop_child)
+STOP_KILL_GRACE_WSL2 = 15.0 # #11044: extra teardown grace on WSL2 where GPU/pinned-RAM release can take up to 60 s
+SHUTDOWN_TIMEOUT_DEFAULT = 30.0
+SHUTDOWN_TIMEOUT_WSL2 = 60.0
 STOP_REAP_WAIT = 10.0       # seconds it then waits for the killed tree to be gone
+STOP_SETTLE = 12.0          # seconds a server that ended with a non-zero code is given to let go of its port before the stop is called failed (R3: rc=1, down seconds later)
 MAX_START_WAIT = 1800     # seconds a start may wait for the model: a 250 GB set on a slow disk needs more than 10 minutes (#3949)
+
+
+def _is_wsl2(env=None) -> bool:
+    """True under Linux WSL2 (#11044)."""
+    if not sys.platform.startswith("linux"):
+        return False
+    src = os.environ if env is None else env
+    if src.get("WSL_DISTRO_NAME") or src.get("WSL_INTEROP"):
+        return True
+    try:
+        return "microsoft" in Path("/proc/version").read_text(encoding="utf-8", errors="ignore").lower()
+    except OSError:
+        return False
+
+
+def default_shutdown_timeout_s(env=None) -> float:
+    """Default host shutdown_timeout (#11044): STRATA_SHUTDOWN_TIMEOUT_S -> 60 s on WSL2 -> 30 s."""
+    src = os.environ if env is None else env
+    raw = str(src.get("STRATA_SHUTDOWN_TIMEOUT_S", "") or "").strip()
+    if raw:
+        try:
+            v = float(raw)
+            if v > 0:
+                return v
+        except ValueError:
+            pass
+    return SHUTDOWN_TIMEOUT_WSL2 if _is_wsl2(src) else SHUTDOWN_TIMEOUT_DEFAULT
+
+
+def stop_kill_grace_s(env=None) -> float:
+    """Extra grace past shutdown_timeout before killing the server tree (#11044)."""
+    src = os.environ if env is None else env
+    raw = str(src.get("STRATA_STOP_KILL_GRACE_S", "") or "").strip()
+    if raw:
+        try:
+            v = float(raw)
+            if v >= 0:
+                return v
+        except ValueError:
+            pass
+    if STOP_KILL_GRACE != 8.0:
+        return float(STOP_KILL_GRACE)
+    return STOP_KILL_GRACE_WSL2 if _is_wsl2(src) else float(STOP_KILL_GRACE)
+
+
+def effective_stop_wait_s(shutdown_timeout: float, env=None) -> float:
+    """Total wait before Host._stop_child kills the server tree (#11044).
+    On WSL2, raises the legacy 30 + 8 = 38 s default to at least 75 s (above the 60 s engine quit wait)."""
+    grace = stop_kill_grace_s(env)
+    base = float(shutdown_timeout)
+    if _is_wsl2(env) and base == SHUTDOWN_TIMEOUT_DEFAULT and STOP_KILL_GRACE == 8.0:
+        base = max(base, default_shutdown_timeout_s(env))
+    return base + grace
 
 
 #: #5400: words in a failed start that say the model did not fit (a refusal of this PC, not a broken engine): no fallback to the previous engine.
@@ -619,7 +710,7 @@ _NO_ROOM = re.compile(r"out of memory|not enough (?:free |graphics |gpu |video )
                       r"hipErrorOutOfMemory|cannot allocate memory|MemoryError|address already in use|port .* (?:in use|busy)", re.I)
 
 
-def start(name: str, *, wait: float = 300, shutdown_timeout: float = 30,
+def start(name: str, *, wait: float = 300, shutdown_timeout: float | None = None,
           expected_profile_revision: str | None = None,
           expected_source_sha256: str | None = None,
           die_with_pid: int | None = None, on_status=None) -> dict:
@@ -627,8 +718,15 @@ def start(name: str, *, wait: float = 300, shutdown_timeout: float = 30,
     (memory was short then) is proven by this start: ready clears that; a failure of the engine itself goes back to the previous engine and starts
     once more, within the same wait. Never a loop: one switch back, and only for that engine."""
     began = time.monotonic()
+    if shutdown_timeout is None:
+        shutdown_timeout = default_shutdown_timeout_s()
     kw = dict(shutdown_timeout=shutdown_timeout, expected_profile_revision=expected_profile_revision,
               expected_source_sha256=expected_source_sha256, die_with_pid=die_with_pid, on_status=on_status)
+    try:
+        from strata_control import updater
+        updater.expire_fallback_pin()                   # Strata's own fallback pin does not outlive a newer engine: that one is tried by this start (and falls back once more if it fails)
+    except Exception:                                   # noqa: BLE001 - never a reason not to start
+        pass
     result = _start_once(name, wait=wait, **kw)
     try:
         from strata_control import updater
@@ -684,10 +782,22 @@ def _start_once(name: str, *, wait: float = 300, shutdown_timeout: float = 30,
             not re.fullmatch(r"[0-9a-f]{64}", expected_source_sha256)):
         raise ProfileError("expected source digest must be 64 lowercase hex characters")
     _refuse_deepseek(name)                             # before anything is written or started (strata_control/retired.py)
+    pre_source = None
+    pre_api_key = None
+    try:
+        _prof, _ = profiles.load(name)
+        pre_source = Path(_prof["source_config"])
+        pre_api_key = _nonempty_api_key(pre_source)
+    except Exception:                                  # noqa: BLE001 - validated below by _check_start_candidate
+        pass
     changed_from, changed_to = _repair_config_paths(name)
+    if pre_source is not None:
+        _assert_api_key_intact(pre_source, pre_api_key)
     if changed_from is not None and expected_source_sha256 == changed_from:
         expected_source_sha256 = changed_to              # (the caller planned on the file as it was; Strata rewrote it, the caller did not)
     plan, _ = _check_start_candidate(name, expected_profile_revision, expected_source_sha256)
+    if pre_source is not None:
+        _assert_api_key_intact(pre_source, pre_api_key)
     on_status = _progress(on_status, {"ok": True, "profile": name, "state": "starting", "phase": "checking_engine"})
     _engine_preflight(plan)                # hashes every engine file (1.4 GB or more): minutes on a slow disk, no owner exists yet
     _, _, log_path = _paths(name)
@@ -701,6 +811,7 @@ def _start_once(name: str, *, wait: float = 300, shutdown_timeout: float = 30,
         procs.end_leftovers(profile=name)               # a server or engine a lost owner left behind (verified one by one)
         if _read_state(name) is not None:
             _recover_stale(name, wait=wait)
+        _rotate_log(log_path)
         descriptor = os.open(log_path, flags, 0o600)
         with os.fdopen(descriptor, "ab") as stream:
             command = [sys.executable, "-m", "strata_control.runtime", "--host", name,
@@ -728,6 +839,19 @@ def _start_once(name: str, *, wait: float = 300, shutdown_timeout: float = 30,
     if wait == 0:
         return {"ok": True, "profile": name, "state": "starting", "plan": plan}
     return _await_start(name, wait, on_status)
+
+
+MAX_LOG_BYTES = 10 * 1024 * 1024
+
+
+def _rotate_log(path: Path, max_bytes: int = MAX_LOG_BYTES) -> None:
+    """Rotate `<log>` to `<log>.1` (overwriting `<log>.1`) when its size exceeds `max_bytes` (10 MB), bounding logs to <= 20 MB."""
+    try:
+        st = path.lstat()
+        if not path.is_symlink() and st.st_size > max_bytes:
+            os.replace(path, path.with_name(path.name + ".1"))
+    except OSError:
+        pass
 
 
 def _await_start(name: str, wait: float, on_status=None) -> dict:
@@ -1045,6 +1169,7 @@ class Host:
             flags |= os.O_NOFOLLOW
         log = self.state_path.parent / f"{self.name}.server.log"
         self._mark_child("launching")
+        _rotate_log(log)
         descriptor = os.open(log, flags, 0o600)
         # POSIX: an inherited pipe with one writer (this host). Windows: the server's standard input is that pipe.
         reader, writer = (None, None) if WINDOWS else os.pipe()
@@ -1207,7 +1332,7 @@ class Host:
         else:
             child.send_signal(signal.SIGTERM)
         try:
-            code = child.wait(timeout=self.shutdown_timeout + STOP_KILL_GRACE)
+            code = child.wait(timeout=effective_stop_wait_s(self.shutdown_timeout))
         except subprocess.TimeoutExpired:
             self._kill_child_tree()
             try:
@@ -1220,8 +1345,34 @@ class Host:
         self._close_owner_pipe()
         if self.ready_path is not None:
             self.ready_path.unlink(missing_ok=True)
+        if code != 0 and self._port_let_go(STOP_SETTLE):
+            # the server ended on its way down with a code (the engine under it was still closing) and the port is free: it is stopped
+            return {"ok": True, "state": "stopped", "exit_code": 0, "server_exit_code": code}
         return {"ok": code == 0, "state": "stopped" if code == 0 else "failed",
                 "exit_code": code, "error": None if code == 0 else "server_stop_failed"}
+
+    def _port_let_go(self, wait: float) -> bool:
+        """True once nothing answers on the server's port (checked for up to `wait` seconds); False while something still listens, or when the port is not known."""
+        try:
+            host = self.args[self.args.index("--host") + 1]
+            port = int(self.args[self.args.index("--port") + 1])
+            host = "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
+        except (ValueError, IndexError, TypeError):
+            return False
+        end = time.monotonic() + wait
+        while True:
+            try:
+                # Windows answers a connect to a closed loopback port only after about 2 s (it sends the SYN again first), so a 1 s wait would
+                # call a free port "held" for ever; 3 s is past that and still short of STOP_SETTLE.
+                with socket.create_connection((host, port), timeout=3.0 if WINDOWS else 1.0):
+                    pass
+            except TimeoutError:                             # something holds the port but does not answer (a full backlog): it is not let go
+                pass
+            except OSError:
+                return True
+            if time.monotonic() >= end:
+                return False
+            time.sleep(0.25)
 
     def _close_owner_pipe(self) -> None:
         if self.owner_write_fd is not None:
@@ -1541,6 +1692,22 @@ class Host:
             self.starting = False
             self.phase = None
 
+    def _remove_own_state(self) -> None:
+        """A reader may briefly hold the state file open after the Windows lease closes."""
+        deadline = time.monotonic() + 1.0
+        while True:
+            try:
+                current = _read_state(self.name)
+                if current and current.get("token") == self.token:
+                    self.state_path.unlink(missing_ok=True)
+                return
+            except ProfileError:
+                return
+            except PermissionError as error:
+                if not WINDOWS or not private_files.is_sharing_violation(error) or time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.02)
+
     def serve(self) -> int:
         activity_lease = acquire_activity_lease(shared=True)
         listener = owner_transport.Listener(self.socket_path, timeout=1.0)
@@ -1624,12 +1791,7 @@ class Host:
                 _unlock_file(self.state_fd)
                 os.close(self.state_fd)
                 self.state_fd = None
-            try:
-                current = _read_state(self.name)
-                if current and current.get("token") == self.token:
-                    self.state_path.unlink(missing_ok=True)
-            except ProfileError:
-                pass
+            self._remove_own_state()
             if not owner_transport.WINDOWS:
                 # POSIX leaves a socket file behind; Windows leaves nothing (the listener's close
                 # releases the port). `Listener.close()` already unlinks the POSIX path, so this is

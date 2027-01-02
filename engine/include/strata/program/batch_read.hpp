@@ -27,6 +27,24 @@ inline int64_t batch_read_piece(bool batch, bool piped, bool layer_split, bool b
     return chunks_per_piece > 0 ? chunk * chunks_per_piece : 0;
 }
 
+/// Opt-in (STRATA_BATCH_ITL_TARGET_MS): the piece of a one-GPU --batch read while a slot decodes, capped so one piece
+/// takes about target_ms.  The slots stop for a whole piece (they decode between pieces), so the piece's time is their
+/// longest gap; a 16K chunk at ~18K tok/s is ~0.9 s.  The cap is target_ms x tok_s (the read's measured rate), at least
+/// min_tokens (pieces under the expert stream floor would take the staged walk), at most the chunk, rounded down to
+/// `align` tokens.  Returns the chunk itself when the target or the rate is not set.  The idea of sizing prefill
+/// pieces from a latency budget is Perence's "compute+BW chunk sizing" (MIT, github.com/PcificLtd/perence) and vLLM's
+/// chunked-prefill token budget (Apache-2.0); this is written fresh for Strata's time-interleaved batch.
+inline int64_t busy_piece_cap(int64_t chunk, double target_ms, double tok_s, int64_t min_tokens, int64_t align) {
+    chunk = std::max<int64_t>(chunk, 1);
+    if (!(target_ms > 0.0) || !(tok_s > 0.0)) return chunk;
+    align = std::max<int64_t>(align, 1);
+    const double want = target_ms * tok_s / 1000.0;
+    int64_t c = want >= (double) chunk ? chunk : (int64_t) want;
+    c = c / align * align;
+    c = std::max(c, std::max<int64_t>(min_tokens, 1));
+    return std::min(c, chunk);
+}
+
 /// What a configuration has that keeps the concurrent read (STRATA_PIPED_CONCURRENT=1) off.
 struct ConcurrentReadSetup {
     bool prefill_help = false;      ///< STRATA_PREFILL_HELP: the idle stage's help allocates on the read's thread

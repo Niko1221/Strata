@@ -36,7 +36,7 @@ struct FusedGrArgs {
     float eps = 1e-6f;
     float* lo = nullptr;               ///< workspace, hc_lr floats
     float* rs = nullptr;               ///< workspace, hc floats
-    float* inject_out = nullptr;       ///< hc floats (when w_inject)
+    float* inject_out = nullptr;       ///< hc floats (when w_inject or q8_inject)
     float* mixed = nullptr;            ///< n_embd
     /// S23 experiment (STRATA_HC_Q8=1): the GGUF's Q8_0 projections (null: the BF16 ones above); fused_gr_read_multi
     /// only
@@ -62,6 +62,11 @@ void fused_gr_read(const FusedGrArgs& a, void* stream);
 /// The inverse for a path with no Q8 kernel: bf16 (round to nearest even) of d * q for `n_blocks` Q8_0 blocks.
 void fused_gr_dequant_q8_0(const uint8_t* q8, uint16_t* bf16, int64_t n_blocks, void* stream);
 void fused_gr_quantize_q8_0(const uint16_t* bf16, uint8_t* out, int64_t n_blocks, void* stream);
+/// Opt-in STRATA_HC_SOA128=1 (CUDA sm_80+ q4_lite): in-place warp-coalesced 16B SoA repack of Q8_0
+/// hyper-connection projections (+0.0 MiB VRAM). Returns true if repacked and registered.
+bool fused_gr_hc_soa128_enabled();
+bool fused_gr_hc_soa128_repack_inplace(uint8_t* q8_dev, int64_t ne0, int64_t ne1, bool is_up, void* stream);
+void fused_gr_hc_soa128_unregister(const void* q8_dev);
 
 /// Plan v0.3 P6: the same read for up to 8 tokens that share the weights (a verify window): the weights are read
 /// once for all of them.  `a[t]` is token t's arguments (its own R, pending write, lo, rs, inject, mixed; the four
@@ -74,6 +79,16 @@ constexpr int kFusedGrWideT = kWindowMaxT;
 /// Returns true when it also wrote the q8_1 images (every token's q8_mixed set and this read supports it).
 bool fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, void* stream,
                          unsigned long long* stamp_buf = nullptr, int stamp_i0 = 0);
+/// True when the single-pass wide BF16 TC hyper-connection read (T = 9..24, or up to 32 with NG4/SM120) is active in this build and runtime.
+bool fused_gr_bf16tc_wide_active() noexcept;
+/// True when the opt-in 170-SM BF16 TC hyper-connection path (STRATA_HC_BF16TC_SM120=1/2) is active.
+bool fused_gr_bf16tc_sm120_active() noexcept;
+/// Maximum single-pass token count for the BF16 TC wide path (0 when inactive, else 16, 24, or 32).
+int fused_gr_bf16tc_wide_cap() noexcept;
+/// Pre-warm BF16 TC device allocations (fused reduction counters and NG=4 dynamic SMEM opt-in) outside graph capture.
+void fused_gr_bf16tc_prewarm(void* stream = nullptr);
+/// Opt-in self-test comparing STRATA_HC_BF16TC_SM120=1/2 bit-for-bit (0-ULP) against STRATA_HC_BF16TC=1 across T=1..64.
+bool fused_gr_bf16tc_sm120_selftest(bool verbose = true);
 
 /// The bench only: the AMD latency-hidden kernels on (1) or off (0); -1 = STRATA_GR_FAST.
 void fused_gr_set_fast(int on);

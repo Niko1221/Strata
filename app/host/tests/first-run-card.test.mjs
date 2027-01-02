@@ -9,7 +9,7 @@ import { build } from 'esbuild';
 const source = readFileSync(fileURLToPath(new URL('../src/components/EngineFirstRun.tsx', import.meta.url)), 'utf8').replace(/\r\n/g, '\n');
 
 test('the first-run screen takes its card from firstRunCard', () => {
-  assert.match(source, /import \{ firstRunCard \} from '\.\.\/lib\/first-run-card';/);
+  assert.match(source, /import \{ firstRunCard(?:, [A-Za-z]+)* \} from '\.\.\/lib\/first-run-card';/);
   const line = source.slice(source.indexOf('function gpuLine('), source.indexOf('\n}\n', source.indexOf('function gpuLine(')));
   assert.match(line, /const first = firstRunCard\(info\.gpus\);/);
 });

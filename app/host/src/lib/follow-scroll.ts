@@ -12,7 +12,9 @@ export interface Scroller { scrollHeight: number; scrollTop: number; clientHeigh
 /** Pixels of slack that still count as "at the bottom" (the same as `atBottom` in reasoning.ts). */
 export const FOLLOW_SLACK = 24;
 /** Past this far from the bottom the "jump to latest" button is offered. */
-export const PILL_DISTANCE = 400;
+export const PILL_DISTANCE = 64;
+/** Past this far from the bottom any scroll detaches even without recent input (e.g. a jump or scrollbar drag). */
+export const DETACH_DISTANCE = 400;
 /** A scroll this soon after the reader's own input was the reader's. */
 export const INPUT_WINDOW_MS = 400;
 
@@ -20,14 +22,14 @@ export const distanceFromBottom = (el: Scroller): number => el.scrollHeight - el
 
 /**
  * Whether the chat should keep following after a scroll event.
- * - back at the bottom: follow again;
+ * - back at the bottom: follow again, except when streaming and already detached (prevents both passive scroll clamps and gentle <24px upward trackpad scrolls from yanking back);
  * - the reader moved it (a wheel, finger, key or the scrollbar a moment ago) and it is not at the bottom: let go;
  * - far away whatever moved it (a jump): let go;
  * - otherwise (the page grew under a following reader and no input came): keep the state it had.
  */
-export function followAfterScroll(distance: number, wasFollowing: boolean, msSinceInput: number): boolean {
-  if (distance <= FOLLOW_SLACK) return true;
-  if (msSinceInput <= INPUT_WINDOW_MS || distance > PILL_DISTANCE) return false;
+export function followAfterScroll(distance: number, wasFollowing: boolean, msSinceInput: number, streaming = false): boolean {
+  if (distance <= FOLLOW_SLACK) return !streaming || wasFollowing;
+  if (msSinceInput <= INPUT_WINDOW_MS || distance > DETACH_DISTANCE) return false;
   return wasFollowing;
 }
 

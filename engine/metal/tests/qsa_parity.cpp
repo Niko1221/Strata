@@ -55,8 +55,8 @@ int main(int argc, char** argv) {
                 ik = cx.alloc(4 * (size_t)NC * ID), qn = cx.alloc(4 * QD), kn = cx.alloc(4 * QD), iqn = cx.alloc(4 * ID),
                 ikn = cx.alloc(4 * ID), cs = cx.alloc(8 * (size_t)(MAXC + 16) * 32), qcur = cx.alloc(4 * MAXT * QH * QD),
                 qidx = cx.alloc(4 * MAXT * IH * ID), kq = cx.alloc((size_t)MAXC * QKV * QD), vq = cx.alloc((size_t)MAXC * QKV * QD),
-                ksc = cx.alloc(2 * (size_t)MAXC * QKV * 4), vsc = cx.alloc(2 * (size_t)MAXC * QKV * 4), tail = cx.alloc(4 * 4 * ID),
-                dead = cx.alloc(4 * ID), pooled = cx.alloc(4 * (size_t)MB * ID), scores = cx.alloc(4 * (size_t)MAXT * MB),
+                ksc = cx.alloc(2 * (size_t)MAXC * QKV * 4), vsc = cx.alloc(2 * (size_t)MAXC * QKV * 4), tail = cx.alloc(16 * 4 * ID),
+                dead = cx.alloc(4 * ID), pooled = cx.alloc(2 * (size_t)MB * ID), scores = cx.alloc(4 * (size_t)MAXT * MB),
                 ids = cx.alloc(4 * MAXT * BUDGET), part = cx.alloc(4 * (size_t)MAXT * 2 * NCH * QH * (QD + 2)),
                 xp = cx.alloc(4 * (4 * MAXT * QH * QD + MAXT * QH * QD / 16));
     ref::Rng r(23);
@@ -213,10 +213,10 @@ int main(int argc, char** argv) {
                 m[i] = (((ik.as<float>()[(4 * b) * ID + i] + ik.as<float>()[(4 * b + 1) * ID + i]) +
                          ik.as<float>()[(4 * b + 2) * ID + i]) + ik.as<float>()[(4 * b + 3) * ID + i]) * 0.25f;
             normrope(m.data(), ikn.as<float>(), ID, 4 * b, true, o);
-            for (int i = 0; i < ID; ++i) ep.add(pooled.as<float>()[b * ID + i], o[i]);
+            for (int i = 0; i < ID; ++i) ep.add(h2f(pooled.as<uint16_t>()[b * ID + i]), o[i]);
         }
         // int8 quantization error is ~1/254 of max|x| per group: the KV check is a quantization tolerance
-        const bool ok = eq.l2() < 1e-5 && ei.l2() < 1e-5 && ep.l2() < 1e-5 && ekv.l2() < 6e-3;
+        const bool ok = eq.l2() < 1e-5 && ei.l2() < 1e-5 && ep.l2() < 1e-3 && ekv.l2() < 6e-3;
         fails += !ok;
         std::printf("prep: q rel L2 %.2e, indexer q %.2e, pooled keys %.2e, K int8 (vs float) %.2e  %s\n", eq.l2(),
                     ei.l2(), ep.l2(), ekv.l2(), ok ? "PASS" : "FAIL");
@@ -228,11 +228,13 @@ int main(int argc, char** argv) {
         for (int t = 0; t < NT; ++t) {
             const int n_kv = P + t + 1, n_bid = n_kv / 4;
             for (int b = 0; b <= n_bid; ++b) {
-                const float* key = b == n_bid ? dead.as<float>() : pooled.as<float>() + b * ID;
                 double s = 0;
                 for (int h = 0; h < IH; ++h) {
                     double d = 0;
-                    for (int i = 0; i < ID; ++i) d += (double)qidx.as<float>()[(t * IH + h) * ID + i] * key[i];
+                    for (int i = 0; i < ID; ++i) {
+                        const double kv = (b == n_bid) ? (double)dead.as<float>()[i] : (double)h2f(pooled.as<uint16_t>()[b * ID + i]);
+                        d += (double)qidx.as<float>()[(t * IH + h) * ID + i] * kv;
+                    }
                     s += std::max(d, 0.0);
                 }
                 if (b == n_bid && (n_kv & 3)) {
@@ -305,6 +307,46 @@ int main(int argc, char** argv) {
         fails += !ok;
         std::printf("attention + gate: rel L2 %.2e  %s\n", eo.l2(), ok ? "PASS" : "FAIL");
     }
+#if defined(STRATA_Q4_LITE)
+    // ---- top-k NaN ordering guard (qsa_topk): +qNaN/+sNaN/-qNaN must sort below -Inf and +Inf (#11956)
+    {
+        mtl::Pipeline ptopk_v1 = cx.pipeline(lib, "qsa_topk");
+        const int n_kv = std::max(P, BUDGET + 256);
+        const int n_blocks = n_kv / 4 + 1;
+        const int nan_max_cells = ((n_kv + 64) / 4) * 4;
+        const int nan_stride = nan_max_cells / 4 + 2;
+        mtl::Buffer sc_nan = cx.alloc(4 * (size_t)nan_stride);
+        mtl::Buffer id_nan = cx.alloc(4 * (size_t)BUDGET);
+        std::memset(sc_nan.ptr, 0, sc_nan.bytes);
+        std::memset(id_nan.ptr, 0, id_nan.bytes);
+        for (int b = 0; b < n_blocks; ++b) sc_nan.as<float>()[b] = float(b) * 0.01f;
+        auto put_bits = [&](int b, uint32_t bits) {
+            std::memcpy(sc_nan.as<float>() + b, &bits, sizeof(bits));
+        };
+        put_bits(1, 0x7fc00000u);   // +qNaN
+        put_bits(2, 0x7f800001u);   // +sNaN
+        put_bits(3, 0xffc00000u);   // -qNaN
+        put_bits(4, 0xff800000u);   // -Inf
+        put_bits(5, 0x7f800000u);   // +Inf
+        QsaArgs a{(uint32_t)(n_kv - 1), 0u, (uint32_t)nan_max_cells, 1u, 1e-6f};
+        mtl::Dispatch dk;
+        dk.p = &ptopk_v1;
+        dk.args = {mtl::Arg::B(sc_nan), mtl::Arg::B(id_nan), mtl::Arg::V(a)};
+        dk.grid[0] = 1;
+        dk.tg[0] = 1024;
+        cx.run({dk});
+        int nan_cells = 0, posinf_cells = 0;
+        for (int i = 0; i < BUDGET; ++i) {
+            const int b = id_nan.as<int>()[i] / 4;
+            if (b == 1 || b == 2 || b == 3) ++nan_cells;
+            if (b == 5) ++posinf_cells;
+        }
+        const bool ok = (nan_cells == 0 && posinf_cells == 4);
+        fails += !ok;
+        std::printf("top-k NaN guard (n_kv=%d, bud=%d): nan_cells=%d posinf_cells=%d  %s\n",
+                    n_kv, BUDGET, nan_cells, posinf_cells, ok ? "PASS" : "FAIL");
+    }
+#endif
     std::printf("%s\n", fails ? "SOME FAILED" : "ALL PASS");
     return fails ? 1 : 0;
 }

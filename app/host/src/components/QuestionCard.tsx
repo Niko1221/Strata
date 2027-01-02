@@ -9,22 +9,23 @@ import { answerComplete, answeredCount, toAnswers, type AgentAsk, type AgentQues
 
 type Draft = Record<string, { selected: string[]; custom: string }>;
 
+// Drafts follow the actual pending question object. Reusing an external call ID
+// in another session cannot resurrect an answer or keep resolved prompts alive.
+const answerDrafts = new WeakMap<AgentAsk, Draft>();
 export function QuestionCard({ sessionId, ask }: { sessionId: string; ask: AgentAsk }) {
-    const [draft, setDraft] = useState<Draft>({});
+    const [draft, setDraft] = useState<Draft>(() => answerDrafts.get(ask) ?? {});
+    useEffect(() => { answerDrafts.set(ask, draft); }, [ask, draft]);
     const [busyMode, setBusyMode] = useState<'send' | 'skip' | 'stop' | null>(null);
     const [problem, setProblem] = useState('');
+    const [minimized, setMinimized] = useState(false);
     const busy = busyMode !== null;
     const inputRefs = useRef<Record<string, HTMLInputElement | null>>({});
     const cardRef = useRef<HTMLElement | null>(null);
     const ime = useRef(createImeGuard());
 
-    // Auto-focus the first question's answer field when the card appears so typing lands directly in the card (#6668).
+    // Bring the question card gently into view when it appears, without stealing focus into the fallback text field (#6668).
     useEffect(() => {
-        const first = ask.questions[0];
-        if (!first) return;
         const frame = requestAnimationFrame(() => {
-            const input = inputRefs.current[first.id];
-            if (input && !input.disabled) input.focus({ preventScroll: true });
             cardRef.current?.scrollIntoView?.({ block: 'nearest' });
         });
         return () => cancelAnimationFrame(frame);
@@ -73,7 +74,7 @@ export function QuestionCard({ sessionId, ask }: { sessionId: string; ask: Agent
     }
 
     function onOptionKeyDown(e: React.KeyboardEvent<HTMLButtonElement>, groupEl: HTMLDivElement | null) {
-        if (!groupEl) return;
+        if (!groupEl || e.altKey || e.ctrlKey || e.metaKey || e.nativeEvent.isComposing) return;
         const buttons = Array.from(groupEl.querySelectorAll<HTMLButtonElement>('button.askq__opt:not(:disabled)'));
         const idx = buttons.indexOf(e.currentTarget);
         if (idx < 0 || !buttons.length) return;
@@ -84,7 +85,10 @@ export function QuestionCard({ sessionId, ask }: { sessionId: string; ask: Agent
         else if (e.key === 'End') next = buttons.length - 1;
         if (next >= 0) {
             e.preventDefault();
-            buttons[next].focus();
+            const focus = buttons[next];
+            focus.focus();
+            // The radio group has one Tab stop. Arrows select, while checkboxes stay independent.
+            if (focus.getAttribute('role') === 'radio' && focus.getAttribute('aria-checked') !== 'true') focus.click();
         }
     }
 
@@ -105,10 +109,29 @@ export function QuestionCard({ sessionId, ask }: { sessionId: string; ask: Agent
         }
     }
 
-    return <section ref={cardRef} className="askcard askq" role="region" aria-label={tr("The assistant has a question for you")} data-count={ask.questions.length}>
-      {ask.agentName && <p className="xs muted askq__agent">{ask.agentName}</p>}
+    return <section ref={cardRef} className="askcard askq" role="region" aria-label={tr("The assistant has a question for you")} data-count={ask.questions.length} data-minimized={minimized || undefined}>
       <div className="askq__list">
-        {ask.questions.map((q, qi) => {
+        <button
+          type="button"
+          className={minimized ? "askq__bar" : "st-btn st-btn--icon askq__toggle"}
+          aria-expanded={!minimized}
+          aria-label={minimized ? undefined : tr("Minimize question")}
+          title={tr(minimized ? "Expand question" : "Minimize question")}
+          onClick={() => setMinimized(v => !v)}
+        >
+          {minimized ? <>
+            <span className="askcard__icon"><Icon name="chat" size={16}/></span>
+            <span className="askq__bar-title">
+              {ask.agentName ? <span className="xs muted">{ask.agentName} · </span> : null}
+              {ask.questions[0]?.question ?? tr("Question waiting for your answer")}
+            </span>
+            {multiQuestion && <span className="xs muted askq__progress">{doneCount} / {ask.questions.length}</span>}
+            <span className="small">{tr("Show")}</span>
+            <Icon name="expand" size={16}/>
+          </> : <Icon name="contract" size={16}/>}
+        </button>
+        {!minimized && ask.agentName && <p className="xs muted askq__agent">{ask.agentName}</p>}
+        {!minimized && ask.questions.map((q, qi) => {
           const cur = current(q);
           const hasSelection = cur.selected.length > 0;
           return <div className="askq__item" key={`${q.id}-${qi}`}>
@@ -126,8 +149,11 @@ export function QuestionCard({ sessionId, ask }: { sessionId: string; ask: Agent
             </div>
             {q.options.length ? <div className="askq__opts" role={q.multiSelect ? 'group' : 'radiogroup'} aria-label={q.question}>{q.options.map((o, oi) => {
               const on = cur.selected.includes(o.label);
-              return <button type="button" key={`${o.label}-${oi}`} role={q.multiSelect ? 'checkbox' : 'radio'} aria-checked={on} className="askq__opt" data-multi={q.multiSelect || undefined} data-on={on || undefined} disabled={busy} onKeyDown={e => onOptionKeyDown(e, e.currentTarget.parentElement as HTMLDivElement)} onClick={() => pick(q, o.label)}>
-                <span className={q.multiSelect ? 'askq__indicator askq__indicator--check' : 'askq__indicator askq__indicator--radio'} aria-hidden="true">{on && q.multiSelect ? <Icon name="check" size={12}/> : null}</span>
+              return <button type="button" key={`${o.label}-${oi}`} role={q.multiSelect ? 'checkbox' : 'radio'}
+                tabIndex={q.multiSelect || (hasSelection ? on : oi === 0) ? 0 : -1}
+                aria-checked={on} className="askq__opt" data-multi={q.multiSelect || undefined} data-on={on || undefined}
+                disabled={busy} onKeyDown={e => onOptionKeyDown(e, e.currentTarget.parentElement as HTMLDivElement)} onClick={() => pick(q, o.label)}>
+                <span className={q.multiSelect ? 'askq__indicator askq__indicator--check' : 'askq__indicator askq__indicator--radio'} aria-hidden="true">{on && q.multiSelect ? <Icon name="check" size={16}/> : null}</span>
                 <span className="askq__opt-body"><span>{o.label}</span>{o.description ? <small className="muted">{o.description}</small> : null}</span>
               </button>;
             })}</div> : null}
@@ -148,13 +174,15 @@ export function QuestionCard({ sessionId, ask }: { sessionId: string; ask: Agent
           </div>;
         })}
       </div>
-      {problem ? <p className="small inline-error askq__problem" role="alert">{problem}</p> : null}
-      <div className="askq__acts">
-        <Btn size="sm" icon="stop" variant="secondary" disabled={busy} title={tr("Stop the assistant now")} onClick={onStop}>{busyMode === 'stop' ? tr("Stopping…") : tr("Stop")}</Btn>
-        <span className="spacer"/>
-        {multiQuestion ? <span className="xs muted askq__progress" aria-live="polite">{doneCount} / {ask.questions.length}</span> : null}
-        <Btn size="sm" disabled={busy} title={tr("Skip this question and let the assistant continue")} onClick={() => void send(true)}>{busyMode === 'skip' ? tr("Skipping…") : tr("Skip")}</Btn>
-        <Btn variant="primary" size="sm" disabled={busy || !complete} onClick={() => void send(false)}>{busyMode === 'send' ? tr("Sending…") : tr("Send answer")}</Btn>
-      </div>
+      {!minimized && <>
+        {problem ? <p className="small inline-error askq__problem" role="alert">{problem}</p> : null}
+        <div className="askq__acts">
+          <Btn size="sm" icon="stop" variant="danger" disabled={busy} title={tr("Stop the assistant now")} onClick={onStop}>{busyMode === 'stop' ? tr("Stopping…") : tr("Stop task")}</Btn>
+          <span className="spacer"/>
+          {multiQuestion ? <span className="xs muted askq__progress" aria-live="polite">{doneCount} / {ask.questions.length}</span> : null}
+          <Btn size="sm" variant="ghost" disabled={busy} title={tr("Skip this question and let the assistant continue")} onClick={() => void send(true)}>{busyMode === 'skip' ? tr("Skipping…") : tr("Skip")}</Btn>
+          <Btn variant="primary" size="sm" disabled={busy || !complete} onClick={() => void send(false)}>{busyMode === 'send' ? tr("Sending…") : tr("Send answer")}</Btn>
+        </div>
+      </>}
     </section>;
 }

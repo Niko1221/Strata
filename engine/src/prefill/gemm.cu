@@ -1,11 +1,21 @@
 // src/prefill/gemm.cu - see include/strata/prefill/gemm.hpp.
 #include "strata/prefill/gemm.hpp"
+#if !defined(__HIPCC__)
+#include "dense_dp4a.cuh"
+#endif
 #include "strata/kernels/dequant_bf16.hpp"
 #include "strata/core/arch_defaults.hpp"   // prompt_f16_resolve (inline)
 #include "strata/core/emulate.hpp"
+#include "strata/core/r9700_q4_pf.hpp"
+#if defined(STRATA_HALO_Q4_BUILD)
+#include "strata/core/halo_q4.hpp"
+#endif
 #if defined(STRATA_PREFILL_MMQ) && defined(__HIPCC__)
 #include "strata/prefill/mmq_ids_margin.hpp"
 #include "strata/prefill/moe_mmq.hpp"
+#endif
+#if !defined(__HIPCC__) || defined(STRATA_PREFILL_MMQ)
+#include "strata/kernels/native_mmvq.hpp"   // native_q8_0_is_inplace
 #endif
 
 #ifdef STRATA_USE_HIP
@@ -15,15 +25,27 @@
 #include <cublas_v2.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+// After <cuda_runtime.h>: gemm_r9700.inc uses the CUDA names (cudaGetDevice, cudaSuccess, cudaStream_t and
+// the <<<>>> launch). In a HIP build those come from platform/hip_compat/strata_hip.h, which
+// <cuda_runtime.h> pulls in - so included before it, the file does not compile in ANY HIP build.
+#include "gemm_r9700.inc"
 #if !defined(__HIPCC__)
+#ifdef STRATA_RTX30_CUDA
+#include "strata/core/rtx30_q4.hpp"
+#include "strata/kernels/dense_i8_tc.hpp"
+#endif  // STRATA_RTX30_CUDA
 #include "strata/prefill/dense_fp4_tc.hpp"
 #endif
 #if !defined(__HIPCC__) && defined(STRATA_CUBLASLT_MXFP8)
+#ifdef STRATA_RTX30_CUDA
+#include "gemm_ampere_i8.cuh"
+#endif  // STRATA_RTX30_CUDA
 #include "gemm_mxfp8.cuh"
 #endif
 
 #include <algorithm>
 #include <atomic>
+#include <set>
 
 #if defined(__HIPCC__) && defined(STRATA_HIPBLASLT_AVAILABLE)
 // The HIP compatibility shim maps CUDA shuffle spellings to Strata helpers.
@@ -84,6 +106,224 @@
 
 namespace strata::prefill {
 namespace {
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+// Per-row symmetric FP16 -> INT8 quantization + in-place INT32 -> FP32 rescale for STRATA_PF_GEMM_W8A8=1.
+__device__ __forceinline__ unsigned f16x2_nonfinite(uint32_t u) {
+    return (((u & 0x7C00u) == 0x7C00u) || ((u & 0x7C000000u) == 0x7C000000u)) ? 1u : 0u;
+}
+
+__global__ void quant_f16_to_i8_rows_kernel(const __half* __restrict__ src, int8_t* __restrict__ dst,
+                                            float* __restrict__ scales, int64_t rows, int64_t cols) {
+    const int64_t r = blockIdx.x;
+    if (r >= rows) return;
+    const __half* sr = src + r * cols;
+    int8_t* dr = dst + r * cols;
+    __shared__ float sm[8];
+    __shared__ unsigned sm_bad[8];
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    if (cols == 2048 || cols == 4096) {
+        // Fast single-pass register path: 256 threads x 8 (or 16) halves via uint4 loads (halves DRAM reads).
+        const int n_u4 = (cols == 2048) ? 1 : 2;
+        const uint4* sr8 = reinterpret_cast<const uint4*>(sr);
+        uint2* dr8 = reinterpret_cast<uint2*>(dr);
+        float v[16];
+        float amax = 0.0f;
+        unsigned bad = 0u;
+#pragma unroll
+        for (int k = 0; k < n_u4; ++k) {
+            const uint4 raw = sr8[k * 256 + threadIdx.x];
+            bad |= f16x2_nonfinite(raw.x) | f16x2_nonfinite(raw.y) | f16x2_nonfinite(raw.z) | f16x2_nonfinite(raw.w);
+            const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&raw.x));
+            const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&raw.y));
+            const float2 f2 = __half22float2(*reinterpret_cast<const __half2*>(&raw.z));
+            const float2 f3 = __half22float2(*reinterpret_cast<const __half2*>(&raw.w));
+            v[k * 8 + 0] = f0.x; v[k * 8 + 1] = f0.y; v[k * 8 + 2] = f1.x; v[k * 8 + 3] = f1.y;
+            v[k * 8 + 4] = f2.x; v[k * 8 + 5] = f2.y; v[k * 8 + 6] = f3.x; v[k * 8 + 7] = f3.y;
+            amax = fmaxf(amax, fmaxf(fmaxf(fabsf(f0.x), fabsf(f0.y)), fmaxf(fabsf(f1.x), fabsf(f1.y))));
+            amax = fmaxf(amax, fmaxf(fmaxf(fabsf(f2.x), fabsf(f2.y)), fmaxf(fabsf(f3.x), fabsf(f3.y))));
+        }
+        for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+        const unsigned warp_bad = __any_sync(0xffffffffu, bad != 0u) ? 1u : 0u;
+        if (lane == 0) {
+            sm[warp] = amax;
+            sm_bad[warp] = warp_bad;
+        }
+        __syncthreads();
+        if (warp == 0) {
+            amax = lane < 8 ? sm[lane] : 0.0f;
+            const unsigned b = lane < 8 ? sm_bad[lane] : 0u;
+            for (int o = 4; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+            const unsigned row_bad = __any_sync(0xffffffffu, b != 0u) ? 1u : 0u;
+            if (lane == 0) {
+                sm[0] = amax;
+                sm_bad[0] = row_bad;
+            }
+        }
+        __syncthreads();
+        const bool nonfinite = sm_bad[0] != 0u;
+        const float row_amax = sm[0];
+        const float scale = nonfinite ? __int_as_float(0x7fc00000) : (row_amax / 127.0f);
+        const float inv = (!nonfinite && row_amax > 0.0f) ? (127.0f / row_amax) : 0.0f;
+        if (threadIdx.x == 0) scales[r] = scale;
+#pragma unroll
+        for (int k = 0; k < n_u4; ++k) {
+            uint2 out = make_uint2(0u, 0u);
+            if (!nonfinite) {
+                char4 c0, c1;
+                c0.x = (signed char) max(-127, min(127, __float2int_rn(v[k * 8 + 0] * inv)));
+                c0.y = (signed char) max(-127, min(127, __float2int_rn(v[k * 8 + 1] * inv)));
+                c0.z = (signed char) max(-127, min(127, __float2int_rn(v[k * 8 + 2] * inv)));
+                c0.w = (signed char) max(-127, min(127, __float2int_rn(v[k * 8 + 3] * inv)));
+                c1.x = (signed char) max(-127, min(127, __float2int_rn(v[k * 8 + 4] * inv)));
+                c1.y = (signed char) max(-127, min(127, __float2int_rn(v[k * 8 + 5] * inv)));
+                c1.z = (signed char) max(-127, min(127, __float2int_rn(v[k * 8 + 6] * inv)));
+                c1.w = (signed char) max(-127, min(127, __float2int_rn(v[k * 8 + 7] * inv)));
+                out.x = *reinterpret_cast<const uint32_t*>(&c0);
+                out.y = *reinterpret_cast<const uint32_t*>(&c1);
+            }
+            dr8[k * 256 + threadIdx.x] = out;
+        }
+        return;
+    }
+    float amax = 0.0f;
+    unsigned bad = 0u;
+    const int64_t cols2 = cols >> 1;
+    const uint32_t* sr2u = reinterpret_cast<const uint32_t*>(sr);
+    for (int64_t i = threadIdx.x; i < cols2; i += blockDim.x) {
+        const uint32_t raw = sr2u[i];
+        bad |= f16x2_nonfinite(raw);
+        const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&raw));
+        amax = fmaxf(amax, fmaxf(fabsf(f.x), fabsf(f.y)));
+    }
+    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+    const unsigned warp_bad = __any_sync(0xffffffffu, bad != 0u) ? 1u : 0u;
+    if (lane == 0) {
+        sm[warp] = amax;
+        sm_bad[warp] = warp_bad;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        amax = lane < 8 ? sm[lane] : 0.0f;
+        const unsigned b = lane < 8 ? sm_bad[lane] : 0u;
+        for (int o = 4; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+        const unsigned row_bad = __any_sync(0xffffffffu, b != 0u) ? 1u : 0u;
+        if (lane == 0) {
+            sm[0] = amax;
+            sm_bad[0] = row_bad;
+        }
+    }
+    __syncthreads();
+    const bool nonfinite = sm_bad[0] != 0u;
+    const float row_amax = sm[0];
+    const float scale = nonfinite ? __int_as_float(0x7fc00000) : (row_amax / 127.0f);
+    const float inv = (!nonfinite && row_amax > 0.0f) ? (127.0f / row_amax) : 0.0f;
+    if (threadIdx.x == 0) scales[r] = scale;
+    const int64_t cols4 = cols >> 2;
+    const uint2* sr4 = reinterpret_cast<const uint2*>(sr);
+    char4* dr4 = reinterpret_cast<char4*>(dr);
+    for (int64_t i = threadIdx.x; i < cols4; i += blockDim.x) {
+        char4 out = make_char4(0, 0, 0, 0);
+        if (!nonfinite) {
+            const uint2 raw = sr4[i];
+            const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&raw.x));
+            const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&raw.y));
+            out.x = (signed char) max(-127, min(127, __float2int_rn(f0.x * inv)));
+            out.y = (signed char) max(-127, min(127, __float2int_rn(f0.y * inv)));
+            out.z = (signed char) max(-127, min(127, __float2int_rn(f1.x * inv)));
+            out.w = (signed char) max(-127, min(127, __float2int_rn(f1.y * inv)));
+        }
+        dr4[i] = out;
+    }
+}
+
+__global__ void w8a8_rescale_i32_to_f32_kernel(float* __restrict__ Y, const float* __restrict__ w_scale,
+                                               const float* __restrict__ x_scale, int64_t T, int64_t N, int64_t ldy) {
+    const int64_t n4 = N >> 2;
+    const int64_t c4 = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (c4 >= n4) return;
+    const float4 ws = reinterpret_cast<const float4*>(w_scale)[c4];
+    for (int64_t t = blockIdx.y; t < T; t += gridDim.y) {
+        const float xs = x_scale[t];
+        float* row = Y + t * ldy + (c4 << 2);
+        const int4 iv = *reinterpret_cast<const int4*>(row);
+        float4 fv;
+        fv.x = (float) iv.x * ws.x * xs;
+        fv.y = (float) iv.y * ws.y * xs;
+        fv.z = (float) iv.z * ws.z * xs;
+        fv.w = (float) iv.w * ws.w * xs;
+        *reinterpret_cast<float4*>(row) = fv;
+    }
+}
+
+bool w8a8_arch_ok() {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    static std::atomic<int> ready[64];   // 0 = unchecked, 1 = ok (sm_75+), -1 = unsupported
+    int v = ready[dev].load(std::memory_order_acquire);
+    if (v == 0) {
+        int major = 0, minor = 0;
+        const bool ok = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
+                        (major > 7 || (major == 7 && minor >= 5));
+        if (!ok) (void) cudaGetLastError();
+        v = ok ? 1 : -1;
+        ready[dev].store(v, std::memory_order_release);
+    }
+    return v > 0;
+}
+
+bool run_w8a8_f16_prequant(cublasHandle_t handle, cudaStream_t stream, const int8_t* X_i8, const float* X_scale,
+                           const int8_t* W_i8, const float* W_scale, float* Y, int64_t T, int64_t N, int64_t K,
+                           int64_t ldy) {
+    if (handle == nullptr || X_i8 == nullptr || X_scale == nullptr || W_i8 == nullptr || W_scale == nullptr ||
+        Y == nullptr)
+        return false;
+    if (T <= 0 || N <= 0 || K <= 0 || (N & 3) != 0 || (K & 3) != 0) return false;
+    if (ldy <= 0) ldy = N;
+    if ((ldy & 3) != 0 || T > INT_MAX || N > INT_MAX || K > INT_MAX || ldy > INT_MAX) return false;
+    if ((((uintptr_t) X_i8 | (uintptr_t) X_scale | (uintptr_t) W_i8 | (uintptr_t) W_scale | (uintptr_t) Y) & 15u) != 0)
+        return false;
+    const int32_t i1 = 1, i0 = 0;
+    const cublasStatus_t st = cublasGemmEx(
+        handle, CUBLAS_OP_T, CUBLAS_OP_N, (int) N, (int) T, (int) K, &i1,
+        W_i8, CUDA_R_8I, (int) K, X_i8, CUDA_R_8I, (int) K, &i0, Y, CUDA_R_32I, (int) ldy,
+        CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT);
+    if (st != CUBLAS_STATUS_SUCCESS) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    const int64_t n4 = N >> 2;
+    const dim3 grid((unsigned) ((n4 + 255) / 256), (unsigned) std::min<int64_t>(T, 65535));
+    w8a8_rescale_i32_to_f32_kernel<<<grid, 256, 0, stream>>>(Y, W_scale, X_scale, T, N, ldy);
+    if (cudaGetLastError() != cudaSuccess) return false;
+    return true;
+}
+
+bool run_w8a8_f16(cublasHandle_t handle, cudaStream_t stream, const uint16_t* X, const int8_t* W_i8,
+                  const float* W_scale, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy, void* x_scratch,
+                  size_t x_scratch_bytes) {
+    if (handle == nullptr || X == nullptr || W_i8 == nullptr || W_scale == nullptr || Y == nullptr ||
+        x_scratch == nullptr)
+        return false;
+    if (T <= 0 || N <= 0 || K <= 0 || (N & 3) != 0 || (K & 3) != 0) return false;
+    if (ldy <= 0) ldy = N;
+    if ((ldy & 3) != 0 || T > INT_MAX || N > INT_MAX || K > INT_MAX || ldy > INT_MAX) return false;
+    if ((((uintptr_t) X | (uintptr_t) W_i8 | (uintptr_t) W_scale | (uintptr_t) Y | (uintptr_t) x_scratch) & 15u) != 0)
+        return false;
+    const size_t x_i8_bytes = ((size_t) T * (size_t) K + 255u) & ~size_t(255u);
+    const size_t x_s_bytes = (size_t) T * sizeof(float);
+    if (x_i8_bytes + x_s_bytes > x_scratch_bytes) return false;
+    int8_t* X_i8 = static_cast<int8_t*>(x_scratch);
+    float* X_scale = reinterpret_cast<float*>(static_cast<uint8_t*>(x_scratch) + x_i8_bytes);
+    quant_f16_to_i8_rows_kernel<<<(unsigned) T, 256, 0, stream>>>(
+        reinterpret_cast<const __half*>(X), X_i8, X_scale, T, K);
+    if (cudaGetLastError() != cudaSuccess) return false;
+    return run_w8a8_f16_prequant(handle, stream, X_i8, X_scale, W_i8, W_scale, Y, T, N, K, ldy);
+}
+#endif
 #if defined(__HIPCC__)
 // STRATA_F16_RANGE (gemm_set_f16_range): the largest |value| and the count beyond 65504 / non-finite, for the BF16
 // weights converted to FP16 (slot 0, bf16_to_f16_rows) and the FP16 GEMM outputs widened (slot 1, widen_rows_f16 -
@@ -213,9 +453,12 @@ struct HipLtState {
     size_t workspace_bytes = 0;
     strata::prefill::hipblaslt::TuningTable table;
     std::map<HipLtCallKey, HipLtCachedAlgo> cache;
+    std::map<HipLtCallKey, HipLtCachedAlgo> bf16_out_cache;
     uint64_t lt_launches = 0;
     uint64_t fallbacks = 0;
+    std::set<std::tuple<strata::prefill::hipblaslt::InputType, int, int, int, int>> tuned_shapes;
     std::set<std::tuple<strata::prefill::hipblaslt::InputType, int, int, int, int>> fallback_shapes;
+    bool summary_logged = false;
 
     ~HipLtState() {
         if (std::getenv("STRATA_HIPBLASLT_VERBOSE")) {
@@ -256,6 +499,22 @@ struct HipLtDescriptors {
             hipblasLtMatrixLayoutCreate(&a, type, k, n, k) != HIPBLAS_STATUS_SUCCESS ||
             hipblasLtMatrixLayoutCreate(&b, type, k, t, ldb > k ? ldb : k) != HIPBLAS_STATUS_SUCCESS ||
             hipblasLtMatrixLayoutCreate(&c, HIP_R_32F, n, t, ldy) != HIPBLAS_STATUS_SUCCESS) {
+            return false;
+        }
+        return true;
+    }
+
+    bool init_bf16_out(int t, int n, int k, int ldy, int ldb = 0) {
+        const hipblasOperation_t trans_a = HIPBLAS_OP_T;
+        const hipblasOperation_t trans_b = HIPBLAS_OP_N;
+        if (hipblasLtMatmulDescCreate(&op, HIPBLAS_COMPUTE_32F, HIP_R_32F) != HIPBLAS_STATUS_SUCCESS ||
+            hipblasLtMatmulDescSetAttribute(op, HIPBLASLT_MATMUL_DESC_TRANSA, &trans_a, sizeof(trans_a)) !=
+                HIPBLAS_STATUS_SUCCESS ||
+            hipblasLtMatmulDescSetAttribute(op, HIPBLASLT_MATMUL_DESC_TRANSB, &trans_b, sizeof(trans_b)) !=
+                HIPBLAS_STATUS_SUCCESS ||
+            hipblasLtMatrixLayoutCreate(&a, HIP_R_16BF, k, n, k) != HIPBLAS_STATUS_SUCCESS ||
+            hipblasLtMatrixLayoutCreate(&b, HIP_R_16BF, k, t, ldb > k ? ldb : k) != HIPBLAS_STATUS_SUCCESS ||
+            hipblasLtMatrixLayoutCreate(&c, HIP_R_16BF, n, t, ldy) != HIPBLAS_STATUS_SUCCESS) {
             return false;
         }
         return true;
@@ -342,12 +601,15 @@ std::unique_ptr<HipLtState> create_hipblaslt_state(void* workspace, size_t works
 #endif
 
     if (from_package) {
-        // Unset or "auto": gfx11 matrix-core parts (RX 7000 discrete RDNA3 + Strix Halo / 780M / 890M gfx1150) take a matching
-        // packaged tuning table automatically unless STRATA_GFX11_DEFAULTS=0 (on RX 7900 XTX, 128K prompt +82%: 926 -> 1,687 tok/s);
-        // gfx12 parts keep the opt-in STRATA_HIPBLASLT_TABLE=on rule.
+        // Unset or "auto": gfx11 matrix-core parts (RX 7000 discrete RDNA3 + Strix Halo / 780M / 890M gfx1150) and
+        // gfx12 parts (RX 9070 / RX 9060 / R9700) take a matching packaged tuning table automatically unless their
+        // architecture default switch (STRATA_GFX11_DEFAULTS=0 / STRATA_GFX12_DEFAULTS=0) or STRATA_HIPBLASLT_TABLE=off disables it.
         const char* off11 = std::getenv("STRATA_GFX11_DEFAULTS");
         const bool g11_auto = !(off11 != nullptr && off11[0] == '0') && strata::kernels::gfx_arch_is_gfx11_wmma(arch.c_str());
-        if (!table_forced && arch != "gfx1151" && !g11_auto) return nullptr;
+        const char* off12 = std::getenv("STRATA_GFX12_DEFAULTS");
+        const bool g12_auto = !(off12 != nullptr && off12[0] == '0') && strata::kernels::gfx_arch_is_gfx12(arch.c_str());
+        const bool r9700_auto = strata::core::r9700_pf_fast(device) && strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_LT", true);
+        if (!table_forced && arch != "gfx1151" && !g11_auto && !g12_auto && !r9700_auto) return nullptr;
         if (!table_forced && !cwsr_safe) {
             std::fprintf(stderr, "prefill gemm: gfx1103 hipBLASLt tuning table skipped because amdgpu.cwsr_enable is not 0 "
                                  "(#6132/#6574); add amdgpu.cwsr_enable=0 to kernel cmdline or set STRATA_HIPBLASLT_TABLE=on "
@@ -518,6 +780,7 @@ bool try_hipblaslt(void* opaque_state, strata::prefill::hipblaslt::InputType typ
                                                    state->workspace_bytes, (hipStream_t) stream);
     if (status == HIPBLAS_STATUS_SUCCESS) {
         ++state->lt_launches;
+        state->tuned_shapes.emplace(type, (int) t, (int) n, (int) k, (int) ldy);
         return true;
     }
 
@@ -537,6 +800,94 @@ bool try_hipblaslt(void* opaque_state, strata::prefill::hipblaslt::InputType typ
     mutable_state->fallback_shapes.emplace(type, (int) t, (int) n, (int) k, (int) ldy);
     return false;
 }
+
+bool try_hipblaslt_bf16_out(void* opaque_state, const uint16_t* x, const uint16_t* w, uint16_t* y_bf16,
+                            int64_t t, int64_t n, int64_t k, void* stream) {
+    auto* state = static_cast<HipLtState*>(opaque_state);
+    if (!state || t <= 0 || n <= 0 || k <= 0 || t > INT_MAX || n > INT_MAX || k > INT_MAX) return false;
+    const HipLtCallKey key{strata::prefill::hipblaslt::InputType::bf16, (int) t, (int) n, (int) k, (int) n, 0u};
+    auto it = state->bf16_out_cache.find(key);
+    HipLtDescriptors desc;
+    if (!desc.init_bf16_out((int) t, (int) n, (int) k, (int) n, (int) k)) return false;
+    if (it == state->bf16_out_cache.end()) {
+        HipLtCachedAlgo res{};
+        hipblasLtMatmulPreference_t pref = nullptr;
+        if (hipblasLtMatmulPreferenceCreate(&pref) == HIPBLAS_STATUS_SUCCESS) {
+            size_t ws = state->workspace_bytes;
+            hipblasLtMatmulPreferenceSetAttribute(pref, HIPBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws));
+            constexpr int kMaxCand = 16;
+            hipblasLtMatmulHeuristicResult_t heur[kMaxCand]{};
+            int returned = 0;
+            if (hipblasLtMatmulAlgoGetHeuristic(state->handle, desc.op, desc.a, desc.b, desc.c, desc.c,
+                                                pref, kMaxCand, heur, &returned) == HIPBLAS_STATUS_SUCCESS && returned > 0) {
+                const float alpha_t = 1.0f, beta_t = 0.0f;
+                hipStream_t hst = (hipStream_t) stream;
+                hipEvent_t ev0 = nullptr, ev1 = nullptr;
+                const bool can_time = (t >= 1024) &&
+                                      (hipEventCreate(&ev0) == hipSuccess) &&
+                                      (hipEventCreate(&ev1) == hipSuccess);
+                float best_ms = 1e30f;
+                int best_idx = -1;
+                if (can_time) (void) hipStreamSynchronize(hst);
+                for (int i = 0; i < returned; ++i) {
+                    if (heur[i].state != HIPBLAS_STATUS_SUCCESS || heur[i].workspaceSize > state->workspace_bytes) continue;
+                    if (!can_time) {
+                        res.supported = true;
+                        res.algo = heur[i].algo;
+                        res.workspace_bytes = heur[i].workspaceSize;
+                        best_idx = i;
+                        break;
+                    }
+                    // Safe to time into y_bf16 because beta=0.0f overwrites y_bf16 and w,x are immutable.
+                    if (hipblasLtMatmul(state->handle, desc.op, &alpha_t, w, desc.a, x, desc.b, &beta_t,
+                                        y_bf16, desc.c, y_bf16, desc.c, &heur[i].algo,
+                                        state->workspace, state->workspace_bytes, hst) != HIPBLAS_STATUS_SUCCESS)
+                        continue;
+                    (void) hipEventRecord(ev0, hst);
+                    bool ok_run = true;
+                    for (int rep = 0; rep < 2; ++rep) {
+                        if (hipblasLtMatmul(state->handle, desc.op, &alpha_t, w, desc.a, x, desc.b, &beta_t,
+                                            y_bf16, desc.c, y_bf16, desc.c, &heur[i].algo,
+                                            state->workspace, state->workspace_bytes, hst) != HIPBLAS_STATUS_SUCCESS) {
+                            ok_run = false;
+                            break;
+                        }
+                    }
+                    if (!ok_run) continue;
+                    (void) hipEventRecord(ev1, hst);
+                    (void) hipEventSynchronize(ev1);
+                    float ms = 1e30f;
+                    if (hipEventElapsedTime(&ms, ev0, ev1) == hipSuccess && ms < best_ms) {
+                        best_ms = ms;
+                        best_idx = i;
+                        res.supported = true;
+                        res.algo = heur[i].algo;
+                        res.workspace_bytes = heur[i].workspaceSize;
+                    }
+                }
+                if (ev0) (void) hipEventDestroy(ev0);
+                if (ev1) (void) hipEventDestroy(ev1);
+                if (res.supported && std::getenv("STRATA_HIPBLASLT_VERBOSE")) {
+                    std::fprintf(stderr, "prefill gemm: bf16_out auto-pick T=%lld N=%lld K=%lld -> cand=%d/%d (%.3f ms/call)\n",
+                                 (long long) t, (long long) n, (long long) k, best_idx, returned, best_ms * 0.5f);
+                }
+            }
+            hipblasLtMatmulPreferenceDestroy(pref);
+        }
+        it = state->bf16_out_cache.emplace(key, res).first;
+    }
+    if (!it->second.supported) return false;
+    const float alpha = 1.0f, beta = 0.0f;
+    const hipblasStatus_t st = hipblasLtMatmul(state->handle, desc.op, &alpha, w, desc.a, x, desc.b, &beta,
+                                               y_bf16, desc.c, y_bf16, desc.c, &it->second.algo,
+                                               state->workspace, state->workspace_bytes, (hipStream_t) stream);
+    if (st == HIPBLAS_STATUS_SUCCESS) {
+        ++state->lt_launches;
+        return true;
+    }
+    it->second.supported = false;
+    return false;
+}
 #endif
 
 #if defined(__HIPCC__) && defined(STRATA_ROCBLAS_AVAILABLE)
@@ -550,6 +901,9 @@ struct RocBlasState {
     std::map<std::tuple<int, int, int, int>, Pick> cache;   // (T, N, K, ldy) -> the solution to run, or the default
     uint64_t tuned_launches = 0;
     uint64_t fallbacks = 0;
+    std::set<std::tuple<int, int, int, int>> tuned_shapes;
+    std::set<std::tuple<int, int, int, int>> fallback_shapes;
+    bool summary_logged = false;
 
     ~RocBlasState() {
         if (std::getenv("STRATA_ROCBLAS_VERBOSE")) {
@@ -561,8 +915,19 @@ struct RocBlasState {
 };
 
 std::unique_ptr<RocBlasState> create_rocblas_state(void* stream) {
+    std::string path_own;
     const char* path = std::getenv("STRATA_ROCBLAS_TUNING");
+#if defined(STRATA_Q4_LITE)
+    if (path && (std::strcmp(path, "0") == 0 || std::strcmp(path, "off") == 0)) return nullptr;
+    if (!path || !*path) {
+        // L8 (q4_lite): auto-discover packaged rocBLAS tuning tables in <engine_dir>/tuning/ with zero env vars.
+        path_own = own_tuning_dir();
+        if (path_own.empty()) return nullptr;
+        path = path_own.c_str();
+    }
+#else
     if (!path || !*path) return nullptr;
+#endif
     auto state = std::make_unique<RocBlasState>();
     if (rocblas_create_handle(&state->handle) != rocblas_status_success) {
         std::fprintf(stderr, "prefill gemm: rocBLAS handle creation failed; its default kernels run\n");
@@ -647,7 +1012,11 @@ bool try_rocblas_f16o(void* opaque_state, const uint16_t* X, const uint16_t* W, 
         }
         it = state->cache.emplace(key, pick).first;
     }
-    if (!it->second.tuned) return false;
+    if (!it->second.tuned) {
+        ++state->fallbacks;
+        state->fallback_shapes.insert(key);
+        return false;
+    }
     const float one = 1.0f, zero = 0.0f;
     const rocblas_status status = rocblas_gemm_ex(
         state->handle, rocblas_operation_transpose, rocblas_operation_none, (int) N, (int) T, (int) K, &one, W,
@@ -656,12 +1025,14 @@ bool try_rocblas_f16o(void* opaque_state, const uint16_t* X, const uint16_t* W, 
         rocblas_gemm_algo_solution_index, it->second.solution, 0);
     if (status == rocblas_status_success) {
         ++state->tuned_launches;
+        state->tuned_shapes.insert(key);
         return true;
     }
     // A refusal writes nothing (the default kernel runs now).  The first one can be rocBLAS still setting up for the
     // kernel (its device workspace: seen as invalid_value once, success after); a solution refused three times is
     // dropped for this shape.
     ++state->fallbacks;
+    state->fallback_shapes.insert(key);
     if (++it->second.refusals >= 3) {
         std::fprintf(stderr, "prefill gemm: rocBLAS solution %d refused (status %d) for T=%lld N=%lld K=%lld ldy=%lld "
                              "three times; the default kernel runs for this shape\n", it->second.solution, (int) status,
@@ -744,7 +1115,20 @@ bool gemm_dequant_side() {
 }
 
 Gemm::~Gemm() {
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+    for (W16Entry& e : w16_) if (e.d && e.owned) (void) cudaFree(e.d);
+#else
     for (W16Entry& e : w16_) if (e.d) (void) cudaFree(e.d);
+#endif
+    for (WCatEntry& e : wcat_) if (e.d) (void) cudaFree(e.d);
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+    for (W8A8Entry& e : w8a8_) if (e.wi8 && e.owned) (void) cudaFree(e.wi8);
+#else
+    for (W8A8Entry& e : w8a8_) if (e.wi8) (void) cudaFree(e.wi8);
+#endif
+    if (w8a8_x_buf_) (void) cudaFree(w8a8_x_buf_);
+#endif
     for (void* e : side_ready_)
         if (e) (void) cudaEventDestroy((cudaEvent_t) e);
     for (void* e : side_free_)
@@ -762,7 +1146,14 @@ Gemm::~Gemm() {
 #endif
 #if !defined(__HIPCC__) && defined(STRATA_CUBLASLT_MXFP8)
     delete static_cast<strata::prefill::mxfp8::State*>(mxfp8_state_);
+#ifdef STRATA_RTX30_CUDA
+    delete static_cast<strata::prefill::ampere_i8::State*>(ampere_i8_state_);
+#endif  // STRATA_RTX30_CUDA
 #endif
+#ifdef STRATA_RTX30_CUDA
+    if (q81_buf_) cudaFree(q81_buf_);
+#endif  // STRATA_RTX30_CUDA
+    if (handle_nows_) cublasDestroy((cublasHandle_t) handle_nows_);
     if (handle_) cublasDestroy((cublasHandle_t) handle_);
     if (tc_w_) cudaFree(tc_w_);
     if (tc_x_) cudaFree(tc_x_);
@@ -799,11 +1190,46 @@ bool Gemm::init_external(void* stream, uint16_t* scratch, int64_t scratch_elems,
     return true;
 }
 
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+void Gemm::invalidate_x_cache() {
+    ++x_epoch_;
+#ifdef STRATA_RTX30_CUDA
+    q81_x_ = nullptr;
+#endif  // STRATA_RTX30_CUDA
+    w8a8_x_ptr_ = nullptr;
+#if defined(STRATA_CUBLASLT_MXFP8)
+#ifdef STRATA_RTX30_CUDA
+    if (ampere_i8_state_) {
+        static_cast<strata::prefill::ampere_i8::State*>(ampere_i8_state_)->invalidate_x();
+    }
+#endif  // STRATA_RTX30_CUDA
+    if (mxfp8_state_) {
+        static_cast<strata::prefill::mxfp8::State*>(mxfp8_state_)->invalidate_x();
+    }
+#endif
+}
+#endif
+
+void Gemm::set_stream(void* stream, void* side_override) {
+    stream_ = stream;
+    side_stream_override_ = side_override;
+    invalidate_x_cache();
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+    if (handle_ != nullptr) {
+        auto h = (cublasHandle_t) handle_;
+        note(cublasSetStream(h, (cudaStream_t) stream), "cublasSetStream");
+        // cublasSetStream resets the workspace on both entry and return.
+        note(cublasSetWorkspace(h, workspace_, ws_bytes_), "cublasSetWorkspace");
+    }
+#endif
+}
+
 void Gemm::rebind(uint16_t* scratch, int64_t scratch_elems, void* workspace, size_t ws_bytes) {
     scratch_ = scratch;
     scratch_elems_ = scratch_elems;
     workspace_ = workspace;
     ws_bytes_ = ws_bytes;
+    invalidate_x_cache();
     cublasSetWorkspace((cublasHandle_t) handle_, workspace_, ws_bytes);
 #if defined(__HIPCC__) && defined(STRATA_HIPBLASLT_AVAILABLE)
     if (hipblaslt_state_) {
@@ -816,8 +1242,49 @@ void Gemm::rebind(uint16_t* scratch, int64_t scratch_elems, void* workspace, siz
     if (mxfp8_state_) {
         static_cast<strata::prefill::mxfp8::State*>(mxfp8_state_)->rebind_ws(workspace_, ws_bytes);
     }
+#ifdef STRATA_RTX30_CUDA
+    if (ampere_i8_state_) {
+        static_cast<strata::prefill::ampere_i8::State*>(ampere_i8_state_)->rebind_ws(workspace_, ws_bytes);
+    }
+#endif  // STRATA_RTX30_CUDA
 #endif
 }
+
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+void Gemm::share_weights(Gemm& other, bool slab) {
+    for (; adopted_w16_ < other.w16_.size(); ++adopted_w16_) {
+        W16Entry e = other.w16_[adopted_w16_];
+        if (!e.owned) continue;   // it came from here
+        e.owned = false;
+        w16_.push_back(e);
+    }
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+    for (; adopted_w8a8_ < other.w8a8_.size(); ++adopted_w8a8_) {
+        W8A8Entry e = other.w8a8_[adopted_w8a8_];
+        if (!e.owned) continue;
+        e.owned = false;
+        w8a8_.push_back(e);
+    }
+#endif
+#if !defined(__HIPCC__) && defined(STRATA_CUBLASLT_MXFP8)
+    using MxState = strata::prefill::mxfp8::State;
+    if (!strata::prefill::mxfp8::enabled()) return;
+    if (other.mxfp8_state_ == nullptr) other.mxfp8_state_ = new MxState();
+    if (mxfp8_state_ == nullptr) mxfp8_state_ = new MxState();
+    auto* const mine = static_cast<MxState*>(mxfp8_state_);
+    auto* const theirs = static_cast<MxState*>(other.mxfp8_state_);
+    if (slab && mine->slab_from == nullptr) {
+        (void) theirs->init(other.workspace_, other.ws_bytes_, vram_reserve_bytes());   // its slab, as its first product would make it
+        mine->slab_from = theirs;
+        mine->slab_tried = true;   // none of its own
+        mine->logged = true;       // (the other one's line names the slab)
+    }
+    mine->adopt(*theirs);
+#else
+    (void) slab;
+#endif
+}
+#endif
 
 bool Gemm::set_dequant_side(uint16_t* scratch2, std::string& err) {
     side_scratch_ = scratch2;
@@ -1004,14 +1471,150 @@ bool dense_f32_on() {
     return cc >= 60 && cc < 70;
 }
 // The smallest T taken for a weight of N rows and K columns (0: never): the measured shapes only - the 2560-column
-// qkv (10240 rows), query (12288) and gate (6144) projections and the 2560-row output projections (6144 and 4096
-// columns), each from a T where the FP32 route (its conversions included) is the faster one or within ~7% of the FP16
-// call (the gate projection below ~1300 tokens, the 4096-column output projection near 4096) and well above the T
-// where the two stop agreeing bitwise.  Every other shape (a row slice of a weight too) keeps the FP16 call.
+// qkv (10240 rows), query (12288) and gate (6144) projections, the 2560-row output projections (6144 and 4096
+// columns) and the two q4_lite input projections below, each from a T where the FP32 route (its conversions
+// included) is the faster one or within ~7% of the FP16 call (the gate projection below ~1300 tokens, the
+// 4096-column output projection near 4096) and well above the T where the two stop agreeing bitwise.  Every other
+// shape (a row slice of a weight too) keeps the FP16 call.
 int64_t dense_f32_min_t(int64_t N, int64_t K) {
     if (K == 2560 && (N == 10240 || N == 12288)) return 256;
     if (K == 2560 && N == 6144) return 512;
     if (N == 2560 && (K == 6144 || K == 4096)) return 4096;
+    // Qwen4-35B-A3B (q4_lite, n_embd 2048): the GDN / QSA input projections - attn_qkv and attn_q at 8192 rows,
+    // attn_gate at 4096.  Measured with gemm_f32_parity --quick --bench on a Tesla P40 (sm_61, cuBLAS 12.4.5.8), the
+    // conversions included, FP32 route / FP16 call, three runs: 8192x2048 is 1.00 at T 560 and 1.05-1.20 from 2048;
+    // 4096x2048 is 0.95-0.99 at 2048, 1.11-1.18 at 4096 and 7040, and 0.97-0.98 at 7041.  Each starts at the first
+    // benchmarked size where the route is the faster one, and elsewhere stays inside the ~7% tolerance above.  The
+    // output projections (ssm_out / attn_output, 2048x4096) measured 0.86-1.00 over 560 to 7041, never faster, so
+    // they keep the FP16 call.
+    if (K == 2048 && N == 8192) return 2048;
+    if (K == 2048 && N == 4096) return 4096;
+    return 0;
+}
+
+// ---- Tesla P100 (sm_60 only), opt-in (STRATA_HGEMM_SM60=1|2|3): native 18.7 TFLOPS HFMA2 cublasHgemm ----------------
+__device__ unsigned long long g_hgemm_nonfinite_sm60 = 0;
+
+__global__ void widen_rows_f16_inplace_sm60(float* __restrict__ Y, int N, int ldy, int check_nf) {
+    float* row = Y + (int64_t) blockIdx.x * ldy;
+    const uint4* h4 = reinterpret_cast<const uint4*>(row);
+    float4* f4 = reinterpret_cast<float4*>(row);
+    const int n8 = N >> 3;
+    const int tid = threadIdx.x;
+    const int stride = blockDim.x;
+    uint4 v[4];
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int idx = tid + k * stride;
+        if (idx < n8) v[k] = h4[idx];
+    }
+    __syncthreads();
+    int bad = 0;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int idx = tid + k * stride;
+        if (idx < n8) {
+            const __half2* h2 = reinterpret_cast<const __half2*>(&v[k]);
+            const float2 a = __half22float2(h2[0]);
+            const float2 b = __half22float2(h2[1]);
+            const float2 c = __half22float2(h2[2]);
+            const float2 d = __half22float2(h2[3]);
+            if (check_nf) {
+                bad += (!isfinite(a.x)) + (!isfinite(a.y)) + (!isfinite(b.x)) + (!isfinite(b.y)) +
+                       (!isfinite(c.x)) + (!isfinite(c.y)) + (!isfinite(d.x)) + (!isfinite(d.y));
+            }
+            f4[2 * idx + 0] = make_float4(a.x, a.y, b.x, b.y);
+            f4[2 * idx + 1] = make_float4(c.x, c.y, d.x, d.y);
+        }
+    }
+    if (check_nf && bad) atomicAdd(&g_hgemm_nonfinite_sm60, (unsigned long long) bad);
+}
+
+template<int S>
+__global__ void reduce_widen_sm60(const __half* __restrict__ partials, float* __restrict__ Y, int N, int ldy,
+                                  int64_t stride_h, int check_nf) {
+    const int row = blockIdx.x;
+    float4* dst4 = reinterpret_cast<float4*>(Y + (int64_t) row * ldy);
+    const int n8 = N >> 3;
+    int bad = 0;
+    for (int idx = threadIdx.x; idx < n8; idx += blockDim.x) {
+        float4 s0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float4 s1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#pragma unroll
+        for (int s = 0; s < S; ++s) {
+            const uint4* src4 = reinterpret_cast<const uint4*>(partials + s * stride_h + (int64_t) row * N);
+            const uint4 v = src4[idx];
+            const __half2* h2 = reinterpret_cast<const __half2*>(&v);
+            const float2 a = __half22float2(h2[0]);
+            const float2 b = __half22float2(h2[1]);
+            const float2 c = __half22float2(h2[2]);
+            const float2 d = __half22float2(h2[3]);
+            s0.x += a.x; s0.y += a.y; s0.z += b.x; s0.w += b.y;
+            s1.x += c.x; s1.y += c.y; s1.z += d.x; s1.w += d.y;
+        }
+        if (check_nf) {
+            bad += (!isfinite(s0.x)) + (!isfinite(s0.y)) + (!isfinite(s0.z)) + (!isfinite(s0.w)) +
+                   (!isfinite(s1.x)) + (!isfinite(s1.y)) + (!isfinite(s1.z)) + (!isfinite(s1.w));
+        }
+        dst4[2 * idx + 0] = s0;
+        dst4[2 * idx + 1] = s1;
+    }
+    if (check_nf && bad) atomicAdd(&g_hgemm_nonfinite_sm60, (unsigned long long) bad);
+}
+
+int hgemm_sm60_mode() {
+    static const int env = [] {
+        const char* v = std::getenv("STRATA_HGEMM_SM60");
+        return v ? std::atoi(v) : 0;
+    }();
+    if (env <= 0 || current_cc() != 60) return 0;
+    return env;
+}
+
+int hgemm_sm60_check() {
+    static const int chk = [] {
+        const char* v = std::getenv("STRATA_HGEMM_CHECK");
+        const int on = v && std::atoi(v) != 0 ? 1 : 0;
+        if (on) {
+            std::atexit([] {
+                unsigned long long nf = 0;
+                if (cudaMemcpyFromSymbol(&nf, g_hgemm_nonfinite_sm60, sizeof nf) == cudaSuccess)
+                    std::fprintf(stderr, "prefill hgemm sm60: total non-finite FP16 outputs = %llu\n", nf);
+            });
+        }
+        return on;
+    }();
+    return chk;
+}
+
+bool hgemm_sm60_takes_dense(int mode, int64_t T, int64_t N, int64_t K) {
+    if (mode >= 1) {
+        if (K == 2560 && (N == 10240 || N == 12288 || N == 6144)) return T >= 128;
+        if (N == 2560 && (K == 6144 || K == 4096)) return T >= 256;
+        if (K == 2048 && (N == 8192 || N == 4096)) return T >= 128;                  // q4_lite GDN/QSA/gate
+        if (N == 2048 && K == 4096) return T >= 256;                                 // q4_lite Out proj
+    }
+    if (mode >= 3) {
+        if ((N == 320 && K == 10240) || (N == 10240 && K == 320)) return T >= 256;
+        if ((N == 256 && K == 8192) || (N == 8192 && K == 256)) return T >= 256;     // q4_lite HC down/up
+    }
+    return false;
+}
+
+int hgemm_sm60_moe_splitk(int mode, int64_t T, int64_t N, int64_t K) {
+    if (mode < 2) return 0;
+    if ((N == 1280 && K == 2560) || (N == 1024 && K == 2048)) {
+        if (T < 48) return 0;
+        if (T < 256) return 8;
+        if (T < 768) return 4;
+        return 2;
+    }
+    if ((N == 2560 && K == 640) || (N == 2048 && K == 512)) {
+        if (T < 48) return 0;
+        if (T < 224) return 4;
+        if (T < 448) return 2;
+        return 1;
+    }
     return 0;
 }
 #endif
@@ -1022,6 +1625,10 @@ void gemm_set_dense_f32(int mode) { g_dense_f32 = mode; }
 #else
 void gemm_set_dense_f32(int) {}
 #endif
+#if defined(STRATA_HALO_Q4_BUILD)
+#include "halo_inject.inc"
+#endif
+
 bool Gemm::bf16_hcd_exact(const uint16_t* X, int64_t ldx, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K) {
 #if defined(__HIPCC__) && defined(STRATA_HIPBLASLT_AVAILABLE)
     static std::atomic<bool> told{false};
@@ -1101,6 +1708,7 @@ bool rdna2_sgemm_on(int64_t N) {
     }
     return v == 1;
 }
+
 // `have`, `want`: FP32 elements (the buffers are the instance's 2-byte tc_ buffers, sized in 2-byte elements)
 bool rdna2_grow(uint16_t*& p, int64_t& have_u16, int64_t want_f32) {
     const int64_t want = 2 * want_f32;
@@ -1112,17 +1720,69 @@ bool rdna2_grow(uint16_t*& p, int64_t& have_u16, int64_t want_f32) {
     have_u16 = want;
     return true;
 }
+// the same for a count of 16-bit elements (the FP16 copies: two bytes each)
+bool rdna2_grow_u16(uint16_t*& p, int64_t& have_u16, int64_t want) {
+    if (have_u16 >= want) return true;
+    if (p) cudaFree(p);
+    p = nullptr;
+    have_u16 = 0;
+    if (cudaMalloc((void**) &p, (size_t) want * 2) != cudaSuccess) { (void) cudaGetLastError(); p = nullptr; return false; }
+    have_u16 = want;
+    return true;
+}
 constexpr int64_t kRdna2SliceF32 = 32ll << 20;   // 128 MiB of FP32 activations per slice
 }  // namespace
 
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
+void Gemm::log_tuning_summary_once() {
+#if defined(__HIPCC__) && defined(STRATA_HIPBLASLT_AVAILABLE)
+    if (auto* st = static_cast<HipLtState*>(hipblaslt_state_); st != nullptr && !st->summary_logged) {
+        const size_t n_tuned = st->tuned_shapes.size();
+        const size_t n_fall = st->fallback_shapes.size();
+        const size_t n_tot = n_tuned + n_fall;
+        if (n_tot > 0) {
+            st->summary_logged = true;
+            std::fprintf(stderr,
+                         "prefill gemm: hipBLASLt tuning: %zu of %zu shapes tuned (%zu fallback shapes, %llu tuned launches, %llu fallbacks)\n",
+                         n_tuned, n_tot, n_fall, (unsigned long long) st->lt_launches, (unsigned long long) st->fallbacks);
+        }
+    }
+#endif
+#if defined(__HIPCC__) && defined(STRATA_ROCBLAS_AVAILABLE)
+    if (auto* st = static_cast<RocBlasState*>(rocblas_state_); st != nullptr && !st->summary_logged) {
+        const size_t n_tuned = st->tuned_shapes.size();
+        const size_t n_fall = st->fallback_shapes.size();
+        const size_t n_tot = n_tuned + n_fall;
+        if (n_tot > 0) {
+            st->summary_logged = true;
+            std::fprintf(stderr,
+                         "prefill gemm: rocBLAS tuning: %zu of %zu shapes tuned (%zu fallback shapes, %llu tuned launches, %llu fallbacks)\n",
+                         n_tuned, n_tot, n_fall, (unsigned long long) st->tuned_launches, (unsigned long long) st->fallbacks);
+        }
+    }
+#endif
+}
+#endif
+
 // Y^T[N, T] (+)= W[N, K] . X^T[K, T] as SGEMMs on FP32 copies; false: not this card / shape, or no buffers (the caller
 // runs its native GEMM, nothing was written)
-bool Gemm::rdna2_sgemm(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
-                       float beta, bool bf16) {
-    if (K <= 0 || !rdna2_sgemm_on(N)) return false;
+bool Gemm::hip_sgemm_copy(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
+                          float beta, bool bf16, bool force) {
+    if (K <= 0 || T <= 0 || N <= 0) return false;
     const int64_t rows = std::max<int64_t>(1, std::min<int64_t>(T, kRdna2SliceF32 / K));
-    // growing frees a buffer an earlier GEMM on this stream may still read (as the sm_60 FP32 route does)
-    if (tc_w_elems_ < 2 * N * K || tc_x_elems_ < 2 * rows * K) (void) hipStreamSynchronize((hipStream_t) stream_);
+    const bool grow_w = tc_w_elems_ < 2 * N * K;
+    const bool grow_x = tc_x_elems_ < 2 * rows * K;
+    if (grow_w || grow_x) {
+        if (force) {
+            const int64_t w_more = grow_w ? (2 * N * K - tc_w_elems_) * 2 : 0;
+            const int64_t x_more = grow_x ? (2 * rows * K - tc_x_elems_) * 2 : 0;
+            size_t free_b = 0, total_b = 0;
+            if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) { (void) cudaGetLastError(); return false; }
+            if ((int64_t) free_b < w_more + x_more + (16ll << 20)) return false;
+        }
+        // growing frees a buffer an earlier GEMM on this stream may still read (as the sm_60 FP32 route does)
+        (void) hipStreamSynchronize((hipStream_t) stream_);
+    }
     if (!rdna2_grow(tc_w_, tc_w_elems_, N * K) || !rdna2_grow(tc_x_, tc_x_elems_, rows * K)) return false;
     float* const wf = reinterpret_cast<float*>(tc_w_);
     float* const xf = reinterpret_cast<float*>(tc_x_);
@@ -1132,16 +1792,79 @@ bool Gemm::rdna2_sgemm(const uint16_t* X, const uint16_t* W, float* Y, int64_t T
         const int64_t n = std::min<int64_t>(rows, T - t0);
         rdna2_widen(X + t0 * K, xf, n * K, bf16, (cudaStream_t) stream_);
         // every slice is a disjoint block of Y, so each gets the caller's beta
-        ck(hipblasSgemm((hipblasHandle_t) handle_, HIPBLAS_OP_T, HIPBLAS_OP_N, (int) N, (int) n, (int) K, &alpha, wf,
-                        (int) K, xf, (int) K, &beta, Y + t0 * ldy, (int) ldy),
-           "hipblasSgemm (RDNA2)");
+        const hipblasStatus_t st = hipblasSgemm((hipblasHandle_t) handle_, HIPBLAS_OP_T, HIPBLAS_OP_N, (int) N, (int) n,
+                                                (int) K, &alpha, wf, (int) K, xf, (int) K, &beta, Y + t0 * ldy, (int) ldy);
+        if (st != HIPBLAS_STATUS_SUCCESS) {
+            if (force && t0 == 0) return false;
+            ck(st, "hipblasSgemm (FP32 copy)");
+        }
     }
     return true;
+}
+
+bool Gemm::rdna2_sgemm(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
+                       float beta, bool bf16, bool force) {
+    if (K <= 0 || T <= 0 || N <= 0 || !(force || rdna2_sgemm_on(N))) return false;
+    return hip_sgemm_copy(X, W, Y, T, N, K, ldy, beta, bf16, force);
+}
+
+bool Gemm::bf16_sgemm_f32(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K,
+                          int64_t ldy, float beta, int64_t ldx) {
+    if (f16_io_ || (ldx != 0 && ldx != K)) return false;
+    if (ldy <= 0) ldy = N;
+    if (ldy < N) return false;
+    return rdna2_sgemm(X, W, Y, T, N, K, ldy, beta, true, true);
+}
+
+bool Gemm::bf16_f16o_f32(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K,
+                         int64_t ldy, int64_t ldx) {
+    if (f16_io_ || (ldx != 0 && ldx != K)) return false;
+    if (T <= 0 || N <= 0 || K <= 0) return false;
+    if (ldy <= 0) ldy = N;
+    if (ldy < N) return false;
+    const int64_t rows = std::max<int64_t>(1, std::min<int64_t>(T, kRdna2SliceF32 / K));
+    const bool grow_w = tc_w_elems_ < N * K;
+    const bool grow_x = tc_x_elems_ < rows * K;
+    if (grow_w || grow_x) {
+        const int64_t w_more = grow_w ? (N * K - tc_w_elems_) * 2 : 0;
+        const int64_t x_more = grow_x ? (rows * K - tc_x_elems_) * 2 : 0;
+        size_t free_b = 0, total_b = 0;
+        if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) { (void) cudaGetLastError(); return false; }
+        if ((int64_t) free_b < w_more + x_more + (16ll << 20)) return false;
+        (void) hipStreamSynchronize((hipStream_t) stream_);
+    }
+    if (!rdna2_grow_u16(tc_w_, tc_w_elems_, N * K) || !rdna2_grow_u16(tc_x_, tc_x_elems_, rows * K)) return false;
+    bf16_to_f16_rows<<<1024, 256, 0, (cudaStream_t) stream_>>>(W, reinterpret_cast<__half*>(tc_w_), N * K);
+    for (int64_t t0 = 0; t0 < T; t0 += rows) {
+        const int64_t n = std::min<int64_t>(rows, T - t0);
+        bf16_to_f16_rows<<<1024, 256, 0, (cudaStream_t) stream_>>>(X + t0 * K, reinterpret_cast<__half*>(tc_x_), n * K);
+        f16_inplace(tc_x_, tc_w_, Y + t0 * ldy, n, N, K, ldy);
+    }
+    return true;
+}
+
+void Gemm::release_sgemm_scratch() {
+    if (tc_w_ == nullptr && tc_x_ == nullptr) return;
+    (void) hipStreamSynchronize((hipStream_t) stream_);
+    if (tc_w_ != nullptr) { (void) cudaFree(tc_w_); tc_w_ = nullptr; tc_w_elems_ = 0; }
+    if (tc_x_ != nullptr) { (void) cudaFree(tc_x_); tc_x_ = nullptr; tc_x_elems_ = 0; }
+}
+#else
+bool Gemm::bf16_sgemm_f32(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K,
+                          int64_t ldy, float beta, int64_t ldx) {
+    (void) X; (void) W; (void) Y; (void) T; (void) N; (void) K; (void) ldy; (void) beta; (void) ldx;
+    return false;
+}
+void Gemm::release_sgemm_scratch() {}
+bool Gemm::bf16_f16o_f32(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K,
+                         int64_t ldy, int64_t ldx) {
+    (void) X; (void) W; (void) Y; (void) T; (void) N; (void) K; (void) ldy; (void) ldx;
+    return false;
 }
 #endif
 
 bool Gemm::bf16_converts_x() const {
-#if defined(__HIPCC__) || defined(STRATA_EXPERIMENTAL_SM60)
+#if defined(__HIPCC__)
     return false;
 #else
     return bf16_path() == 1;
@@ -1161,7 +1884,7 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
     // hipBLASLt; it returns false for shapes it does not take (and off gfx11) and this falls through
     static const bool wmma_on = [] { const char* v = std::getenv("STRATA_WMMA_GEMM"); return v && v[0] != 0 && v[0] != '0'; }();
     static const bool bf16_on = [] { const char* v = std::getenv("STRATA_WMMA_BF16"); return !v || (v[0] != 0 && v[0] != '0'); }();
-    if (wmma_on && bf16_on && ldx == 0 && T >= 16 && (beta == 0.0f || beta == 1.0f) &&
+    if (!f16_io_ && wmma_on && bf16_on && ldx == 0 && T >= 16 && (beta == 0.0f || beta == 1.0f) &&
         strata_wmma_gemm_bf16(X, W, Y, T, N, K, ldy, beta, stream_)) {
         return;
     }
@@ -1279,18 +2002,42 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
             ms = new strata::prefill::mxfp8::State();
             mxfp8_state_ = ms;
         }
-        if (ms->init(workspace_, ws_bytes_) &&
-            ms->run_16(X, !x_f16, W, -2, W, true, Y, T, N, K, ldy, beta, (cudaStream_t) stream_, nullptr, nullptr,
+        const void* w_key = mxfp8_nocache_ ? nullptr : (const void*) W;
+        if (ms->init(workspace_, ws_bytes_, vram_reserve_bytes()) &&
+            ms->run_16(X, !x_f16, w_key, -2, W, true, Y, T, N, K, ldy, beta, (cudaStream_t) stream_, nullptr, nullptr,
                        nullptr)) {
-            const int64_t T_al = T & ~15ll;
-            const int64_t T_rem = T - T_al;
-            if (T_rem > 0) {
-                const int64_t ldy_eff = ldy > 0 ? ldy : N;
-                bf16(X + T_al * K, W, Y + T_al * ldy_eff, T_rem, N, K, ldy, beta, ldx, x_f16);
-            }
             return;
         }
     }
+#ifdef STRATA_RTX30_CUDA
+    if ((ldx == 0 || ldx == K) && T >= 64 && N >= 64 && K >= 128) {
+        int a86_dev = 0;
+        if (cudaGetDevice(&a86_dev) == cudaSuccess && strata::prefill::ampere_i8::enabled_for_device(a86_dev)) {
+            auto* as = static_cast<strata::prefill::ampere_i8::State*>(ampere_i8_state_);
+            if (as == nullptr) {
+                as = new strata::prefill::ampere_i8::State();
+                ampere_i8_state_ = as;
+            }
+            if (as->init(workspace_, ws_bytes_)) {
+                const auto dm = strata::prefill::ampere_i8::parse_dense_mode();
+                bool ok = false;
+                if (dm == strata::prefill::ampere_i8::DenseMode::Int8) {
+                    ok = as->run_i8(X, !x_f16, x_epoch_, nullptr, W, true, Y, T, N, K, ldy, beta,
+                                    (cudaStream_t) stream_);
+                } else if (dm == strata::prefill::ampere_i8::DenseMode::F16Acc ||
+                           dm == strata::prefill::ampere_i8::DenseMode::Hybrid) {
+                    ok = as->run_f16acc((cublasHandle_t) handle_, X, !x_f16, W, true, Y, T, N, K, ldy, beta,
+                                        (cudaStream_t) stream_);
+                }
+                if (ok) return;
+            }
+        }
+    }
+#endif  // STRATA_RTX30_CUDA
+#endif
+#if defined(__HIPCC__)
+    if (!x_f16 && N >= 8192 && strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_GEMM_BF16", true) &&
+        r9700_gemm::try_launch<true>(X, ldx ? ldx : K, W, Y, ldy, T, N, K, beta, stream_)) return;
 #endif
     // Column-major view: Y^T[N, T] = W[N, K] (stored K x N col-major, transposed) . X^T[K, T].
     ck(cublasGemmEx((cublasHandle_t) handle_, CUBLAS_OP_T, CUBLAS_OP_N, (int) N, (int) T, (int) K, &alpha, W,
@@ -1300,10 +2047,73 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
     STRATA_ABSORB_HIPBLAS_STICKY("cublasGemmEx");
 }
 
+bool Gemm::bf16_mxfp8_prequant(const uint8_t* X_fp8, const uint8_t* X_sf, const uint16_t* W, float* Y,
+                               int64_t T, int64_t N, int64_t K, int64_t ldy, float beta) {
+#if !defined(__HIPCC__) && defined(STRATA_CUBLASLT_MXFP8)
+    if (T < 256 || N < 128 || K < 256 || (N & 15) != 0 || (K & 31) != 0 || !strata::prefill::mxfp8::enabled())
+        return false;
+    auto* ms = static_cast<strata::prefill::mxfp8::State*>(mxfp8_state_);
+    if (ms == nullptr) {
+        ms = new strata::prefill::mxfp8::State();
+        mxfp8_state_ = ms;
+    }
+    const void* w_key = mxfp8_nocache_ ? nullptr : (const void*) W;
+    return ms->init(workspace_, ws_bytes_, vram_reserve_bytes()) &&
+           ms->run_prequant_bf16(X_fp8, X_sf, w_key, W, Y, T, N, K, ldy, beta, (cudaStream_t) stream_);
+#else
+    (void) X_fp8; (void) X_sf; (void) W; (void) Y; (void) T; (void) N; (void) K; (void) ldy; (void) beta;
+    return false;
+#endif
+}
+
+void* Gemm::make_f16_handle(void* stream) {
+    cublasHandle_t h = nullptr;
+    if (cublasCreate(&h) != CUBLAS_STATUS_SUCCESS) return nullptr;
+    if (cublasSetStream(h, (cudaStream_t) stream) != CUBLAS_STATUS_SUCCESS) {
+        cublasDestroy(h);
+        return nullptr;
+    }
+    return (void*) h;
+}
+void Gemm::destroy_f16_handle(void* h) {
+    if (h) cublasDestroy((cublasHandle_t) h);
+}
+void Gemm::f16_with_handle(void* h, const uint16_t* X, const uint16_t* W, float* Y,
+                           int64_t T, int64_t N, int64_t K) {
+    if (T <= 0 || N <= 0 || !h) return;
+    const float alpha = 1.0f, beta = 0.0f;
+    ck(cublasGemmEx((cublasHandle_t) h, CUBLAS_OP_T, CUBLAS_OP_N, (int) N, (int) T, (int) K, &alpha, W, CUDA_R_16F,
+                    (int) K, X, CUDA_R_16F, (int) K, &beta, Y, CUDA_R_32F, (int) N, CUBLAS_COMPUTE_32F,
+                    CUBLAS_GEMM_DEFAULT),
+       "cublasGemmEx(f16_with_handle)");
+    STRATA_ABSORB_HIPBLAS_STICKY("cublasGemmEx(f16_with_handle)");
+}
+void* Gemm::ensure_handle_nows() {
+    if (handle_nows_) return handle_nows_;
+#if !defined(__HIPCC__) && defined(STRATA_EXPERIMENTAL_SM60)
+    cublasHandle_t h0 = nullptr;
+    if (cublasCreate(&h0) == CUBLAS_STATUS_SUCCESS) {
+        note(cublasSetStream(h0, (cudaStream_t) stream_), "cublasSetStream (nows)");
+        note(cublasSetWorkspace(h0, nullptr, 0), "cublasSetWorkspace (nows)");
+        note(cublasSetMathMode(h0, CUBLAS_DEFAULT_MATH), "cublasSetMathMode (nows)");
+        handle_nows_ = h0;
+    }
+#endif
+    return handle_nows_;
+}
+
 void Gemm::f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
                float beta) {
+    f16_impl(X, W, Y, T, N, K, ldy, beta, false);
+}
+
+void Gemm::f16_impl(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
+                    float beta, bool from_native) {
     if (T <= 0 || N <= 0) return;
     if (ldy <= 0) ldy = N;
+#if defined(__HIPCC__)
+    if (!f16_io_ && r9700_gemm::try_launch<false>(X, K, W, Y, ldy, T, N, K, beta, stream_)) return;
+#endif
 #ifdef STRATA_USE_HIP
     // #313 (opt-in STRATA_WMMA_GEMM=1): RDNA3 / RDNA3.5 WMMA dense GEMM, before hipBLASLt (falls through when false)
     static const bool wmma_on = [] { const char* v = std::getenv("STRATA_WMMA_GEMM"); return v && v[0] != 0 && v[0] != '0'; }();
@@ -1320,13 +2130,78 @@ void Gemm::f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_
 #endif
     const float alpha = 1.0f;
 #if defined(__HIPCC__) && defined(STRATA_HIPBLASLT_AVAILABLE)
-    if (try_hipblaslt(hipblaslt_state_, strata::prefill::hipblaslt::InputType::f16, X, W, Y, T, N, K, ldy,
+    if ((!strata::core::r9700_pf_active() || K <= 2048 || std::getenv("STRATA_HIPBLASLT_TUNING") != nullptr || (strata::core::r9700_pf_fast() && strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_LT", true))) &&
+        try_hipblaslt(hipblaslt_state_, strata::prefill::hipblaslt::InputType::f16, X, W, Y, T, N, K, ldy,
                       beta, stream_)) {
         STRATA_ABSORB_HIPBLAS_STICKY("hipBLASLt f16");
         return;
     }
 #endif
 #if !defined(__HIPCC__) && defined(STRATA_EXPERIMENTAL_SM60)
+    // Tesla P100 (sm_60 only), opt-in STRATA_HGEMM_SM60=1|2|3: native 18.7 TFLOPS HFMA2 cublasHgemm
+    if (const int hm = beta == 0.0f ? hgemm_sm60_mode() : 0;
+        hm > 0 && N <= 16384 && (N & 7) == 0 && (ldy & 3) == 0 && ((uintptr_t) Y & 15u) == 0) {
+        const __half ha1 = __float2half(1.0f), hb0 = __float2half(0.0f);
+        if (!from_native) {
+            if (int S = hgemm_sm60_moe_splitk(hm, T, N, K); S > 0) {
+                if (cublasHandle_t h0 = (cublasHandle_t) ensure_handle_nows(); h0 != nullptr) {
+                    static bool said_moe = false;
+                    if (!said_moe) {
+                        said_moe = true;
+                        std::fprintf(stderr, "prefill gemm: Tesla P100 DMA-free Split-K HFMA2 MoE active (STRATA_HGEMM_SM60=%d)\n", hm);
+                    }
+                    const bool ws_ok = workspace_ != nullptr && (((uintptr_t) workspace_ & 15u) == 0);
+                    while (S > 1 && (!ws_ok || (size_t) S * (size_t) N * (size_t) T * 2 > ws_bytes_)) S >>= 1;
+                    if (S > 1) {
+                        const int64_t ks = K / S;
+                        const int64_t stride_h = N * T;
+                        ck(cublasHgemmStridedBatched(h0, CUBLAS_OP_T, CUBLAS_OP_N, (int) N, (int) T, (int) ks, &ha1,
+                                                     reinterpret_cast<const __half*>(W), (int) K, (long long) ks,
+                                                     reinterpret_cast<const __half*>(X), (int) K, (long long) ks, &hb0,
+                                                     reinterpret_cast<__half*>(workspace_), (int) N, (long long) stride_h, S),
+                           "cublasHgemmStridedBatched (STRATA_HGEMM_SM60)");
+                        const unsigned threads = (unsigned) std::min<int64_t>(512, (((N >> 3) + 31) & ~31));
+                        const int chk = hgemm_sm60_check();
+                        if (S == 8)
+                            reduce_widen_sm60<8><<<(unsigned) T, threads, 0, (cudaStream_t) stream_>>>(
+                                reinterpret_cast<const __half*>(workspace_), Y, (int) N, (int) ldy, stride_h, chk);
+                        else if (S == 4)
+                            reduce_widen_sm60<4><<<(unsigned) T, threads, 0, (cudaStream_t) stream_>>>(
+                                reinterpret_cast<const __half*>(workspace_), Y, (int) N, (int) ldy, stride_h, chk);
+                        else
+                            reduce_widen_sm60<2><<<(unsigned) T, threads, 0, (cudaStream_t) stream_>>>(
+                                reinterpret_cast<const __half*>(workspace_), Y, (int) N, (int) ldy, stride_h, chk);
+                        return;
+                    }
+                    cublasStatus_t st1 = cublasGemmEx(h0, CUBLAS_OP_T, CUBLAS_OP_N, (int) N, (int) T, (int) K, &ha1, W,
+                                                      CUDA_R_16F, (int) K, X, CUDA_R_16F, (int) K, &hb0, Y, CUDA_R_16F,
+                                                      (int) (2 * ldy), CUBLAS_COMPUTE_16F, CUBLAS_GEMM_ALGO1);
+                    if (st1 != CUBLAS_STATUS_SUCCESS) {
+                        st1 = cublasHgemm(h0, CUBLAS_OP_T, CUBLAS_OP_N, (int) N, (int) T, (int) K, &ha1,
+                                          reinterpret_cast<const __half*>(W), (int) K, reinterpret_cast<const __half*>(X),
+                                          (int) K, &hb0, reinterpret_cast<__half*>(Y), (int) (2 * ldy));
+                    }
+                    ck(st1, "cublasGemmEx/Hgemm f16 no-ws (STRATA_HGEMM_SM60)");
+                    const unsigned blk = (N <= 2048) ? 256u : 512u;
+                    widen_rows_f16_inplace_sm60<<<(unsigned) T, blk, 0, (cudaStream_t) stream_>>>(Y, (int) N, (int) ldy, hgemm_sm60_check());
+                    return;
+                }
+            }
+        } else if (hgemm_sm60_takes_dense(hm, T, N, K)) {
+            static bool said_h = false;
+            if (!said_h) {
+                said_h = true;
+                std::fprintf(stderr, "prefill gemm: Tesla P100 native HFMA2 dense cublasHgemm + in-place widen active (STRATA_HGEMM_SM60=%d)\n", hm);
+            }
+            ck(cublasHgemm((cublasHandle_t) handle_, CUBLAS_OP_T, CUBLAS_OP_N, (int) N, (int) T, (int) K, &ha1,
+                           reinterpret_cast<const __half*>(W), (int) K, reinterpret_cast<const __half*>(X), (int) K, &hb0,
+                           reinterpret_cast<__half*>(Y), (int) (2 * ldy)),
+               "cublasHgemm (STRATA_HGEMM_SM60)");
+            const unsigned blk = (N <= 2048) ? 256u : 512u;
+            widen_rows_f16_inplace_sm60<<<(unsigned) T, blk, 0, (cudaStream_t) stream_>>>(Y, (int) N, (int) ldy, hgemm_sm60_check());
+            return;
+        }
+    }
     // Pascal, STRATA_DENSE_F32=1: cublasSgemm on FP32 copies (dense_f32_on above: where it is bitwise the FP16 call)
     if (const int64_t min_t = beta == 0.0f ? dense_f32_min_t(N, K) : 0; min_t > 0 && T >= min_t && dense_f32_on()) {
         const int64_t n_sl = (T * K + kXSliceElems - 1) / kXSliceElems;   // even slices of at most 64 MiB as fp32
@@ -1379,10 +2254,30 @@ void Gemm::f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_
     }
     ck(st, "cublasGemmEx f16");
 #else
-    ck(cublasGemmEx((cublasHandle_t) handle_, CUBLAS_OP_T, CUBLAS_OP_N, (int) N, (int) T, (int) K, &alpha, W,
-                    CUDA_R_16F, (int) K, X, CUDA_R_16F, (int) K, &beta, Y, CUDA_R_32F, (int) ldy,
-                    CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
-       "cublasGemmEx f16");
+    const int64_t shape = ((int64_t) K << 32) | (uint32_t) N;
+    bool use_sgemm_fallback = false;
+    for (int i = 0; i < f16_algo_n_; ++i)
+        if (f16_algo_shape_[i] == shape) { use_sgemm_fallback = true; break; }
+    if (use_sgemm_fallback && hip_sgemm_copy(X, W, Y, T, N, K, ldy, beta, false)) return;
+    const cublasStatus_t st = cublasGemmEx(
+        (cublasHandle_t) handle_, CUBLAS_OP_T, CUBLAS_OP_N, (int) N, (int) T, (int) K, &alpha, W,
+        CUDA_R_16F, (int) K, X, CUDA_R_16F, (int) K, &beta, Y, CUDA_R_32F, (int) ldy,
+        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+    const hipError_t he = hipPeekAtLastError();
+    if (st != CUBLAS_STATUS_SUCCESS || he == hipErrorInvalidDeviceFunction) {
+        (void) hipGetLastError();
+        if (f16_algo_n_ < kF16AlgoSlots && !use_sgemm_fallback) f16_algo_shape_[f16_algo_n_++] = shape;
+        static bool logged_f16_fb = false;
+        if (!logged_f16_fb) {
+            logged_f16_fb = true;
+            std::fprintf(stderr,
+                         "prefill gemm: hipBLAS f16 GEMM unavailable (st=%d, hip=%d, N=%lld, K=%lld, T=%lld); "
+                         "falling back to hipblasSgemm on FP32 copies (#11654)\n",
+                         (int) st, (int) he, (long long) N, (long long) K, (long long) T);
+        }
+        if (hip_sgemm_copy(X, W, Y, T, N, K, ldy, beta, false)) return;
+    }
+    ck(st, "cublasGemmEx f16");
 #endif
     STRATA_ABSORB_HIPBLAS_STICKY("cublasGemmEx f16");
 }
@@ -1397,6 +2292,8 @@ bool Gemm::native_mmq(const uint16_t* X, int type, const void* W, float* Y, int6
         return e && e[0] == '1';
     }();
     if (!enabled || mmq_failed_ || !mmq::built() || !mmq::fits(type, N)) return false;
+    // STRATA_Q8_INPLACE=1: the matrix holds packed planes, not the GGUF blocks MMQ reads (dequant_f16 reads the planes)
+    if (type == 8 && strata::kernels::native_q8_0_is_inplace(W)) return false;
     // K must be a multiple of 256: llama.cpp's MMQ loads the weights in 256-value K chunks, and the
     // chunk past a partial row reads past the row (the next row's bytes - or, for the last weight
     // row, bytes past the tensor, which no caller guarantees to be zeros). The MoE path is safe
@@ -1486,8 +2383,35 @@ void Gemm::f16_inplace(const uint16_t* X, const uint16_t* W, float* Y, int64_t T
 #endif
 }
 
+#if defined(__HIPCC__)
+__global__ void f16_to_bf16_inplace_r9700_kernel(uint16_t* __restrict__ p, int64_t n) {
+    const int64_t i = ((int64_t) blockIdx.x * blockDim.x + threadIdx.x) * 4;
+    if (i + 3 < n) {
+        uint2 v = *reinterpret_cast<const uint2*>(p + i);
+        auto cvt = [](uint16_t h) -> uint16_t {
+            const float f = __half2float(__ushort_as_half(h));
+            const uint32_t u = __float_as_uint(f);
+            if ((u & 0x7f800000u) == 0x7f800000u) return (uint16_t) ((u >> 16) | ((u & 0xffffu) ? 1u : 0u));
+            return (uint16_t) ((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+        };
+        const uint16_t b0 = cvt((uint16_t) (v.x & 0xffffu));
+        const uint16_t b1 = cvt((uint16_t) (v.x >> 16));
+        const uint16_t b2 = cvt((uint16_t) (v.y & 0xffffu));
+        const uint16_t b3 = cvt((uint16_t) (v.y >> 16));
+        *reinterpret_cast<uint2*>(p + i) = make_uint2((uint32_t) b0 | ((uint32_t) b1 << 16),
+                                                      (uint32_t) b2 | ((uint32_t) b3 << 16));
+    } else {
+        for (int64_t j = i; j < n && j < i + 4; ++j) {
+            const float f = __half2float(__ushort_as_half(p[j]));
+            const uint32_t u = __float_as_uint(f);
+            p[j] = (uint16_t) ((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+        }
+    }
+}
+#endif
+
 void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N, int64_t K,
-                  int64_t ldy, float beta, int64_t ldx) {
+                  int64_t ldy, float beta, int64_t ldx, const uint16_t* X_bf16) {
 #ifdef STRATA_USE_HIP
     // S23 (opt-in STRATA_PF_PAD=1, with STRATA_PF_GEMM=1 on chunks of STRATA_PF_SWITCH_MIN_T+ tokens): the weight
     // dequantized into the scratch with row stride K + 64 halves, so no 4 KB-multiple stride camps on the memory
@@ -1537,8 +2461,17 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
     if (beta == 0.0f && (ldx == 0 || ldx == K) && native_mmq(X, ggml_type, W_blocks, Y, T, N, K, ldy)) return;
 #endif
 #if !defined(__HIPCC__)
+    const bool q8_inplace = (ggml_type == 8) && strata::kernels::native_q8_0_is_inplace(W_blocks);
+    if (!q8_inplace &&
+        strata::prefill::dense_dp4a::try_run(X, ggml_type, W_blocks, Y, T, N, K, ldy, beta, ldx,
+                                             scratch_, scratch_elems_, stream_)) {
+        if (side_scratch_) (void) cudaEventRecord((cudaEvent_t) side_free_[0], (cudaStream_t) stream_);
+        return;
+    }
+#endif
+#if !defined(__HIPCC__)
     if (ggml_type == 40 && (ldx == 0 || ldx == K) &&
-        strata::prefill::dense_fp4_tc::gemm_f16_nvfp4(X, W_blocks, Y, T, N, K, ldy, beta, stream_)) {
+        strata::prefill::dense_fp4_tc::gemm_f16_nvfp4(X, W_blocks, Y, T, N, K, ldy, beta, stream_, 1.0f)) {
         return;
     }
 #endif
@@ -1567,24 +2500,364 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
             c->used_scratch = true;
             return true;
         };
-        if (ms->init(workspace_, ws_bytes_) &&
-            ms->run_16(X, false, W_blocks, ggml_type, nullptr, false, Y, T, N, K, ldy, beta, (cudaStream_t) stream_,
-                       deq_fn, &dctx, scratch_)) {
+        // In-place Q8_0 SoA weights have split qs/d planes, not raw 34B blocks: pass w_type=-8 to skip
+        // raw-block direct_dequant_to_mxfp8 and dequant via dequant_f16 (which reads SoA planes directly).
+        const int mxfp8_w_type = q8_inplace ? -8 : ggml_type;
+        if (ms->init(workspace_, ws_bytes_, vram_reserve_bytes()) &&
+            ms->run_16(X, false, W_blocks, mxfp8_w_type, nullptr, false, Y, T, N, K, ldy, beta, (cudaStream_t) stream_,
+                       deq_fn, &dctx, scratch_, x_epoch_)) {
             if (dctx.used_scratch && dctx.side_free)
                 (void) cudaEventRecord((cudaEvent_t) dctx.side_free, (cudaStream_t) stream_);
-            const int64_t T_al = T & ~15ll;
-            const int64_t T_rem = T - T_al;
-            if (T_rem > 0) {
-                const int64_t ldy_eff = ldy > 0 ? ldy : N;
-                native(X + T_al * K, ggml_type, W_blocks, Y + T_al * ldy_eff, T_rem, N, K, ldy, beta, ldx);
-            }
             return;
         }
         if (dctx.used_scratch && dctx.side_free)
             (void) cudaEventRecord((cudaEvent_t) dctx.side_free, (cudaStream_t) stream_);
     }
+#ifdef STRATA_RTX30_CUDA
+    if ((ldx == 0 || ldx == K) && T >= 64 && N >= 64 && K >= 128) {
+        int a86_dev = 0;
+        if (cudaGetDevice(&a86_dev) == cudaSuccess && strata::core::rtx30_q4_fast(a86_dev)) {
+            // Block-32 Q8_1 dense_i8_tc path with shared Q8_1 activation reuse within the same HC step
+            // (STRATA_RTX30_Q4_PF_DENSE_MODE=block32):
+            static const bool use_b32 = [] {
+                const char* v = std::getenv("STRATA_RTX30_Q4_PF_DENSE_MODE");
+                return v != nullptr && std::strcmp(v, "block32") == 0;
+            }();
+            if (use_b32 && !q8_inplace && strata::kernels::dense_i8_tc_type_ok(ggml_type)) {
+                const size_t need_bytes = strata::kernels::dense_i8_tc_prefill_scratch_bytes(T, K);
+                constexpr size_t kMaxQ81Cache = 80ull << 20;   // fits T=32K, K=2048 (72 MiB) & T=16K, K=4096 (72 MiB)!
+                if (need_bytes > 0 && need_bytes <= kMaxQ81Cache) {
+                    const bool hit = (q81_buf_ != nullptr && q81_x_ == X && q81_T_ == T && q81_K_ == K &&
+                                      q81_epoch_ == x_epoch_ && q81_stream_ == stream_);
+                    bool q81_ok = hit;
+                    if (!hit) {
+                        if (need_bytes > q81_cap_) {
+                            if (q81_buf_) {
+                                (void) cudaStreamSynchronize((cudaStream_t) stream_);
+                                cudaFree(q81_buf_);
+                                q81_buf_ = nullptr;
+                                q81_cap_ = 0;
+                            }
+                            const size_t alloc = (need_bytes + 65535u) & ~(size_t) 65535u;
+                            if (cudaMalloc(&q81_buf_, alloc) == cudaSuccess) {
+                                q81_cap_ = alloc;
+                            } else {
+                                (void) cudaGetLastError();
+                            }
+                        }
+                        if (q81_buf_ != nullptr && q81_cap_ >= need_bytes) {
+                            const auto qst = strata::kernels::dense_i8_tc_prefill_quantize_x(
+                                X, T, K, q81_buf_, q81_cap_, stream_);
+                            if (qst == strata::kernels::DenseI8PrefillStatus::Submitted) {
+                                q81_x_ = X;
+                                q81_T_ = T;
+                                q81_K_ = K;
+                                q81_epoch_ = x_epoch_;
+                                q81_stream_ = stream_;
+                                q81_ok = true;
+                            } else if (qst == strata::kernels::DenseI8PrefillStatus::CudaError) {
+                                std::fprintf(stderr, "prefill gemm: dense_i8_tc_prefill_quantize_x CUDA launch error\n");
+                                std::exit(1);
+                            }
+                        }
+                    }
+                    if (q81_ok) {
+                        const auto st = strata::kernels::dense_i8_tc_prefill_from_q8(
+                            q81_buf_, ggml_type, W_blocks, Y, T, N, K, ldy > 0 ? ldy : N, beta, stream_);
+                        if (st == strata::kernels::DenseI8PrefillStatus::Submitted) return;
+                        if (st == strata::kernels::DenseI8PrefillStatus::CudaError) {
+                            std::fprintf(stderr, "prefill gemm: dense_i8_tc_prefill_from_q8 CUDA launch error\n");
+                            std::exit(1);
+                        }
+                    }
+                }
+                const size_t scratch_bytes = scratch_elems_ > 0 ? (size_t) scratch_elems_ * sizeof(uint16_t) : 0u;
+                if (need_bytes > 0 && scratch_bytes >= need_bytes) {
+                    if (side_scratch_) (void) cudaStreamWaitEvent((cudaStream_t) stream_, (cudaEvent_t) side_ready_[0], 0);
+                    const auto st = strata::kernels::dense_i8_tc_prefill_ex(
+                        X, ggml_type, W_blocks, Y, T, N, K, ldy > 0 ? ldy : N, beta,
+                        scratch_, scratch_bytes, stream_);
+                    if (side_scratch_) (void) cudaEventRecord((cudaEvent_t) side_free_[0], (cudaStream_t) stream_);
+                    if (st == strata::kernels::DenseI8PrefillStatus::Submitted) return;
+                    if (st == strata::kernels::DenseI8PrefillStatus::CudaError) {
+                        std::fprintf(stderr, "prefill gemm: dense_i8_tc_prefill_ex CUDA launch error\n");
+                        std::exit(1);
+                    }
+                }
+            }
+            if (strata::prefill::ampere_i8::enabled_for_device(a86_dev)) {
+                auto* as = static_cast<strata::prefill::ampere_i8::State*>(ampere_i8_state_);
+                if (as == nullptr) {
+                    as = new strata::prefill::ampere_i8::State();
+                    ampere_i8_state_ = as;
+                }
+                if (as->init(workspace_, ws_bytes_)) {
+                    const auto dm = strata::prefill::ampere_i8::parse_dense_mode();
+                    bool ok = false;
+                    if (dm == strata::prefill::ampere_i8::DenseMode::Int8 ||
+                        dm == strata::prefill::ampere_i8::DenseMode::Hybrid) {
+#ifdef STRATA_Q4_LITE
+                        const int8_t* cw_i8 = nullptr;
+                        const float* cw_sc = nullptr;
+                        if (strata::prefill::ampere_i8::k_group_size() <= 0 &&
+                            as->lookup_wcache(W_blocks, ggml_type, N, K, cw_i8, cw_sc)) {
+                            ok = as->run_i8(X, false, x_epoch_, nullptr, nullptr, false, Y, T, N, K, ldy, beta,
+                                            (cudaStream_t) stream_, W_blocks, ggml_type);
+                        } else if (ggml_type == 8 && !q8_inplace && (K & 31) == 0 && ((uintptr_t) W_blocks & 1u) == 0) {
+                            ok = as->run_i8(X, false, x_epoch_, W_blocks, nullptr, false, Y, T, N, K, ldy, beta,
+                                            (cudaStream_t) stream_, W_blocks, ggml_type);
+                        } else if (N * K <= scratch_elems_) {
+                            if (side_scratch_)
+                                (void) cudaStreamWaitEvent((cudaStream_t) stream_, (cudaEvent_t) side_ready_[0], 0);
+                            strata::kernels::dequant_f16(ggml_type, W_blocks, 0, N, K, scratch_, stream_);
+                            ok = as->run_i8(X, false, x_epoch_, nullptr, scratch_, false, Y, T, N, K, ldy, beta,
+                                            (cudaStream_t) stream_, W_blocks, ggml_type);
+                            if (side_scratch_)
+                                (void) cudaEventRecord((cudaEvent_t) side_free_[0], (cudaStream_t) stream_);
+                        }
+#else
+                        if (ggml_type == 8 && !q8_inplace && (K & 31) == 0 && ((uintptr_t) W_blocks & 1u) == 0) {
+                            ok = as->run_i8(X, false, x_epoch_, W_blocks, nullptr, false, Y, T, N, K, ldy, beta,
+                                            (cudaStream_t) stream_);
+                        } else if (N * K <= scratch_elems_) {
+                            if (side_scratch_)
+                                (void) cudaStreamWaitEvent((cudaStream_t) stream_, (cudaEvent_t) side_ready_[0], 0);
+                            strata::kernels::dequant_f16(ggml_type, W_blocks, 0, N, K, scratch_, stream_);
+                            ok = as->run_i8(X, false, x_epoch_, nullptr, scratch_, false, Y, T, N, K, ldy, beta,
+                                            (cudaStream_t) stream_);
+                            if (side_scratch_)
+                                (void) cudaEventRecord((cudaEvent_t) side_free_[0], (cudaStream_t) stream_);
+                        }
 #endif
-#ifndef STRATA_USE_HIP
+                    } else if (dm == strata::prefill::ampere_i8::DenseMode::F16Acc && N * K <= scratch_elems_) {
+                        if (side_scratch_)
+                            (void) cudaStreamWaitEvent((cudaStream_t) stream_, (cudaEvent_t) side_ready_[0], 0);
+                        strata::kernels::dequant_f16(ggml_type, W_blocks, 0, N, K, scratch_, stream_);
+                        ok = as->run_f16acc((cublasHandle_t) handle_, X, false, scratch_, false, Y, T, N, K, ldy, beta,
+                                            (cudaStream_t) stream_);
+                        if (side_scratch_)
+                            (void) cudaEventRecord((cudaEvent_t) side_free_[0], (cudaStream_t) stream_);
+                    }
+                    if (ok) return;
+                }
+            }
+        }
+    }
+#endif  // STRATA_RTX30_CUDA
+#endif
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+    static const int w8a8_mode = [] {
+        const char* v = std::getenv("STRATA_PF_GEMM_W8A8");
+        return v ? std::atoi(v) : 0;
+    }();
+    if (w8a8_mode > 0 && beta == 0.0f && (ldx == 0 || ldx == K) && T >= 16 && N > 0 && K > 0 &&
+        (N & 3) == 0 && (K & 3) == 0 && (ldy <= 0 || ((ldy & 3) == 0 && ldy <= INT_MAX)) &&
+        T <= INT_MAX && N <= INT_MAX && K <= INT_MAX &&
+        scratch_ != nullptr && handle_ != nullptr && w8a8_arch_ok() &&
+        (((uintptr_t) X | (uintptr_t) Y | (uintptr_t) scratch_) & 15u) == 0) {
+        const size_t scr_bytes = (size_t) scratch_elems_ * sizeof(uint16_t);
+        const size_t f16_bytes = (size_t) N * (size_t) K * sizeof(uint16_t);
+        const size_t wi8_bytes = (((size_t) N * (size_t) K + 255u) & ~size_t(255u));
+        const size_t wsc_bytes = (((size_t) N * sizeof(float) + 255u) & ~size_t(255u));
+        const size_t x_i8_bytes = (((size_t) T * (size_t) K + 255u) & ~size_t(255u));
+        const size_t x_s_bytes = (((size_t) T * sizeof(float) + 255u) & ~size_t(255u));
+        const size_t x_need = x_i8_bytes + x_s_bytes;
+
+        // Persistent row-scaled W8A8 dense weight cache (default ON when VRAM headroom >= 3 GiB, opt-out STRATA_PF_W8A8_CACHE=0).
+        if (w8a8_budget_ < 0) {
+            const char* ce = std::getenv("STRATA_PF_W8A8_CACHE");
+            if (ce != nullptr && ce[0] == '0') {
+                w8a8_budget_ = 0;
+            } else if (const char* mb = std::getenv("STRATA_PF_W8A8_CACHE_MIB"); mb != nullptr && mb[0] != '\0') {
+                w8a8_budget_ = std::max<int64_t>(0, std::atoll(mb)) << 20;
+            } else {
+                w8a8_budget_ = 3ll << 30;   // 3 GiB cap (entire Qwen4-35B-A3B dense trunk is ~1.3 GiB in INT8)
+            }
+        }
+        const int8_t* wi8_cached = nullptr;
+        const float* wsc_cached = nullptr;
+        if (w8a8_budget_ > 0 && W_blocks != nullptr) {
+            for (const W8A8Entry& e : w8a8_) {
+                if (e.p == W_blocks && e.type == ggml_type && e.n == N && e.k == K) {
+                    wi8_cached = e.wi8;
+                    wsc_cached = e.wsc;
+                    break;
+                }
+            }
+            if (wi8_cached == nullptr && f16_bytes <= scr_bytes) {
+                const size_t entry_bytes = wi8_bytes + wsc_bytes;
+                size_t free_vram = 0, total_vram = 0;
+#if defined(STRATA_Q4_LITE) && defined(_WIN32)
+                // #12836: keep 4 GiB headroom on Windows WDDM so persistent W8A8 weight cache never pushes WDDM into paging mid-prefill.
+                const int64_t reserve = std::max<int64_t>(4ll << 30, (int64_t) vram_reserve_bytes());
+#else
+                const int64_t reserve = std::max<int64_t>(3ll << 30, (int64_t) vram_reserve_bytes());
+#endif
+                if (w8a8_used_ + (int64_t) entry_bytes <= w8a8_budget_ &&
+                    cudaMemGetInfo(&free_vram, &total_vram) == cudaSuccess &&
+                    free_vram > entry_bytes + (size_t) reserve) {
+                    int8_t* buf = nullptr;
+                    if (cudaMalloc((void**) &buf, entry_bytes) == cudaSuccess) {
+                        float* sc = reinterpret_cast<float*>(buf + wi8_bytes);
+                        if (side_scratch_) (void) cudaStreamWaitEvent((cudaStream_t) stream_, (cudaEvent_t) side_ready_[0], 0);
+                        strata::kernels::dequant_f16(ggml_type, W_blocks, 0, N, K, scratch_, stream_);
+                        quant_f16_to_i8_rows_kernel<<<(unsigned) N, 256, 0, (cudaStream_t) stream_>>>(
+                            reinterpret_cast<const __half*>(scratch_), buf, sc, N, K);
+                        if (side_scratch_) (void) cudaEventRecord((cudaEvent_t) side_free_[0], (cudaStream_t) stream_);
+                        if (cudaGetLastError() == cudaSuccess) {
+                            w8a8_.push_back({W_blocks, ggml_type, N, K, buf, sc, entry_bytes});
+                            w8a8_used_ += (int64_t) entry_bytes;
+                            wi8_cached = buf;
+                            wsc_cached = sc;
+                            if (!w8a8_logged_) {
+                                w8a8_logged_ = true;
+                                std::fprintf(stderr, "prefill gemm: persistent row-scaled W8A8 dense weight cache active "
+                                                     "(budget %lld MiB, reserve %lld MiB)\n",
+                                             (long long) (w8a8_budget_ >> 20), (long long) (reserve >> 20));
+                            }
+                        } else {
+                            (void) cudaFree(buf);
+                        }
+                    } else {
+                        (void) cudaGetLastError();
+                    }
+                }
+            }
+        }
+
+        // Shared X_i8 activation cache across projections within the same HC step (invalidated by invalidate_x_cache()).
+        int8_t* x_i8_ptr = nullptr;
+        float* x_sc_ptr = nullptr;
+        constexpr size_t kMaxW8A8XCache = 48ull << 20;
+        if (x_need <= kMaxW8A8XCache) {
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+            const uint64_t cur_epoch = x_epoch_;
+#else
+            const uint64_t cur_epoch = 0;
+#endif
+            const bool x_hit = (cur_epoch != 0 && w8a8_x_buf_ != nullptr && w8a8_x_ptr_ == X &&
+                                w8a8_x_T_ == T && w8a8_x_K_ == K && w8a8_x_epoch_ == cur_epoch &&
+                                w8a8_x_stream_ == stream_);
+            if (x_hit) {
+                x_i8_ptr = static_cast<int8_t*>(w8a8_x_buf_);
+                x_sc_ptr = reinterpret_cast<float*>(static_cast<uint8_t*>(w8a8_x_buf_) + x_i8_bytes);
+            } else if (cur_epoch != 0) {
+                if (x_need > w8a8_x_cap_) {
+#ifdef STRATA_Q4_LITE
+                    // #12836: never call cudaStreamSynchronize + cudaFree + cudaMalloc mid-prefill once w8a8_x_buf_ is allocated
+                    // (can deadlock/stall Windows WDDM when m.copy & side_stream_ are active). Pre-size initial alloc to >= 16 MiB
+                    // (covers T<=4096, K<=4096) with VRAM headroom check; larger rare shapes fall back cleanly to scratch_.
+                    if (w8a8_x_buf_ == nullptr) {
+                        const size_t alloc = std::max<size_t>((x_need + 65535u) & ~size_t(65535u), (16ull << 20) + 65536u);
+                        size_t xf = 0, xt = 0;
+                        const size_t x_res = std::max<size_t>(2ull << 30, (size_t) vram_reserve_bytes());
+                        if (cudaMemGetInfo(&xf, &xt) == cudaSuccess && xf > alloc + x_res &&
+                            cudaMalloc(&w8a8_x_buf_, alloc) == cudaSuccess) {
+                            w8a8_x_cap_ = alloc;
+                        } else {
+                            (void) cudaGetLastError();
+                        }
+                    }
+#else
+                    if (w8a8_x_buf_) {
+                        (void) cudaStreamSynchronize((cudaStream_t) stream_);
+                        (void) cudaFree(w8a8_x_buf_);
+                        w8a8_x_buf_ = nullptr;
+                        w8a8_x_cap_ = 0;
+                    }
+                    const size_t alloc = (x_need + 65535u) & ~size_t(65535u);
+                    if (cudaMalloc(&w8a8_x_buf_, alloc) == cudaSuccess) {
+                        w8a8_x_cap_ = alloc;
+                    } else {
+                        (void) cudaGetLastError();
+                    }
+#endif
+                }
+                if (w8a8_x_buf_ != nullptr && w8a8_x_cap_ >= x_need) {
+                    x_i8_ptr = static_cast<int8_t*>(w8a8_x_buf_);
+                    x_sc_ptr = reinterpret_cast<float*>(static_cast<uint8_t*>(w8a8_x_buf_) + x_i8_bytes);
+                    quant_f16_to_i8_rows_kernel<<<(unsigned) T, 256, 0, (cudaStream_t) stream_>>>(
+                        reinterpret_cast<const __half*>(X), x_i8_ptr, x_sc_ptr, T, K);
+                    if (cudaGetLastError() == cudaSuccess) {
+                        w8a8_x_ptr_ = X;
+                        w8a8_x_T_ = T;
+                        w8a8_x_K_ = K;
+                        w8a8_x_epoch_ = cur_epoch;
+                        w8a8_x_stream_ = stream_;
+                    } else {
+                        x_i8_ptr = nullptr;
+                        x_sc_ptr = nullptr;
+                    }
+                }
+            }
+        }
+
+        if (wi8_cached != nullptr && wsc_cached != nullptr) {
+            bool ok = false;
+            if (x_i8_ptr != nullptr && x_sc_ptr != nullptr) {
+                ok = run_w8a8_f16_prequant((cublasHandle_t) handle_, (cudaStream_t) stream_, x_i8_ptr, x_sc_ptr,
+                                           wi8_cached, wsc_cached, Y, T, N, K, ldy);
+            } else if (x_need <= scr_bytes) {
+                if (side_scratch_) (void) cudaStreamWaitEvent((cudaStream_t) stream_, (cudaEvent_t) side_ready_[0], 0);
+                ok = run_w8a8_f16((cublasHandle_t) handle_, (cudaStream_t) stream_, X, wi8_cached, wsc_cached,
+                                  Y, T, N, K, ldy, scratch_, scr_bytes);
+                if (side_scratch_) (void) cudaEventRecord((cudaEvent_t) side_free_[0], (cudaStream_t) stream_);
+            }
+            if (ok) {
+                static std::atomic<bool> logged{false};
+                if (!logged.exchange(true, std::memory_order_relaxed)) {
+                    std::fprintf(stderr, "prefill gemm: W8A8 INT8 Tensor Core path active (STRATA_PF_GEMM_W8A8=%d, "
+                                         "per-row symmetric INT8, cached weights + shared X_i8)\n", w8a8_mode);
+                }
+                return;
+            }
+        }
+        if (f16_bytes <= scr_bytes && wi8_bytes + wsc_bytes + x_need <= scr_bytes &&
+            f16_bytes + wi8_bytes + wsc_bytes <= scr_bytes) {
+            if (side_scratch_) (void) cudaStreamWaitEvent((cudaStream_t) stream_, (cudaEvent_t) side_ready_[0], 0);
+            uint8_t* base = reinterpret_cast<uint8_t*>(scratch_);
+            uint16_t* wf16 = reinterpret_cast<uint16_t*>(base + wi8_bytes + wsc_bytes);
+            int8_t* wi8 = reinterpret_cast<int8_t*>(base);
+            float* wsc = reinterpret_cast<float*>(base + wi8_bytes);
+            strata::kernels::dequant_f16(ggml_type, W_blocks, 0, N, K, wf16, stream_);
+            quant_f16_to_i8_rows_kernel<<<(unsigned) N, 256, 0, (cudaStream_t) stream_>>>(
+                reinterpret_cast<const __half*>(wf16), wi8, wsc, N, K);
+            const bool ok = cudaGetLastError() == cudaSuccess &&
+                            ((x_i8_ptr != nullptr && x_sc_ptr != nullptr)
+                                 ? run_w8a8_f16_prequant((cublasHandle_t) handle_, (cudaStream_t) stream_, x_i8_ptr,
+                                                         x_sc_ptr, wi8, wsc, Y, T, N, K, ldy)
+                                 : run_w8a8_f16((cublasHandle_t) handle_, (cudaStream_t) stream_, X, wi8, wsc, Y, T, N,
+                                                K, ldy, wf16, scr_bytes - wi8_bytes - wsc_bytes));
+            if (side_scratch_) (void) cudaEventRecord((cudaEvent_t) side_free_[0], (cudaStream_t) stream_);
+            if (ok) {
+                static std::atomic<bool> logged{false};
+                if (!logged.exchange(true, std::memory_order_relaxed)) {
+                    std::fprintf(stderr, "prefill gemm: W8A8 INT8 Tensor Core path active (STRATA_PF_GEMM_W8A8=%d, "
+                                         "per-row symmetric INT8, not bit-exact to FP16)\n", w8a8_mode);
+                }
+                return;
+            }
+        }
+    }
+#endif
+#if !defined(STRATA_USE_HIP) || defined(__HIPCC__)
+    // R9700 (gfx1201, STRATA_R9700_Q4=1): unlock bit-exact FP16 dense weight cache (keeps >= 4 GiB free VRAM for 128K KV/verify!).
+#if defined(STRATA_USE_HIP)
+    int r97_w16_dev = 0;
+    const bool r97_w16_on = (cudaGetDevice(&r97_w16_dev) == cudaSuccess) &&
+                            strata::core::r9700_pf_active(r97_w16_dev) &&
+                            strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_W16_CACHE", true);
+    if (r97_w16_on) {
+        if (w16_budget_ < 0) {
+            w16_budget_ = 6ll << 30;
+            w16_reserve_ = 4ll << 30;
+        }
+#if !defined(STRATA_Q4_LITE)
+    } else if (w16_budget_ < 0) {
+        w16_budget_ = 0;
+#endif
+    }
+#endif
     // The FP16 weight kept on the device after its first dequant.  NOT bit-exact against the uncached sliced form on every
     // card (see the default below): off unless STRATA_PF_W16_CACHE_MIB is set.  When on it is sized by the card, never by the user.  It takes only VRAM nobody else holds: a weight is
     // cached while the card keeps kW16AutoReserve free afterwards (the MTP prompt capture, the batch windows and a long
@@ -1610,21 +2883,81 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
             // (largest attn_q, 31.5 M) fits it, so cached and uncached are the same GEMM on the same FP16 values (gemm_w16_parity: the engine's scratch,
             // shapes and types, bitwise).  Round0212 item 7: on when the engine says so (set_w16_auto_default: Linux CUDA with batch slots), else off
             // as in v0.2.9.  It takes only VRAM beyond kW16AutoReserve, so a card whose expert cache fills it caches nothing.  =0 turns it off.
-            w16_budget_ = w16_auto_default_().load() ? (16ll << 30) : 0;
+#if defined(__HIPCC__)
+            const bool r97_w16 = strata::core::r9700_pf_active() && strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_W16_CACHE", true);
+            w16_budget_ = (w16_auto_default_().load() || r97_w16) ? (16ll << 30) : 0;
+#ifdef STRATA_RTX30_CUDA
             w16_reserve_ = kW16AutoReserve;
+#endif  // STRATA_RTX30_CUDA
+#else
+#ifdef STRATA_RTX30_CUDA
+            int rtx30_dev = 0;
+            const bool rtx30_w16 = (cudaGetDevice(&rtx30_dev) == cudaSuccess) &&
+                                   strata::core::rtx30_q4_active(rtx30_dev);
+            if (w16_auto_default_().load()) {
+                w16_budget_ = 16ll << 30;
+                w16_reserve_ = kW16AutoReserve;
+            } else if (rtx30_w16) {
+                // Bit-exact FP16 dense weight cache on sm_86 when free VRAM stays >= 3 GiB (zero stolen expert slots).
+                w16_budget_ = 6ll << 30;
+                w16_reserve_ = 3ll << 30;
+            } else {
+                w16_budget_ = 0;
+                w16_reserve_ = kW16AutoReserve;
+            }
+#else  // not STRATA_RTX30_CUDA: the base text
+            w16_budget_ = w16_auto_default_().load() ? (16ll << 30) : 0;
+#endif  // STRATA_RTX30_CUDA
+#endif
+#ifdef STRATA_RTX30_CUDA
+#else  // not STRATA_RTX30_CUDA: the base text
+            w16_reserve_ = kW16AutoReserve;
+#endif  // STRATA_RTX30_CUDA
         }
     }
+#ifdef STRATA_RTX30_CUDA
+#if defined(__HIPCC__)
+    const bool w16_fits = true;   // the scratch-size condition below is an RTX 30 (STRATA_RTX30_Q4) rule only: every other path keeps its old condition
+#else
+    const bool w16_fits = !strata::core::rtx30_q4_active() || N * K <= scratch_elems_;
+#endif
+    if (w16_budget_ > 0 && !side_scratch_ && w16_fits) {
+#else  // not STRATA_RTX30_CUDA: the base text
     if (w16_budget_ > 0 && !side_scratch_) {
+#endif  // STRATA_RTX30_CUDA
         const int64_t bytes = N * K * 2;
+#if defined(__HIPCC__)
+        static const bool r97_w16_bf16_sub = strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_W16_BF16", false);
+        const bool want_bf16 = (X_bf16 != nullptr) && !f16_io_ && (ldx <= K) && r97_w16_bf16_sub && strata::core::r9700_pf_fast();
+#else
+        const bool want_bf16 = false;
+#endif
         uint16_t* cw = nullptr;
         for (const W16Entry& e : w16_)
-            if (e.p == W_blocks && e.type == ggml_type && e.n == N && e.k == K) { cw = e.d; break; }
+            if (e.p == W_blocks && e.type == ggml_type && e.n == N && e.k == K && e.is_bf16 == want_bf16) { cw = e.d; break; }
         if (cw == nullptr && w16_used_ + bytes <= w16_budget_) {
             size_t fb = 0, tb = 0;
-            if (cudaMemGetInfo(&fb, &tb) == cudaSuccess && fb > (size_t) bytes + (size_t) w16_reserve_ &&
+            const bool got_mem = (cudaMemGetInfo(&fb, &tb) == cudaSuccess);
+#if defined(STRATA_Q4_LITE) && defined(__HIPCC__)
+            // 16 GB AMD cards: cap the built-in w16 floor at 1 GiB so --vram-reserve-mib governs headroom
+            // instead of a 3-4 GiB R9700 reserve starving the FP16 dense cache (#12248/#12285).
+            const int64_t base_w16_res = (got_mem && tb > 0 && tb <= (size_t(18) << 30))
+                                             ? std::min<int64_t>(w16_reserve_, 1ll << 30)
+                                             : w16_reserve_;
+            const int64_t eff_w16_reserve = std::max<int64_t>(base_w16_res, (int64_t) vram_reserve_bytes());
+#else
+            const int64_t eff_w16_reserve = std::max<int64_t>(w16_reserve_, (int64_t) vram_reserve_bytes());
+#endif
+            if (got_mem && fb > (size_t) bytes + (size_t) eff_w16_reserve &&
                 cudaMalloc((void**) &cw, (size_t) bytes) == cudaSuccess) {
                 strata::kernels::dequant_f16(ggml_type, W_blocks, 0, N, K, cw, stream_);
-                w16_.push_back({W_blocks, ggml_type, N, K, cw});
+#if defined(__HIPCC__)
+                if (want_bf16) {
+                    const int64_t ne = N * K;
+                    f16_to_bf16_inplace_r9700_kernel<<<(unsigned) (((ne + 3) / 4 + 255) / 256), 256, 0, (cudaStream_t) stream_>>>(cw, ne);
+                }
+#endif
+                w16_.push_back({W_blocks, ggml_type, N, K, cw, want_bf16});
                 w16_used_ += bytes;
             } else {
                 (void) cudaGetLastError();
@@ -1632,13 +2965,14 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
                 if (w16_budget_ > 0 && !w16_logged_) {
                     w16_logged_ = true;
                     std::fprintf(stderr, "strata prefill: FP16 weight cache %lld MiB (the card keeps %lld MiB free; STRATA_PF_W16_CACHE_MIB=0 turns it off)\n",
-                                 (long long) (w16_used_ >> 20), (long long) (w16_reserve_ >> 20));
+                                 (long long) (w16_used_ >> 20), (long long) (eff_w16_reserve >> 20));
                 }
                 w16_budget_ = w16_used_ > 0 ? w16_used_ : 0;   // out of room: stop trying
             }
         }
         if (cw != nullptr) {
-            f16(X, cw, Y, T, N, K, ldy, beta);
+            if (want_bf16) bf16(X_bf16, cw, Y, T, N, K, ldy, beta);
+            else f16_impl(X, cw, Y, T, N, K, ldy, beta, true);
             return;
         }
     }
@@ -1651,7 +2985,7 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
         for (int64_t r0 = 0; r0 < N; r0 += rows) {
             const int64_t n = (N - r0 < rows) ? N - r0 : rows;
             strata::kernels::dequant_f16(ggml_type, W_blocks, r0, n, K, scratch_, stream_);
-            f16(X, scratch_, Y + r0, T, n, K, ldy, beta);
+            f16_impl(X, scratch_, Y + r0, T, n, K, ldy, beta, true);
         }
         // the side stream's next dequant into scratch_ waits for these slices' reads and writes of it
         if (side_scratch_) (void) cudaEventRecord((cudaEvent_t) side_free_[0], (cudaStream_t) stream_);
@@ -1664,17 +2998,201 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
         // the serial form had it - the same kernels, the same bits - and the dequant runs while the kernels queued
         // ahead of this GEMM do.
         uint16_t* const s = side_cur_ == 0 ? scratch_ : side_scratch_;
-        (void) cudaStreamWaitEvent((cudaStream_t) side_stream_, (cudaEvent_t) side_free_[side_cur_], 0);
-        strata::kernels::dequant_f16(ggml_type, W_blocks, 0, N, K, s, side_stream_);
-        (void) cudaEventRecord((cudaEvent_t) side_ready_[side_cur_], (cudaStream_t) side_stream_);
+        void* const ss = side_stream_override_ != nullptr ? side_stream_override_ : side_stream_;
+        (void) cudaStreamWaitEvent((cudaStream_t) ss, (cudaEvent_t) side_free_[side_cur_], 0);
+        strata::kernels::dequant_f16(ggml_type, W_blocks, 0, N, K, s, ss);
+        (void) cudaEventRecord((cudaEvent_t) side_ready_[side_cur_], (cudaStream_t) ss);
         (void) cudaStreamWaitEvent((cudaStream_t) stream_, (cudaEvent_t) side_ready_[side_cur_], 0);
-        f16(X, s, Y, T, N, K, ldy, beta);
+        f16_impl(X, s, Y, T, N, K, ldy, beta, true);
         (void) cudaEventRecord((cudaEvent_t) side_free_[side_cur_], (cudaStream_t) stream_);
         side_cur_ ^= 1;
         return;
     }
     strata::kernels::dequant_f16(ggml_type, W_blocks, 0, N, K, scratch_, stream_);
-    f16(X, scratch_, Y, T, N, K, ldy, beta);
+    f16_impl(X, scratch_, Y, T, N, K, ldy, beta, true);
+}
+
+bool Gemm::bf16_cat2(const uint16_t* X, const uint16_t* W1, const uint16_t* W2, float* Y,
+                     int64_t T, int64_t N1, int64_t N2, int64_t K) {
+#if defined(__HIPCC__)
+    static const bool on = strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_FUSE_CAT", true);
+    if (!on || f16_io_ || !X || !W1 || !W2 || !strata::core::r9700_pf_fast()) return false;
+    uint16_t* cw = nullptr;
+    for (const WCatEntry& e : wcat_)
+        if (e.p1 == W1 && e.p2 == W2 && e.p3 == nullptr && e.t1 == -1 && e.t2 == -1 && e.n1 == N1 && e.n2 == N2 && e.k == K) { cw = e.d; break; }
+    if (cw == nullptr) {
+        const size_t b1 = (size_t) N1 * (size_t) K * 2, b2 = (size_t) N2 * (size_t) K * 2;
+        size_t fb = 0, tb = 0;
+        if (cudaMemGetInfo(&fb, &tb) != cudaSuccess || fb <= b1 + b2 + (4ull << 30)) return false;
+        if (cudaMalloc((void**) &cw, b1 + b2) != cudaSuccess) { (void) cudaGetLastError(); return false; }
+        (void) cudaMemcpyAsync(cw, W1, b1, cudaMemcpyDeviceToDevice, (cudaStream_t) stream_);
+        (void) cudaMemcpyAsync(cw + N1 * K, W2, b2, cudaMemcpyDeviceToDevice, (cudaStream_t) stream_);
+        wcat_.push_back({W1, W2, -1, -1, N1, N2, K, cw});
+    }
+    bf16(X, cw, Y, T, N1 + N2, K);
+    return true;
+#else
+    (void) X; (void) W1; (void) W2; (void) Y; (void) T; (void) N1; (void) N2; (void) K;
+    return false;
+#endif
+}
+
+bool Gemm::native_bf16_cat2(const uint16_t* X_bf16, int t1, const void* W1, int t2, const void* W2, float* Y,
+                            int64_t T, int64_t N1, int64_t N2, int64_t K) {
+#if defined(__HIPCC__)
+    static const bool on = strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_FUSE_CAT", true);
+    static const bool wbf = strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_W16_BF16", false);
+    if (!on || !wbf || f16_io_ || !X_bf16 || !W1 || !W2 || !strata::core::r9700_pf_fast()) return false;
+    uint16_t* cw = nullptr;
+    for (const WCatEntry& e : wcat_)
+        if (e.p1 == W1 && e.p2 == W2 && e.p3 == nullptr && e.t1 == t1 && e.t2 == t2 && e.n1 == N1 && e.n2 == N2 && e.k == K) { cw = e.d; break; }
+    if (cw == nullptr) {
+        const size_t bytes = (size_t) (N1 + N2) * (size_t) K * 2;
+        size_t fb = 0, tb = 0;
+        if (cudaMemGetInfo(&fb, &tb) != cudaSuccess || fb <= bytes + (4ull << 30)) return false;
+        if (cudaMalloc((void**) &cw, bytes) != cudaSuccess) { (void) cudaGetLastError(); return false; }
+        strata::kernels::dequant_f16(t1, W1, 0, N1, K, cw, stream_);
+        strata::kernels::dequant_f16(t2, W2, 0, N2, K, cw + N1 * K, stream_);
+        const int64_t ne = (N1 + N2) * K;
+        f16_to_bf16_inplace_r9700_kernel<<<(unsigned) (((ne + 3) / 4 + 255) / 256), 256, 0, (cudaStream_t) stream_>>>(cw, ne);
+        wcat_.push_back({W1, W2, t1, t2, N1, N2, K, cw});
+    }
+    bf16(X_bf16, cw, Y, T, N1 + N2, K);
+    return true;
+#else
+    (void) X_bf16; (void) t1; (void) W1; (void) t2; (void) W2; (void) Y; (void) T; (void) N1; (void) N2; (void) K;
+    return false;
+#endif
+}
+
+bool Gemm::native_bf16_cat_rsh(const uint16_t* X_bf16, const uint16_t* W_route, int t_g, const void* W_gate,
+                               int t_u, const void* W_up, const uint16_t* W_sg, float* Y,
+                               int64_t T, int64_t N_route, int64_t N_ff, int64_t N_sg_pad, int64_t K) {
+#if defined(__HIPCC__)
+    static const bool on = strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_FUSE_CAT", true);
+    static const bool wbf = strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_W16_BF16", false);
+    if (!on || !wbf || f16_io_ || !X_bf16 || !W_route || !W_gate || !W_up || (N_sg_pad > 0 && !W_sg) ||
+        !strata::core::r9700_pf_fast())
+        return false;
+    const int64_t N_tot = N_route + 2 * N_ff + N_sg_pad;
+    uint16_t* cw = nullptr;
+    for (const WCatEntry& e : wcat_)
+        if (e.p1 == W_route && e.p2 == W_gate && e.p3 == W_up && e.p4 == W_sg &&
+            e.t1 == t_g && e.t2 == t_u && e.n1 == N_route && e.n2 == N_ff && e.n3 == N_sg_pad && e.k == K) {
+            cw = e.d;
+            break;
+        }
+    if (cw == nullptr) {
+        const size_t bytes = (size_t) N_tot * (size_t) K * 2;
+        size_t fb = 0, tb = 0;
+        if (cudaMemGetInfo(&fb, &tb) != cudaSuccess || fb <= bytes + (4ull << 30)) return false;
+        if (cudaMalloc((void**) &cw, bytes) != cudaSuccess) { (void) cudaGetLastError(); return false; }
+        // [0, N_route): W_route (already BF16)
+        (void) cudaMemcpyAsync(cw, W_route, (size_t) N_route * (size_t) K * 2, cudaMemcpyDeviceToDevice, (cudaStream_t) stream_);
+        // [N_route, N_route + 2*N_ff): dequant F16 -> BF16 in-place
+        uint16_t* sh_dst = cw + N_route * K;
+        strata::kernels::dequant_f16(t_g, W_gate, 0, N_ff, K, sh_dst, stream_);
+        strata::kernels::dequant_f16(t_u, W_up, 0, N_ff, K, sh_dst + N_ff * K, stream_);
+        const int64_t ne_sh = 2 * N_ff * K;
+        f16_to_bf16_inplace_r9700_kernel<<<(unsigned) (((ne_sh + 3) / 4 + 255) / 256), 256, 0, (cudaStream_t) stream_>>>(sh_dst, ne_sh);
+        // [N_route + 2*N_ff, N_tot): row 0 = W_sg (BF16), remaining rows = 0
+        if (N_sg_pad > 0) {
+            uint16_t* sg_dst = cw + (N_route + 2 * N_ff) * K;
+            (void) cudaMemcpyAsync(sg_dst, W_sg, (size_t) K * 2, cudaMemcpyDeviceToDevice, (cudaStream_t) stream_);
+            if (N_sg_pad > 1)
+                (void) cudaMemsetAsync(sg_dst + K, 0, (size_t) (N_sg_pad - 1) * (size_t) K * 2, (cudaStream_t) stream_);
+        }
+        wcat_.push_back({W_route, W_gate, t_g, t_u, N_route, N_ff, K, cw, W_up, W_sg, N_sg_pad, 0});
+    }
+    bf16(X_bf16, cw, Y, T, N_tot, K);
+    return true;
+#else
+    (void) X_bf16; (void) W_route; (void) t_g; (void) W_gate; (void) t_u; (void) W_up; (void) W_sg;
+    (void) Y; (void) T; (void) N_route; (void) N_ff; (void) N_sg_pad; (void) K;
+    return false;
+#endif
+}
+
+bool Gemm::bf16_out(const uint16_t* X, const uint16_t* W, uint16_t* Y_bf16, int64_t T, int64_t N, int64_t K) {
+#if defined(__HIPCC__)
+    if (T <= 0 || N <= 0 || K <= 0 || !X || !W || !Y_bf16 || f16_io_ || !strata::core::r9700_pf_fast()) return false;
+#if defined(STRATA_HIPBLASLT_AVAILABLE)   // try_hipblaslt_bf16_out is compiled only with hipBLASLt (see the guard above)
+    if (try_hipblaslt_bf16_out(hipblaslt_state_, X, W, Y_bf16, T, N, K, stream_)) return true;
+#endif
+    const float alpha = 1.0f, beta = 0.0f;
+    if (cublasGemmEx((cublasHandle_t) handle_, CUBLAS_OP_T, CUBLAS_OP_N, (int) N, (int) T, (int) K, &alpha, W,
+                     CUDA_R_16BF, (int) K, X, CUDA_R_16BF, (int) K, &beta, Y_bf16, CUDA_R_16BF, (int) N,
+                     CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) == CUBLAS_STATUS_SUCCESS) {
+        return true;
+    }
+    STRATA_ABSORB_HIPBLAS_STICKY("bf16_out");
+    return false;
+#else
+    (void) X; (void) W; (void) Y_bf16; (void) T; (void) N; (void) K;
+    return false;
+#endif
+}
+
+bool Gemm::native_bf16_out(const uint16_t* X_bf16, int ggml_type, const void* W_blocks, uint16_t* Y_bf16,
+                           int64_t T, int64_t N, int64_t K) {
+#if defined(__HIPCC__)
+    static const bool wbf = strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_W16_BF16", false);
+    if (!wbf || f16_io_ || !X_bf16 || !W_blocks || !Y_bf16 || !strata::core::r9700_pf_fast()) return false;
+    uint16_t* cw = nullptr;
+    for (const auto& e : w16_) {
+        if (e.p == W_blocks && e.type == ggml_type && e.n == N && e.k == K && e.is_bf16) { cw = e.d; break; }
+    }
+    if (cw == nullptr && w16_budget_ != 0) {
+        const int64_t bytes = N * K * 2;
+        if (w16_budget_ < 0 || w16_used_ + bytes <= w16_budget_) {
+            size_t fb = 0, tb = 0;
+            const bool got_mem = (cudaMemGetInfo(&fb, &tb) == cudaSuccess);
+#if defined(STRATA_Q4_LITE) && defined(__HIPCC__)
+            const int64_t base_w16_res = (got_mem && tb > 0 && tb <= (size_t(18) << 30))
+                                             ? std::min<int64_t>(w16_reserve_, 1ll << 30)
+                                             : w16_reserve_;
+            const int64_t eff_w16_reserve = std::max<int64_t>(base_w16_res, (int64_t) vram_reserve_bytes());
+#else
+            const int64_t eff_w16_reserve = std::max<int64_t>(w16_reserve_, (int64_t) vram_reserve_bytes());
+#endif
+            if (got_mem && fb > (size_t) bytes + (size_t) eff_w16_reserve &&
+                cudaMalloc((void**) &cw, (size_t) bytes) == cudaSuccess) {
+                strata::kernels::dequant_f16(ggml_type, W_blocks, 0, N, K, cw, stream_);
+                const int64_t ne = N * K;
+                f16_to_bf16_inplace_r9700_kernel<<<(unsigned) (((ne + 3) / 4 + 255) / 256), 256, 0, (cudaStream_t) stream_>>>(cw, ne);
+                w16_.push_back({W_blocks, ggml_type, N, K, cw, true});
+                w16_used_ += bytes;
+            } else {
+                (void) cudaGetLastError();
+                cw = nullptr;
+            }
+        }
+    }
+    if (cw == nullptr) return false;
+    return bf16_out(X_bf16, cw, Y_bf16, T, N, K);
+#else
+    (void) X_bf16; (void) ggml_type; (void) W_blocks; (void) Y_bf16; (void) T; (void) N; (void) K;
+    return false;
+#endif
+}
+
+bool Gemm::w16_bf16_cached(const void* p1, const void* p2, const void* p3) const {
+#if defined(__HIPCC__)
+    static const bool wbf = strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_W16_BF16", false);
+    if (!wbf || f16_io_ || !strata::core::r9700_pf_fast()) return false;
+    auto has_one = [&](const void* ptr) -> bool {
+        if (ptr == nullptr) return true;
+        for (const W16Entry& e : w16_)
+            if (e.p == ptr && e.is_bf16) return true;
+        for (const WCatEntry& e : wcat_)
+            if (e.p1 == ptr || e.p2 == ptr || e.p3 == ptr) return true;
+        return false;
+    };
+    return has_one(p1) && has_one(p2) && has_one(p3);
+#else
+    (void) p1; (void) p2; (void) p3;
+    return false;
+#endif
 }
 
 }  // namespace strata::prefill

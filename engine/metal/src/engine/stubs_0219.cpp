@@ -15,6 +15,7 @@
 #include "strata/kernels/qsa_select.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/kernels/vhead_bitplane.hpp"
+#include "strata/prefill/dense_fp4_tc.hpp"
 #include "strata/prefill/gemm.hpp"
 #include "strata/prefill/moe_fp4_tc.hpp"
 
@@ -24,7 +25,7 @@ namespace strata::kernels {
 
 bool vhead_bitplane_supported() { return false; }
 bool vhead_bitplane_enabled() { return false; }
-BitplaneHeadHandle* vhead_bitplane_create(int, const void*, int, int) { return nullptr; }
+BitplaneHeadHandle* vhead_bitplane_create(int, const void*, int, int, int) { return nullptr; }
 void vhead_bitplane_destroy(BitplaneHeadHandle*) {}
 size_t vhead_bitplane_bytes(const BitplaneHeadHandle*) { return 0; }
 bool vhead_bitplane_argmax(BitplaneHeadHandle*, const void*, int, int32_t*, void*, uint32_t*, int) { return false; }
@@ -54,6 +55,11 @@ bool qsa_block_scores_slot_groups(const QsaScoreGroups&, const float*, const int
     return false;
 }
 
+bool qsa_block_scores_slot_groups(const operations::SelectorOp&, const QsaScoreGroups&, const float*, const int32_t*, int64_t,
+                                  const QsaShapes&, float*, void*) {
+    return false;
+}
+
 }  // namespace strata::kernels
 
 namespace strata::prefill {
@@ -61,5 +67,11 @@ bool Gemm::init(void*, int64_t, std::string&) { return false; }
 namespace fp4_tc {
 void set_model_has_input_scale(bool) {}
 bool model_has_input_scale() { return true; }
+void want_dm_f16(bool) {}
+bool dm_f16_used() { return false; }
+void set_row_scale_override(int) {}
 }  // namespace fp4_tc
+namespace dense_fp4_tc {
+void set_enabled_override(int) {}
+}  // namespace dense_fp4_tc
 }  // namespace strata::prefill

@@ -10,6 +10,7 @@ BY_DESIGN = {
     "port": "the app's engine listens on 18500, the Terminal's on 8080 (or --port)",
     "fit_max_tokens": "the app asks the engine to shorten a requested answer to the room left in the context (the agent asks for long answers)",
     "mcp": "the app keeps its tool-server settings in the run config",
+    "effort_position": "the app's Load writes \"end\" (the reasoning-effort override goes to the trailing turn, so changing the thinking effort mid-chat never flushes the cached conversation prefix; #458 / #7241); the Terminal keeps the engine's default \"start\" unless the config says otherwise (owner/app a0fb0aa89f)",
     "log": "the app writes the engine log into its install folder, the Terminal into the folder it was started in",
     "engine_ready_s": "how long the app waits for the engine to answer; the Terminal derives its own wait from the model's size",
     "args_derived": "launch's own bookkeeping stamp of the arguments it derived (a copy of args)",

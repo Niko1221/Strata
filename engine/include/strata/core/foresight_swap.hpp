@@ -61,8 +61,9 @@ struct ForesightSwap {
     std::atomic<uint64_t> completed{0};      ///< finished verify windows (the serve loops count them)
     std::atomic<bool> failed{false};
     // counters (dispatch thread)
-    uint64_t hits = 0, copies = 0, busy = 0, over_budget = 0, pending = 0, predicted = 0;   // (under smu_)
+    uint64_t hits = 0, wait_hits = 0, copies = 0, busy = 0, over_budget = 0, pending = 0, predicted = 0;   // (under smu_)
     bool verify = false;                     ///< STRATA_FS_VERIFY=1: read every landed slot back and compare (slow, tests)
+    bool wait_inflight = false;              ///< STRATA_KQP_SPILL=1: sync in-flight DMA instead of duplicating PCIe copy
     uint64_t verify_ok = 0, verify_bad = 0;
     uint64_t dropped = 0;                    ///< slots dropped because an exchange moved their expert's bytes (under smu_)
     static constexpr int16_t kHeld = -2;     ///< `where`: an exchange is moving this expert's bytes, no copy now (#2134)
@@ -74,7 +75,12 @@ struct ForesightSwap {
     ~ForesightSwap();
 
     /// The pool, for a routed expert that is not in the cache: true and its device address when a landed slot holds it.
-    bool take(int64_t layer, int32_t expert, unsigned long long& ptr);
+    /// If `wait_ev_out != nullptr` and `wait_inflight` is enabled, an already-issued in-flight DMA on `card_stream`
+    /// is also returned with its `cudaEvent_t` in `*wait_ev_out` so the caller can synchronize it right before publish
+    /// instead of issuing a duplicate PCIe transfer (0-ULP exact, zero wasted PCIe BW).
+    bool take(int64_t layer, int32_t expert, unsigned long long& ptr, void** wait_ev_out = nullptr);
+    /// Marks a previously returned in-flight event as landed after `cudaEventSynchronize` completed.
+    void mark_landed(int64_t layer, int32_t expert);
     /// The pool, for an expert the CPU computes now: maybe copy it into a slot of its layer for the next windows.
     void note_miss(ExpertSource* src, int64_t layer, int32_t expert);
     /// The router look-ahead (any thread), for an expert the next layer's router predicts and no cache holds: maybe copy
@@ -102,6 +108,7 @@ private:
 };
 
 ForesightSwap* foresight_swap_from_env(int64_t layers, int64_t experts, const std::vector<int>& card_of_layer,
-                                       const std::vector<int>& devices);
+                                       const std::vector<int>& devices, int auto_slots = 0, int auto_budget = 32,
+                                       int auto_depth = 4, bool auto_wait_inflight = false);
 
 }  // namespace strata::core

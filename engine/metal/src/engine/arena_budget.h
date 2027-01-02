@@ -30,6 +30,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 
 namespace strata::metal_engine {
 
@@ -44,6 +45,9 @@ struct ArenaMem {
     double keep_gb = -1;      // STRATA_METAL_KEEP_FREE_GB (< 0: unset)
     double arena_gb = -1;     // STRATA_METAL_ARENA_GB (< 0: unset)
     double leave_share = -1;  // STRATA_METAL_LEAVE_SHARE: the share of the RAM a big Mac leaves to macOS (< 0: kLeaveShare)
+    bool from_avail = false;  // STRATA_METAL_ARENA_FROM_AVAIL=1: a Mac under kBigMac plans from the free memory too (the old rule)
+    bool elastic = false;     // the arena follows memory (STRATA_METAL_ARENA_ELASTIC): only its live part is held
+    double gpu_reserve = 0;   // bytes kept out of working_set for WindowServer / other apps (--vram-reserve-mib, #11259)
 };
 
 constexpr double kGB = 1e9;
@@ -81,19 +85,24 @@ inline double arena_keep(const ArenaMem& m) {
     return m.keep_gb >= 0 ? m.keep_gb * kGB : std::max(7.0 * kGB, 0.15 * m.phys);
 }
 
+/// Effective Metal working-set ceiling for this process after leaving `gpu_reserve` for WindowServer and other GPU apps (#11259).
+inline double working_set_cap(const ArenaMem& m) {
+    return std::max(0.0, m.working_set - std::max(0.0, m.gpu_reserve));
+}
+
 /// The most the engine may hold as anonymous memory, all counted (arena + Metal buffers + host memory).
 inline double footprint_cap(const ArenaMem& m) {
     const double share = m.leave_share >= 0 ? m.leave_share : kLeaveShare;
     double leave = arena_keep(m);
     if (m.phys >= kBigMac) leave = std::max({leave, share * m.phys, m.filecache_min > 0 ? m.filecache_min + kFileCacheHeadroom : 0.0});
-    return std::min(m.working_set, m.phys - leave);
+    return std::min(working_set_cap(m), m.phys - leave);
 }
 
 /// The most a resident pack (its mapped bytes + the engine's buffers) may hold.
 inline double resident_cap(const ArenaMem& m) {
     double leave = arena_keep(m);
     if (m.phys >= kBigMac) leave = std::max(leave, kResidentLeaveShare * m.phys);
-    return std::min(m.working_set, m.phys - leave);
+    return std::min(working_set_cap(m), m.phys - leave);
 }
 
 /// What the engine holds before the arena: the Metal buffers (alloc + wrap) or, when the process holds more, all of it
@@ -106,15 +115,32 @@ inline double arena_avail(double free_b, double purgeable_b, double inactive_b, 
     return free_b + purgeable_b + std::min(inactive_b + speculative_b, file_b);
 }
 
+/// HOST_VM_INFO64 counts speculative file pages in free_count (#10944). Only the remaining
+/// file-backed pages can contribute to the estimate for the inactive queue.
+inline uint64_t mac_available_pages(uint64_t free, uint64_t purgeable, uint64_t inactive,
+                                    uint64_t speculative, uint64_t file_backed) {
+    const uint64_t other_file_pages = file_backed - std::min(file_backed, speculative);
+    return free + purgeable + std::min(inactive, other_file_pages);
+}
+
 inline double arena_ple_reserve(const ArenaMem& m) { return m.ple_mapped > 0 ? m.ple_mapped : 0.5 * kGB; }
 
 /// The arena's bytes (at least 1 GB: a smaller arena still runs, at a low hit rate).
 inline double arena_budget(const ArenaMem& m) {
     if (m.arena_gb >= 0) return m.arena_gb * kGB;
-    const double gpu = m.working_set - footprint_base(m) - 1.0 * kGB;
-    const double ram = m.available - arena_keep(m) - arena_ple_reserve(m);
+    const double gpu = working_set_cap(m) - footprint_base(m) - 1.0 * kGB;
+    // An elastic arena holds only what free memory allows at each moment (mem_spare, which also keeps macOS's file-cache
+    // floor: that moves, 6-23 GB on a 64 GB Mac), so its plan is the RAM less what macOS needs (arena_keep) and the
+    // engine's other memory: the whole model when that fits
+    if (m.elastic) return std::max(1.0 * kGB, std::min(gpu, m.phys - arena_keep(m) - footprint_base(m) - arena_ple_reserve(m)));
     const double foot = footprint_cap(m) - footprint_base(m) - arena_ple_reserve(m);   // the whole footprint under the cap
-    return std::max(1.0 * kGB, std::min(std::min(gpu, ram), foot));
+    // A Mac under kBigMac plans from the footprint cap alone (#7849: 'available now' moves 4.8-14 GB run to run with the file cache of the
+    // model's own pages, and a 32 GB M1 Max planned 4.84 GB of a 19.2 GB cap: decode 13.5 tok/s against 41.3 with every expert resident).  The
+    // fill still checks the free memory before every step (arena_grow), and arena_shrink at the commit.  STRATA_METAL_ARENA_FROM_AVAIL=1 (from_avail)
+    // brings the old rule back.  A big Mac keeps it: there the cap is far from what the RAM can give.
+    const bool use_ram = m.phys >= kBigMac || m.from_avail;
+    const double ram = m.available - arena_keep(m) - arena_ple_reserve(m);
+    return std::max(1.0 * kGB, std::min(std::min(gpu, use_ram ? ram : gpu), foot));
 }
 
 /// The plan as numbers, for the log line and the tests: what the engine will hold with `arena` bytes of arena.
@@ -134,10 +160,11 @@ inline FootprintPlan footprint_plan(const ArenaMem& m, double arena) {
 
 /// A pack that stays resident (no SSD streaming) holds its mapped bytes plus `overhead` (the prompt buffers, KV, the draft
 /// layer, ...): does that fit under the resident cap?  (stream.cpp: ExpertStream::wanted)
-inline bool resident_fits(double phys, double working_set, double model_bytes, double overhead) {
+inline bool resident_fits(double phys, double working_set, double model_bytes, double overhead, double gpu_reserve = 0.0) {
     ArenaMem m;
     m.phys = phys;
     m.working_set = working_set;
+    m.gpu_reserve = gpu_reserve;
     return model_bytes + overhead <= resident_cap(m);
 }
 
@@ -152,26 +179,53 @@ inline double arena_shrink(const ArenaMem& m, double planned, double available_n
 
 /// The stepped fill: may the next `step` bytes of the arena be filled while macOS has `available_now` free + purgeable?
 /// (the explicit STRATA_METAL_ARENA_GB always fills)
-inline bool arena_grow(const ArenaMem& m, double available_now, double step) {
+/// unfilled = the bytes of the arena's own chunk buffers the fill has not reached.  Wrapping a chunk (up to 8 GB) takes its pages from macOS
+/// at once or as the GPU first touches it, so available_now has dropped by up to the whole chunk before a byte of it is filled; that is the
+/// arena's memory, not another program's, and it is added back (#7849: the fill stopped 8 GB short of its plan, 4.84 GB of a 19.2 GB arena).
+/// A Mac under kBigMac also keeps only a floor free (the cap already leaves keep of the RAM to macOS); the free memory before the step must
+/// stay above 1 GB (below it macOS compresses).
+inline bool arena_grow(const ArenaMem& m, double available_now, double step, double unfilled = 0) {
     if (m.arena_gb >= 0) return true;
-    return available_now - step >= arena_keep(m) + arena_ple_reserve(m);
+    if (m.phys >= kBigMac || m.from_avail) return available_now + unfilled - step >= arena_keep(m) + arena_ple_reserve(m);
+    const double res = std::max(0.0, m.gpu_reserve);
+    const double floor = std::max({2.0 * kGB, 0.0625 * m.phys, res}) + arena_ple_reserve(m);
+    return available_now + unfilled - step >= floor && available_now >= std::max(1.0 * kGB, res);
 }
 
 /// The fill as a plan, for the test: the pairs' bytes in rank order, steps of `step` bytes, `avail(filled)` the free
 /// memory once `filled` bytes are in.  Returns how many pairs are filled.
 template <class Avail>
-inline size_t arena_fill_plan(const ArenaMem& m, const double* cost, size_t n, double step, Avail avail) {
+inline size_t arena_fill_plan(const ArenaMem& m, const double* cost, size_t n, double step, Avail avail, double reserved = 0) {
     size_t i = 0;
     double filled = 0;
     while (i < n) {
         double s = 0;
         size_t j = i;
         while (j < n && (s < step || j == i)) s += cost[j++];
-        if (!arena_grow(m, avail(filled), s)) break;
+        if (!arena_grow(m, avail(filled), s, std::max(0.0, reserved - filled))) break;
         filled += s;
         i = j;
     }
     return i;
+}
+
+/// Idle pressure release decision (Q4-08, #11396 / #11806): critical pressure (level >= 4) always releases;
+/// the wired-memory growth trigger is off by default (`release_gb <= 0.0`) because Strata's own GPU wired
+/// allocations fluctuate by 1-2.4 GB while idle, causing spurious releases at level 1/2.  Setting
+/// STRATA_METAL_PRESSURE_RELEASE_GB=N (N > 0) re-enables releasing when system wired memory grows by > N GB.
+inline bool idle_pressure_hit(int pressure_level, uint64_t wired, uint64_t wired_low, double release_gb) {
+    if (pressure_level >= 4) return true;
+    if (!(release_gb > 0.0)) return false;
+    const uint64_t delta = (uint64_t) (release_gb * kGB);
+    return wired > wired_low && (wired - wired_low) > delta;
+}
+
+/// Auxiliary speed copies (vhead bit-plane LM head, FQ8 fragment-order Q8_0 matrices) fit when current
+/// GPU allocations plus the copy stay within 85% of the Metal device's recommended working set (Q4-10, #10839).
+/// Decides by GPU memory rather than RAM alone so 24 GB Compact AND 32 GB Balanced are both protected.
+inline bool aux_copy_fits(uint64_t allocated, uint64_t copy_bytes, uint64_t working_set) {
+    if (working_set == 0) return true;
+    return (double) (allocated + copy_bytes) <= 0.85 * (double) working_set;
 }
 
 }  // namespace strata::metal_engine

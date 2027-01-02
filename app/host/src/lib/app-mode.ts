@@ -7,9 +7,11 @@ export interface AppMode {
   reason: string | null;
   canQuit: boolean;
   appUpdate: 'available' | 'unavailable';
+  platform?: string;
+  customChrome?: boolean;
 }
 
-const NONE: AppMode = { mode: null, reason: null, canQuit: false, appUpdate: 'unavailable' };
+const NONE: AppMode = { mode: null, reason: null, canQuit: false, appUpdate: 'unavailable', customChrome: false };
 let loading: Promise<AppMode> | null = null;
 let known: AppMode | null = null;
 /** The answer if it has already arrived (a click handler that must act at once uses it), otherwise null. */

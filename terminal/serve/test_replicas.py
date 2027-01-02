@@ -1,5 +1,6 @@
 """Data-parallel replicas (serve/replicas.py): the config, the router, and the real Service over HTTP with two fake
 engines (the fake of test_parallel.py) behind a ReplicaEngine."""
+import collections
 import json
 import sys
 import tempfile
@@ -13,7 +14,7 @@ from unittest import mock
 from serve.frontend import ChatTemplate
 from serve.replicas import (BLOCK, ReplicaConfigError, ReplicaEngine, Router, cpu_sets, gpu_groups, remove_arena,
                             replica_cfg, shared_arena_plan, sweep_stale_arenas)
-from serve.server import ByteTokenizer, Service, StrataEngine, serve
+from serve.server import ByteTokenizer, MockEngine, Service, StrataEngine, serve
 from serve.test_parallel import FAKE_BATCH
 
 
@@ -148,6 +149,149 @@ class RouteChoice(unittest.TestCase):
         self.assertEqual(ReplicaEngine([FakeEngine(4), FakeEngine(4)]).batch, 8)
         self.assertEqual(ReplicaEngine([FakeEngine(0), FakeEngine(0)]).batch, 2)
 
+    def test_heterogeneous_slots_are_never_overfilled(self):
+        e = ReplicaEngine([FakeEngine(16), FakeEngine(32)])
+        e.prefill_ewma = [20000.0, 4000.0]
+        gate = threading.Barrier(48)
+        picks = []
+        def choose():
+            gate.wait()
+            picks.append(e.route([17] * 300))
+        threads = [threading.Thread(target=choose) for _ in range(48)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=5)
+            self.assertFalse(t.is_alive())
+        self.assertEqual((picks.count(0), picks.count(1)), (16, 32))
+        self.assertEqual(e.inflight, [16, 32])
+        # The fast replica immediately gets the next request as soon as a slot is free.
+        e.inflight[0] -= 1
+        self.assertEqual(e.route([17] * 300), 0)
+        self.assertEqual(e.inflight, [16, 32])
+
+    def test_equal_capacities_preserve_affinity_until_speed_skew_is_known(self):
+        e = ReplicaEngine([FakeEngine(4), FakeEngine(4)], load_tokens=1)
+        ids = list(range(BLOCK * 20))
+        e.router.note(0, ids)
+        e.inflight = [4, 0]
+        self.assertEqual(e.route(ids), 0)
+        e.inflight = [4, 0]
+        e.decode_ewma = [100, 20]
+        self.assertEqual(e.route(ids), 1)
+        # Once every replica is saturated, retain the cost ordering rather than refusing work.
+        e.inflight = [4, 4]
+        self.assertEqual(e.route(ids), 0)
+
+    def test_idle_falls_back_to_decode_speed_until_prefill_is_known(self):
+        e = ReplicaEngine([FakeEngine(16), FakeEngine(32)])
+        for k, rate in enumerate((70, 21)):
+            e._observe_speed(k, {"prompt_read": 63, "prompt_ms": 10, "generated": 512,
+                                 "decode_tok_s": rate, "finish": "length"}, 63, None)
+        self.assertEqual(e.prefill_ewma, [None, None])
+        self.assertEqual(e.decode_ewma, [70, 21])
+        e.routed = [1000, 1]
+        self.assertEqual(e.route([7] * 13700), 0)
+        e.inflight = [0, 0]
+        e.prefill_ewma = [10000, None]
+        self.assertEqual(e.route([7] * 13700), 0)
+        # A cached prefix still wins over decode-speed tie-breaking.
+        ids = list(range(BLOCK * 100))
+        e.router.note(1, ids)
+        e.inflight = [0, 0]
+        self.assertEqual(e.route(ids), 1)
+        # A partial decode sample must not bias the routing.
+        e.inflight = [0, 0]
+        e.prefill_ewma = [None, None]
+        e.decode_ewma = [70, None]
+        self.assertEqual(e.route([9] * 300), 1)
+
+
+    def test_speeds_override_historical_request_counts_and_long_prefill_cost(self):
+        e = ReplicaEngine([FakeEngine(16), FakeEngine(32)])
+        e._observe_speed(0, {"prompt_read": 13700, "prompt_ms": 685, "generated": 50, "decode_ms": 100}, 13700, None)
+        e._observe_speed(1, {"prompt_read": 13700, "prompt_ms": 3425, "generated": 20, "decode_ms": 100}, 13700, None)
+        self.assertEqual(e.prefill_ewma, [20000, 4000])
+        self.assertEqual(e.decode_ewma, [500, 200])
+        e.routed = [1000, 10]
+        self.assertEqual(e.route([0] * 13700), 0)
+        e.inflight = [0, 0]
+        # Zero unmatched tokens: speed breaks a cost tie before historical request counts.
+        self.assertEqual(e.route([]), 0)
+        e.inflight = [0, 0]
+        picks = [e.route([i] * 13700) for i in range(4)]
+        self.assertEqual(picks, [0, 0, 0, 0])
+        # A long cached prefix still wins when it removes the slower replica's prefill.
+        ids = list(range(BLOCK * 200))
+        e.router.note(1, ids)
+        e.inflight = [0, 0]
+        self.assertEqual(e.route(ids), 1)
+
+    def test_equal_and_partial_speeds_preserve_original_order(self):
+        for speeds in ([None, None], [2000, None], [2000, 2000], [2000, 2050]):
+            e = ReplicaEngine([FakeEngine(), FakeEngine()])
+            e.prefill_ewma = speeds
+            e.routed = [5, 0]
+            self.assertEqual(e.route([1] * 300), 1)
+
+    def test_speed_observation_ignores_invalid_short_and_cancelled(self):
+        e = ReplicaEngine([FakeEngine(), FakeEngine()])
+        for figures in ({"prompt_read": 255, "prompt_ms": 1},
+                        {"prompt_read": 512, "prompt_ms": float("nan")},
+                        {"prompt_read": 513, "prompt_ms": 1},
+                        {"reused": float("nan"), "prompt_ms": 1},
+                        {"reused": -1, "prompt_ms": 1},
+                        {"prompt_read": 512, "prompt_ms": 20, "finish": "cancel"}):
+            e._observe_speed(0, figures, 512, None)
+        self.assertIsNone(e.prefill_ewma[0])
+        e._observe_speed(0, {"prompt_read": 512, "prompt_ms": 100}, 512, None)
+        e._observe_speed(0, {"prompt_read": 512, "prompt_ms": 50}, 512, None)
+        self.assertAlmostEqual(e.prefill_ewma[0], 6144)
+        e._observe_speed(1, {"prompt_read": 512}, 512, 0.25)
+        self.assertEqual(e.prefill_ewma[1], 2048)
+
+    def test_generate_uses_its_own_done_figures_and_does_not_learn_from_close(self):
+        class Timed(FakeEngine):
+            def generate(self, ids, max_new, sampling, cancel, embeddings=None):
+                yield 7
+                self.last = {"prompt_read": len(ids), "prompt_ms": 100, "generated": 1, "decode_ms": 10, "finish": "stop"}
+        a, b = Timed(), Timed()
+        e = ReplicaEngine([a, b])
+        with mock.patch.object(e, "route", return_value=0):
+            e.inflight[0] += 1
+            self.assertEqual(list(e.generate([1] * 512, 1, {}, None)), [7])
+        self.assertEqual(e.prefill_ewma[0], 5120)
+        self.assertEqual(e.decode_ewma[0], 100)
+        with mock.patch.object(e, "route", return_value=1):
+            e.inflight[1] += 1
+            gen = e.generate([2] * 512, 1, {}, None)
+            self.assertEqual(next(gen), 7)
+            gen.close()
+        self.assertIsNone(e.prefill_ewma[1])
+        self.assertEqual(e.inflight, [0, 0])
+
+
+    def test_drained_frontend_stop_learns_but_client_cancel_does_not(self):
+        class Drained(FakeEngine):
+            def generate(self, ids, max_new, sampling, cancel, embeddings=None):
+                try:
+                    yield 7
+                finally:
+                    self.last = {"prompt_read": len(ids), "prompt_ms": 100, "finish": "cancel"}
+        e = ReplicaEngine([Drained(), Drained()])
+        for k in (0, 1):
+            cancel = threading.Event()
+            with mock.patch.object(e, "route", return_value=k):
+                e.inflight[k] += 1
+                gen = e.generate([1] * 512, 1, {}, cancel)
+                self.assertEqual(next(gen), 7)
+                if k == 1:
+                    cancel.set()
+                gen.close()
+        self.assertEqual(e.prefill_ewma, [5120, None])
+        self.assertEqual(e.inflight, [0, 0])
+
+
     def test_selected_replica_is_reported_for_solo_requests_too(self):
         engine = ReplicaEngine([FakeEngine(), FakeEngine()])
         engine.inflight[0] = 1
@@ -206,6 +350,92 @@ class ReusedRouting(unittest.TestCase):
         self.assertIsNone(e.prefill_tok_s_mean)
 
 
+class LiveRatePerReplica(unittest.TestCase):
+    """/metrics live: the summed writing rate while the newest request still reads, each replica's own state and rate,
+    and one engine's output as it was.  Requests are put in live_reqs by hand, as Service.run registers them."""
+
+    def service(self, engine=None):
+        engine = engine or ReplicaEngine([FakeEngine(1), FakeEngine(1)])
+        return Service(engine, ByteTokenizer(), ChatTemplate(Path(__file__).parent / "chat_template.jinja"))
+
+    @staticmethod
+    def add(svc, replica=None, tok_s=None, generated=0, max_tokens=512):
+        """A running request: reading (tok_s None) or writing at tok_s over the last second."""
+        now = time.time()
+        st = {"busy": True, "phase": "reading the prompt", "prompt_tokens": 100, "generated": generated,
+              "started": now - 5, "first_token": None, "max_tokens": max_tokens}
+        if replica is not None:
+            st["replica"] = replica
+        rate = collections.deque(maxlen=32)
+        if tok_s is not None:
+            st.update(first_token=now - 3, phase="generating")
+            rate.extend([(now - 1.0, generated - tok_s), (now, generated)])
+        svc.live_reqs[id(st)] = (st, rate)
+        svc.status.update(st)
+        return st
+
+    def test_idle(self):
+        live = self.service().metrics()["live"]
+        self.assertIsNone(live["tok_s"])
+        self.assertEqual([(r["replica"], r["state"], r["tok_s"], r["generated"], r["max_tokens"]) for r in live["replicas"]],
+                         [(0, "idle", None, None, None), (1, "idle", None, None, None)])
+        self.assertEqual(live["replicas"][0]["running"], 0)          # the old fields stay
+
+    def test_the_rate_stays_while_the_newest_request_reads(self):
+        svc = self.service()
+        self.add(svc, replica=0, tok_s=40.0, generated=200, max_tokens=1000)
+        self.add(svc, replica=1, generated=0, max_tokens=800)        # newest: still reading its prompt
+        live = svc.metrics()["live"]
+        self.assertEqual(live["state"], "reading")                   # state follows the newest request, as before
+        self.assertAlmostEqual(live["tok_s"], 40.0, delta=0.5)
+        self.assertEqual(live["tok_s_window_s"], 2.0)
+        r0, r1 = live["replicas"]
+        self.assertEqual((r0["state"], r0["generated"], r0["max_tokens"]), ("generating", 200, 1000))
+        self.assertAlmostEqual(r0["tok_s"], 40.0, delta=0.5)
+        self.assertEqual((r1["state"], r1["tok_s"], r1["generated"], r1["max_tokens"]), ("reading", None, 0, 800))
+
+    def test_two_writing_replicas_sum_and_each_has_its_own(self):
+        svc = self.service()
+        self.add(svc, replica=0, tok_s=250.0, generated=3000)
+        self.add(svc, replica=1, tok_s=200.0, generated=900)
+        live = svc.metrics()["live"]
+        self.assertAlmostEqual(live["tok_s"], 450.0, delta=1.0)
+        self.assertAlmostEqual(live["replicas"][0]["tok_s"], 250.0, delta=0.5)
+        self.assertAlmostEqual(live["replicas"][1]["tok_s"], 200.0, delta=0.5)
+        self.assertEqual([r["generated"] for r in live["replicas"]], [3000, 900])
+
+    def test_a_replica_with_two_requests_sums_them_and_shows_its_newest_writer(self):
+        svc = self.service(ReplicaEngine([FakeEngine(4), FakeEngine(4)]))
+        self.add(svc, replica=1, tok_s=100.0, generated=500, max_tokens=1000)
+        self.add(svc, replica=1, tok_s=50.0, generated=60, max_tokens=2000)
+        self.add(svc, replica=1, generated=0, max_tokens=3000)       # reading: not the one shown while one writes
+        r0, r1 = svc.metrics()["live"]["replicas"]
+        self.assertEqual(r0["state"], "idle")
+        self.assertEqual((r1["state"], r1["generated"], r1["max_tokens"]), ("generating", 60, 2000))
+        self.assertAlmostEqual(r1["tok_s"], 150.0, delta=1.0)
+
+    def test_a_request_not_yet_routed_is_on_no_replica(self):
+        svc = self.service()
+        self.add(svc)                                                # registered, the router has not chosen yet
+        live = svc.metrics()["live"]
+        self.assertEqual(live["state"], "reading")
+        self.assertEqual([r["state"] for r in live["replicas"]], ["idle", "idle"])
+
+    def test_one_engine_is_unchanged(self):
+        """Without replicas: no live.replicas, and tok_s only while the newest request writes (today's rule)."""
+        tok = ByteTokenizer()
+        engine = MockEngine(tok, "Hello.", max_context=4096)
+        engine.batch = 2
+        svc = self.service(engine)
+        self.add(svc, tok_s=40.0, generated=200)
+        self.add(svc)                                                # newest reads
+        live = svc.metrics()["live"]
+        self.assertNotIn("replicas", live)
+        self.assertEqual(live["state"], "reading")
+        self.assertIsNone(live["tok_s"])
+        self.assertIsNone(live["tok_s_window_s"])
+
+
 class ReplicaService(unittest.TestCase):
     def start(self, slots=4, n=2):
         import serve.server as server
@@ -243,6 +473,13 @@ class ReplicaService(unittest.TestCase):
 
     def chat(self, text, max_tokens=64):
         return self.post([{"role": "user", "content": text}], max_tokens)
+
+    def test_large_prompt_records_a_real_request_prefill_rate(self):
+        self.start()
+        self.chat("hello " * 100, max_tokens=16)
+        self.assertEqual(sum(v is not None for v in self.engine.prefill_ewma), 1)
+        self.assertTrue(any(v is not None and v > 0 for v in self.engine.prefill_ewma))
+
 
     def served(self):
         return [sum(1 for l in p.read_text().splitlines() if l.split()[0] in ("GEN", "BGEN")) if p.exists() else 0
@@ -331,6 +568,15 @@ class ReplicaService(unittest.TestCase):
             mismatch = json.load(response)
         self.assertIsNone(mismatch["topology"]["replica_stages"][1]["stages"][0]["device_index"])
         self.assertEqual(mismatch["topology"]["replica_stages"][1]["stages"][1]["device_index"], 3)
+
+    def test_each_history_record_names_its_replica(self):
+        self.start()
+        for i in range(3):
+            before = self.served()
+            self.chat(f"history {i} " + "y" * 200)
+            got = [b - a for a, b in zip(before, self.served())]
+            self.assertEqual(self.svc.metrics()["requests"][0]["replica"], got.index(1), got)
+        self.assertTrue(all("replica" in r for r in self.svc.metrics()["requests"]))
 
     def test_engines_without_slots_run_one_each_at_once(self):
         self.start(slots=0)

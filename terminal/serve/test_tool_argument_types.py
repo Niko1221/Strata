@@ -52,7 +52,9 @@ class ToolArgumentTypes(unittest.TestCase):
                                     ("+10", 10 if declared == "integer" else 10.0),
                                     ("010", 10 if declared == "integer" else 10.0),
                                     ("ten", "ten"), ("True", "True"), ("1_000", "1_000"),
-                                    ("inf", "inf"), ("nan", "nan"), ("+1e999", "+1e999")):
+                                    ("inf", "inf"), ("nan", "nan"), ("NaN", "NaN"),
+                                    ("Infinity", "Infinity"), ("-Infinity", "-Infinity"),
+                                    ("1e999", "1e999"), ("+1e999", "+1e999")):
                 with self.subTest(declared=declared, value=value):
                     self.check_value(declared, value, expected)
         self.check_value("number", ".5", 0.5)
@@ -84,6 +86,17 @@ class ToolArgumentTypes(unittest.TestCase):
         self.check_value("array", "[true,2]", [True, 2])
         self.check_value("object", "False", "False")
         self.check_value("array", "[True, None]", [True, None])          # upstream lenient_json (#4427)
+
+    def test_a_number_that_is_not_json_inside_a_list_or_object_stays_text(self):
+        """#11144: json.loads and lenient_json read NaN, Infinity and 1e999 at any depth; written back they are not JSON."""
+        for declared, value in (("array", "[NaN]"), ("array", "[1, [-Infinity]]"), ("object", '{"x": 1e999}'), ("object", '{"x": -Infinity}'),
+                                (None, "[Infinity]"), ("array", "[NaN,]"), ("object", "{'x': 1e999}")):       # the last two: lenient_json
+            with self.subTest(declared=declared, value=value):
+                self.check_value(declared, value, value)
+        for declared, value in (("array", "[NaN]"), ("object", '{"x": 1e999}')):        # a JSON string of itself
+            with self.subTest(declared=declared, value=value, quoted=True):
+                self.check_value(declared, json.dumps(value), value)
+        self.check_value("array", '[1.5, 1e3, "NaN"]', [1.5, 1000.0, "NaN"])
 
     def test_schemas_without_top_level_type_preserve_python_literals(self):
         cases = [

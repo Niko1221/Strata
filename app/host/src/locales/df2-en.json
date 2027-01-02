@@ -21,5 +21,14 @@
  "df20": "Drafting: off (the cards were short of memory)",
  "df21": "On your Mac, DFlash2 was faster than MTP on this model in our tests.",
  "df22": "DFlash2 is off by default on this graphics card for now; choose it in Drafting to use it.",
- "df23": "Drafting: none in parallel slots (one token per request and step); a single request still drafts"
+ "df23": "Drafting: none in parallel slots (one token per request and step); a single request still drafts",
+ "df24": "Download the DFlash2 drafter ({0} GB) for faster replies",
+ "df25": "The DFlash2 drafter is downloaded. The model keeps its current drafter until it loads again.",
+ "df26": "Reload to use DFlash2",
+ "df27": "DFlash2 isn't on this AMD card yet.",
+ "df28": "DFlash2 isn't on Mac yet.",
+ "df29": "DFlash2 isn't tested on cards older than the RTX 20 series yet.",
+ "df30": "This engine can't run DFlash2 yet; update the engine.",
+ "df31": "DFlash2 isn't available on this card yet.",
+ "df32": "DFlash2 is usually slower than MTP on this card."
 }

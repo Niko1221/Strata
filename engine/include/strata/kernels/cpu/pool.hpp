@@ -27,6 +27,9 @@
 // batch, whose description the host cannot change until that job's `done` has landed.
 #pragma once
 
+#if defined(STRATA_HAVE_Q4S)
+#include "strata/core/q4s_header.hpp"
+#endif
 #include "strata/kernels/cpu/expert.hpp"
 #include "strata/kernels/cpu/native_expert.hpp"
 #include "strata/kernels/cpu/pool_plan.hpp"
@@ -67,6 +70,11 @@ struct ExpertJobMulti {
     /// 149-cold: this job's own layout (null: the layer's) - the GGUF read in place, where gate / up / down are three
     /// tensors: `blob` is the gate rows and the offsets reach the expert's up and down rows in the mapping.
     const NativeFmt* fmt = nullptr;
+#if defined(STRATA_HAVE_Q4S)
+    /// Q4S (.strata Section 4): when non-null, `blob` is the raw Section 4 slab body and `*q4s` is its 256-B header
+    /// (zero-copy mmap); when null on a kNativeTypeQ4s layer, `blob` starts with Q4sBlobHeader followed by body at +256.
+    const strata::core::Q4sBlobHeader* q4s = nullptr;
+#endif
 };
 
 /// How worker threads are allocated across physical/logical CPU cores (#272).  `All` is the layout the pool has
@@ -198,7 +206,11 @@ public:
     /// threads on six cores. `false` is the A/B arm and exists so the change is measurable rather than
     /// asserted - the counter it moves is `pool phases ... drain`, which is host-side and needs no profiler.
     explicit ExpertPool(int n_workers = 0, bool pin = true, bool host_works = true,
-                        PoolAffinity affinity = PoolAffinity::All, int tasks = 0);
+                        PoolAffinity affinity = PoolAffinity::All, int tasks = 0, bool lazy = false);
+    /// Ensures worker threads and multi-token scratch buffers are started (idempotent; no-op once started).
+    /// With lazy=true, a 100%-VRAM-resident run never calls run*() and therefore spawns 0 worker threads (0 overhead).
+    void ensure_started();
+    bool started() const noexcept { return started_; }
     /// Batched row phases: 0 keeps three tasks per participating thread; explicit counts are capped by rows.
     static constexpr int kMaxTasks = 4096;
     /// The watchdog's view of the pool (issue #31): the batch, the counters, every thread's state.
@@ -257,6 +269,13 @@ public:
     /// Not with the NUMA split.
     void set_static_slices(bool on) { static_slices_ = on && numa_n_ == 0 && n_ > 1; }
     bool static_slices() const { return static_slices_; }
+    /// True when this pool runs on a hybrid CPU (P+E cores) with at least one worker placed on an efficiency core.
+    /// Static equal-row slices stall fast P-cores behind slower E-cores on every layer barrier.
+    bool has_efficiency_workers() const {
+        if (!topo_.is_hybrid || topo_.p_cores <= 0 || affinity_ == PoolAffinity::PCores) return false;
+        const int p_avail = topo_.host_core >= 0 ? topo_.p_cores - 1 : topo_.p_cores;
+        return n_ > p_avail;
+    }
     /// The next layer's prefetch: its router (n_expert x n_embd BF16), the expert layout, how many experts the window's
     /// tokens route to (k) and how many non-resident ones to read (top), and the RAM blob of an expert (null: skip it).
     struct L3Prefetch {
@@ -318,6 +337,11 @@ private:
     bool static_slices_ = false;
     bool per_worker_ = false;      // this batch's tasks are per worker (written before the publish, read after it)
     bool pf_inflight_ = false;     // a prefetch batch was published and has not been waited for (host only)
+    uint32_t pf_epoch_ = 0;        // that batch's epoch (host only)
+    // The epoch each worker last FINISHED a batch for (written by the worker before it re-parks).  A worker that sleeps through a batch still counts as parked, so "all parked" does not
+    // say that every worker has left a batch that nobody waits for (the prefetch): wait_parked also waits for these to reach pf_epoch_ (issue #35).
+    std::unique_ptr<std::atomic<uint32_t>[]> wack_;
+    bool pf_acked() const;
     std::atomic<bool> pf_abort_{false};
     std::atomic<int> pf_arrive_{0};
     L3Prefetch pfq_;
@@ -464,6 +488,23 @@ private:
     bool numa_phase() const { return numa_n_ > 0 && (mode_ == 5 || mode_ == 6); }
     /// The claim of `claim()` on slice `slice`'s head: `base + i`, or -1.
     int claim_slice(uint32_t epoch, int slice);
+    // Opt-in dual-CCD local work queues with work-stealing (STRATA_POOL_CCD_LOCAL=1, default OFF).
+    // Splits tasks across 2 cacheline-isolated heads/done counters (for mode 7, partitioned by expert with all
+    // gate/up tasks strictly before down tasks inside each CCD queue so stealing is 100% deadlock-free).
+    struct alignas(64) CcdSync {
+        alignas(64) std::atomic<uint64_t> head{0};
+        alignas(64) std::atomic<uint32_t> done{0};
+        int base = 0;
+        int count = 0;
+    };
+    CcdSync ccd_[2];
+    bool ccd_on_ = false;
+    bool ccd_batch_ = false;
+    bool ccd_mapped_ = false;
+    std::vector<uint16_t> ccd_map_;
+    std::vector<int> wccd_;
+    int hccd_ = 0;
+    int claim_ccd(uint32_t epoch, int q);
     std::atomic<uint32_t>& parked_of(int id) { return numa_n_ > 0 ? nsync_[(size_t) wslice_[(size_t) id]].parked : parked_; }
     uint32_t parked_count() const;
     /// Fill the slices' descriptions for a mode-5/6 phase of `nb` experts of `per` rows; returns the total tasks.
@@ -472,6 +513,9 @@ private:
     std::string numa_counters() const;
     PoolAffinity affinity_ = PoolAffinity::All;
     CpuTopology topo_;
+    bool started_ = false;
+    bool cpu_gov_ = false;
+    void start_workers();
 };
 
 }  // namespace strata::kernels::cpu

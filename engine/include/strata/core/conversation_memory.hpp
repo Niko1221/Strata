@@ -67,6 +67,15 @@ uint64_t zfs_arc_reclaimable_from_text(const std::string& arcstats);
 /// The same from the file (`path`; absent = no ZFS = 0).  Linux only; elsewhere 0.
 uint64_t zfs_arc_reclaimable_bytes(const std::string& path = "/proc/spl/kstat/zfs/arcstats");
 
+/// The RAM in CMA pages, in pages, from a /proc/zoneinfo text: the sum of every zone's `cma` line.  Only movable allocations may
+/// use those pages (free, or holding page cache: MemAvailable counts both), so a long-term pin (cudaHostAlloc, cudaHostRegister)
+/// cannot.  Kexec HandOver's scratch memory is such pages while meminfo's CmaTotal stays 0 (strata/core/gfx12_chunk.hpp
+/// prefill_pinnable_mib).  0 when no zone has the line (a kernel without CMA) or one is malformed.
+uint64_t cma_pages_from_zoneinfo(std::istream& zoneinfo);
+/// The same in bytes from the files: the zones' pages times the page size, or meminfo's CmaTotal when that is larger (absent
+/// files = 0: not Linux).
+uint64_t cma_total_bytes(const std::string& zoneinfo_path = "/proc/zoneinfo", const std::string& meminfo_path = "/proc/meminfo");
+
 /// One group's reclaimable file cache from its memory.stat text (v2 names, or v1's total_* names), each less the dirty
 /// and writeback pages and never more than `current`:
 ///   inactive  inactive_file (the rule outside containers, and the earlier rule everywhere);
@@ -83,6 +92,23 @@ bool mem_credit_inactive_only(const char* env_value);
 /// RssFile but on the unevictable list, not on the file lists: they are added back to own_evictable_mapped_bytes().
 void set_locked_own_file_bytes(uint64_t bytes);
 uint64_t locked_own_file_bytes();
+
+/// STRATA_MEM_GUARD_SUBTRACT_PLE (#11050 / Q4-45): subtract unlocked RAM-mapped PLE file bytes from Linux MemAvailable
+/// before combining with cgroup/operator limits, so parked chats do not push an unlocked PLE table out of page cache.
+/// Explicit "1"/"true"/"on"/"yes" forces ON (even for --ple-io mmap); explicit "0"/"false"/"off"/"no" forces OFF;
+/// unset defaults ON automatically when a RAM lock was requested and refused (lock_refused=true) and stays OFF for --ple-io mmap.
+bool mem_guard_subtract_ple(const char* env_value);
+bool mem_guard_subtract_ple_enabled();
+bool mem_guard_subtract_ple_active();
+
+/// Unlocked file-backed PLE table bytes mapped in RAM (--ple-io ram when mlock failed, or --ple-io mmap; 0 = locked,
+/// direct I/O, or none). `lock_refused` is true when mlock was requested and refused by the OS (auto-protects PLE pages).
+void set_unlocked_ple_bytes(uint64_t bytes, bool lock_refused = false);
+uint64_t unlocked_ple_bytes();
+bool unlocked_ple_lock_refused();
+
+/// Saturating subtraction of unlocked RAM-mapped PLE bytes from an available-memory figure.
+uint64_t adjust_available_for_unlocked_ple(uint64_t available, uint64_t unlocked_ple, bool subtract_enabled);
 
 /// This process's resident file mappings that sit on the file lists: RssFile from a /proc/self/status text, less the
 /// locked bytes above (floor 0).  nullopt when the text has no readable RssFile line.
@@ -145,6 +171,31 @@ inline bool conversation_memory_admit(std::optional<uint64_t> available,
     return available && *available >= floor && allocation <= *available - floor;
 }
 
+// #10939 (Q4-73): Request only the measured shortfall when trimming idle pools on SSD spill restore.
+// Retries a one-off probe error once without draining the pool, and re-samples after each partial shrink.
+template<class Pools, class Sample>
+inline bool conversation_spill_admit(Pools& pools, uint64_t need, uint64_t floor, Sample sample) {
+    auto read_available = [&] {
+        auto value = sample();
+        return value ? value : sample();
+    };
+    auto available = read_available();
+    if (need > UINT64_MAX - floor) return false;
+    const uint64_t required = floor + need;
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        if (!available) return false;
+        if (*available >= required) return true;
+        const size_t idle = pools.idle_bytes();
+        if (idle == 0) return false;
+        const uint64_t gap = required - *available;
+        const size_t released = pools.shrink(gap < idle ? static_cast<size_t>(gap) : idle);
+        const auto before = *available;
+        available = read_available();
+        if (!available || released == 0 || *available <= before) break;
+    }
+    return conversation_memory_admit(available, need, floor);
+}
+
 /// #5697: the physical-RAM gate's eviction loop (generate.cpp, park_source).  `admit()` samples the memory reading and
 /// says whether the park fits; `available()` is the reading admit() took last (nullopt: unknown); `evict()` drops the
 /// oldest parked conversation that may go and returns its bytes (0: none could go).  Evicts until the park fits, at most
@@ -156,6 +207,11 @@ inline bool conversation_memory_admit(std::optional<uint64_t> available,
 /// bytes plus the floor) and `evictable` what every parked conversation that may go holds in all.  When the reading is known
 /// and short by more than `evictable`, nothing is evicted: even an empty cache would refuse the park, and the loop above
 /// used to empty it first (each eviction showed progress, so the no-progress stop never came).  required 0: no such check.
+/// #9664: `settling` is what conversations already evicted still hold until `settle()` gives it back (the SSD writer's
+/// images).  settle() waits for the next part of it to come back and returns true, or false once none is left to wait for.
+/// A shortfall beyond `evictable` but within `evictable + settling` settles first, checking after each part: it stops as soon
+/// as the park fits, so it waits no longer than it must and evicts nothing it need not.  What is still short after that goes
+/// to the rules above: within `evictable` the eviction loop runs, beyond it the park is refused.
 struct EvictForRam {
     bool fits = false;
     size_t evicted = 0;
@@ -163,14 +219,20 @@ struct EvictForRam {
     bool cannot_help = false;   // #2253: short by more than all that may leave; nothing evicted
     uint64_t short_by = 0;      // (with cannot_help) the bytes the reading was short by
 };
-template <class Admit, class Available, class Evict>
+template <class Admit, class Available, class Evict, class Settle = bool (*)()>
 EvictForRam evict_for_ram(Admit admit, Available available, Evict evict, size_t max_evictions, uint64_t required = 0,
-                          uint64_t evictable = UINT64_MAX) {
+                          uint64_t evictable = UINT64_MAX, uint64_t settling = 0, Settle settle = nullptr) {
     EvictForRam r;
     r.fits = admit();
     if (!r.fits && required > 0) {
-        const std::optional<uint64_t> have = available();
-        if (have && *have < required && required - *have > evictable) {
+        std::optional<uint64_t> have = available();
+        if (have && *have < required && required - *have > evictable && required - *have - evictable <= settling) {
+            while (!r.fits && settle()) {
+                r.fits = admit();
+                have = available();
+            }
+        }
+        if (!r.fits && have && *have < required && required - *have > evictable) {
             r.cannot_help = true;
             r.short_by = required - *have;
             return r;

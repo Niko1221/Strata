@@ -24,6 +24,7 @@ __global__ void __launch_bounds__(256) k_ink_embed_norm(
     float* __restrict__ out,               // [M, 2304] F32
     int M,
     int D) {
+    INK_PDL_WAIT();   // PERF-STEP: first statement on every path (programmatic dependent launch)
     const int m = blockIdx.x;
     if (m >= M) return;
     const int tid = threadIdx.x;
@@ -130,6 +131,7 @@ __global__ void __launch_bounds__(256) k_ink_attn_res_mix(
     const float* __restrict__ nw0 = nullptr,
     const float* __restrict__ nw1 = nullptr,
     const float* __restrict__ nw2 = nullptr) {
+    INK_PDL_WAIT();   // PERF-STEP: first statement on every path (programmatic dependent launch)
     const int m = blockIdx.x;
     if (m >= M) return;
     const int tid  = threadIdx.x;
@@ -277,6 +279,7 @@ __global__ void __launch_bounds__(256) k_ink_ctrl_down_smallM(
     const float* __restrict__ w_down, // [64, 4608]
     float* __restrict__ gate,         // [M, 64]
     int M, int D2) {
+    INK_PDL_WAIT();   // PERF-STEP: first statement on every path (programmatic dependent launch)
     const int r = blockIdx.x;  // 0..63
     if (r >= kInkGateRank) return;
     const int tid = threadIdx.x;
@@ -316,6 +319,7 @@ __global__ void __launch_bounds__(256) k_ink_ctrl_apply_smallM(
     const float* __restrict__ w_forget, // [2304, 64]
     float* __restrict__ out,            // [M, 2304] (may alias cur)
     int M, int D) {
+    INK_PDL_WAIT();   // PERF-STEP: first statement on every path (programmatic dependent launch)
     __shared__ float s_gate[MAX_M][kInkGateRank];
     const int tid = threadIdx.x;
     for (int i = tid; i < M * kInkGateRank; i += 256) {
@@ -433,6 +437,7 @@ __global__ void __launch_bounds__(256) k_ink_ctrl_3x_down_smallM(
     const float* __restrict__ wd0, const float* __restrict__ wd1, const float* __restrict__ wd2,
     float* __restrict__ gate3,       // [3, M, 64]
     int M, int D2) {
+    INK_PDL_WAIT();   // PERF-STEP: first statement on every path (programmatic dependent launch)
     const int r = blockIdx.x;  // 0..63
     const int c = blockIdx.y;  // 0..2
     if (r >= kInkGateRank || c >= 3) return;
@@ -472,6 +477,7 @@ __global__ void __launch_bounds__(256) k_ink_ctrl_3x_apply_smallM(
     const float* __restrict__ wf0, const float* __restrict__ wf1, const float* __restrict__ wf2,
     float* __restrict__ out0, float* __restrict__ out1, float* __restrict__ out2,
     int M, int D) {
+    INK_PDL_WAIT();   // PERF-STEP: first statement on every path (programmatic dependent launch)
     const int c = blockIdx.y;  // 0..2
     if (c >= 3) return;
     __shared__ float s_gate[MAX_M][kInkGateRank];
@@ -516,6 +522,7 @@ __global__ void __launch_bounds__(256) k_ink_rms_norm_3x(
     float* __restrict__ x0, float* __restrict__ x1, float* __restrict__ x2,
     const float* __restrict__ w0, const float* __restrict__ w1, const float* __restrict__ w2,
     int M, int D) {
+    INK_PDL_WAIT();   // PERF-STEP: first statement on every path (programmatic dependent launch)
     const int m = blockIdx.x;
     const int c = blockIdx.y;
     if (m >= M || c >= 3) return;
@@ -554,6 +561,7 @@ __global__ void __launch_bounds__(256) k_ink_attn_res_3x_cat_rms(
     float* __restrict__ msgs_out,    // [4, M, D]
     float* __restrict__ cat3_out,    // [3, M, 2*D] (only used when cat3_out != nullptr)
     int M, int D) {
+    INK_PDL_WAIT();   // PERF-STEP: first statement on every path (programmatic dependent launch)
     const int m = blockIdx.x;
     const int c = blockIdx.y;  // 0..3
     if (m >= M || c >= 4) return;
@@ -670,6 +678,7 @@ __global__ void __launch_bounds__(256) k_ink_mlp_res_cat_rms(
     float* __restrict__ moe_in_out,   // [M, D]
     float* __restrict__ cat_out,      // [M, 2*D]
     int M, int D) {
+    INK_PDL_WAIT();   // PERF-STEP: first statement on every path (programmatic dependent launch)
     const int m = blockIdx.x;
     if (m >= M) return;
     const int tid = threadIdx.x;
@@ -765,7 +774,8 @@ __global__ void __launch_bounds__(256) k_ink_moe_reduce8_sconv_m1(
     const float* __restrict__ y_pair,     // [8, 2304]
     const float* __restrict__ static_w,   // [2304, 4]
     float* __restrict__ history,          // [3, 2304]
-    float* __restrict__ cur_io) {         // [2304] in/out
+    float* __restrict__ cur_io) { // [2304] in/out
+    INK_PDL_WAIT();   // PERF-STEP: first statement on every path (programmatic dependent launch)
     const int c = blockIdx.x * 256 + threadIdx.x;
     if (c >= kInkHidden) return;
     float cur = 0.0f;
@@ -818,6 +828,7 @@ __global__ void __launch_bounds__(128) k_ink_moe_reduce8_sconv_tree(
     int ch_off,
     float* __restrict__ cur_io,           // [M, 2304]
     int M) {
+    INK_PDL_WAIT();   // PERF-STEP: first statement on every path (programmatic dependent launch)
     const int tid = threadIdx.x;
     const int c = blockIdx.x * 128 + tid;
     if (c >= kInkHidden) return;
@@ -901,6 +912,7 @@ __global__ void __launch_bounds__(256) k_ink_rms_norm(
     __nv_bfloat16* __restrict__ out_bf16,
     int M,
     int D) {
+    INK_PDL_WAIT();   // PERF-STEP: first statement on every path (programmatic dependent launch)
     const int m = blockIdx.x;
     if (m >= M) return;
     const int tid = threadIdx.x;
@@ -1020,6 +1032,7 @@ __global__ void __launch_bounds__(256) k_ink_sconv4_seq(
     int n_heads,
     bool update_hist,
     bool add_to_out = false) {
+    INK_PDL_WAIT();   // PERF-STEP: first statement on every path (programmatic dependent launch)
     const int c = blockIdx.x * 256 + threadIdx.x;
     if (c >= C) return;
     const float4 sw = reinterpret_cast<const float4*>(static_w)[c];
@@ -1098,6 +1111,7 @@ __global__ void __launch_bounds__(256) k_ink_sconv4_tree(
     int C,
     int n_heads,
     bool add_to_out = false) {
+    INK_PDL_WAIT();   // PERF-STEP: first statement on every path (programmatic dependent launch)
     const int m = blockIdx.y;
     const int c = blockIdx.x * 256 + threadIdx.x;
     if (m >= M || c >= C) return;
@@ -1331,6 +1345,7 @@ __global__ void __launch_bounds__(256) k_ink_gemv_f32(
     const float* __restrict__ X,
     float* __restrict__ Y,
     int M, int N, int K) {
+    INK_PDL_WAIT();   // PERF-STEP: first statement on every path (programmatic dependent launch)
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int row = blockIdx.x * 8 + warp;
@@ -1393,6 +1408,7 @@ __global__ void __launch_bounds__(128) k_ink_gemv_multi_bf16(
     InkMultiProj mp,
     const float* __restrict__ X,     // [M, K] F32
     int M, int K) {
+    INK_PDL_WAIT();   // PERF-STEP: first statement on every path (programmatic dependent launch)
     const int tid  = threadIdx.x;
     const int sub  = tid >> 4;       // 0..7 output rows per CTA
     const int lg   = tid & 15;       // 0..15 lanes per row (16 x 16B = 256B coalesced!)
@@ -1497,7 +1513,7 @@ __global__ void __launch_bounds__(256) k_ink_quant_x_q8f(const float* __restrict
 template <int MTW>
 __global__ void __launch_bounds__(64) k_ink_gemm_q8f(InkMultiProj mp, const int8_t* __restrict__ xq, const float* __restrict__ xs,
                                                       int M, int K, int nMT) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const int g = lane >> 2, t = lane & 3;
     const int grow0 = (blockIdx.x * 2 + warp) * 16;
@@ -1863,6 +1879,69 @@ __global__ void __launch_bounds__(256) k_ink_sk_to_bf16(const uint8_t* __restric
     dst[(size_t)row * K + col] = __float2bfloat16_rn(v);
 }
 
+// INK-11 (#6798 / #6958): Small-M GEMV straight from S_K (S5_K / S6_K / S8_K) weights without full-matrix
+// BF16 dequant + cuBLAS round-trip (eliminates ~5.9 ms/token on SQ-15 S6_K unembed). One warp per output row;
+// deterministic per-token reduction order across M = 1..16; FP32 accumulate.
+template <int FMT, int MT>
+__global__ void __launch_bounds__(128) k_ink_gemv_sk(const uint8_t* __restrict__ raw, const float* __restrict__ X,
+                                                     float* __restrict__ Y, int M, int N, int K, int ldy) {
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 4 + (threadIdx.x >> 5);
+    if (row >= N) return;
+    constexpr int SB = ink_sb_bytes(FMT);
+    constexpr float HALF = ink_sk_half(FMT);
+    const int nsb = K >> 8;
+    float acc[MT];
+#pragma unroll
+    for (int m = 0; m < MT; ++m) acc[m] = 0.0f;
+    for (int s = 0; s < nsb; ++s) {
+        const uint8_t* blk = raw + ((size_t)row * nsb + s) * SB;
+        const float D = f16_to_f32(ld16_u(blk));
+        const uint8_t* pl = blk + 6;
+        const int i0 = lane * 8;
+        const float eff = D * ((float)blk[2 + (i0 >> 6)] * (1.0f / 255.0f));
+        float w[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int idx = i0 + j;
+            float v;
+            if constexpr (FMT == FMT_S5_K) {
+                const uint32_t lo = (pl[idx >> 1] >> ((idx & 1) * 4)) & 0x0Fu;
+                const uint32_t hi = (pl[128 + (idx >> 3)] >> (idx & 7)) & 1u;
+                v = ((float)(lo | (hi << 4)) - HALF) * eff;
+            } else if constexpr (FMT == FMT_S6_K) {
+                const uint32_t lo = (pl[idx >> 1] >> ((idx & 1) * 4)) & 0x0Fu;
+                const uint32_t hi = (pl[128 + (idx >> 2)] >> ((idx & 3) * 2)) & 3u;
+                v = ((float)(lo | (hi << 4)) - HALF) * eff;
+            } else {
+                v = (float)((int8_t)pl[idx]) * eff;
+            }
+            w[j] = v;
+        }
+        const int kb = s * 256 + i0;
+#pragma unroll
+        for (int m = 0; m < MT; ++m) {
+            if (m < M) {
+                const float4 xa = *reinterpret_cast<const float4*>(X + (size_t)m * K + kb);
+                const float4 xb = *reinterpret_cast<const float4*>(X + (size_t)m * K + kb + 4);
+                float t = w[0] * xa.x;
+                t = fmaf(w[1], xa.y, t); t = fmaf(w[2], xa.z, t); t = fmaf(w[3], xa.w, t);
+                t = fmaf(w[4], xb.x, t); t = fmaf(w[5], xb.y, t); t = fmaf(w[6], xb.z, t); t = fmaf(w[7], xb.w, t);
+                acc[m] += t;
+            }
+        }
+    }
+#pragma unroll
+    for (int m = 0; m < MT; ++m) {
+        if (m < M) {
+            float v = acc[m];
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+            if (lane == 0) Y[(size_t)m * ldy + row] = v;
+        }
+    }
+}
+
 // ============================================================================
 // 7. Exact 2-Stage Cauchy-Schwarz Screened Unembed (0.25 ms on RTX 5090, 100.000% Bit-Exact Argmax!)
 //    Coarse plane: symmetric INT8 per-row quantized unembed [V, 2304] (460 MB) + per-row scale sc[V] + exact L2 error eps[V]!
@@ -1877,14 +1956,22 @@ struct UnembedScreenIndex {
     float*   sc = nullptr;    // [V] per-row scale = amax / 127.0
     float*   eps = nullptr;   // [V] exact L2 residual norm ||w_v - w_hat_v||_2
     int      V = 0;
+    int      V_pad = 0;       // padded rows (multiple of 4) for INT8 TC GEMM when borrowed from Q8_ROW unembed
     bool     ready = false;
+    bool     borrowed = false; // true when q8/sc point directly into compact d_trunk (do not cudaFree!)
 
     void free_all() {
-        if (q8)  { INK_CK(cudaFree(q8));  q8 = nullptr; }
-        if (sc)  { INK_CK(cudaFree(sc));  sc = nullptr; }
+        if (!borrowed) {
+            if (q8)  { INK_CK(cudaFree(q8));  }
+            if (sc)  { INK_CK(cudaFree(sc));  }
+        }
+        q8 = nullptr;
+        sc = nullptr;
         if (eps) { INK_CK(cudaFree(eps)); eps = nullptr; }
         V = 0;
+        V_pad = 0;
         ready = false;
+        borrowed = false;
     }
 };
 
@@ -2232,6 +2319,7 @@ __global__ void __launch_bounds__(256) k_ink_screen_eval_bf16(
 
 // Logit softcap in-place: z = 30.0 * tanh(z / 30.0)
 __global__ void __launch_bounds__(256) k_ink_softcap(float* __restrict__ logits, size_t n, float cap) {
+    INK_PDL_WAIT();   // PERF-STEP: first statement on every path (programmatic dependent launch)
     const size_t i = (size_t)blockIdx.x * 256 + threadIdx.x;
     if (i < n) logits[i] = cap * tanhf(logits[i] * (1.0f / cap));
 }

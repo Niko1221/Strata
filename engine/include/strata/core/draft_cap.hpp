@@ -34,4 +34,12 @@ inline int dflash2_auto_cap(bool uma, int cc_major, int cc_minor, size_t vram_by
 /// A 12 GB NVIDIA card (< 13 GiB, CUDA): the MTP drafter was faster in most measurements, which the engine says once.
 inline bool dflash2_small_nvidia(bool cuda, size_t total_bytes) { return cuda && total_bytes < ((size_t) 13 << 30); }
 
+/// Blackwell cc 12.0 with >= 22 GiB (RTX 5090 32 GB, RTX PRO 5000 48-72 GB, RTX PRO 6000 96 GB) in wide-window builds
+/// (kWindowMaxT >= 17): adaptive chained DFlash2 + LOOK deep speculation cap (T up to 17 = 16 drafts).
+inline constexpr size_t kDflash2DeepBwBytes = (size_t) 22'000'000'000ull;
+inline int dflash2_deep_cap(bool cuda, int cc_major, int cc_minor, size_t vram_bytes, int window_max_t) {
+    if (cuda && cc_major == 12 && cc_minor == 0 && vram_bytes >= kDflash2DeepBwBytes && window_max_t >= 17) return 17;
+    return 0;
+}
+
 }  // namespace strata::core

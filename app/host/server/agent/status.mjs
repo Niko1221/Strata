@@ -10,9 +10,8 @@
  *
  * phases: starting waiting thinking answering preparing tool approval helpers goal idle   (see notes-split-agent3.md)
  */
-
-/** Fill the `{0}` slots of a template (the catalog key of a sentence) with values. */
-export const fillTemplate = (key, values = []) => String(key).replace(/\{(\d+)\}/g, (_, i) => String(values[Number(i)] ?? ''));
+import { cutNotice } from './reply-cut.mjs';
+import { fill } from './say.mjs';
 
 /**
  * The sentence for a tool, in the person's words: what it is doing to what ("Writing pagoda.html…"), as a catalog template and its values
@@ -43,7 +42,10 @@ export function toolStatus(name, args = {}, { bytes = 0 } = {}) {
     case 'workflow': return { key: 'Running a multi-step plan…', values: [] };
     case 'job_list': case 'job_output': case 'job_kill': return { key: 'Checking background tasks…', values: [] };
     default:
-      if (name.startsWith('mcp__browser__')) return name.endsWith('navigate') ? (args.url ? { key: 'Opening {0}…', values: [String(args.url)] } : { key: 'Opening a page…', values: [] }) : { key: 'Using the browser…', values: [] };
+      if (name.startsWith('mcp__browser__') || name.startsWith('mcp__strata-visual-browser__')) return (name.endsWith('navigate') || name.endsWith('__open')) ? (args.url ? { key: 'Opening {0}…', values: [String(args.url)] } : { key: 'Opening a page…', values: [] }) : { key: 'Using the browser…', values: [] };
+      if (name === 'mcp__strata-memory__workspace_search') return { key: 'Searching your files…', values: [] };
+      if (name === 'mcp__strata-memory__memory_remember') return { key: 'Saving to memory…', values: [] };
+      if (name.startsWith('mcp__strata-memory__')) return { key: 'Checking saved memory…', values: [] };
       if (name.startsWith('mcp__strata-instructions__')) return { key: 'Reading your instructions…', values: [] };
       if (name.startsWith('mcp__strata-commands__')) return { key: 'Running your tool…', values: [] };
       return { key: 'Using a tool…', values: [] };
@@ -53,13 +55,13 @@ export function toolStatus(name, args = {}, { bytes = 0 } = {}) {
 /** The same, as one English sentence. */
 export function toolStatusText(name, args = {}, options = {}) {
   const s = toolStatus(name, args, options);
-  return fillTemplate(s.key, s.values);
+  return fill(s.key, s.values);
 }
 
 /** A status update (what the reporter takes) for a tool: text, catalog template and values together. */
 export function toolUpdate(phase, code, name, args, options, extra = {}) {
   const s = toolStatus(name, args, options);
-  return { phase, code, text: fillTemplate(s.key, s.values), key: s.key, values: s.values, ...extra };
+  return { phase, code, text: fill(s.key, s.values), key: s.key, values: s.values, ...extra };
 }
 
 const COUNTERS = new Set(['tokens', 'bytes']);
@@ -160,6 +162,10 @@ export function withPlainStatus(write, options = {}) {
       }
       case 'done': case 'error': reporter.clear(); break;
       default: break;
+    }
+    if (f.type === 'done' && f.finishReason === 'length' && !f.cancelled) {   // cut at the limit: said as in an agent turn, never silence
+      const note = cutNotice({ tokens: f.tokensOut });
+      write({ type: 'delta', requestId: f.requestId, text: `\n\n${note.text}`, key: note.key, values: note.values, noteReason: 'cut' });
     }
     write(f);
   };

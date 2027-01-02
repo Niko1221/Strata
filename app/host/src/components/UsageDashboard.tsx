@@ -1,18 +1,12 @@
 import {localeTag} from '../lib/i18n';
 import { tr } from '../lib/i18n';
 import { useMemo, useState } from 'react';
-import { Btn, Icon } from './ui';
-import { Brand } from './Brand';
-import { useNative } from '../lib/native';
-import { go, useStore } from '../lib/store';
+import '../styles/usage.css';
+import { useStore } from '../lib/store';
 import { tokens } from '../lib/format';
 import { calendarDays, usageDashboard, type UsagePeriod } from '../lib/usage-dashboard';
-const colors = ['#4d82d8', '#6998e6', '#8aaeea', '#a6c1ee', '#c4d7f4', '#dce7f8'];
-export function UsageDashboard({ loaded }: {
-    loaded: boolean;
-}) {
-    const native = useNative(), remoteModel = useStore(s => s.remoteModel);
-    const canChat = loaded || !!remoteModel || !!native?.instances.some(i => i.id === native.defaultId && i.status === 'ready');
+const colors = ['#10a37f', '#19b68c', '#34c89f', '#60d6b3', '#8ee3c7', '#bceee0'];
+export function UsageDashboard() {
     const sessions = useStore(s => s.sessions), library = useStore(s => s.library);
     const [tab, setTab] = useState<'overview' | 'models'>('overview'), [period, setPeriod] = useState<UsagePeriod>('all'), [expanded, setExpanded] = useState(false);
     const now = new Date();
@@ -47,11 +41,7 @@ export function UsageDashboard({ loaded }: {
     const maxTokens = Math.max(1, ...bins.map(b => b.total));
     const dateLabel = (key: string) => new Date(`${key}T00:00:00`).toLocaleDateString(localeTag(), { month: 'short', day: 'numeric' });
     const peak = usage.peakHour === null ? '—' : new Date(2026, 0, 1, usage.peakHour).toLocaleTimeString(localeTag(), { hour: 'numeric', minute: '2-digit' });
-    const firstChat = !sessions.some(s => !s.showcase && s.messages.some(m => m.role === 'user' && !m.example && !m.timeSkipId));
-    if (firstChat && canChat)
-        return <section className="first-chat-start" aria-label={tr("Start your first chat")}><span className="first-chat-mark"><Brand variant="mark" height={38} decorative/><span className="first-chat-status"><Icon name="check" size={11}/></span></span><h2>{tr("Hello, I\u2019m Strata.")}</h2><p>{tr("Say hello, or jump straight in.")}</p></section>;
     return <section className="usage-home" aria-label={tr("Usage dashboard")}>
-    <h2>{tr("What do we start with?")}</h2>
     <div className="usage-card">
       <div className="usage-card__toolbar"><div role="tablist" aria-label={tr("Usage view")}>{tr((['overview', 'models'] as const).map(v => <button key={v} role="tab" id={`usage-tab-${v}`} aria-controls="usage-content" aria-selected={tab === v} tabIndex={tab === v ? 0 : -1} onKeyDown={e => {
                 if (['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) {
@@ -75,6 +65,5 @@ export function UsageDashboard({ loaded }: {
         </>)}
       </div>
     </div>
-    {tr(!canChat ? <Btn variant="primary" onClick={() => go('models')}>{tr("Choose a model")}</Btn> : null)}
   </section>;
 }

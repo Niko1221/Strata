@@ -72,6 +72,28 @@ struct InkMetalVision {
         if (fd >= 0) ::close(fd);
     }
 
+    // Universal ALL-GPU Dynamic Elastic Vision: release Metal buffer + mmap immediately after image encode
+    // when UMA headroom is below Warm-Keep threshold (0 MiB idle memory, 0% decode regression!).
+    void release(mtl::Context& cx) {
+        if (wbuf.handle != nullptr) {
+            cx.free(wbuf);
+            wbuf = mtl::Buffer{};
+        }
+        if (base && base != MAP_FAILED) {
+            munmap(base, map_len);
+            base = nullptr;
+        }
+        if (fd >= 0) {
+            ::close(fd);
+            fd = -1;
+        }
+        T.clear();
+        fsize = 0;
+        map_len = 0;
+        sec1_off = 0;
+        loaded = false;
+    }
+
     bool load(mtl::Context& cx, int lib_codecs, int lib_vis, const std::string& path,
               bool (*read_s0_fn)(int, uint64_t, uint64_t, std::string&, std::string&),
               std::string& err) {
@@ -83,8 +105,9 @@ struct InkMetalVision {
 
         uint8_t frame[4096];
         if (::pread(fd, frame, 4096, 0) != 4096) { err = "short read on vision header"; return false; }
-        strata::artifact::StrataSectionEntry secs[6]{};
-        for (int i = 0; i < 6; ++i) std::memcpy(&secs[i], frame + 0x10 + i * 64, 64);
+        strata::artifact::StrataHeader shdr;  // either header layout (4 KiB or 16 KiB aligned): strata_layout.hpp
+        if (!strata::artifact::strata_parse_header_frame(frame, 4096, (uint64_t)fsize, shdr, err)) return false;
+        const strata::artifact::StrataSectionEntry* secs = shdr.sections;
         sec1_off = secs[1].file_offset;
 
         std::string mjson;

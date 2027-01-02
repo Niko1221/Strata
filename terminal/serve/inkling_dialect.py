@@ -69,6 +69,16 @@ def _parse_tool_body(header_name: str, body: str, kind: str, *, truncated: bool 
                     obj = json.loads(m.group(0))
                 except ValueError:
                     obj = None
+            if obj is None and not truncated and raw.startswith("{"):
+                # a complete call followed by stray text (the model closed one brace too many: `{"name":..,"args":{..}}}`): the
+                # greedy match above ends at the LAST brace and fails with it.  Keep the first complete object; what follows it
+                # may only be closers and blanks, so a call with real text after it is still not guessed at.
+                try:
+                    first, end = json.JSONDecoder().raw_decode(raw)
+                    if isinstance(first, dict) and not raw[end:].strip(" \t\r\n}]"):
+                        obj = first
+                except ValueError:
+                    obj = None
         if isinstance(obj, dict):
             name = str(obj.get("name") or fallback_name).strip()
             args = obj.get("args") if "args" in obj else obj.get("arguments")
@@ -122,7 +132,7 @@ def _parse_tool_body(header_name: str, body: str, kind: str, *, truncated: bool 
 class InklingDialect:
     """Stateful streaming translator: one instance per assistant reply."""
 
-    def __init__(self):
+    def __init__(self, *, parse_tools: bool = True):
         self.state = "idle"          # idle | header | think | think_end | text | text_end | tool_json | tool_text
         self.buf = ""
         self.header_acc = ""
@@ -132,6 +142,7 @@ class InklingDialect:
         self._emitted_visible = False
         self.calls = 0
         self._in_think = False
+        self.parse_tools = parse_tools
 
     def _tags_for(self):
         if self.state == "idle":
@@ -199,8 +210,12 @@ class InklingDialect:
         if self.buf:
             pending, self.buf = self.buf, ""
             self._emit_typed(pending, out)
+        # #10106: close think_end/text_end on non-whitespace, leaving separator whitespace absorbed
+        if self.state in ("think_end", "text_end") and piece.strip():
+            self._close_channel_typed(out)
+            self.state = "idle"
         if is_special and piece in ALL_CHANNEL_TAGS:
-            if piece in self._tags_for():
+            if piece in self._tags_for() or self.state in ("think", "text"):
                 self._handle_tag_typed(piece, out)
             else:
                 self._emit_typed(piece, out)
@@ -349,12 +364,28 @@ class InklingDialect:
         if tag == CONTENT_TOOL_JSON:
             if self.state in ("think", "think_end", "text_end"):
                 self._close_channel_typed(out)
+            if not self.parse_tools:
+                if self.header_acc:
+                    out.append(("content", self.header_acc))
+                    self.header_acc = ""
+                out.append(("content", tag))
+                self._emitted_visible = True
+                self.state = "text"
+                return
             self.state = "tool_json"
             self.tool_acc = ""
             return
         if tag in (CONTENT_TOOL_TEXT, CONTENT_XML):
             if self.state in ("think", "think_end", "text_end"):
                 self._close_channel_typed(out)
+            if not self.parse_tools:
+                if self.header_acc:
+                    out.append(("content", self.header_acc))
+                    self.header_acc = ""
+                out.append(("content", tag))
+                self._emitted_visible = True
+                self.state = "text"
+                return
             self.state = "tool_text"
             self.tool_acc = ""
             return
@@ -455,6 +486,65 @@ def template_kwargs(kwargs: dict) -> dict:
     out["reasoning_effort"] = word
     out["enable_thinking"] = level > 0.0
     return out
+
+
+# ---- #7241 (opt-in, the config's "effort_position": "end"): the thinking level at the tail ----
+# The template writes `Thinking effort level: X` right after the tool declarations, so a request at another level starts differently and the engine reads
+# the whole conversation again.  With the option the HISTORY is rendered at the one constant level (the default) and a request at another level adds the
+# same system turn the template writes, at the END, right before the answer.  Needs an Inkling engine that checkpoints in front of that turn
+# (--tail-role-token, as the main engine's #458); without it the option is off.  A later line only BLENDS with the header level (the reporter's
+# numbers: header 0.9 + tail 0.2 gave 485 thinking tokens between 253 at 0.2 and 712 at 0.9), so this is not the default and not the same answers.
+TAIL_ROLE_TEXT = "<|message_system|>"                                # the token that opens the trailing turn: the engine's --tail-role-token
+EFFORT_TAIL_TURN = "<|message_system|><|content_text|>Thinking effort level: {}<|end_message|>"     # the template's own line
+
+
+TAIL_TURN_MAX_TOKENS = 64      # the engine looks for the trailing turn within the last this many tokens (ink_serve.h kTailTurnMaxTokens)
+TAIL_TURN_AFTER = 16           # ... and only after the first this many (the head's own level / tool turns are not a tail)
+
+
+def ckpt_position(ids: list[int], tail_role_token: int = -1) -> int:
+    """Where the engine takes the prompt-end checkpoint of `ids` (ink_serve.h prompt_ckpt_position): the last token's place, prompt_len - 1, or - with
+    `--tail-role-token T` and a turn that opens with T within the last 64 tokens (after the first 16) - one token in front of that turn, so the
+    checkpoint holds the conversation whichever level the next request asks for.  The engine reuses a checkpoint only when its `ids[:position]` start
+    the next prompt, so serve's slot choice has to use this same position, not prompt_len - 1 (the prompt of a request at a non-default level ends
+    with the level turn; the next request's history does not)."""
+    n = len(ids)
+    at = n - 1
+    if tail_role_token is None or tail_role_token < 0:
+        return at
+    i = n - 1
+    while i > TAIL_TURN_AFTER and n - i <= TAIL_TURN_MAX_TOKENS:
+        if ids[i] == tail_role_token:
+            return min(at, i - 1)
+        i -= 1
+    return at
+
+
+def tail_role_token_of(args) -> int:
+    """The id after `--tail-role-token` in an engine's arguments, -1 when there is none."""
+    args = list(args or [])
+    if "--tail-role-token" in args:
+        try:
+            return int(args[args.index("--tail-role-token") + 1])
+        except (IndexError, ValueError):
+            return -1
+    return -1
+
+
+def level_text(level: float) -> str:
+    """The level as the template prints it: "0" for none, else the number (0.2, 0.9, 0.99)."""
+    return "0" if level == 0.0 else str(float(level))
+
+
+def effort_tail(kwargs: dict | None) -> tuple[str, str]:
+    """(the level word the history is rendered at, the trailing turn) for the effort-at-the-end option.  The history is always rendered at the
+    default level (STRATA_INKLING_EFFORT, low unless set); a request at that level has no trailing turn and renders exactly as without the option."""
+    base = normalize_effort(None)
+    _, base_level = effort_of({"reasoning_effort": base})
+    _, level = effort_of(kwargs)
+    if level == base_level:
+        return base, ""
+    return base, EFFORT_TAIL_TURN.format(level_text(level))
 
 
 def prepare_messages(messages: list[dict], *, has_tools: bool = False, thinking: bool = False) -> list[dict]:

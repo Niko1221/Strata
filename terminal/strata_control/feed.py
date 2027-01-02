@@ -113,6 +113,7 @@ class EnginePackage:
     installed_bytes: int
     notes: str = ""
     shape: str = ""                 # the engine of one model shape (feed member ``shape_engines``, strata_control/shape_engine.py): its compiled geometry's name; "" for the others
+    features: tuple | None = None   # the capability words of the package's manifest ("strata_on_main", "strata_tiers"), copied into the entry by feed_tool so a PC can judge the engine it is ABOUT to install; None: the entry carries none (an older feed)
 
     @property
     def label(self) -> str:
@@ -123,7 +124,7 @@ class EnginePackage:
                 "archs": list(self.archs), "min_driver": dict(self.min_driver), "min_runtime": self.min_runtime,
                 "build_id": self.build_id, "size": self.size, "installed_bytes": self.installed_bytes,
                 "format": self.format, "url": self.url, "sha256": self.sha256, "manifest_sha256": self.manifest_sha256,
-                **({"shape": self.shape} if self.shape else {})}
+                **({"shape": self.shape} if self.shape else {}), **({"features": list(self.features)} if self.features is not None else {})}
 
 
 @dataclass(frozen=True)
@@ -293,14 +294,95 @@ class Feed:
     #: ``models_dropped`` (and the log); the rest of the feed, and the other models, work. Older Controls ignore the member.
     models: tuple[FeedModel, ...] = ()
     models_dropped: tuple[str, ...] = ()
-    #: the detached signature that went with ``raw`` (fetch fills it for a feed that has models: the cache of the model list keeps both)
+    #: the detached signature that went with ``raw`` (fetch fills it on every read: the cache of the feed keeps both)
     signature: bytes = b""
     #: the engines of model shapes (feed member ``shape_engines``, EnginePackage with ``shape``): a separate component for each shape, fetched when a model of that shape is
     #: chosen (strata_control/shape_engine.py). Kept out of ``engine`` so that `strata update` never picks one as THE engine. Older Controls ignore the member.
     shape_engines: tuple[EnginePackage, ...] = ()
+    #: N8: signed list of withdrawn engine versions (feed member ``withdrawn``). Each entry is a dict with
+    #: {"version": str, "component": str, "shape": str, "reason": str}. Withdrawn versions are neither installed nor started.
+    withdrawn: tuple[dict, ...] = ()
+    #: Alternate mirror feed URLs tried alongside `source` (used to build automatic failover URLs for feed assets).
+    mirrors: tuple[str, ...] = ()
 
     def url(self, ref: str) -> str:
         return transfer.resolve_ref(transfer.base_of(self.source), ref)
+
+    def urls(self, ref: str) -> tuple[str, ...]:
+        """Primary asset URL followed by deduplicated mirror asset URLs (every mirror archive is still strictly verified
+        against the signed feed's exact size and SHA-256)."""
+        primary = self.url(ref)
+        out: list[str] = [primary]
+        try:
+            from tools import download_source as _ds
+        except Exception:                                     # noqa: BLE001
+            _ds = None
+        for m in self.mirrors:
+            if not m or m == self.source:
+                continue
+            cand: str | None = None
+            try:
+                if "://" not in ref:
+                    cand = transfer.resolve_ref(transfer.base_of(m), ref)
+                elif _ds is not None and transfer.kind_of(m) in ("http", "https"):
+                    cand = _ds.rewrite_update_url(primary, transfer.base_of(m))
+            except transfer.TransferError:
+                cand = None
+            if cand and cand not in out:
+                out.append(cand)
+        if _ds is not None and _ds._is_remote_http(self.source):
+            for base in _ds.update_mirror_bases():
+                rw = _ds.rewrite_update_url(primary, base)
+                if rw and rw not in out:
+                    try:
+                        transfer.check_url_policy(rw)
+                        out.append(rw)
+                    except transfer.TransferError:
+                        pass
+        return tuple(out)
+
+    def mirror_urls(self, ref: str) -> tuple[str, ...]:
+        """Mirror asset URLs for `ref`, excluding the primary URL."""
+        return self.urls(ref)[1:]
+
+
+def parse_withdrawn(raw) -> tuple[dict, ...]:
+    """N8: parse optional signed `withdrawn` member of strata-feed.json."""
+    if raw is None:
+        return ()
+    items = raw.get("versions") if isinstance(raw, dict) else raw
+    if not isinstance(items, list):
+        raise FeedError("the feed's withdrawn member must be a list or {\"versions\": [...]}")
+    out: list[dict] = []
+    for entry in items:
+        if not isinstance(entry, dict):
+            raise FeedError("an entry in the feed's withdrawn member is not an object")
+        version = _need(entry, "version", str, "withdrawn entry")
+        version_key(version)
+        shape = str(entry.get("shape") or "").strip()
+        comp = str(entry.get("component") or (shape_engine.component_id(shape) if shape else "")).strip()
+        reason = str(entry.get("reason") or "withdrawn by maintainer").strip()
+        out.append({"version": version, "component": comp, "shape": shape, "reason": reason})
+    return tuple(out)
+
+
+def withdrawn_reason(withdrawn, *, version: str, component: str = "", shape: str = "") -> str | None:
+    """N8: return the withdrawal reason if `(version, component/shape)` is in the signed withdrawn list, else None."""
+    if not withdrawn or not version:
+        return None
+    ver = str(version).strip()
+    comp = str(component or "").strip()
+    sh = str(shape or "").strip()
+    for entry in withdrawn:
+        if not isinstance(entry, dict):
+            continue
+        if str(entry.get("version") or "").strip() != ver:
+            continue
+        ec = str(entry.get("component") or "").strip()
+        es = str(entry.get("shape") or "").strip()
+        if (not ec and not es) or (comp and ec == comp) or (sh and es == sh):
+            return str(entry.get("reason") or "withdrawn in the signed feed")
+    return None
 
 
 # ---------------------------------------------------------------------------------------------- parsing
@@ -356,7 +438,8 @@ def _engine_package(item: dict, skipped: list | None = None) -> EnginePackage | 
                          build_id=_need(item, "build_id", str, where), url=_need(item, "url", str, where), format=fmt,
                          size=size, sha256=_hex(item.get("sha256"), where),
                          manifest_sha256=_hex(item.get("manifest_sha256"), where), installed_bytes=installed,
-                         notes=str(item.get("notes") or ""))
+                         notes=str(item.get("notes") or ""),
+                         features=tuple(str(x) for x in item["features"] if isinstance(x, str)) if isinstance(item.get("features"), list) else None)
 
 
 def _shape_engine_package(item: dict, skipped: list | None = None) -> EnginePackage | None:
@@ -630,9 +713,11 @@ def parse(payload: bytes, *, source: str, key_id: str) -> Feed:
         if len({d.name for d in drafters}) != len(drafters):
             raise FeedError("the feed lists a drafter twice")
     models, models_dropped = _models_member(data.get("models"))
+    withdrawn = parse_withdrawn(data.get("withdrawn"))
     return Feed(sequence=sequence, channel=channel, generated_at=generated, expires_at=expires, app=app,
                 control=tuple(control), engine=tuple(engine), source=source, key_id=key_id, raw=payload,
-                skipped=tuple(skipped), drafters=tuple(drafters), models=tuple(models), models_dropped=tuple(models_dropped), shape_engines=tuple(shapes))
+                skipped=tuple(skipped), drafters=tuple(drafters), models=tuple(models), models_dropped=tuple(models_dropped),
+                shape_engines=tuple(shapes), withdrawn=withdrawn)
 
 
 def _expired_words(expires_at: str, now: dt.datetime, server_now: dt.datetime | None) -> str:
@@ -688,12 +773,7 @@ def feed_name(platform: str | None = None) -> str:
     return AARCH64_FEED_NAME if platform == "linux-aarch64" else FEED_NAME
 
 
-def fetch(source: str, trusted: dict[str, bytes], *, timeout: float = 30, say=None, automatic: bool = False, **guards) -> Feed:
-    """Read the feed and its signature from `source` (an https URL, a loopback http URL, a file URL or a folder/file path).  `automatic`: a read
-    nobody asked for by name (strata_control/netpolicy.py rule 4b: a host that refused within the last hours is not asked again)."""
-    if not trusted:
-        raise FeedError("this build trusts no update key (update_keys.json is empty and STRATA_UPDATE_TRUSTED_KEYS is not set), "
-                        "so no update can be verified; nothing was downloaded")
+def _normalize_feed_location(source: str) -> str:
     location = source
     if transfer.kind_of(source) == "path":
         path = transfer._local_path(source)
@@ -703,18 +783,71 @@ def fetch(source: str, trusted: dict[str, bytes], *, timeout: float = 30, say=No
                 location = str(path / FEED_NAME)                 # a local folder made for the common feed (a test feed, an offline copy)
     elif transfer.kind_of(source) in ("http", "https") and not source.rsplit("/", 1)[-1].endswith(".json"):
         location = source.rstrip("/") + "/" + feed_name()
-    try:
-        payload = transfer.read_small(location, timeout=timeout, say=say, automatic=automatic)
-        signature = transfer.read_small(location + SIGNATURE_SUFFIX, timeout=timeout, say=say, automatic=automatic)
-    except transfer.Unreachable as exc:
-        f = exc.failure                                  # the network rule (W7 and its two companions): the host, and that nothing installed is lost
-        key = {"offline": "update_offline", "again": "update_again"}.get(f.kind, "update_no_answer")
-        raise FeedUnreachable(netpolicy.WORDS[key].format(host=f.host, seconds=max(1, int(round(f.seconds)))), 6) from None
-    except transfer.TransferError as exc:
-        raise FeedError(f"the update feed could not be read: {exc}", 6) from None
-    guards.setdefault("server_now", transfer.server_date())
-    loaded = verify_and_parse(payload, signature, source=location, trusted=trusted, **guards)
-    return dataclasses.replace(loaded, signature=signature) if loaded.models else loaded
+    return location
+
+
+def fetch(source: str, trusted: dict[str, bytes], *, timeout: float = 30, say=None, automatic: bool = False,
+          mirrors: tuple[str, ...] = (), **guards) -> Feed:
+    """Read the feed and its signature from `source` (an https URL, a loopback http URL, a file URL or a folder/file path),
+    automatically failing over across `mirrors` when unreachable or invalid while ALWAYS verifying the detached Ed25519
+    signature, channel, expiry, and monotonic sequence number (zero trust in mirrors).  `automatic`: a read nobody asked
+    for by name (strata_control/netpolicy.py rule 4b: a host that refused within the last hours is not asked again)."""
+    if not trusted:
+        raise FeedError("this build trusts no update key (update_keys.json is empty and STRATA_UPDATE_TRUSTED_KEYS is not set), "
+                        "so no update can be verified; nothing was downloaded")
+    raw_cands = tuple(dict.fromkeys((source, *(m for m in (mirrors or ()) if m))))
+    norm_cands: list[str] = []
+    for raw in raw_cands:
+        try:
+            loc = _normalize_feed_location(raw)
+        except transfer.TransferError as exc:
+            if len(raw_cands) == 1:
+                raise FeedError(f"the update feed could not be read: {exc}", 6) from None
+            continue
+        if loc not in norm_cands:
+            norm_cands.append(loc)
+    if not norm_cands:
+        raise FeedError("the update feed could not be read: no usable update source configured", 6)
+
+    last_err: FeedError | None = None
+    for idx, location in enumerate(norm_cands):
+        has_next = idx + 1 < len(norm_cands)
+        try:
+            payload = transfer.read_small(location, timeout=timeout, say=say, automatic=automatic)
+            signature = transfer.read_small(location + SIGNATURE_SUFFIX, timeout=timeout, say=say, automatic=automatic)
+        except transfer.Unreachable as exc:
+            f = exc.failure                                  # the network rule (W7 and its two companions): the host, and that nothing installed is lost
+            key = {"offline": "update_offline", "again": "update_again"}.get(f.kind, "update_no_answer")
+            err: FeedError = FeedUnreachable(netpolicy.WORDS[key].format(host=f.host, seconds=max(1, int(round(f.seconds)))), 6)
+            last_err = err
+            if has_next:
+                if say is not None:
+                    say(f"Update feed on {f.host} unreachable; trying {netpolicy.host_of(norm_cands[idx + 1])}")
+                continue
+            raise err from None
+        except transfer.TransferError as exc:
+            err = FeedError(f"the update feed could not be read: {exc}", 6)
+            last_err = err
+            if has_next:
+                if say is not None:
+                    say(f"Update feed on {netpolicy.host_of(location)} failed ({exc}); trying {netpolicy.host_of(norm_cands[idx + 1])}")
+                continue
+            raise err from None
+        call_guards = dict(guards)
+        call_guards.setdefault("server_now", transfer.server_date())
+        try:
+            loaded = verify_and_parse(payload, signature, source=location, trusted=trusted, **call_guards)
+        except FeedError as exc:
+            last_err = exc
+            if has_next:
+                if say is not None:
+                    say(f"Update feed on {netpolicy.host_of(location)} was refused ({exc}); trying {netpolicy.host_of(norm_cands[idx + 1])}")
+                continue
+            raise
+        other_mirrors = tuple(c for c in norm_cands if c != location)
+        return dataclasses.replace(loaded, signature=signature, mirrors=other_mirrors)          # always: the kept copy of the feed (feed_models.remember) serves the model list AND the engine plan of a PC that has no engine yet
+    assert last_err is not None
+    raise last_err
 
 
 # ---------------------------------------------------------------------------------------------- hardware and selection
@@ -727,6 +860,13 @@ def gfx_covers(archs, present: list[str], main: str = "") -> bool:
     from strata_control import engine_component as ec
     have = set(ec.hip_counted(present, main))       # the discrete cards; an iGPU beside one does not count (#6650)
     return any(str(a).split(":", 1)[0].lower() in have for a in archs)
+
+
+#: Control 0.1.78 (the Intel engine update): the Windows SYCL packages of this version and newer are built ahead of time for the architectures in their `archs` (0.1.78: bmg-g31; 0.1.79+ adds bmg-g21) and
+#: have no SPIR-V fallback, so a Windows PC whose Intel GPUs are none of those is not offered them and stays on the older package (0.1.74). Rows older than this are judged as before on Windows.
+#: Linux follow-up: a Linux SYCL package of this version or newer that declares bmg- / acm- archs (built ahead of time, no SPIR-V fallback) follows the same rule, with the card read from /sys/class/drm
+#: (intel_app.linux_intel_archs) and one difference: a PC whose Intel GPU cannot be read is refused it (fail closed; a Windows PC with an unreadable list is not).
+SYCL_WINDOWS_ARCH_GATED_FROM = "0.1.78"
 
 
 def engine_fit_reasons(pkg: EnginePackage, hardware: dict) -> list[str]:
@@ -752,6 +892,18 @@ def engine_fit_reasons(pkg: EnginePackage, hardware: dict) -> list[str]:
         skipped = sorted({str(g).split(":", 1)[0].lower() for g in hardware["gfx"]} - set(counted))
         reasons.append(f"{pkg.label} has code for {', '.join(pkg.archs)}, this PC's GPU is {', '.join(counted)}"
                        + (f" (the integrated {', '.join(skipped)} next to it is not what the model runs on)" if skipped else ""))
+    here = [str(a) for a in (hardware.get("intel_archs") or [])]
+    built = [a for a in pkg.archs if a.startswith(("bmg-", "acm-"))]
+    if pkg.backend == "sycl" and pkg.platform.startswith("linux") and here == ["skl-gt2"] and (
+            "intel-arc" in pkg.archs or "spir64" in pkg.archs):
+        reasons.append(f"{pkg.label} needs Intel Arc or Xe graphics. This PC has Intel Skylake GT2 graphics.")
+    if pkg.backend == "sycl" and built and "spir64" not in pkg.archs and ec._version_key(pkg.version) >= ec._version_key(SYCL_WINDOWS_ARCH_GATED_FROM):
+        if pkg.platform.startswith("windows") and here and not any(a in built for a in here):
+            reasons.append(f"{pkg.label} has code for {', '.join(built)}, this PC's Intel GPU is {', '.join(here)}")      # a Windows Intel PC with no card the package was built for keeps the older package
+        elif pkg.platform.startswith("linux") and not here:
+            reasons.append(f"{pkg.label} has code for {', '.join(built)}, and this PC's Intel GPU could not be read")      # Linux follow-up: fail closed, a package with no SPIR-V fallback never goes to a card nobody could identify
+        elif pkg.platform.startswith("linux") and not any(a in built for a in here):
+            reasons.append(f"{pkg.label} has code for {', '.join(built)}, this PC's Intel GPU is {', '.join(here)}")      # the same words as on Windows
     need, have = pkg.min_driver.get("nvidia"), hardware.get("nvidia_driver")
     if pkg.backend == "cuda" and need and have and ec._version_key(have) < ec._version_key(need):
         reasons.append(f"{pkg.label} needs NVIDIA driver {need} or newer, this PC has {have}")
@@ -779,11 +931,40 @@ def select_engine(packages, hardware: dict) -> tuple[EnginePackage | None, list[
         exact = [p for p in fitting if p.backend == "hip" and p.variant.lower() == wanted_variant]
         if exact:
             fitting = exact
-    best = max(fitting, key=lambda p: (version_key(p.version), ec._version_key(p.min_driver.get("nvidia", "0")),
+    cards = [str(a) for a in (hardware.get("cuda_archs") or []) if str(a).startswith("sm_")]
+
+    def every_card(p) -> bool:
+        """A CUDA build that holds code for EVERY NVIDIA card of this PC (#8520, #8209): a start on a card the build has no code for fails ("no kernel image is available"), a build that covers all of them
+        never does.  Only a tie-break after the version: the newest version still wins; among equal versions the build that runs on every card goes before the one that needs the newer driver."""
+        return p.backend != "cuda" or not cards or all(ec.arch_covers(p.archs, [card]) for card in cards)
+
+    intel_here = [str(a) for a in (hardware.get("intel_archs") or ())]
+
+    def sycl_card_specific(p) -> bool:
+        """U6: at equal versions, prefer a SYCL package built specifically for this PC's Intel card (e.g. bmg-g21/bmg-g31 AOT + sycl-tla)
+        over the generic portable `intel-arc` JIT package."""
+        if p.backend != "sycl" or not intel_here:
+            return False
+        built = [a for a in p.archs if a.startswith(("bmg-", "acm-"))]
+        return bool(built) and any(a in built for a in intel_here)
+
+    best = max(fitting, key=lambda p: (version_key(p.version), every_card(p), ec._version_key(p.min_driver.get("nvidia", "0")),
                                        ec.hip_covers_main(p.archs, hardware.get("gfx_main") or "") if p.backend == "hip" else 1,
                                        ec.hip_preference(p.archs) if p.backend == "hip" else 1,
-                                       ec.arch_native(p.archs, hardware.get("cuda_archs") or []) if p.backend == "cuda" else False))
+                                       ec.arch_native(p.archs, hardware.get("cuda_archs") or []) if p.backend == "cuda" else sycl_card_specific(p)))
     kept = str(hardware.get("installed_variant") or "")
+    first = max(fitting, key=lambda p: (version_key(p.version), ec._version_key(p.min_driver.get("nvidia", "0"))))
+    if best.backend == "cuda" and first.backend == "cuda" and first.variant != best.variant and version_key(first.version) == version_key(best.version) and not every_card(first):
+        if kept and best.variant == kept:
+            reasons.append(f"the installed {kept} build is kept; {first.variant} would also fit another card in this PC")      # (the wording of #3835: the build that runs here is the one the PC has)
+        else:
+            missing = [card for card in cards if not ec.arch_covers(first.archs, [card])]
+            reasons.append(f"the {best.variant} build is chosen: the {first.variant} build has no code for {', '.join(missing)} ({'a card the model runs on' if hardware.get('cuda_devices') else 'a card in this PC'})")
+    serves_every_card = bool(cards) and all(ec.arch_covers(best.archs, [card]) for card in cards)
+    if best.backend == "cuda" and kept and best.variant != kept and serves_every_card:
+        # The stickiness below protects a card the newer build has no code for. When the best build holds code for EVERY card of this PC the reason is gone: a PC that
+        # got the CUDA 12 build first (an old driver) moves to CUDA 13 once the driver allows it (an RTX 5090 measured 28 tok/s on CUDA 12.8 against 249 on CUDA 13)
+        kept = ""
     if best.backend == "cuda" and kept and best.variant != kept:
         # An update never switches the CUDA build (#3835): a model on the CUDA 12 engine (its card is one CUDA 13 has no code for) must not
         # be given CUDA 13 because ANOTHER card in the PC fits it. The same version of the build that runs here is kept when the feed has it.

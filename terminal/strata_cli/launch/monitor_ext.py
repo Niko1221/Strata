@@ -237,12 +237,16 @@ class LaunchMonitor(MonitorApp):
             return
         event.stop()
 
+    def _connect_model(self) -> str:
+        return self.info.get("model") or ((self.latest or {}).get("model") or {}).get("id") or "strata"
+
     def _rendered(self) -> dict:
         h = self._harness()
         key = self.info.get("key") or ""
-        if not self.info.get("model"):
-            self.info["model"] = ((self.latest or {}).get("model") or {}).get("id") or "strata"
-        return harness.render(h, harness.target(self.info["url"], key, self.info.get("model") or ((self.latest or {}).get("model") or {}).get("id") or "strata", self.info.get("context")))
+        model = self._connect_model()
+        latest_model = (self.latest or {}).get("model") or {}
+        vision = latest_model.get("id") == model and latest_model.get("vision") is True
+        return harness.render(h, harness.target(self.info["url"], key, model, self.info.get("context"), vision=vision))
 
     def _copy(self) -> None:
         out = self._rendered()
@@ -288,7 +292,7 @@ class LaunchMonitor(MonitorApp):
         self._paint()
         key = self.info.get("key") or ""
         url = self.info["url"]
-        model = self.info.get("model") or "strata"
+        model = self._connect_model()
 
         def work() -> None:
             res = check.run_checks(h.id, url, key, model)
@@ -305,14 +309,20 @@ class LaunchMonitor(MonitorApp):
     def _paint(self, size=None) -> None:
         if not self.connect_open:
             super()._paint(size)
-            if self.ask_quit and not self.error and not self.selection_notice and self.connection_state == "connected" and not self.frozen and not self._help_open():
+            lan_url = self.info.get("lan_url")
+            if (self.ask_quit or lan_url) and not self.error and not self.selection_notice and self.connection_state == "connected" and not self.frozen and not self._help_open():
                 try:
                     msg = "Read only  |  q asks: keep serving or stop  |  7 connect an app"
                     width = (size or self.screen.size).width
                     if width < 78:
                         msg = "q asks: keep serving or stop  |  7 connect"
-                    if self.quiet_note:                          # a newer engine: the one quiet line replaces the hints it has no room beside
+                    if self.quiet_note and self.ask_quit:        # a newer engine: the one quiet line replaces the hints it has no room beside
                         msg = self.quiet_note + ("  |  q asks: keep serving or stop" if width >= 110 else "")
+                    elif lan_url:
+                        msg = f"LAN {lan_url}  |  7 Connect"
+                        if self.ask_quit and width >= 78:
+                            msg += "  |  q asks: keep serving or stop"
+                        msg = self.fit(msg, width)
                     self.query_one("#message", Static).update(msg)
                 except Exception:                            # noqa: BLE001
                     pass
@@ -386,8 +396,10 @@ class LaunchMonitor(MonitorApp):
             t.append("(k hide)" if self.show_key else "(k show)", style=mute)
             t.append("\n")
             t.append(self.fit(f"     Claude Code and other Anthropic apps use {self.info['url']} (no /v1)", width) + "\n", style=mute)
-            for u in self.info.get("urls", [])[1:]:
-                t.append(self.fit(f"     also reachable at {u}/v1", width) + "\n", style=mute)
+        for u in self.info.get("urls", []):
+            if u != self.info["url"]:
+                label = "Also " if compact else "     also reachable at "
+                t.append(self.fit(f"{label}{u}/v1", width) + "\n", style=mute)
         # columns by width: App | Works with | Vendor tested | This server (the narrow ones drop "Works with", then "Vendor tested")
         show_speaks, show_tested = width >= 80, width >= 57
         cols = [("App", 17)] + ([("Works with", 18)] if show_speaks else []) + ([("Vendor tested", 24)] if show_tested else []) + [("This server", 0)]

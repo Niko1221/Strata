@@ -1,49 +1,62 @@
-import { StrictMode } from 'react';
+import { StrictMode, useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import './styles/kit/tokens.css';
 import './styles/kit/components.css';
 import './styles/app.css';
+import { prepareUiResume } from './lib/ui-resume';
+import { installHostToken } from './lib/host-token';
 import { App } from './app/App';
 import { installDropGuard } from './components/DropZone';
 import { startRecovery } from './lib/recovery';
-import { translationsReady } from './lib/i18n';
-import { loadHighlighter } from './components/SyntaxCode';
+import { catalogLoaded, currentLanguage, translationsReady } from './lib/i18n';
 
 const el = document.getElementById('root');
 if (!el) throw new Error('#root missing');
 
+installHostToken();   // #7130: before any request, the page's changes carry the host's launch secret
 installDropGuard();
 startRecovery();
 
-// The saved language's strings are fetched while the rest of the code loads; the first screen is drawn once they are in (English needs no wait).
-// Code colouring (the Prism grammars, 130 kB) is not needed to show the first screen: it is fetched a few seconds later, when the browser is idle,
-// so the first code block of the session is already coloured when it appears. A block that appears sooner fetches it itself.
-window.setTimeout(() => {
-  const idle: (run: () => void) => void = 'requestIdleCallback' in window ? (run) => window.requestIdleCallback(run, { timeout: 4000 }) : (run) => window.setTimeout(run, 0);
-  idle(() => { void loadHighlighter(); void import('./components/TimeSkipPanel'); void import('./components/TimeSkipWorking'); });
-}, 3000);
+const syncWindowVisibility = () => {
+  document.documentElement.toggleAttribute('data-window-hidden', document.visibilityState === 'hidden');
+};
+syncWindowVisibility();
+document.addEventListener('visibilitychange', syncWindowVisibility);
 
-void translationsReady().then(() => {
+// Only the locale can fall back. The bounded journal read must still finish
+// before the editor mounts, even when the translation chunk never arrives.
+const preferred = currentLanguage();
+const strings = translationsReady().catch(() => undefined);
+function Opening() {
+  const [, refresh] = useState(0);
+  useEffect(() => {
+    performance.mark('strata-first-commit');
+    let mounted = true;
+    void strings.then(() => {
+      if (mounted && preferred !== 'en' && currentLanguage() === preferred && catalogLoaded(preferred)) refresh(1);
+    });
+    return () => { mounted = false; };
+  }, []);
+  return <App />;
+}
+
+let deadline: ReturnType<typeof setTimeout>;
+const locale = Promise.race([strings, new Promise<void>(resolve => {
+  deadline = setTimeout(() => { performance.mark('strata-language-fallback'); resolve(); }, 1200);
+})]).finally(() => clearTimeout(deadline));
+
+void Promise.all([locale, prepareUiResume()]).then(() => {
   createRoot(el).render(
     <StrictMode>
-      <App />
+      <Opening />
     </StrictMode>,
   );
 });
 
 import './styles/annotation-fixes.css';
-import './styles/monitor.css';
-import './styles/time-skip.css';
-
-import './styles/model-run.css';
-
-import './styles/onboarding.css';
-
-import './styles/board.css';
-
-import './styles/gpu-roles.css';
-
-import './styles/engine-tab.css';
+import './styles/files.css';
+import './styles/interactions.css';
+import './styles/mermaid-diagram.css';
 
 // Loaded last: the shared depth, material and interaction treatment. See the
 // header of the file for the order of the layers and why it sits here.

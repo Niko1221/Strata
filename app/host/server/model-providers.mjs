@@ -1,12 +1,14 @@
 /** Saved API connections. Secrets never leave the host's private credentials file. */
-import { modelReadsPictures, modelSupportsReasoning } from './vision-probe.mjs';
-import { connectionReasoningEfforts, connectionReasoningFormat, REASONING_FORMATS } from './agent/profile.mjs';
-import { validateChatImages } from './chat-images.mjs';
-import { existsSync, readFileSync, writeFileSync, renameSync, mkdirSync } from 'node:fs';
+import { contextOfRow, modelReadsPictures, modelSupportsReasoning, outputOfRow } from './vision-probe.mjs';
+import { connectionReasoningEfforts, connectionReasoningFormat, isQwen4ModelId, QWEN4_EFFORT_API_LEVELS, QWEN4_LOCAL_EFFORTS, REASONING_FORMATS } from './agent/profile.mjs';
+import { olderHalf, PICTURE_LEFT_OUT, PICTURES_REFUSED, validateChatImages } from './chat-images.mjs';
+import { existsSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import { jsonFile } from './atomic-file.mjs';
 import { makePrivate } from './private-file.mjs';
-import { cancelOnAbort } from './stream-abort.mjs';
+import { chatOutput, checkFinish, interrupted, readCompletion } from './completion-stream.mjs';
+import { wholeSigns } from './agent/plugins/strata-stream-repair.mjs';
 
 export const PROVIDER_CATALOG = [
   { id: 'openai', name: 'OpenAI', baseUrl: 'https://api.openai.com/v1', protocol: 'openai-responses' },
@@ -30,8 +32,12 @@ export const PROVIDER_CATALOG = [
   { id: 'xai', name: 'xAI', baseUrl: 'https://api.x.ai/v1', protocol: 'openai-responses' },
   { id: 'zai', name: 'Z.AI', baseUrl: 'https://api.z.ai/api/paas/v4', protocol: 'openai-chat' },
 ];
+import { isContextFailure } from './agent/events.mjs';
+import { askWithin } from './agent/context-budget.mjs';
+const ENDED_EARLY = 'The API connection ended early. Partial output is preserved; try again.';
 const PROTOCOLS = ['openai-chat', 'openai-responses', 'anthropic'];
 const fail = message => { throw new Error(message); };
+const lostStream = cause => Object.assign(new Error(ENDED_EARLY, { cause }), { code: 'remote-unavailable' });
 const text = (value, max = 160) => typeof value === 'string' ? value.trim().slice(0, max) : '';
 /** The answer speed of a model API's reply: the tokens it reports over the time from its first streamed token to the end, never over the whole
  *  wait (that would put the time to the first token, often seconds of prompt reading, into the speed). null when it reported no tokens;
@@ -62,7 +68,7 @@ export const HISTORY_PICTURES_MAX = 4;
 function historyPicture(url) {
   try { return validateChatImages([{ url }])[0].url; } catch { return null; }
 }
-function providerHistory(history, protocol, vision, currentPictures) {
+function providerHistory(history, protocol, vision, currentPictures, refused) {
   const picturesAllowed = protocol === 'openai-chat' && vision !== false;
   const rows = (Array.isArray(history) ? history : []).filter(m => m && ['user', 'assistant'].includes(m.role)).map(m => {
     if (typeof m.content === 'string') return { role: m.role, parts: [{ type: 'text', text: m.content }], plain: true };
@@ -73,7 +79,7 @@ function providerHistory(history, protocol, vision, currentPictures) {
       if (part.type === 'text' && typeof part.text === 'string') parts.push({ type: 'text', text: part.text });
       else if (part.type === 'image_url' && picturesAllowed && m.role === 'user') {
         const url = historyPicture(part.image_url?.url);
-        if (url) parts.push({ type: 'image_url', image_url: { url } });
+        if (url && !refused(url)) parts.push({ type: 'image_url', image_url: { url } });
       }
     }
     return parts.length ? { role: m.role, parts } : null;
@@ -96,24 +102,21 @@ function providerHistory(history, protocol, vision, currentPictures) {
   }).filter(Boolean);
 }
 
-export function createModelProviders({ directory, changed = () => {}, fetchImpl = fetch, knownThinks = () => null }) {
+export function createModelProviders({ directory, changed = () => {}, fetchImpl = fetch, reads = (_connection, model) => model.vision !== false, knownThinks = () => null, knownOutput = () => null, knownContext = () => null }) {
   mkdirSync(directory, { recursive: true });
   const file = join(directory, 'model-providers.json');
-  let connections = [];
-  if (existsSync(file)) {
-    // Do not silently erase connections if a credentials file needs repair.
-    const saved = JSON.parse(readFileSync(file, 'utf8'));
-    if (!Array.isArray(saved)) fail('The model connections file is invalid.');
-    connections = saved; makePrivate(file);
-  }
-  function list() { return { catalog: PROVIDER_CATALOG, connections: connections.map(publicConnection) }; }
-  function persist(next) {
-    const temp = `${file}.${randomUUID()}.tmp`;
-    writeFileSync(temp, JSON.stringify(next, null, 2), { mode: 0o600 });
-    makePrivate(temp); renameSync(temp, file); makePrivate(file);
-    connections = next; changed(list()); return list();
-  }
+  // A file that is damaged is set aside with its keys; one that another program holds is read as soon as it is free. Neither stops the start.
+  const saved = jsonFile(file, {
+    empty: () => [], onRead: () => changed(list()),
+    valid: rows => Array.isArray(rows) && rows.every(c => c?.id && Array.isArray(c.models)),
+    held: 'Another program is using the file with your model connections. Wait a moment, then try again.',
+    prepare(temp) { try { makePrivate(temp); } catch (e) { throw new Error('Nothing was saved: Windows could not limit the file with your API keys to your account.', { cause: e }); } },
+  });
+  if (existsSync(file)) try { makePrivate(file); } catch (e) { console.warn(`[strata] ${file} could not be made private: ${e.message}`); }
+  function list() { return { catalog: PROVIDER_CATALOG, connections: saved.known().map(publicConnection) }; }
+  function persist(next) { saved.set(next); changed(list()); return list(); }
   function draft(body) {
+    const connections = saved.get();
     const existing = body.id ? connections.find(c => c.id === body.id) : null;
     if (body.id && !existing) fail('This connection no longer exists. Close the editor and try again.');
     const kind = body.kind === 'custom' ? 'custom' : 'provider';
@@ -141,13 +144,13 @@ export function createModelProviders({ directory, changed = () => {}, fetchImpl 
     return { id: existing?.id ?? randomUUID(), kind, provider: catalog?.id ?? null, name, baseUrl, protocol, apiKey, models, ...(reasoningFormat !== 'auto' ? { reasoningFormat } : {}) };
   }
   function save(body) {
-    const connection = draft(body);
+    const connection = draft(body), connections = saved.get();
     if (!connection.models.length) fail('Choose at least one model or add its ID.');
     return persist(connections.some(c => c.id === connection.id) ? connections.map(c => c.id === connection.id ? connection : c) : [...connections, connection]);
   }
-  function remove(id) { return persist(connections.filter(c => c.id !== id)); }
+  function remove(id) { return persist(saved.get().filter(c => c.id !== id)); }
   function resolve(selection) {
-    const connection = connections.find(c => c.id === selection?.connectionId);
+    const connection = saved.get().find(c => c.id === selection?.connectionId);
     const model = connection?.models.find(m => m.id === selection?.modelId);
     if (!connection || !model) fail('This API model is no longer available. Choose another model in the chat picker.');
     return { connection, model };
@@ -164,12 +167,13 @@ export function createModelProviders({ directory, changed = () => {}, fetchImpl 
       res = await fetchImpl(`${connection.baseUrl}/${path}`, { ...options, headers: headers(connection), redirect: 'error', signal });
     } catch (err) {
       if (signal?.aborted) throw signal.reason;
-      fail('Could not reach the model API. Check the address and whether the server is running.');
+      throw Object.assign(new Error('Could not reach the model API. Check the address and whether the server is running.'), { code: 'remote-unavailable' });
     }
     if (!res.ok) {
-      // Provider errors can echo credentials/request bodies. Report status, not their raw body.
-      await res.body?.cancel();
-      fail(res.status === 401 || res.status === 403 ? 'The model API rejected the credentials. Check the API key.' : res.status === 404 ? 'The model API could not find this endpoint or model. Check the base URL and model ID.' : res.status === 429 ? 'The model API is rate limited or out of credit. Try again later.' : `The model API returned HTTP ${res.status}. Check the connection and try again.`);
+      // Provider errors can echo credentials/request bodies. Report the kind of error, not their raw body.
+      const words = await res.text().catch(() => '');
+      const long = isContextFailure({ message: `${res.status} ${words}` }), full = res.status === 413 || long, said = full ? 'This chat is too long for the model. Start a new chat, or choose a model with a larger window.' : res.status === 401 || res.status === 403 ? 'The model API rejected the credentials. Check the API key.' : res.status === 404 ? 'The model API could not find this endpoint or model. Check the base URL and model ID.' : res.status === 402 || res.status === 429 ? 'The model API is rate limited or out of credit. Try again later.' : `The model API returned HTTP ${res.status}. Check the connection and try again.`;
+      throw Object.assign(new Error(said), { full, maybePicture: !long && [400, 404, 413, 415, 422, 500].includes(res.status) });
     }
     return res;
   }
@@ -188,51 +192,88 @@ export function createModelProviders({ directory, changed = () => {}, fetchImpl 
       if (connection.protocol !== 'anthropic' || !data.has_more) break;
       after = data.last_id; if (!after) break;
     }
-    const models = [...new Map(rows.filter(m => text(m.id, 256)).map(m => [m.id, { id: text(m.id, 256), name: text(m.display_name ?? m.name) || text(m.id, 256), contextMax: numeric(m.context_length ?? m.max_context_length ?? m.context_window), maxOutput: numeric(m.max_output_tokens ?? m.max_completion_tokens ?? m.top_provider?.max_completion_tokens), vision: modelReadsPictures(m), reasoning: modelSupportsReasoning(m) }])).values()];
+    const models = [...new Map(rows.filter(m => text(m.id, 256)).map(m => [m.id, { id: text(m.id, 256), name: text(m.display_name ?? m.name) || text(m.id, 256), contextMax: contextOfRow(m), maxOutput: outputOfRow(m, connection.protocol), vision: modelReadsPictures(m), reasoning: modelSupportsReasoning(m) }])).values()];
     return { models: models.sort((a, b) => a.name.localeCompare(b.name)) };
   }
+  /** The longest reply to ask Anthropic for. It never asks for more than the window has left, which some models refuse: 3 bytes count as a token, which is on the safe side, and 8,192 are always asked for. */
+  function longestReply(connection, model, said) {
+    const longest = model.maxOutput || knownOutput(connection, model.id) || 8192, window = model.contextMax || knownContext(connection, model.id);
+    return window ? Math.min(longest, Math.max(8192, Math.floor(window - Buffer.byteLength(JSON.stringify(said)) / 3) - 4096)) : longest;
+  }
+  const refusedPictures = new WeakMap();   // connection -> the pictures its server refused; a connection that is saved again begins anew
   async function stream({ selection, message, history = [], systemPrompt = '', images = [], thinking, signal, onFrame }) {
     const { connection, model } = resolve(selection);
     const started = Date.now();
     // Pictures only go to OpenAI-style servers (the one protocol every local server shares); other protocols keep the text.
-    const pics = connection.protocol === 'openai-chat' ? images : [];
-    const messages = providerHistory(history, connection.protocol, model.vision, pics.length);
+    const pics = connection.protocol === 'openai-chat' ? images : [], known = refusedPictures.get(connection) ?? new Set(), idOf = url => model.id + createHash('sha256').update(url).digest('hex');
+    const messages = providerHistory(history, connection.protocol, reads(connection, model), pics.length, url => known.has(idOf(url)));
     messages.push({ role: 'user', content: pics.length ? [{ type: 'text', text: message }, ...pics.map(i => ({ type: 'image_url', image_url: { url: i.url } }))] : message });
     const protocol = connection.protocol;
+    if (protocol === 'openai-chat' && systemPrompt) messages.unshift({ role: 'system', content: systemPrompt });
     const payload = protocol === 'anthropic'
-      ? { model: model.id, messages, system: systemPrompt, max_tokens: 8192, stream: true }
+      ? { model: model.id, messages, system: systemPrompt, max_tokens: longestReply(connection, model, [systemPrompt, messages]), stream: true }
       : protocol === 'openai-responses'
         ? { model: model.id, input: messages, instructions: systemPrompt, stream: true, store: false }
-        : { model: model.id, messages: [...(systemPrompt ? [{ role: 'system', content: systemPrompt }] : []), ...messages], stream: true, ...(['openai', 'deepseek', 'openrouter', 'google', 'moonshotai'].includes(connection.provider) ? { stream_options: { include_usage: true } } : {}) };
-    // Match the native composer's effort names. Unknown support and other protocols keep provider defaults.
-    const choice = typeof thinking === 'string' ? thinking.toLowerCase() : '';
-    const efforts = connectionReasoningEfforts(connection, { reasoning: model.reasoning ?? knownThinks(connection, model.id) });
-    if (efforts && Object.hasOwn(efforts, choice)) {
+        : { model: model.id, messages, stream: true, ...(['openai', 'deepseek', 'openrouter', 'google', 'moonshotai'].includes(connection.provider) ? { stream_options: { include_usage: true } } : {}) };
+    // Forward explicit non-Default thinking selections cleanly to every provider protocol while keeping Default untouched.
+    const requested = typeof thinking === 'string' ? thinking.trim().toLowerCase() : '';
+    const hasExplicitChoice = !!requested && requested !== 'default' && requested !== 'provider default';
+    const efforts = connectionReasoningEfforts(connection, {
+      id: isQwen4ModelId(model.id) ? model.id : undefined,
+      reasoning: model.reasoning ?? knownThinks(connection, model.id),
+    }, { explicit: hasExplicitChoice });
+    const choice = (efforts === QWEN4_LOCAL_EFFORTS || efforts === QWEN4_EFFORT_API_LEVELS) && /^x-?high$/.test(requested) ? 'max' : requested;
+    if (efforts && hasExplicitChoice && Object.hasOwn(efforts, choice)) {
       const effort = efforts[choice];
       switch (connectionReasoningFormat(connection)) {
         case 'strata':
           payload.chat_template_kwargs = { enable_thinking: choice !== 'off', ...(effort ? { reasoning_effort: effort } : {}) };
           break;
         case 'openrouter':
+        case 'responses':
           payload.reasoning = { effort };
           break;
         case 'deepseek':
           payload.thinking = { type: choice === 'off' ? 'disabled' : 'enabled' };
           if (choice !== 'off') payload.reasoning_effort = effort;
           break;
+        case 'anthropic': {
+          if (choice === 'off') {
+            payload.thinking = { type: 'disabled' };
+          } else {
+            const budgets = { low: 2048, medium: 8192, high: 16384, max: 32768 };
+            const budgetTokens = budgets[choice] ?? 8192;
+            const maxAllowed = model.maxOutput || knownOutput(connection, model.id) || Math.max(payload.max_tokens, budgetTokens + 4096);
+            const effectiveBudget = Math.max(1024, Math.min(budgetTokens, maxAllowed - 1024));
+            if (payload.max_tokens <= effectiveBudget) payload.max_tokens = Math.min(maxAllowed, effectiveBudget + 4096);
+            payload.thinking = { type: 'enabled', budget_tokens: effectiveBudget };
+          }
+          break;
+        }
+        case 'google':
         default:
           payload.reasoning_effort = effort;
       }
     }
     const requestSignal = signal ? AbortSignal.any([signal, AbortSignal.timeout(10 * 60 * 1000)]) : AbortSignal.timeout(10 * 60 * 1000);
-    const res = await request(connection, protocol === 'anthropic' ? 'messages' : protocol === 'openai-responses' ? 'responses' : 'chat/completions', { method: 'POST', body: JSON.stringify(payload), signal: requestSignal });
+    const gone = [];
+    const res = await askWithin(messages, model.contextMax || knownContext(connection, model.id), async () => { for (;;) try { return await request(connection, protocol === 'anthropic' ? 'messages' : protocol === 'openai-responses' ? 'responses' : 'chat/completions', { method: 'POST', body: wholeSigns(JSON.stringify(payload)), signal: requestSignal }); }
+    catch (e) {
+      // Perhaps the pictures are what it refuses, also an older one: a request without the older half of them, at last without any.
+      const shown = messages.flatMap(m => (Array.isArray(m.content) ? m.content.filter(p => p.type === 'image_url') : []));
+      if (!e.maybePicture || !shown.length) throw e;
+      for (const part of olderHalf(shown)) { gone.push(idOf(part.image_url.url)); delete part.image_url; Object.assign(part, { type: 'text', text: PICTURE_LEFT_OUT }); }
+      for (const m of messages) if (Array.isArray(m.content) && m.content.every(p => p.type === 'text')) m.content = m.content.map(p => p.text).join('\n');
+    } }, error => error.full);
     if (!res.body) fail('The model API returned an empty response.');
     onFrame({ type: 'start', model: model.name, contextMax: model.contextMax, demo: false });
-    let tokensIn = null, tokensOut = null, textLength = 0, firstToken = null, finished = false;
+    if (gone.length) { refusedPictures.set(connection, new Set([...known, ...gone])); onFrame({ type: 'delta', text: PICTURES_REFUSED + '\n\n', key: PICTURES_REFUSED, values: [], noteReason: 'pictures-refused' }); }
+    let tokensIn = null, tokensOut = null, answered = false, firstToken = null, cut = false;
     function emit(type, value) {
-      if (typeof value !== 'string' || !value) return;
+      if (value == null || value === '') return;
+      if (typeof value !== 'string') throw interrupted();
       if (firstToken === null) firstToken = Date.now() - started;
-      if (type === 'delta') textLength += value.length;
+      if (type === 'delta' && value.trim()) answered = true;
       onFrame({ type, text: value });
     }
     function usage(value) {
@@ -240,57 +281,42 @@ export function createModelProviders({ directory, changed = () => {}, fetchImpl 
       tokensIn = numeric(value.prompt_tokens ?? value.input_tokens) ?? tokensIn;
       tokensOut = numeric(value.completion_tokens ?? value.output_tokens) ?? tokensOut;
     }
+    const chat = protocol === 'openai-chat';
+    const output = chatOutput(emit, connectionReasoningFormat(connection) === 'strata' || model.reasoning === true || connection.provider === 'minimax');
     function consume(data) {
       if (data.error || data.type === 'error' || data.type === 'response.failed') fail('The model API could not complete this response. Check the provider and try again.');
       if (protocol === 'anthropic') {
         if (data.type === 'message_start') usage(data.message?.usage);
         if (data.type === 'content_block_delta') { emit('delta', data.delta?.text); emit('reasoning', data.delta?.thinking); }
-        if (data.type === 'message_delta') usage(data.usage);
-        if (data.type === 'message_stop') finished = true;
+        if (data.type === 'message_delta') {
+          usage(data.usage);
+          if (data.delta?.stop_reason != null && checkFinish(data.delta.stop_reason) === 'length') cut = true;
+        }
+        if (data.type === 'message_stop') return 'stop';
       } else if (protocol === 'openai-responses') {
         if (['response.output_text.delta', 'response.refusal.delta'].includes(data.type)) emit('delta', data.delta);
         if (data.type === 'response.reasoning_summary_text.delta') emit('reasoning', data.delta);
-        if (data.type === 'response.completed') { usage(data.response?.usage); finished = true; }
+        if (data.type === 'response.completed') {
+          if (data.response?.status && data.response.status !== 'completed') throw interrupted();
+          usage(data.response?.usage);
+          return 'stop';
+        }
         if (data.type === 'response.incomplete') fail('The API stopped before completing the response. Partial output is preserved.');
       } else {
-        const choice = data.choices?.find(c => c.index === 0) ?? data.choices?.[0];
-        emit('delta', choice?.delta?.content ?? choice?.delta?.refusal);
-        emit('reasoning', choice?.delta?.reasoning_content ?? choice?.delta?.reasoning);
         usage(data.usage);
-        if (choice?.finish_reason) finished = true;
+        return output.accept(data);
       }
     }
-    const reader = res.body.getReader(), decoder = new TextDecoder();
-    const stopListening = cancelOnAbort(reader, requestSignal);   // the connection closes when the person leaves, even if fetch's own abort is not heard (stream-abort.mjs)
-    let buffer = '', eventData = [];
-    const line = value => {
-      if (!value) {
-        if (!eventData.length) return;
-        const raw = eventData.join('\n'); eventData = [];
-        if (raw === '[DONE]') { finished = true; return; }
-        let data; try { data = JSON.parse(raw); } catch { fail('The model API sent an invalid stream event. Partial output is preserved.'); }
-        consume(data);
-      } else if (value.startsWith('data:')) eventData.push(value.slice(5).trimStart());
-    };
-    try {
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        if (buffer.length > 4 * 1024 * 1024) fail('The model API sent an oversized stream event.');
-        let end;
-        while ((end = buffer.indexOf('\n')) >= 0) { line(buffer.slice(0, end).replace(/\r$/, '')); buffer = buffer.slice(end + 1); }
-      }
-      if (buffer) line(buffer.replace(/\r$/, '')); line('');
-      requestSignal.throwIfAborted();
-      if (!finished) fail('The API connection ended early. Partial output is preserved; try again.');
-      if (!textLength) fail('The model returned no text. Choose a model that supports text chat.');
-    } finally { stopListening(); await reader.cancel().catch(() => {}); reader.releaseLock(); }
+    if (await readCompletion(res.body, requestSignal, consume, { chat, lost: lostStream }) === 'length') cut = true;
+    if (chat) output.finish(false, cut);
+    requestSignal.throwIfAborted();
+    if (!answered && !cut) throw interrupted('The model returned no final answer. Partial output is preserved.');
+    if (!tokensOut) tokensOut = null;
     const durationMs = Date.now() - started;
-    const result = { tokensIn, tokensOut, usageSource: tokensIn !== null && tokensOut !== null ? 'reported' : 'unavailable', durationMs, ttftMs: firstToken, tps: answerSpeed(tokensOut, durationMs, firstToken) };
+    const result = { finishReason: cut ? 'length' : 'stop', tokensIn, tokensOut, usageSource: tokensIn !== null && tokensOut !== null ? 'reported' : 'unavailable', durationMs, ttftMs: firstToken, tps: answerSpeed(tokensOut, durationMs, firstToken) };
     onFrame({ type: 'done', ...result }); return result;
   }
   /** Connections WITH their keys, for the host's own agent bridge only; never serialised to a client. */
-  function withSecrets() { return connections.map(c => ({ ...c, models: c.models.map(m => ({ ...m })) })); }
+  function withSecrets() { return saved.known().map(c => ({ ...c, models: c.models.map(m => ({ ...m })) })); }
   return { list, save, remove, discover, resolve, stream, withSecrets };
 }

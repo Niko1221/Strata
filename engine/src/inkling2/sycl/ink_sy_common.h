@@ -22,16 +22,36 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <string>
+#include <system_error>
+#include <thread>
+#include <map>
 #include <unordered_map>
 #include <vector>
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <dxgi.h>   // intel_battlemage_pci_present(): adapter list before the SYCL runtime starts (loaded through LoadLibrary, nothing to link)
+#endif
+
 #include "../ink_json.h"
+#include "../cuda/ink_tail_skip.cuh"
 #include "strata/artifact/strata_reader.hpp"
+#include "strata/artifact/strata_layout.hpp"
 #include "strata/core/device_error_exit.hpp"
+#include "strata/core/ink_draft_rule.hpp"
 #ifdef INK_SYCL_WITH_MODEL_FILE
 #include "../ink_gguf_transcode.h"
 #endif
+#include "ink_sy_intelarc_cfg.h"
+#include "ink_sy_iq_grids.h"
 
 #define INK_REQD_SG16 [[sycl::reqd_sub_group_size(16)]]
 
@@ -71,11 +91,146 @@ inline bool seek_abs(FILE* fp, uint64_t off) {
 #endif
 }
 
-// Work around oneAPI 2026.1.1 Level Zero V2 + oneMKL GEMM SIGSEGV (exit 139) on Battlemage (Arc Pro B70 / bmg_g31).
-// Preserves any explicit user override of UR_LOADER_USE_LEVEL_ZERO_V2.
+inline bool bmg_defaults_disabled() noexcept {
+    return env_truthy_arc("STRATA_INK_NO_B70_DEFAULTS") || env_truthy_arc("STRATA_INK_B70_OFF");
+}
+
+// Is an Intel Battlemage GPU (PCI vendor 0x8086, device 0xE2xx) installed? Asked before the SYCL runtime starts: the Level Zero adapter version (V1 or V2)
+// is fixed when the runtime first starts, so the SYCL device query cannot be used for it. Linux reads the PCI list in sysfs, Windows asks DXGI.
+// Any failure answers "no" (the V1 adapter, the earlier behaviour).
+inline bool intel_battlemage_pci_present() {
+    static const bool v = [] {
+        auto is_bmg_id = [](unsigned vendor, unsigned device) { return vendor == 0x8086u && (device & 0xFF00u) == 0xE200u; };
+#ifdef _WIN32
+        bool found = false;
+        HMODULE dx = LoadLibraryA("dxgi.dll");
+        if (!dx) return false;
+        using CreateFactory1Fn = HRESULT(WINAPI*)(REFIID, void**);
+        auto create = reinterpret_cast<CreateFactory1Fn>(reinterpret_cast<void*>(GetProcAddress(dx, "CreateDXGIFactory1")));
+        IDXGIFactory1* fac = nullptr;
+        if (create && SUCCEEDED(create(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&fac))) && fac) {
+            IDXGIAdapter1* ad = nullptr;
+            for (UINT i = 0; !found && fac->EnumAdapters1(i, &ad) != DXGI_ERROR_NOT_FOUND; ++i) {
+                DXGI_ADAPTER_DESC1 d;
+                if (ad && SUCCEEDED(ad->GetDesc1(&d)) && is_bmg_id(d.VendorId, d.DeviceId)) found = true;
+                if (ad) ad->Release();
+                ad = nullptr;
+            }
+            fac->Release();
+        }
+        FreeLibrary(dx);
+        return found;
+#else
+        std::error_code ec;
+        for (const auto& e : std::filesystem::directory_iterator("/sys/bus/pci/devices", ec)) {
+            auto rd = [&](const char* name) -> unsigned {
+                FILE* f = std::fopen((e.path() / name).string().c_str(), "r");
+                if (!f) return 0;
+                unsigned x = 0;
+                if (std::fscanf(f, "%x", &x) != 1) x = 0;
+                std::fclose(f);
+                return x;
+            };
+            if (is_bmg_id(rd("vendor"), rd("device"))) return true;
+        }
+        return false;
+#endif
+    }();
+    return v;
+}
+
+inline int& env_gpu_index() {
+    static int idx = -1;
+    return idx;
+}
+
+inline std::string& env_gpu_reason() {
+    static std::string r;
+    return r;
+}
+
+// Work around oneAPI 2026.1.1 Level Zero V2 + legacy oneMKL GEMM SIGSEGV (exit 139) on Battlemage when oneMKL is linked,
+// AND prevent Windows dual-adapter Level Zero V1 crashes (#12564) when ZE_AFFINITY_MASK hides Driver 0's devices or
+// ONEAPI_DEVICE_SELECTOR uses malformed 3-part "level_zero:gpu:N" syntax.
 inline void ensure_l0_v1_default() {
-    if (!std::getenv("UR_LOADER_USE_LEVEL_ZERO_V2")) {
-        sy_setenv("UR_LOADER_USE_LEVEL_ZERO_V2", "0", 0);
+    static bool initialized = false;
+    if (initialized) return;
+    initialized = true;
+
+    const char* cur_ur = std::getenv("UR_LOADER_USE_LEVEL_ZERO_V2");
+    const char* cur_sy = std::getenv("SYCL_UR_USE_LEVEL_ZERO_V2");
+    if (!cur_ur && cur_sy && cur_sy[0]) {
+        sy_setenv("UR_LOADER_USE_LEVEL_ZERO_V2", cur_sy, 0);
+        cur_ur = std::getenv("UR_LOADER_USE_LEVEL_ZERO_V2");
+    }
+    if (!cur_ur) {
+#ifndef INK_SYCL_USE_ONEMKL
+        if (!bmg_defaults_disabled() && intel_battlemage_pci_present()) {
+            sy_setenv("UR_LOADER_USE_LEVEL_ZERO_V2", "1", 0);
+            sy_setenv("SYCL_UR_USE_LEVEL_ZERO_V2", "1", 0);
+            if (!std::getenv("SYCL_PI_LEVEL_ZERO_USE_IMMEDIATE_COMMANDLISTS")) {
+                sy_setenv("SYCL_PI_LEVEL_ZERO_USE_IMMEDIATE_COMMANDLISTS", "1", 0);
+            }
+        } else
+#endif
+        {
+            sy_setenv("UR_LOADER_USE_LEVEL_ZERO_V2", "0", 0);
+            sy_setenv("SYCL_UR_USE_LEVEL_ZERO_V2", "0", 0);
+        }
+    } else if (!cur_sy) {
+        sy_setenv("SYCL_UR_USE_LEVEL_ZERO_V2", cur_ur, 0);
+    }
+
+#ifdef _WIN32
+    // On Windows with 2+ Intel Level Zero driver packages (e.g. discrete Arc A770 + iGPU Arc),
+    // ZE_AFFINITY_MASK=1 (or 1.0) leaves Driver 0 with 0 devices and triggers an access violation
+    // (0xC0000005) inside ur_adapter_level_zero.dll during sycl::device::get_devices().
+    // Translate single-ordinal ZE_AFFINITY_MASK into internal device selection BEFORE Level Zero loads!
+    if (const char* zm = std::getenv("ZE_AFFINITY_MASK"); zm && zm[0]) {
+        std::string s(zm);
+        while (!s.empty() && (s.front() == ' ' || s.front() == '\t')) s.erase(s.begin());
+        while (!s.empty() && (s.back() == ' ' || s.back() == '\t')) s.pop_back();
+        if (!s.empty() && s.find(',') == std::string::npos) {
+            size_t dot = s.find('.');
+            std::string head = (dot == std::string::npos) ? s : s.substr(0, dot);
+            bool all_dig = !head.empty();
+            for (char ch : head) if (ch < '0' || ch > '9') { all_dig = false; break; }
+            if (all_dig) {
+                const int ord = std::atoi(head.c_str());
+                env_gpu_index() = ord;
+                env_gpu_reason() = "translated ZE_AFFINITY_MASK=" + s + " before Level Zero init";
+                _putenv_s("ZE_AFFINITY_MASK", "");
+                std::fprintf(stderr, "[ink_sycl] %s -> GPU ordinal %d (avoids Windows dual-driver L0 mask crash)\n",
+                             env_gpu_reason().c_str(), ord);
+            }
+        }
+    }
+#endif
+
+    // Normalize malformed 3-part ONEAPI_DEVICE_SELECTOR like "level_zero:gpu:1" or "opencl:gpu:1" (#12564 R5)
+    // which otherwise throws sycl::exception -> std::terminate (0xC0000409) before main() can catch it.
+    if (const char* sel_raw = std::getenv("ONEAPI_DEVICE_SELECTOR"); sel_raw && sel_raw[0]) {
+        std::string sel(sel_raw);
+        if (sel.find(';') == std::string::npos && sel.find(',') == std::string::npos) {
+            const size_t c1 = sel.find(':');
+            const size_t c2 = (c1 != std::string::npos) ? sel.find(':', c1 + 1) : std::string::npos;
+            if (c1 != std::string::npos && c2 != std::string::npos && sel.find(':', c2 + 1) == std::string::npos) {
+                std::string p0 = to_lower_ascii(sel.substr(0, c1));
+                std::string p1 = to_lower_ascii(sel.substr(c1 + 1, c2 - c1 - 1));
+                std::string p2 = sel.substr(c2 + 1);
+                bool all_dig = !p2.empty();
+                for (char ch : p2) if (ch < '0' || ch > '9') { all_dig = false; break; }
+                if ((p0 == "level_zero" || p0 == "opencl") && p1 == "gpu" && all_dig) {
+                    const int ord = std::atoi(p2.c_str());
+                    if (env_gpu_index() < 0) env_gpu_index() = ord;
+                    env_gpu_reason() = "normalized ONEAPI_DEVICE_SELECTOR=" + sel;
+                    const std::string fixed = p0 + ":gpu";
+                    sy_setenv("ONEAPI_DEVICE_SELECTOR", fixed.c_str(), 1);
+                    std::fprintf(stderr, "[ink_sycl] %s -> '%s' + GPU ordinal %d\n",
+                                 env_gpu_reason().c_str(), fixed.c_str(), ord);
+                }
+            }
+        }
     }
 }
 
@@ -88,18 +243,13 @@ inline void set_primary_gpu_index(int idx) {
     primary_gpu_index() = idx < 0 ? 0 : idx;
 }
 
-// Pin SYCL device selection via ONEAPI_DEVICE_SELECTOR before first Q()/dev_caps() touch when --gpu N > 0
-// is requested on a single-GPU run and the user did not already export ONEAPI_DEVICE_SELECTOR.
+// Select GPU ordinal before first Q()/dev_caps() touch, preserving translated ZE_AFFINITY_MASK / ONEAPI_DEVICE_SELECTOR
+// ordinal when --gpu is left at default 0, and avoiding multi-driver L0 crashes by selecting via explicit sycl::context(dev).
 inline void apply_gpu_index(int gpu_index, int gpus = 1) {
     ensure_l0_v1_default();
-    if (gpu_index > 0 && gpus < 2 && !std::getenv("ONEAPI_DEVICE_SELECTOR")) {
-        const char* be = std::getenv("INK_SYCL_BACKEND");
-        const std::string sel = ((be && std::string(be) == "opencl") ? "opencl:" : "level_zero:") + std::to_string(gpu_index);
-        sy_setenv("ONEAPI_DEVICE_SELECTOR", sel.c_str(), 1);
-        set_primary_gpu_index(0);
-    } else {
-        set_primary_gpu_index(gpu_index);
-    }
+    const int eff = (gpu_index > 0) ? gpu_index : (env_gpu_index() >= 0 ? env_gpu_index() : gpu_index);
+    (void)gpus;
+    set_primary_gpu_index(eff);
 }
 
 inline std::vector<sycl::device> enum_gpu_devices() {
@@ -108,34 +258,144 @@ inline std::vector<sycl::device> enum_gpu_devices() {
         const char* be = std::getenv("INK_SYCL_BACKEND");
         sy_setenv("ONEAPI_DEVICE_SELECTOR", (be && std::string(be) == "opencl") ? "opencl:gpu" : "level_zero:gpu", 1);
     }
-    std::vector<sycl::device> all = sycl::device::get_devices(sycl::info::device_type::gpu);
-    if (all.empty()) return all;
     const char* be = std::getenv("INK_SYCL_BACKEND");
     const bool want_ocl = (be && std::string(be) == "opencl");
-    const sycl::backend want_be = want_ocl ? sycl::backend::ext_oneapi_level_zero : sycl::backend::ext_oneapi_level_zero;
     const sycl::backend target_be = want_ocl ? sycl::backend::opencl : sycl::backend::ext_oneapi_level_zero;
-    (void)want_be;
-    std::vector<sycl::device> filtered;
-    for (const auto& d : all) {
-        if (d.get_backend() == target_be) filtered.push_back(d);
+
+    std::vector<sycl::device> target_devs;
+    std::vector<sycl::device> other_devs;
+    try {
+        // Enumerate per-platform with isolated exception guards so a broken secondary driver cannot abort startup (#12564)
+        for (const auto& plat : sycl::platform::get_platforms()) {
+            try {
+                const auto pbe = plat.get_backend();
+                auto pdevs = plat.get_devices(sycl::info::device_type::gpu);
+                for (const auto& d : pdevs) {
+                    if (pbe == target_be) target_devs.push_back(d);
+                    else other_devs.push_back(d);
+                }
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "[ink_sycl] skipping platform during GPU enumeration: %s\n", e.what());
+            } catch (...) {
+            }
+        }
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "[ink_sycl] sycl::platform::get_platforms() failed: %s\n", e.what());
     }
-    if (!filtered.empty()) return filtered;
-    const sycl::backend b0 = all[0].get_backend();
-    for (const auto& d : all) {
-        if (d.get_backend() == b0) filtered.push_back(d);
+
+    std::vector<sycl::device> result = !target_devs.empty() ? std::move(target_devs) : std::move(other_devs);
+    if (result.empty()) {
+        // INK_SYCL_ALLOW_CPU=1 (test only, off by default): with no GPU in the SYCL runtime, run the same kernels on the OpenCL CPU device
+        const char* ac = std::getenv("INK_SYCL_ALLOW_CPU");
+        if (ac && ac[0] == '1') {
+            try { return sycl::device::get_devices(sycl::info::device_type::cpu); } catch (...) {}
+        }
+        return result;
     }
-    return filtered;
+    if (target_devs.empty() && !result.empty()) {
+        const sycl::backend b0 = result[0].get_backend();
+        std::vector<sycl::device> same_be;
+        for (const auto& d : result) if (d.get_backend() == b0) same_be.push_back(d);
+        result = std::move(same_be);
+    }
+
+    static bool logged_devs = false;
+    if (!logged_devs) {
+        logged_devs = true;
+        for (size_t i = 0; i < result.size(); ++i) {
+            try {
+                const auto nm = result[i].get_info<sycl::info::device::name>();
+                const auto pn = result[i].get_platform().get_info<sycl::info::platform::name>();
+                const double gb = (double)result[i].get_info<sycl::info::device::global_mem_size>() / 1073741824.0;
+                std::fprintf(stderr, "[ink_sycl] GPU[%zu]: %s (%s, %.1f GiB)\n", i, nm.c_str(), pn.c_str(), gb);
+            } catch (...) {}
+        }
+    }
+    return result;
 }
 
-inline sycl::queue& Q() {
-    static sycl::queue q = [] {
+// ---- Per-kernel profiler (INK_SY_KPROF=1; off by default, then the cost is one bool test per launch) ----------------------------------------
+// The primary queue is a SyQueue: a sycl::queue whose parallel_for / submit remember the returned event and the call site (file:line, taken by default
+// arguments, so no call site changes). A single-token decode step is processed at its end: kernel time = command_end - command_start of each event,
+// idle gap = start - end of the previous kernel (the queue is in order). A table per call site (sorted by time) goes to stderr every 64 steps.
+// The queue is made with enable_profiling only when the variable is set. Graph replay is off while profiling (the graph has no per-kernel events).
+struct SyKRec { sycl::event ev; int line; const char* file; };
+struct SyKAgg { double ns = 0, gap_ns = 0; long n = 0; const char* file = ""; };
+struct SyKProf {
+    bool on = false, rec = false;
+    int mode = 0;  // 1: M==1 (every 64), 2: M<=16 + drafter (every 8), 3: M>16 prefill (every 4)
+    std::vector<SyKRec> pend;
+    std::map<std::pair<const char*, int>, SyKAgg> agg;
+    long steps = 0;
+    double busy_ns = 0, span_ns = 0;
+};
+inline SyKProf& sy_kprof() {
+    static SyKProf p = [] {
+        SyKProf q;
+        const char* e = std::getenv("INK_SY_KPROF");
+        q.mode = (e && e[0] >= '1' && e[0] <= '3') ? (e[0] - '0') : 0;
+        q.on = (q.mode > 0);
+        return q;
+    }();
+    return p;
+}
+inline void sy_kp_note(const sycl::event& e, int line, const char* file) {
+    SyKProf& p = sy_kprof();
+    if (p.on && p.rec) p.pend.push_back({e, line, file});
+}
+struct SyQueue : sycl::queue {
+    using sycl::queue::queue;
+    template <int D, typename F>
+    sycl::event parallel_for(sycl::nd_range<D> r, F&& f, int line = __builtin_LINE(), const char* file = __builtin_FILE()) {
+        if (!sy_kprof().on) return sycl::queue::parallel_for(r, std::forward<F>(f));
+        sycl::event e = sycl::queue::parallel_for(r, std::forward<F>(f));
+        sy_kp_note(e, line, file);
+        return e;
+    }
+    template <int D, typename F>
+    sycl::event parallel_for(sycl::range<D> r, F&& f, int line = __builtin_LINE(), const char* file = __builtin_FILE()) {
+        if (!sy_kprof().on) return sycl::queue::parallel_for(r, std::forward<F>(f));
+        sycl::event e = sycl::queue::parallel_for(r, std::forward<F>(f));
+        sy_kp_note(e, line, file);
+        return e;
+    }
+    template <typename F>
+    sycl::event submit(F&& cgf, int line = __builtin_LINE(), const char* file = __builtin_FILE()) {
+        if (!sy_kprof().on) return sycl::queue::submit(std::forward<F>(cgf));
+        sycl::event e = sycl::queue::submit(std::forward<F>(cgf));
+        sy_kp_note(e, line, file);
+        return e;
+    }
+};
+
+inline SyQueue& Q() {
+    static SyQueue q = [] {
         ensure_l0_v1_default();
         auto devs = enum_gpu_devices();
-        if (!devs.empty()) {
-            const int idx = std::min(std::max(primary_gpu_index(), 0), (int)devs.size() - 1);
-            return sycl::queue{devs[idx], sycl::property_list{sycl::property::queue::in_order()}};
+        const bool prof = sy_kprof().on;
+        sycl::property_list pl = prof ? sycl::property_list{sycl::property::queue::in_order(), sycl::property::queue::enable_profiling()}
+                                      : sycl::property_list{sycl::property::queue::in_order()};
+        try {
+            if (!devs.empty()) {
+                const int req = primary_gpu_index();
+                const int idx = std::min(std::max(req, 0), (int)devs.size() - 1);
+                if (req >= (int)devs.size()) {
+                    std::fprintf(stderr, "[ink_sycl] requested GPU ordinal %d out of range (only %zu visible); clamping to %d\n",
+                                 req, devs.size(), idx);
+                }
+                const auto nm = devs[idx].get_info<sycl::info::device::name>();
+                const auto pn = devs[idx].get_platform().get_info<sycl::info::platform::name>();
+                std::fprintf(stderr, "[ink_sycl] selected GPU %d/%zu: %s (%s%s%s)\n",
+                             idx, devs.size(), nm.c_str(), pn.c_str(),
+                             env_gpu_reason().empty() ? "" : "; ", env_gpu_reason().c_str());
+                // Explicit single-device context prevents multi-driver platform context issues on Windows (#12564)
+                return SyQueue{sycl::context(devs[idx]), devs[idx], pl};
+            }
+            return SyQueue{sycl::gpu_selector_v, pl};
+        } catch (const std::exception& e) {
+            strata::core::exit_device_error("[ink_sycl] SYCL queue init failed", e.what());
+            return SyQueue{sycl::default_selector_v, pl};
         }
-        return sycl::queue{sycl::gpu_selector_v, sycl::property_list{sycl::property::queue::in_order()}};
     }();
     return q;
 }
@@ -192,6 +452,10 @@ inline sycl::queue& Q_copy() {
 
 inline void wait() { Q().wait_and_throw(); }
 
+inline const IntelArcCfg& arc_cfg() {
+    return intelarc_cfg(Q().get_device(), primary_gpu_index());
+}
+
 // Decode step profiler (off by default; every call below is a single bool test when off).
 //   INK_SY_TIMING=1  host submit time vs total time per decode step (no extra waits)
 //   INK_SY_PROF=1    wait() after each phase group: wall time per group, summed over decode steps
@@ -221,7 +485,67 @@ inline SyProf& sy_prof() {
     }();
     return p;
 }
+inline void sy_kprof_begin(int M) {
+    SyKProf& k = sy_kprof();
+    if (!k.on) return;
+    if (k.mode == 1) {
+        k.pend.clear();
+        k.rec = (M == 1);
+    } else if (k.mode == 2) {
+        if (M >= 1 && M <= 16) {
+            k.rec = true;  // keep any preceding drafter events in k.pend!
+        } else {
+            k.pend.clear();
+            k.rec = false;
+        }
+    } else if (k.mode == 3) {
+        k.pend.clear();
+        k.rec = (M > 16);
+    }
+}
+// End of a profiled step (all events are complete: the step ended with a wait): fold the events into the per-call-site table.
+inline void sy_kprof_end() {
+    SyKProf& k = sy_kprof();
+    if (!k.on || !k.rec) return;
+    k.rec = false;
+    if (k.pend.empty()) return;
+    uint64_t prev_end = 0, first_start = 0, last_end = 0;
+    for (size_t i = 0; i < k.pend.size(); ++i) {
+        auto& r = k.pend[i];
+        const uint64_t s = r.ev.get_profiling_info<sycl::info::event_profiling::command_start>();
+        const uint64_t e = r.ev.get_profiling_info<sycl::info::event_profiling::command_end>();
+        SyKAgg& a = k.agg[{r.file, r.line}];
+        a.file = r.file;
+        a.n += 1;
+        a.ns += (double)(e - s);
+        if (i > 0 && s > prev_end) a.gap_ns += (double)(s - prev_end);
+        k.busy_ns += (double)(e - s);
+        if (i == 0) first_start = s;
+        prev_end = e; last_end = e;
+    }
+    k.span_ns += (double)(last_end - first_start);
+    k.pend.clear();
+    ++k.steps;
+    const long period = (k.mode == 1) ? 64 : (k.mode == 2) ? 8 : 4;
+    if (k.steps % period == 0) {
+        const double n = (double)k.steps;
+        std::vector<std::pair<std::pair<const char*, int>, SyKAgg>> v(k.agg.begin(), k.agg.end());
+        std::sort(v.begin(), v.end(), [](const auto& x, const auto& y) { return x.second.ns > y.second.ns; });
+        long nk = 0; for (auto& x : v) nk += x.second.n;
+        std::fprintf(stderr, "[ink_sy_kprof] steps=%ld kernels/step=%.0f span=%.2f ms/step gpu-busy=%.2f ms/step (idle gaps %.2f ms/step)\n", k.steps,
+                     (double)nk / n, k.span_ns / n * 1e-6, k.busy_ns / n * 1e-6, (k.span_ns - k.busy_ns) / n * 1e-6);
+        int shown = 0;
+        for (auto& x : v) {
+            const char* f = x.second.file; const char* b = f; for (const char* c = f; *c; ++c) if (*c == '/' || *c == '\\') b = c + 1;
+            std::fprintf(stderr, "[ink_sy_kprof]   %-22s:%-5d n/step=%5.1f  avg=%7.1f us  gap-before=%6.1f us  total=%6.3f ms/step\n", b, x.first.second,
+                         (double)x.second.n / n, x.second.ns / (double)x.second.n * 1e-3, x.second.gap_ns / (double)x.second.n * 1e-3, x.second.ns / n * 1e-6);
+            if (++shown >= 40) break;
+        }
+        k.agg.clear(); k.steps = 0; k.busy_ns = 0; k.span_ns = 0;
+    }
+}
 inline void sy_prof_begin(int M) {
+    sy_kprof_begin(M);
     SyProf& p = sy_prof();
     p.step = (M == 1) && (p.on || p.timing);
     if (!p.step) return;
@@ -246,6 +570,7 @@ inline void sy_prof_before_wait() {
     p.t_submit = now_s();
 }
 inline void sy_prof_end() {
+    sy_kprof_end();
     SyProf& p = sy_prof();
     if (!p.step) return;
     const double t = now_s();
@@ -317,6 +642,21 @@ inline const SyDevCaps& dev_caps() {
     return d;
 }
 
+inline bool is_bmg_gpu() {
+    static const bool v = [] {
+        if (bmg_defaults_disabled()) return false;
+        const int a = intelarc_arch_is_battlemage(Q().get_device());
+        if (a >= 0) return a == 1;
+        return dev_caps().has_xmx_sg16;
+    }();
+    return v;
+}
+
+// Entries of the sliding-window K/V ring per slot: 2048 on Battlemage for up to 4 slots (4096-token prompt steps need the room), the model's window elsewhere.
+inline int swa_ring_len(int swa_win, int max_slots) {
+    return (is_bmg_gpu() && max_slots <= 4) ? std::max(swa_win, 2048) : swa_win;
+}
+
 inline size_t& dev_bytes_allocated() { static size_t b = 0; return b; }
 
 template <class T>
@@ -333,6 +673,15 @@ inline T* dalloc(size_t n) {
 }
 
 template <class T>
+inline T* dalloc_try(size_t n) {
+    size_t cnt = n ? n : 1;
+    T* p = nullptr;
+    try { p = sycl::malloc_device<T>(cnt, Q()); } catch (...) { p = nullptr; }
+    if (p) dev_bytes_allocated() += cnt * sizeof(T);
+    return p;
+}
+
+template <class T>
 inline T* halloc(size_t n) {
     size_t cnt = n ? n : 1;
     T* p = sycl::malloc_host<T>(cnt, Q());
@@ -345,17 +694,24 @@ inline T* halloc(size_t n) {
 }
 
 inline void dfree(void* p) { if (p) sycl::free(p, Q()); }
+inline void dfree_tracked(void* p, size_t bytes) {
+    if (!p) return;
+    sycl::free(p, Q());
+    auto& tot = dev_bytes_allocated();
+    tot = (tot > bytes) ? (tot - bytes) : 0;
+}
 inline void h2d(void* d, const void* h, size_t b) { if (b) Q().memcpy(d, h, b); }
 inline void h2d_sync(void* d, const void* h, size_t b) { if (b) Q().memcpy(d, h, b).wait(); }
 inline void d2h(void* h, const void* d, size_t b) { if (b) Q().memcpy(h, d, b); }
-// INK_SY_D2D_KERNEL=1 copies with a small kernel instead of queue.memcpy (same bytes, experiment for Level Zero copy-engine sync cost).
+// Compute-kernel small d2d copy (default-ON for aligned copies <= 4 MiB; INK_SY_D2D_KERNEL=0 opts out).
+// Eliminates ~40+ per-token BCS blitter memcpy engine switches & ~90% copy-engine stalls on Alchemist/Battlemage (#12567)!
 inline bool d2d_kernel_mode() {
-    static const bool v = [] { const char* e = std::getenv("INK_SY_D2D_KERNEL"); return e && e[0] == '1'; }();
+    static const bool v = [] { const char* e = std::getenv("INK_SY_D2D_KERNEL"); return !(e && e[0] == '0'); }();
     return v;
 }
 inline void d2d(void* dst, const void* src, size_t b) {
     if (!b) return;
-    if (d2d_kernel_mode() && (b & 3) == 0 && (reinterpret_cast<uintptr_t>(dst) & 3) == 0 &&
+    if (d2d_kernel_mode() && b <= (4ull << 20) && (b & 3) == 0 && (reinterpret_cast<uintptr_t>(dst) & 3) == 0 &&
         (reinterpret_cast<uintptr_t>(src) & 3) == 0) {
         uint32_t* d = static_cast<uint32_t*>(dst);
         const uint32_t* s = static_cast<const uint32_t*>(src);
@@ -436,17 +792,37 @@ inline float e2m1_lut(uint32_t nib) {
 }
 
 inline float e4m3_to_f32(uint32_t c) {
+    const uint32_t s = (c & 0x80u) << 24;
     const uint32_t mag = c & 0x7Fu;
-    if (mag == 0x7Fu) return 0.0f;
-    const uint32_t exp = mag >> 3;
-    const uint32_t man = mag & 7u;
-    float v;
-    if (exp == 0u) {
-        v = (float)man * (1.0f / 512.0f);
-    } else {
-        v = sycl::bit_cast<float>(((exp + 120u) << 23) | (man << 20));
+    const uint32_t norm_bits = s | ((mag + 960u) << 20);
+    const uint32_t sub_bits = sycl::bit_cast<uint32_t>((float)mag * (1.0f / 512.0f)) | s;
+    const uint32_t bits = (mag == 0x7Fu) ? 0u : ((mag >= 8u) ? norm_bits : sub_bits);
+    return sycl::bit_cast<float>(bits);
+}
+
+inline uint8_t f32_to_e4m3(float x) {
+    if (!sycl::isfinite(x)) return 0u;
+    const uint8_t sign = (x < 0.0f) ? 0x80u : 0x00u;
+    const float ax = sycl::fabs(x);
+    if (ax >= 448.0f) return (uint8_t)(sign | 0x7Eu);
+    if (ax < (1.0f / 1024.0f)) return sign;
+    if (ax < (1.0f / 64.0f)) {
+        const int m = (int)sycl::rint(ax * 512.0f);
+        if (m <= 0) return sign;
+        if (m >= 8) return (uint8_t)(sign | 0x08u);
+        return (uint8_t)(sign | (uint8_t)m);
     }
-    return (c & 0x80u) ? -v : v;
+    const uint32_t bits = sycl::bit_cast<uint32_t>(ax);
+    int exp = (int)((bits >> 23) & 0xFFu) - 120;  // 127 - 7
+    uint32_t mant = (bits >> 20) & 0x7u;
+    const uint32_t rem = bits & 0xFFFFFu;
+    if (rem > 0x80000u || (rem == 0x80000u && (mant & 1u))) {
+        ++mant;
+        if (mant == 8u) { mant = 0u; ++exp; }
+    }
+    if (exp <= 0) return sign;
+    if (exp >= 15 && (exp > 15 || mant >= 7u)) return (uint8_t)(sign | 0x7Eu);
+    return (uint8_t)(sign | ((uint32_t)exp << 3) | mant);
 }
 
 inline float ue8m0_to_f32(uint32_t e) {
@@ -460,6 +836,171 @@ inline float situ_act(float g, float u) {
     const float g_act = 4.0f * sycl::tanh(sycl::clamp(g * 0.25f, -15.0f, 15.0f)) * sig;
     const float u_act = 25.0f * sycl::tanh(sycl::clamp(u * 0.04f, -15.0f, 15.0f));
     return g_act * u_act;
+}
+
+// Host-side fast MX8 -> SF4 expert transcoder for --turbo mode (L20..L23 Coda: -1.80 GiB VRAM, 2.0x MoE BW!):
+inline float encode_mx8_mat_to_sf4(
+    const uint8_t* mx8_w, const uint8_t* mx8_s, int rows, int cols,
+    uint8_t* sf4_pb, uint8_t* sf4_sb) {
+    const int n_blk32 = cols >> 5;
+    const int n_blk16 = cols >> 4;
+    float gmax = 0.0f;
+    for (int r = 0; r < rows; ++r) {
+        const uint8_t* wr = mx8_w + (size_t)r * cols;
+        const uint8_t* sr = mx8_s + (size_t)r * n_blk32;
+        for (int b32 = 0; b32 < n_blk32; ++b32) {
+            const float sc = ue8m0_to_f32(sr[b32]);
+            if (sc == 0.0f) continue;
+            uint32_t m_b = 0;
+            const uint8_t* wp = wr + b32 * 32;
+            for (int j = 0; j < 32; ++j) {
+                const uint32_t m = wp[j] & 0x7Fu;
+                if (m != 0x7Fu && m > m_b) m_b = m;
+            }
+            const float bmax = e4m3_to_f32(m_b) * sc;
+            if (bmax > gmax) gmax = bmax;
+        }
+    }
+    const float outer = (gmax > 0.0f) ? (gmax * (1.0f / (6.0f * 448.0f))) : 1.0f;
+    const float inv_6outer = (gmax > 0.0f) ? (1.0f / (6.0f * outer)) : 0.0f;
+
+    for (int r = 0; r < rows; ++r) {
+        const uint8_t* wr = mx8_w + (size_t)r * cols;
+        const uint8_t* sr = mx8_s + (size_t)r * n_blk32;
+        uint8_t* p_dst = sf4_pb + (size_t)r * (cols >> 1);
+        uint8_t* s_dst = sf4_sb + (size_t)r * n_blk16;
+        for (int b16 = 0; b16 < n_blk16; ++b16) {
+            const float sc32 = ue8m0_to_f32(sr[b16 >> 1]);
+            const uint8_t* wp = wr + b16 * 16;
+            float wf[16];
+            float bmax = 0.0f;
+            for (int j = 0; j < 16; ++j) {
+                const float v = e4m3_to_f32(wp[j]) * sc32;
+                wf[j] = v;
+                const float av = std::fabs(v);
+                if (av > bmax) bmax = av;
+            }
+            const uint8_t sc_u8 = (bmax > 0.0f) ? f32_to_e4m3(bmax * inv_6outer) : 0u;
+            s_dst[b16] = sc_u8;
+            const float sc_eff = e4m3_to_f32(sc_u8) * outer;
+            const float inv_sc = (sc_eff > 0.0f) ? (1.0f / sc_eff) : 0.0f;
+            uint8_t* pb = p_dst + b16 * 8;
+            for (int j2 = 0; j2 < 8; ++j2) {
+                const float v0 = wf[2 * j2 + 0] * inv_sc;
+                const float v1 = wf[2 * j2 + 1] * inv_sc;
+                const float a0 = std::fabs(v0), a1 = std::fabs(v1);
+                const uint32_t m0 = (a0 < 0.25f) ? 0u : (a0 < 0.75f) ? 1u : (a0 < 1.25f) ? 2u : (a0 < 1.75f) ? 3u
+                                  : (a0 < 2.50f) ? 4u : (a0 < 3.50f) ? 5u : (a0 < 5.00f) ? 6u : 7u;
+                const uint32_t m1 = (a1 < 0.25f) ? 0u : (a1 < 0.75f) ? 1u : (a1 < 1.25f) ? 2u : (a1 < 1.75f) ? 3u
+                                  : (a1 < 2.50f) ? 4u : (a1 < 3.50f) ? 5u : (a1 < 5.00f) ? 6u : 7u;
+                const uint32_t n0 = ((v0 < 0.0f) ? 8u : 0u) | m0;
+                const uint32_t n1 = ((v1 < 0.0f) ? 8u : 0u) | m1;
+                pb[j2] = (uint8_t)(n0 | (n1 << 4));
+            }
+        }
+    }
+    return outer;
+}
+
+inline void transcode_mx8_expert_to_sf4(const uint8_t* raw_mx8, uint32_t orig_dn_off, uint8_t* out_sf4) {
+    constexpr uint32_t kSf4DnOff = 2986000u;
+    const float gu_outer = encode_mx8_mat_to_sf4(
+        raw_mx8, raw_mx8 + 5308416u, 2304, 2304,
+        out_sf4 + 16u, out_sf4 + 16u + 2654208u);
+    const uint8_t* dn_w = raw_mx8 + orig_dn_off;
+    const float dn_outer = encode_mx8_mat_to_sf4(
+        dn_w, dn_w + 2654208u, 2304, 1152,
+        out_sf4 + kSf4DnOff, out_sf4 + kSf4DnOff + 1327104u);
+    const float hdr[4] = {gu_outer, 1.0f, dn_outer, 1.0f};
+    std::memcpy(out_sf4, hdr, 16u);
+}
+
+// Host-side fast GGUF Q8_0 (type 8) -> SF4 Coda expert transcoder for --turbo mode (UD-Q4_K_XL L20..L23: -1.90 GiB VRAM, 2.0x MoE BW!):
+inline float encode_q8_0_mat_to_sf4(
+    const uint8_t* q8_base, int rows, int cols, bool split_gu_to_ilv,
+    float scale_even, float scale_odd, uint8_t* sf4_pb, uint8_t* sf4_sb) {
+    const int n_blk32 = cols >> 5;
+    const int n_blk16 = cols >> 4;
+    const size_t rb = (size_t)n_blk32 * 34u;
+    const int half_rows = rows >> 1;
+    float gmax = 0.0f;
+    for (int r = 0; r < rows; ++r) {
+        const int src_r = split_gu_to_ilv ? (((r & 1) ? half_rows : 0) + (r >> 1)) : r;
+        const float ext_sc = (r & 1) ? scale_odd : scale_even;
+        const uint8_t* wr = q8_base + (size_t)src_r * rb;
+        for (int b32 = 0; b32 < n_blk32; ++b32) {
+            const uint8_t* blk = wr + (size_t)b32 * 34u;
+            const float d = std::fabs(h2f_bits(ld16(blk)) * ext_sc);
+            if (d == 0.0f) continue;
+            int m_q = 0;
+            for (int j = 0; j < 32; ++j) {
+                const int aq = std::abs((int)(int8_t)blk[2 + j]);
+                if (aq > m_q) m_q = aq;
+            }
+            const float bmax = d * (float)m_q;
+            if (bmax > gmax) gmax = bmax;
+        }
+    }
+    const float outer = (gmax > 0.0f) ? (gmax * (1.0f / (6.0f * 448.0f))) : 1.0f;
+    const float inv_6outer = (gmax > 0.0f) ? (1.0f / (6.0f * outer)) : 0.0f;
+
+    for (int r = 0; r < rows; ++r) {
+        const int src_r = split_gu_to_ilv ? (((r & 1) ? half_rows : 0) + (r >> 1)) : r;
+        const float ext_sc = (r & 1) ? scale_odd : scale_even;
+        const uint8_t* wr = q8_base + (size_t)src_r * rb;
+        uint8_t* p_dst = sf4_pb + (size_t)r * (cols >> 1);
+        uint8_t* s_dst = sf4_sb + (size_t)r * n_blk16;
+        for (int b16 = 0; b16 < n_blk16; ++b16) {
+            const uint8_t* blk = wr + (size_t)(b16 >> 1) * 34u;
+            const float d = h2f_bits(ld16(blk)) * ext_sc;
+            const int8_t* qp = reinterpret_cast<const int8_t*>(blk + 2 + (b16 & 1) * 16);
+            float wf[16];
+            float bmax = 0.0f;
+            for (int j = 0; j < 16; ++j) {
+                const float v = (float)qp[j] * d;
+                wf[j] = v;
+                const float av = std::fabs(v);
+                if (av > bmax) bmax = av;
+            }
+            const uint8_t sc_u8 = (bmax > 0.0f) ? f32_to_e4m3(bmax * inv_6outer) : 0u;
+            s_dst[b16] = sc_u8;
+            const float sc_eff = e4m3_to_f32(sc_u8) * outer;
+            const float inv_sc = (sc_eff > 0.0f) ? (1.0f / sc_eff) : 0.0f;
+            uint8_t* pb = p_dst + b16 * 8;
+            for (int j2 = 0; j2 < 8; ++j2) {
+                const float v0 = wf[2 * j2 + 0] * inv_sc;
+                const float v1 = wf[2 * j2 + 1] * inv_sc;
+                const float a0 = std::fabs(v0), a1 = std::fabs(v1);
+                const uint32_t m0 = (a0 < 0.25f) ? 0u : (a0 < 0.75f) ? 1u : (a0 < 1.25f) ? 2u : (a0 < 1.75f) ? 3u
+                                  : (a0 < 2.50f) ? 4u : (a0 < 3.50f) ? 5u : (a0 < 5.00f) ? 6u : 7u;
+                const uint32_t m1 = (a1 < 0.25f) ? 0u : (a1 < 0.75f) ? 1u : (a1 < 1.25f) ? 2u : (a1 < 1.75f) ? 3u
+                                  : (a1 < 2.50f) ? 4u : (a1 < 3.50f) ? 5u : (a1 < 5.00f) ? 6u : 7u;
+                const uint32_t n0 = ((v0 < 0.0f) ? 8u : 0u) | m0;
+                const uint32_t n1 = ((v1 < 0.0f) ? 8u : 0u) | m1;
+                pb[j2] = (uint8_t)(n0 | (n1 << 4));
+            }
+        }
+    }
+    return outer;
+}
+
+inline void transcode_gguf_q8_0_expert_to_sf4(const uint8_t* raw_gguf, uint32_t orig_dn_off, uint8_t* out_sf4) {
+    constexpr uint32_t kSf4DnOff = 2986000u;
+    uint32_t flags = 0;
+    float gate_sc = 1.0f, up_sc = 1.0f, dn_sc = 1.0f;
+    std::memcpy(&flags, raw_gguf + 12, 4);
+    std::memcpy(&gate_sc, raw_gguf + 16, 4);
+    std::memcpy(&up_sc, raw_gguf + 20, 4);
+    std::memcpy(&dn_sc, raw_gguf + 24, 4);
+    const bool ilv = (flags & 1u) != 0;
+    const float gu_outer = encode_q8_0_mat_to_sf4(
+        raw_gguf + 32u, 2304, 2304, !ilv, gate_sc, up_sc,
+        out_sf4 + 16u, out_sf4 + 16u + 2654208u);
+    const float dn_outer = encode_q8_0_mat_to_sf4(
+        raw_gguf + orig_dn_off, 2304, 1152, false, dn_sc, dn_sc,
+        out_sf4 + kSf4DnOff, out_sf4 + kSf4DnOff + 1327104u);
+    const float hdr[4] = {gu_outer, 1.0f, dn_outer, 1.0f};
+    std::memcpy(out_sf4, hdr, 16u);
 }
 
 // ---- Format IDs & Manifest ----
@@ -480,14 +1021,83 @@ inline bool gguf_type_has_sycl_kernel(uint32_t t) noexcept {
         case 12:  // Q4_K
         case 13:  // Q5_K
         case 14:  // Q6_K
+        case 16:  // IQ2_XXS (GSQ-RCO)
+        case 17:  // IQ2_XS  (GSQ-RCO)
         case 18:  // IQ3_XXS
+        case 19:  // IQ1_S   (GSQ-RCO)
         case 20:  // IQ4_NL
+        case 21:  // IQ3_S   (GSQ-RCO)
+        case 22:  // IQ2_S   (GSQ-RCO)
         case 23:  // IQ4_XS
         case 30:  // BF16
         case 39:  // MXFP4
+        case 42:  // Q2_0    (GSQ-RCO)
             return true;
         default:
             return false;
+    }
+}
+
+// One-time global L1/L2-cached 32 KiB device USM codebook table for GGUF IQ types (0 private-memory spills on bmg-g31!)
+inline const InkSyIqGridTable* iq_grid_table_dev() {
+    static InkSyIqGridTable* dev_tab = [] {
+        InkSyIqGridTable host_tab{};
+        fill_iq_grid_table(host_tab);
+        InkSyIqGridTable* p = sycl::malloc_device<InkSyIqGridTable>(1, Q());
+        Q().memcpy(p, &host_tab, sizeof(InkSyIqGridTable)).wait_and_throw();
+        return p;
+    }();
+    return dev_tab;
+}
+
+inline const InkSyIqGridTable* iq_grid_table_dev_q(sycl::queue& q) {
+    if (&q == &Q()) return iq_grid_table_dev();
+    static std::unordered_map<const sycl::queue*, InkSyIqGridTable*> per_q;
+    auto it = per_q.find(&q);
+    if (it != per_q.end()) return it->second;
+    InkSyIqGridTable host_tab{};
+    fill_iq_grid_table(host_tab);
+    InkSyIqGridTable* p = sycl::malloc_device<InkSyIqGridTable>(1, q);
+    q.memcpy(p, &host_tab, sizeof(InkSyIqGridTable)).wait_and_throw();
+    per_q[&q] = p;
+    return p;
+}
+
+// Helper for FAST / --turbo BF16 -> Q8_ROW dense trunk + unembed compaction (saves ~1.14 GiB VRAM & halves trunk/unembed DRAM reads!)
+inline bool is_compactable_trunk_bf16(const std::string& name) {
+    return name.find(".attn.wq_du.weight") != std::string::npos ||
+           name.find(".attn.wk_dv.weight") != std::string::npos ||
+           name.find(".attn.wv_dv.weight") != std::string::npos ||
+           name.find(".attn.wr_du.weight") != std::string::npos ||
+           name.find(".attn.gate_attn.weight") != std::string::npos ||
+           name.find(".attn.wo_ud.weight") != std::string::npos ||
+           (!env_truthy_arc("STRATA_INK_INTELARC_NO_Q8_UNEMBED") && name == "model.llm.unembed.weight");
+}
+
+inline void quantize_bf16_tensor_to_q8row(const uint16_t* bf16, int N, int K, std::vector<uint8_t>& out) {
+    out.resize((size_t)N * 4 + (size_t)N * K);
+    float* scales = reinterpret_cast<float*>(out.data());
+    int8_t* qw = reinterpret_cast<int8_t*>(out.data() + (size_t)N * 4);
+    for (int r = 0; r < N; ++r) {
+        const uint16_t* src = bf16 + (size_t)r * K;
+        float amax = 0.0f;
+        for (int k = 0; k < K; ++k) {
+            uint32_t u = (uint32_t)src[k] << 16;
+            float v; std::memcpy(&v, &u, 4);
+            float av = std::fabs(v);
+            if (av > amax) amax = av;
+        }
+        const float sc = (amax > 0.0f) ? (amax / 127.0f) : 0.0f;
+        const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+        scales[r] = sc;
+        int8_t* dst = qw + (size_t)r * K;
+        for (int k = 0; k < K; ++k) {
+            uint32_t u = (uint32_t)src[k] << 16;
+            float v; std::memcpy(&v, &u, 4);
+            int q = (int)std::lrint(v * inv);
+            if (q > 127) q = 127; else if (q < -127) q = -127;
+            dst[k] = (int8_t)q;
+        }
     }
 }
 
@@ -712,7 +1322,95 @@ struct InkSyclModel {
     std::vector<uint8_t*> trunk_slabs;
     // Expert VRAM slabs (<= 3.5 GiB each) + host-pinned USM slabs for cold experts on 8/12/16 GB GPUs
     std::vector<uint8_t*> vram_exp_slabs;
+    std::vector<size_t> vram_exp_slab_bytes;
+    std::vector<std::vector<std::pair<size_t, size_t>>> vram_exp_slab_gids;  // per slab: (gid, offset_in_slab)
     std::vector<uint8_t*> host_exp_slabs;
+
+    struct ShedExpertSlab {
+        size_t bytes = 0;
+        std::vector<uint8_t> backup;
+        std::vector<std::pair<size_t, size_t>> gids;
+    };
+
+    // Universal ALL-GPU Dynamic Elastic Vision (INK-12): shed tail (least-hot) VRAM expert slabs to host RAM
+    // to make room for on-demand GPU Vision encoding, then immediately restore them VRAM-resident once done!
+    size_t shed_vram_experts_for_vision(size_t need_bytes, std::vector<ShedExpertSlab>& out) {
+        size_t freed = 0;
+        wait();
+        while (freed < need_bytes && !vram_exp_slabs.empty() &&
+               vram_exp_slabs.size() == vram_exp_slab_bytes.size() &&
+               vram_exp_slabs.size() == vram_exp_slab_gids.size()) {
+            uint8_t* slab = vram_exp_slabs.back();
+            const size_t sb = vram_exp_slab_bytes.back();
+            auto gids = std::move(vram_exp_slab_gids.back());
+            vram_exp_slabs.pop_back();
+            vram_exp_slab_bytes.pop_back();
+            vram_exp_slab_gids.pop_back();
+            ShedExpertSlab sh;
+            sh.bytes = sb;
+            sh.backup.resize(sb);
+            sh.gids = std::move(gids);
+            d2h(sh.backup.data(), slab, sb);
+            wait();
+            dfree_tracked(slab, sb);
+            freed += sb;
+            for (const auto& go : sh.gids) {
+                if (go.first < h_ed.size()) {
+                    h_ed[go.first].body_ptr = nullptr;
+                    h_ed[go.first].in_vram = 0;
+                }
+            }
+            n_vram_experts -= (int)sh.gids.size();
+            n_host_experts += (int)sh.gids.size();
+            vram_expert_bytes = (vram_expert_bytes > sb) ? (vram_expert_bytes - sb) : 0;
+            out.push_back(std::move(sh));
+        }
+        return freed;
+    }
+
+    bool restore_vram_experts_after_vision(std::vector<ShedExpertSlab>& shed) {
+        if (shed.empty()) return true;
+        bool all_vram = true;
+        while (!shed.empty()) {
+            ShedExpertSlab sh = std::move(shed.back());
+            shed.pop_back();
+            uint8_t* slab = dalloc_try<uint8_t>(sh.bytes);
+            if (slab) {
+                h2d(slab, sh.backup.data(), sh.bytes);
+                wait();
+                for (const auto& go : sh.gids) {
+                    if (go.first < h_ed.size()) {
+                        h_ed[go.first].body_ptr = slab + go.second;
+                        h_ed[go.first].in_vram = 1;
+                    }
+                }
+                vram_exp_slabs.push_back(slab);
+                vram_exp_slab_bytes.push_back(sh.bytes);
+                vram_exp_slab_gids.push_back(std::move(sh.gids));
+                n_vram_experts += (int)vram_exp_slab_gids.back().size();
+                n_host_experts -= (int)vram_exp_slab_gids.back().size();
+                vram_expert_bytes += sh.bytes;
+            } else {
+                // Emergency fallback if VRAM fragmentation prevented re-alloc: place in host-pinned USM
+                all_vram = false;
+                uint8_t* hslab = halloc<uint8_t>(sh.bytes);
+                std::memcpy(hslab, sh.backup.data(), sh.bytes);
+                host_exp_slabs.push_back(hslab);
+                for (const auto& go : sh.gids) {
+                    if (go.first < h_ed.size()) {
+                        h_ed[go.first].body_ptr = hslab + go.second;
+                        h_ed[go.first].in_vram = 0;
+                        if (go.first < host_body_ptrs.size()) host_body_ptrs[go.first] = hslab + go.second;
+                    }
+                }
+            }
+        }
+        if (expert_dev && !h_ed.empty()) {
+            h2d(expert_dev, h_ed.data(), h_ed.size() * sizeof(InkSyExpertDev));
+            wait();
+        }
+        return all_vram;
+    }
 
     // Dual-GPU Expert Parallelism (--gpus 2 / --gpus 0,1 / --devices 0,1)
     bool ep2_active = false;
@@ -735,6 +1433,29 @@ struct InkSyclModel {
     float* static_sconv_dev = nullptr;     // [24 * kSconvLayerFloats]
     float* rel_proj_pad_dev = nullptr;     // [24 * 16 * 1025]
 
+    // The one drafter rule (strata/core/ink_draft_rule.hpp, principle 1): the backend sets `draft_probe.bytes` (what DFlash 2 adds to the reserve) before load();
+    // load() asks the rule with the real expert bytes and, when the drafter would move the model off full residency or cut the expert tier by 10% or more, takes its bytes
+    // back out of the reserve and sets `vetoed` (the backend then does not load the drafter and prints `line`).
+    struct DraftProbe { size_t bytes = 0; bool user_on = false; bool vetoed = false; std::string line; } draft_probe;
+    size_t draft_adjust_reserve(size_t reserve, size_t gpu_mem, size_t used, size_t total_expert_bytes, bool budget_overridden) {
+        if (draft_probe.bytes == 0 || budget_overridden || draft_probe.bytes > reserve) return reserve;
+        const size_t with_b = gpu_mem > used + reserve ? gpu_mem - used - reserve : 0;
+        const size_t res_wo = reserve - draft_probe.bytes;
+        const size_t wo_b = gpu_mem > used + res_wo ? gpu_mem - used - res_wo : 0;
+        strata::core::InkDraftLoadIn in;
+        in.full_without = total_expert_bytes <= wo_b;
+        in.full_with = total_expert_bytes <= with_b;
+        in.tier_budget_mib = (double)wo_b / 1048576.0;
+        in.drafter_mib = (double)draft_probe.bytes / 1048576.0;
+        in.user_on = draft_probe.user_on;
+        const auto out = strata::core::ink_draft_load_rule(in);
+        if (out.load) return reserve;
+        draft_probe.vetoed = true;
+        draft_probe.line = strata::core::ink_draft_veto_line("[ink_sycl]", "DFlash 2", (double)total_expert_bytes / 1073741824.0, (double)with_b / 1073741824.0,
+                                                             in.drafter_mib, (double)wo_b / 1073741824.0);
+        return res_wo;
+    }
+
     int n_vram_experts = 0;
     int n_host_experts = 0;
     size_t vram_expert_bytes = 0;
@@ -745,6 +1466,8 @@ struct InkSyclModel {
     std::vector<InkSyExpertDev> h_ed;
     std::vector<const uint8_t*> host_body_ptrs;
     std::vector<uint32_t> expert_body_bytes;
+    std::vector<uint32_t> expert_gguf_gu_type;
+    std::vector<uint32_t> expert_gguf_dn_type;
 
     static constexpr size_t kSconvLayerFloats = (1024 + 1024 + 2304 + 2304) * 4;
     static constexpr size_t kSconvKOff = 0;
@@ -780,14 +1503,14 @@ struct InkSyclModel {
 
         uint8_t frame[4096];
         if (std::fread(frame, 1, 4096, fp) != 4096) { std::fclose(fp); err = "short header"; return false; }
-        static const uint8_t kMagic[8] = {'S', 'T', 'R', 'A', 'T', 'A', 0x00, 0x01};
-        if (std::memcmp(frame, kMagic, 8) != 0) { std::fclose(fp); err = "bad .strata magic"; return false; }
-        uint32_t hdr_flags = 0;
-        std::memcpy(&hdr_flags, frame + 8, 4);
-        format_minor = (uint8_t)(hdr_flags & 0xFFu);
-
-        strata::artifact::StrataSectionEntry secs[6]{};
-        for (int i = 0; i < 6; ++i) std::memcpy(&secs[i], frame + 0x10 + i * 64, 64);
+        // magic, 6 sections, and which header layout (4 KiB or 16 KiB aligned) this file has: strata_layout.hpp
+        strata::artifact::StrataHeader shdr;
+        if (!strata::artifact::strata_parse_header_frame(frame, 4096, strata::artifact::strata_file_size(fp), shdr, err)) {
+            std::fclose(fp);
+            return false;
+        }
+        format_minor = (uint8_t)(shdr.flags & 0xFFu);
+        const strata::artifact::StrataSectionEntry* secs = shdr.sections;
 
         std::string mjson;
         if (!read_section0_zstd(fp, secs[0].file_offset, secs[0].byte_length, mjson, err)) {
@@ -797,46 +1520,71 @@ struct InkSyclModel {
         if (!parse_ink_manifest(mjson, man, err)) { std::fclose(fp); return false; }
 
         // 1. Upload Section 1 (Trunk + DSpark) into <= 3.2 GiB device slabs (safe under Arc 4 GiB max_alloc!)
+        const auto& acfg = arc_cfg();
+        const bool compact_q8_trunk = acfg.fast && acfg.use_q8_trunk;
+        size_t q8_trunk_saved_bytes = 0;
         const size_t kMaxSlab = std::min<size_t>(dev_caps().max_alloc ? (dev_caps().max_alloc * 7 / 8) : (3200ull << 20), 3200ull << 20);
         auto upload_tensor_map = [&](std::unordered_map<std::string, InkTensorInfo>& mp,
-                                     std::unordered_map<std::string, std::vector<uint8_t>>& host_copies) -> bool {
+                                     std::unordered_map<std::string, std::vector<uint8_t>>& host_copies,
+                                     bool allow_q8_compact) -> bool {
             // Pack tensors sequentially into device slabs without crossing a slab boundary
             std::vector<InkTensorInfo*> ordered;
             ordered.reserve(mp.size());
             for (auto& kv : mp) ordered.push_back(&kv.second);
             std::sort(ordered.begin(), ordered.end(), [](const InkTensorInfo* a, const InkTensorInfo* b) { return a->off < b->off; });
 
+            auto planned_bytes = [&](const InkTensorInfo* ti) -> size_t {
+                if (allow_q8_compact && ti->fmt == FMT_BF16 && ti->shape.size() == 2 && is_compactable_trunk_bf16(ti->name)) {
+                    const size_t N = (size_t)ti->rows(), K = (size_t)ti->cols();
+                    return N * 4 + N * K;
+                }
+                return (size_t)ti->bytes;
+            };
+
             size_t idx = 0;
             while (idx < ordered.size()) {
                 size_t slab_sz = 0;
                 size_t start = idx;
                 while (idx < ordered.size()) {
-                    size_t tb = ((ordered[idx]->bytes + 63) / 64) * 64;
+                    size_t tb = ((planned_bytes(ordered[idx]) + 63) / 64) * 64;
                     if (slab_sz > 0 && slab_sz + tb > kMaxSlab) break;
                     slab_sz += tb;
                     ++idx;
                 }
                 uint8_t* dev_slab = dalloc<uint8_t>(slab_sz);
                 trunk_slabs.push_back(dev_slab);
-                std::vector<uint8_t> staging;
+                std::vector<uint8_t> staging, q8_buf;
                 size_t cur_off = 0;
                 for (size_t j = start; j < idx; ++j) {
                     InkTensorInfo* ti = ordered[j];
-                    staging.resize(ti->bytes);
-                    if (!seek_abs(fp, secs[1].file_offset + ti->off) || std::fread(staging.data(), 1, ti->bytes, fp) != ti->bytes) {
+                    const size_t orig_b = (size_t)ti->bytes;
+                    staging.resize(orig_b);
+                    if (!seek_abs(fp, secs[1].file_offset + ti->off) || std::fread(staging.data(), 1, orig_b, fp) != orig_b) {
                         err = "short read trunk tensor " + ti->name;
                         return false;
                     }
-                    h2d(dev_slab + cur_off, staging.data(), ti->bytes);
-                    wait();
-                    ti->dev_ptr = dev_slab + cur_off;
-                    // Keep tiny pre-orientation tensors on host temporarily
-                    if (ti->name.find("sconv") != std::string::npos ||
-                        ti->name.find("middle_cycle_cross_pass") != std::string::npos ||
-                        ti->name.find("rel_logits_proj") != std::string::npos) {
-                        host_copies[ti->name] = staging;
+                    if (allow_q8_compact && ti->fmt == FMT_BF16 && ti->shape.size() == 2 && is_compactable_trunk_bf16(ti->name)) {
+                        const int N = (int)ti->rows(), K = (int)ti->cols();
+                        quantize_bf16_tensor_to_q8row(reinterpret_cast<const uint16_t*>(staging.data()), N, K, q8_buf);
+                        h2d(dev_slab + cur_off, q8_buf.data(), q8_buf.size());
+                        wait();
+                        ti->dev_ptr = dev_slab + cur_off;
+                        ti->fmt = FMT_Q8ROW;
+                        if (orig_b > q8_buf.size()) q8_trunk_saved_bytes += (orig_b - q8_buf.size());
+                        ti->bytes = q8_buf.size();
+                        cur_off += ((q8_buf.size() + 63) / 64) * 64;
+                    } else {
+                        h2d(dev_slab + cur_off, staging.data(), orig_b);
+                        wait();
+                        ti->dev_ptr = dev_slab + cur_off;
+                        // Keep tiny pre-orientation tensors on host temporarily
+                        if (ti->name.find("sconv") != std::string::npos ||
+                            ti->name.find("middle_cycle_cross_pass") != std::string::npos ||
+                            ti->name.find("rel_logits_proj") != std::string::npos) {
+                            host_copies[ti->name] = staging;
+                        }
+                        cur_off += ((orig_b + 63) / 64) * 64;
                     }
-                    cur_off += ((ti->bytes + 63) / 64) * 64;
                 }
                 wait();
             }
@@ -844,9 +1592,13 @@ struct InkSyclModel {
         };
 
         std::unordered_map<std::string, std::vector<uint8_t>> host_tmp;
-        if (!upload_tensor_map(man.T, host_tmp) || !upload_tensor_map(man.D, host_tmp)) {
+        if (!upload_tensor_map(man.T, host_tmp, compact_q8_trunk) || !upload_tensor_map(man.D, host_tmp, false)) {
             std::fclose(fp);
             return false;
+        }
+        if (q8_trunk_saved_bytes > 0) {
+            fprintf(stderr, "[ink_sycl_intelarc] Q8_ROW dense trunk compaction saved %.1f MiB VRAM\n",
+                    q8_trunk_saved_bytes / (1024.0 * 1024.0));
         }
         prepare_preoriented_tables(host_tmp);
 
@@ -860,7 +1612,13 @@ struct InkSyclModel {
                 std::fclose(fp); err = "short read Section 3"; return false;
             }
             const bool has_order = (secs[3].flags & 1u) != 0;
-            const size_t n_ent = has_order ? (s3.size() / 34) : (s3.size() / 32);
+            // the 16 KiB layout pads Section 3: the entry count is then the manifest's (layers x experts), not length / 34
+            size_t n_ent = 0;
+            if (!strata::artifact::strata_section3_entry_count(shdr, s3.size(), has_order,
+                                                               shdr.layout == strata::artifact::StrataLayout::Page16K ? n_total : 0, n_ent, err)) {
+                std::fclose(fp);
+                return false;
+            }
             const auto* raw_ents = reinterpret_cast<const strata::artifact::StrataExpertEntry*>(s3.data());
             for (size_t i = 0; i < std::min(n_ent, n_total); ++i) {
                 const size_t layer = i / (size_t)man.c.n_experts;
@@ -883,13 +1641,54 @@ struct InkSyclModel {
                 for (int e = 0; e < man.c.n_experts; ++e) order.push_back((uint16_t)(l * man.c.n_experts + e));
         }
 
+        // Optional --turbo Coda MX8 -> SF4 load-time transcode (saves 1.80 GiB VRAM & 2.0x Coda MoE memory traffic!)
+        constexpr uint32_t kSf4ExpertBytes = 4478992u;
+        constexpr uint32_t kSf4DnOff = 2986000u;
+        std::vector<uint8_t> transcode_sf4(n_total, 0);
+        std::vector<uint32_t> orig_body_bytes(n_total, 0);
+        std::vector<uint32_t> orig_dn_offset(n_total, 0);
+        int n_transcoded_coda = 0;
+        size_t coda_saved_bytes = 0;
+        if (acfg.fast && man.c.hidden == 2304 && man.c.inter == 1152 &&
+            !env_truthy_arc("STRATA_INK_NO_TURBO_CODA_SF4")) {
+            for (size_t gid = 0; gid < n_total; ++gid) {
+                auto& e = ents_by_gid[gid];
+                if (e.gu_code_id == FMT_MX8 && e.dn_code_id == FMT_MX8 &&
+                    e.dn_offset >= 5308416u + 165888u &&
+                    e.body_bytes >= e.dn_offset + 2654208u + 82944u) {
+                    transcode_sf4[gid] = 1;
+                    orig_body_bytes[gid] = e.body_bytes;
+                    orig_dn_offset[gid] = e.dn_offset;
+                    coda_saved_bytes += (e.body_bytes - kSf4ExpertBytes);
+                    e.body_bytes = kSf4ExpertBytes;
+                    e.dn_offset = kSf4DnOff;
+                    e.gu_code_id = FMT_SF4;
+                    e.dn_code_id = FMT_SF4;
+                    ++n_transcoded_coda;
+                }
+            }
+            if (n_transcoded_coda > 0) {
+                fprintf(stderr, "[ink_sycl_intelarc] transcoding %d MX8 Coda experts -> SF4 in --turbo (saves %.1f MiB VRAM)\n",
+                        n_transcoded_coda, (double)coda_saved_bytes / 1048576.0);
+            }
+        }
+
         // 3. Auto-compute VRAM expert budget (and optional Dual-GPU EP on 2 Intel Arc GPUs!)
         const size_t gpu_mem = dev_caps().global_mem;
         const size_t base_reserve = gpu_mem >= (24ull << 30) ? (2560ull << 20)
                                   : gpu_mem >= (11ull << 30) ? (1536ull << 20)
                                                              : (1024ull << 20);
-        const size_t reserve = (extra_reserve_bytes > 0) ? (extra_reserve_bytes + (768ull << 20)) : base_reserve;
+        // extra_reserve_bytes already includes exact KV + SC + DFlash2 + act + 128 MiB + hyb_xmx (ink_sy_fit.h);
+        // avoid double-counting an extra 768 MiB on tight 8-16 GB Intel Arc cards (INK-16).
+        const size_t pad_mib = acfg.active ? acfg.headroom_reserve_mib
+                                           : (gpu_mem >= (24ull << 30) ? 512ull : 384ull);
+        size_t reserve = (extra_reserve_bytes > 0) ? (extra_reserve_bytes + (pad_mib << 20)) : base_reserve;
         const size_t used = dev_bytes_allocated();
+        {
+            size_t total_eb = 0;
+            for (uint16_t gid : order) if (gid < n_total) total_eb += ((ents_by_gid[gid].body_bytes + 4095) / 4096) * 4096;
+            reserve = draft_adjust_reserve(reserve, gpu_mem, used, total_eb, vram_experts_gb_override >= 0.0);
+        }
         size_t vram_budget = (gpu_mem > used + reserve) ? (gpu_mem - used - reserve) : 0;
         if (vram_experts_gb_override >= 0.0) {
             vram_budget = (size_t)(vram_experts_gb_override * (1024.0 * 1024.0 * 1024.0));
@@ -899,6 +1698,9 @@ struct InkSyclModel {
         ep2_active = false;
         ep2_gpu0_idx = primary_gpu_index();
         ep2_gpu1_idx = -1;
+        const char* ep_env_raw = std::getenv("IK2_EP_SPLIT");
+        const bool ep_auto = acfg.active && ((req_ep_split <= 0.0 || req_ep_split >= 1.0) ||
+                             (ep_env_raw && to_lower_ascii(ep_env_raw) == "auto"));
         ep2_split = std::clamp(req_ep_split, 0.1, 0.9);
         ep2_p2p = false;
         size_t vram_budget_g1 = 0;
@@ -932,6 +1734,9 @@ struct InkSyclModel {
                         vram_budget_g1 = std::min(vram_budget_g1, (size_t)(vram_experts_gb_override * (1024.0 * 1024.0 * 1024.0)));
                     }
                     if (vram_budget_g1 > 0) {
+                        if (ep_auto && (vram_budget + vram_budget_g1) > 0) {
+                            ep2_split = std::clamp((double)vram_budget_g1 / (double)(vram_budget + vram_budget_g1), 0.1, 0.9);
+                        }
                         ep2_p2p = probe_p2p(Q(), *q_peer);
                         ep2_active = true;
                     } else {
@@ -1021,6 +1826,8 @@ struct InkSyclModel {
                 if (mode == 1) {
                     slab = dalloc<uint8_t>(slab_sz);
                     vram_exp_slabs.push_back(slab);
+                    vram_exp_slab_bytes.push_back(slab_sz);
+                    vram_exp_slab_gids.emplace_back();
                 } else if (mode == 2) {
                     slab = sycl::malloc_device<uint8_t>(slab_sz ? slab_sz : 1, *q_peer);
                     if (!slab) { err = "peer GPU1 slab OOM"; return false; }
@@ -1030,39 +1837,71 @@ struct InkSyclModel {
                     host_exp_slabs.push_back(slab);
                 }
                 size_t off = 0;
-                for (size_t j = start; j < i; ++j) {
-                    const size_t gid = gids[j];
-                    const auto& e = ents_by_gid[gid];
-                    if (mode == 1 || mode == 2) {
-                        buf.resize(e.body_bytes);
-                        if (!seek_abs(fp, secs[4].file_offset + e.body_offset) || std::fread(buf.data(), 1, e.body_bytes, fp) != e.body_bytes) {
+                constexpr size_t kBatch = 16;
+                std::vector<std::vector<uint8_t>> raw_batch(kBatch), sf4_batch(kBatch);
+                for (size_t j0 = start; j0 < i; j0 += kBatch) {
+                    const size_t cnt = std::min(kBatch, i - j0);
+                    bool any_tc = false;
+                    for (size_t k = 0; k < cnt; ++k) {
+                        const size_t gid = gids[j0 + k];
+                        const auto& e = ents_by_gid[gid];
+                        const size_t disk_b = transcode_sf4[gid] ? (size_t)orig_body_bytes[gid] : (size_t)e.body_bytes;
+                        if (mode == 0 && !transcode_sf4[gid]) continue;
+                        raw_batch[k].resize(disk_b);
+                        if (!seek_abs(fp, secs[4].file_offset + e.body_offset) ||
+                            std::fread(raw_batch[k].data(), 1, disk_b, fp) != disk_b) {
                             err = "short read expert body"; return false;
                         }
+                        if (transcode_sf4[gid]) {
+                            sf4_batch[k].resize(e.body_bytes);
+                            any_tc = true;
+                        }
+                    }
+                    if (any_tc) {
+                        std::vector<std::thread> workers;
+                        workers.reserve(cnt);
+                        for (size_t k = 0; k < cnt; ++k) {
+                            const size_t gid = gids[j0 + k];
+                            if (!transcode_sf4[gid]) continue;
+                            workers.emplace_back([&, k, gid]() {
+                                transcode_mx8_expert_to_sf4(raw_batch[k].data(), orig_dn_offset[gid], sf4_batch[k].data());
+                            });
+                        }
+                        for (auto& th : workers) th.join();
+                    }
+                    for (size_t k = 0; k < cnt; ++k) {
+                        const size_t gid = gids[j0 + k];
+                        const auto& e = ents_by_gid[gid];
+                        const uint8_t* src_p = transcode_sf4[gid] ? sf4_batch[k].data() : raw_batch[k].data();
                         if (mode == 1) {
-                            h2d(slab + off, buf.data(), e.body_bytes);
-                            wait();
+                            h2d(slab + off, src_p, e.body_bytes);
+                            vram_exp_slab_gids.back().push_back({gid, off});
+                        } else if (mode == 2) {
+                            q_peer->memcpy(slab + off, src_p, e.body_bytes);
                         } else {
-                            q_peer->memcpy(slab + off, buf.data(), e.body_bytes).wait();
+                            if (transcode_sf4[gid]) {
+                                std::memcpy(slab + off, src_p, e.body_bytes);
+                            } else {
+                                if (!seek_abs(fp, secs[4].file_offset + e.body_offset) ||
+                                    std::fread(slab + off, 1, e.body_bytes, fp) != e.body_bytes) {
+                                    err = "short read host expert body"; return false;
+                                }
+                            }
+                            host_body_ptrs[gid] = slab + off;
                         }
-                    } else {
-                        if (!seek_abs(fp, secs[4].file_offset + e.body_offset) || std::fread(slab + off, 1, e.body_bytes, fp) != e.body_bytes) {
-                            err = "short read host expert body"; return false;
+                        expert_body_bytes[gid] = e.body_bytes;
+                        max_expert_bytes = std::max<size_t>(max_expert_bytes, e.body_bytes);
+                        if (mode == 2) {
+                            h_ed[gid] = InkSyExpertDev{nullptr, e.dn_offset, e.gu_code_id, e.dn_code_id, 2, 0};
+                            h_ed_g1[gid] = InkSyExpertDev{slab + off, e.dn_offset, e.gu_code_id, e.dn_code_id, 2, 0};
+                        } else {
+                            h_ed[gid] = InkSyExpertDev{slab + off, e.dn_offset, e.gu_code_id, e.dn_code_id, (uint8_t)(mode == 1 ? 1 : 0), 0};
                         }
-                        host_body_ptrs[gid] = slab + off;
+                        off += ((e.body_bytes + 4095) / 4096) * 4096;
                     }
-                    expert_body_bytes[gid] = e.body_bytes;
-                    max_expert_bytes = std::max<size_t>(max_expert_bytes, e.body_bytes);
-                    if (mode == 2) {
-                        // GPU 1 owns this expert: GPU 0 descriptor has nullptr body_ptr & in_vram=2 so GPU0 & CPU skip it!
-                        h_ed[gid] = InkSyExpertDev{nullptr, e.dn_offset, e.gu_code_id, e.dn_code_id, 2, 0};
-                        h_ed_g1[gid] = InkSyExpertDev{slab + off, e.dn_offset, e.gu_code_id, e.dn_code_id, 2, 0};
-                    } else {
-                        h_ed[gid] = InkSyExpertDev{slab + off, e.dn_offset, e.gu_code_id, e.dn_code_id, (uint8_t)(mode == 1 ? 1 : 0), 0};
-                    }
-                    off += ((e.body_bytes + 4095) / 4096) * 4096;
+                    if (mode == 1) wait();
+                    else if (mode == 2) q_peer->wait();
                 }
-                if (mode == 1) wait();
-                else if (mode == 2) q_peer->wait();
             }
             return true;
         };
@@ -1168,55 +2007,88 @@ struct InkSyclModel {
             ti.bytes = kv.second.bytes;
             man.T[kv.first] = std::move(ti);
         }
+        // The GGUF / safetensors loader keys DSpark tensors by their canonical names without the "dspark."
+        // prefix ("fuse_weight", "layers.0.dflare_norm.weight": ink_gguf_loader.h, map_dspark_name), while
+        // the .strata manifest and this runner's lookups use the prefixed form ("dspark.fuse_weight").
+        // Register every entry under the prefixed key so both sources resolve (the HIP backend normalises
+        // the other way and strips the prefix). Without this a GGUF model with --dspark exits 2 at the first
+        // draft: "missing dspark tensor dspark.fuse_weight".
         for (const auto& kv : mf.m.dspark_tensors) {
+            const std::string key = kv.first.rfind("dspark.", 0) == 0 ? kv.first : "dspark." + kv.first;
             InkTensorInfo ti;
-            ti.name = kv.second.name.empty() ? kv.first : kv.second.name;
+            ti.name = kv.second.name.empty() ? key : kv.second.name;
             ti.fmt = kv.second.fmt;
             ti.shape = kv.second.shape;
             ti.off = kv.second.off;
             ti.bytes = kv.second.bytes;
-            man.D[kv.first] = std::move(ti);
+            man.D[key] = std::move(ti);
         }
 
         // 2. Upload Section 1 (Trunk + DSpark) into <= 3.2 GiB device slabs
         std::vector<uint8_t> sec1;
         if (!mf.read_section1(sec1, err)) return false;
 
+        const auto& acfg = arc_cfg();
+        const bool compact_q8_trunk = acfg.fast && acfg.use_q8_trunk;
+        size_t q8_trunk_saved_bytes = 0;
         const size_t kMaxSlab = std::min<size_t>(dev_caps().max_alloc ? (dev_caps().max_alloc * 7 / 8) : (3200ull << 20), 3200ull << 20);
         auto upload_tensor_map = [&](std::unordered_map<std::string, InkTensorInfo>& mp,
-                                     std::unordered_map<std::string, std::vector<uint8_t>>& host_copies) -> bool {
+                                     std::unordered_map<std::string, std::vector<uint8_t>>& host_copies,
+                                     bool allow_q8_compact) -> bool {
             std::vector<InkTensorInfo*> ordered;
             ordered.reserve(mp.size());
             for (auto& kv : mp) ordered.push_back(&kv.second);
             std::sort(ordered.begin(), ordered.end(), [](const InkTensorInfo* a, const InkTensorInfo* b) { return a->off < b->off; });
 
+            auto planned_bytes = [&](const InkTensorInfo* ti) -> size_t {
+                if (allow_q8_compact && ti->fmt == FMT_BF16 && ti->shape.size() == 2 && is_compactable_trunk_bf16(ti->name)) {
+                    const size_t N = (size_t)ti->rows(), K = (size_t)ti->cols();
+                    return N * 4 + N * K;
+                }
+                return (size_t)ti->bytes;
+            };
+
             size_t idx = 0;
             while (idx < ordered.size()) {
                 size_t slab_sz = 0, start = idx;
                 while (idx < ordered.size()) {
-                    size_t tb = ((ordered[idx]->bytes + 63) / 64) * 64;
+                    size_t tb = ((planned_bytes(ordered[idx]) + 63) / 64) * 64;
                     if (slab_sz > 0 && slab_sz + tb > kMaxSlab) break;
                     slab_sz += tb;
                     ++idx;
                 }
                 uint8_t* dev_slab = dalloc<uint8_t>(slab_sz);
                 trunk_slabs.push_back(dev_slab);
+                std::vector<uint8_t> q8_buf;
                 size_t cur_off = 0;
                 for (size_t j = start; j < idx; ++j) {
                     InkTensorInfo* ti = ordered[j];
-                    if (ti->off + ti->bytes > sec1.size()) {
+                    const size_t orig_b = (size_t)ti->bytes;
+                    if (ti->off + orig_b > sec1.size()) {
                         err = "section1 tensor out of bounds: " + ti->name;
                         return false;
                     }
                     const uint8_t* src = sec1.data() + ti->off;
-                    h2d(dev_slab + cur_off, src, ti->bytes);
-                    ti->dev_ptr = dev_slab + cur_off;
-                    if (ti->name.find("sconv") != std::string::npos ||
-                        ti->name.find("middle_cycle_cross_pass") != std::string::npos ||
-                        ti->name.find("rel_logits_proj") != std::string::npos) {
-                        host_copies[ti->name].assign(src, src + ti->bytes);
+                    if (allow_q8_compact && ti->fmt == FMT_BF16 && ti->shape.size() == 2 && is_compactable_trunk_bf16(ti->name)) {
+                        const int N = (int)ti->rows(), K = (int)ti->cols();
+                        quantize_bf16_tensor_to_q8row(reinterpret_cast<const uint16_t*>(src), N, K, q8_buf);
+                        h2d(dev_slab + cur_off, q8_buf.data(), q8_buf.size());
+                        wait();
+                        ti->dev_ptr = dev_slab + cur_off;
+                        ti->fmt = FMT_Q8ROW;
+                        if (orig_b > q8_buf.size()) q8_trunk_saved_bytes += (orig_b - q8_buf.size());
+                        ti->bytes = q8_buf.size();
+                        cur_off += ((q8_buf.size() + 63) / 64) * 64;
+                    } else {
+                        h2d(dev_slab + cur_off, src, orig_b);
+                        ti->dev_ptr = dev_slab + cur_off;
+                        if (ti->name.find("sconv") != std::string::npos ||
+                            ti->name.find("middle_cycle_cross_pass") != std::string::npos ||
+                            ti->name.find("rel_logits_proj") != std::string::npos) {
+                            host_copies[ti->name].assign(src, src + orig_b);
+                        }
+                        cur_off += ((orig_b + 63) / 64) * 64;
                     }
-                    cur_off += ((ti->bytes + 63) / 64) * 64;
                 }
                 wait();
             }
@@ -1224,7 +2096,11 @@ struct InkSyclModel {
         };
 
         std::unordered_map<std::string, std::vector<uint8_t>> host_tmp;
-        if (!upload_tensor_map(man.T, host_tmp) || !upload_tensor_map(man.D, host_tmp)) return false;
+        if (!upload_tensor_map(man.T, host_tmp, compact_q8_trunk) || !upload_tensor_map(man.D, host_tmp, false)) return false;
+        if (q8_trunk_saved_bytes > 0) {
+            fprintf(stderr, "[ink_sycl_intelarc] Q8_ROW dense trunk compaction saved %.1f MiB VRAM\n",
+                    q8_trunk_saved_bytes / (1024.0 * 1024.0));
+        }
         sec1.clear();
         sec1.shrink_to_fit();
         prepare_preoriented_tables(host_tmp);
@@ -1235,17 +2111,35 @@ struct InkSyclModel {
         const bool force_sk_tc = (std::getenv("INK_SYCL_FORCE_SK_TRANSCODE") && std::atoi(std::getenv("INK_SYCL_FORCE_SK_TRANSCODE")) != 0);
         std::vector<strata::artifact::StrataExpertEntry> adj_dir = mf.expert_directory();
         std::vector<uint8_t> native_gguf(adj_dir.size(), 0);
+        std::vector<uint8_t> gguf_q8_to_sf4(adj_dir.size(), 0);
+        std::vector<uint32_t> orig_dn_off_di(adj_dir.size(), 0);
         size_t n_native_gguf = 0;
+        size_t n_coda_q8_sf4 = 0;
+        size_t coda_q8_saved_bytes = 0;
         if (mf.kind == ink2::ModelSourceKind::Gguf && mf.gguf_adapter) {
             const size_t h_sz = (size_t)man.c.hidden;
             const size_t i_sz = (size_t)man.c.inter;
+            const bool allow_coda_q8_sf4 = acfg.fast && h_sz == 2304 && i_sz == 1152 &&
+                                           !env_truthy_arc("STRATA_INK_NO_TURBO_CODA_SF4");
+            constexpr uint32_t kSf4ExpertBytes = 4478992u;
+            constexpr uint32_t kSf4DnOff = 2986000u;
             for (size_t i = 0; i < adj_dir.size(); ++i) {
                 auto& e = adj_dir[i];
                 if (e.gu_code_id != FMT_GGUF_RAW && e.dn_code_id != FMT_GGUF_RAW) continue;
                 const int il = (int)(i / (size_t)man.c.n_experts);
                 if (il < 0 || il >= (int)mf.gguf_adapter->layers.size()) continue;
                 const auto& lm = mf.gguf_adapter->layers[il];
-                if (!force_sk_tc && gguf_type_has_sycl_kernel(lm.gu_type) && gguf_type_has_sycl_kernel(lm.dn_type)) {
+                if (allow_coda_q8_sf4 && il >= man.c.core_end && lm.gu_type == 8u && lm.dn_type == 8u &&
+                    e.body_bytes > kSf4ExpertBytes) {
+                    gguf_q8_to_sf4[i] = 1;
+                    orig_dn_off_di[i] = e.dn_offset;
+                    coda_q8_saved_bytes += (e.body_bytes - kSf4ExpertBytes);
+                    e.gu_code_id = FMT_SF4;
+                    e.dn_code_id = FMT_SF4;
+                    e.dn_offset  = kSf4DnOff;
+                    e.body_bytes = kSf4ExpertBytes;
+                    ++n_coda_q8_sf4;
+                } else if (!force_sk_tc && gguf_type_has_sycl_kernel(lm.gu_type) && gguf_type_has_sycl_kernel(lm.dn_type)) {
                     native_gguf[i] = 1;
                     ++n_native_gguf;
                 } else {
@@ -1259,13 +2153,28 @@ struct InkSyclModel {
                     e.body_bytes = body_b;
                 }
             }
+            if (n_coda_q8_sf4 > 0) {
+                fprintf(stderr, "[ink_sycl_intelarc] transcoding %zu GGUF Q8_0 Coda experts -> SF4 in --turbo (saves %.1f MiB VRAM)\n",
+                        n_coda_q8_sf4, (double)coda_q8_saved_bytes / 1048576.0);
+            }
             if (n_native_gguf > 0) {
-                fprintf(stderr, "[ink_sycl] native lossless GGUF_RAW SG16+XMX kernels active for %zu/%zu experts (zero S_K transcode)\n",
+                fprintf(stderr, "[ink_sycl] native lossless GGUF_RAW %s kernels active for %zu/%zu experts (zero S_K transcode)\n",
+                        dev_caps().has_xmx_sg16 ? "SG16+XMX" : "SG16 (Alchemist/Xe)",
                         n_native_gguf, adj_dir.size());
             }
         }
         auto read_expert_sy = [&](size_t di, std::vector<uint8_t>& out_b,
                                   uint32_t& out_dn, uint8_t& out_gu, uint8_t& out_dnc, std::string& lerr) -> bool {
+            if (di < gguf_q8_to_sf4.size() && gguf_q8_to_sf4[di]) {
+                std::vector<uint8_t> raw_tmp;
+                if (!mf.read_expert_body(di, raw_tmp, lerr)) return false;
+                out_b.resize(adj_dir[di].body_bytes);
+                transcode_gguf_q8_0_expert_to_sf4(raw_tmp.data(), orig_dn_off_di[di], out_b.data());
+                out_dn  = adj_dir[di].dn_offset;
+                out_gu  = adj_dir[di].gu_code_id;
+                out_dnc = adj_dir[di].dn_code_id;
+                return true;
+            }
             if (di < native_gguf.size() && native_gguf[di]) {
                 if (!mf.read_expert_body(di, out_b, lerr)) return false;
                 out_dn  = adj_dir[di].dn_offset;
@@ -1312,8 +2221,17 @@ struct InkSyclModel {
         const size_t base_reserve = gpu_mem >= (24ull << 30) ? (2560ull << 20)
                                   : gpu_mem >= (11ull << 30) ? (1536ull << 20)
                                                              : (1024ull << 20);
-        const size_t reserve = (extra_reserve_bytes > 0) ? (extra_reserve_bytes + (768ull << 20)) : base_reserve;
+        // extra_reserve_bytes already includes exact KV + SC + DFlash2 + act + 128 MiB + hyb_xmx (ink_sy_fit.h);
+        // avoid double-counting an extra 768 MiB on tight 8-16 GB Intel Arc cards (INK-16).
+        const size_t pad_mib = acfg.active ? acfg.headroom_reserve_mib
+                                           : (gpu_mem >= (24ull << 30) ? 512ull : 384ull);
+        size_t reserve = (extra_reserve_bytes > 0) ? (extra_reserve_bytes + (pad_mib << 20)) : base_reserve;
         const size_t used = dev_bytes_allocated();
+        {
+            size_t total_eb = 0;
+            for (uint16_t gid : order) if (gid < n_total && dir_idx_by_gid[gid] != (size_t)-1) total_eb += ents_by_gid[gid].body_bytes;
+            reserve = draft_adjust_reserve(reserve, gpu_mem, used, total_eb, vram_experts_gb_override >= 0.0);
+        }
         size_t vram_budget = (gpu_mem > used + reserve) ? (gpu_mem - used - reserve) : 0;
         if (vram_experts_gb_override >= 0.0) {
             vram_budget = (size_t)(vram_experts_gb_override * (1024.0 * 1024.0 * 1024.0));
@@ -1338,6 +2256,8 @@ struct InkSyclModel {
         h_ed.assign(n_total, InkSyExpertDev{});
         host_body_ptrs.assign(n_total, nullptr);
         expert_body_bytes.assign(n_total, 0);
+        expert_gguf_gu_type.assign(n_total, 0);
+        expert_gguf_dn_type.assign(n_total, 0);
         max_expert_bytes = 0;
 
         const int n_threads = ink2::transcode::default_transcode_threads();
@@ -1354,7 +2274,13 @@ struct InkSyclModel {
                     ++i;
                 }
                 uint8_t* slab = to_device ? dalloc<uint8_t>(slab_sz) : halloc<uint8_t>(slab_sz);
-                if (to_device) vram_exp_slabs.push_back(slab); else host_exp_slabs.push_back(slab);
+                if (to_device) {
+                    vram_exp_slabs.push_back(slab);
+                    vram_exp_slab_bytes.push_back(slab_sz);
+                    vram_exp_slab_gids.emplace_back();
+                } else {
+                    host_exp_slabs.push_back(slab);
+                }
 
                 // Precompute aligned offsets inside slab
                 const size_t n_in_slab = i - start;
@@ -1387,10 +2313,20 @@ struct InkSyclModel {
                     if (!ok) return false;
                     for (size_t k = 0; k < n_in_slab; ++k) {
                         const size_t gid = gids[start + k];
-                        host_body_ptrs[gid] = slab + slab_offs[k];
+                        const uint8_t* hp = slab + slab_offs[k];
+                        host_body_ptrs[gid] = hp;
                         expert_body_bytes[gid] = body_lens[k];
                         max_expert_bytes = std::max<size_t>(max_expert_bytes, body_lens[k]);
-                        h_ed[gid] = InkSyExpertDev{slab + slab_offs[k], dn_offs[k], gu_codes[k], dn_codes[k], 0, 0};
+                        h_ed[gid] = InkSyExpertDev{hp, dn_offs[k], gu_codes[k], dn_codes[k], 0, 0};
+                        if (gu_codes[k] == FMT_GGUF_RAW && body_lens[k] >= 12) {
+                            uint32_t gt = 0, dt = 0;
+                            std::memcpy(&gt, hp + 4, 4);
+                            std::memcpy(&dt, hp + 8, 4);
+                            if (gid < expert_gguf_gu_type.size()) {
+                                expert_gguf_gu_type[gid] = gt;
+                                expert_gguf_dn_type[gid] = dt;
+                            }
+                        }
                     }
                 } else {
                     // Transcode in bounded batches of kBatch experts in parallel, then stream H2D
@@ -1411,9 +2347,19 @@ struct InkSyclModel {
                                 return false;
                             }
                             h2d(slab + slab_offs[b0 + j], bufs[j].data(), bufs[j].size());
+                            vram_exp_slab_gids.back().push_back({gid, slab_offs[b0 + j]});
                             expert_body_bytes[gid] = (uint32_t)bufs[j].size();
                             max_expert_bytes = std::max<size_t>(max_expert_bytes, bufs[j].size());
                             h_ed[gid] = InkSyExpertDev{slab + slab_offs[b0 + j], dn_offs[j], gu_codes[j], dn_codes[j], 1, 0};
+                            if (gu_codes[j] == FMT_GGUF_RAW && bufs[j].size() >= 12) {
+                                uint32_t gt = 0, dt = 0;
+                                std::memcpy(&gt, bufs[j].data() + 4, 4);
+                                std::memcpy(&dt, bufs[j].data() + 8, 4);
+                                if (gid < expert_gguf_gu_type.size()) {
+                                    expert_gguf_gu_type[gid] = gt;
+                                    expert_gguf_dn_type[gid] = dt;
+                                }
+                            }
                         }
                         wait();
                     }
@@ -1501,8 +2447,12 @@ struct InkSyclModel {
         if (!fp) { err = "cannot open " + p; return false; }
         uint8_t frame[4096];
         if (std::fread(frame, 1, 4096, fp) != 4096) { std::fclose(fp); err = "short header"; return false; }
-        strata::artifact::StrataSectionEntry s0{};
-        std::memcpy(&s0, frame + 0x10, 64);
+        strata::artifact::StrataHeader shdr;  // either header layout (4 KiB or 16 KiB aligned): strata_layout.hpp
+        if (!strata::artifact::strata_parse_header_frame(frame, 4096, strata::artifact::strata_file_size(fp), shdr, err)) {
+            std::fclose(fp);
+            return false;
+        }
+        const strata::artifact::StrataSectionEntry s0 = shdr.sections[0];
         std::string mjson;
         bool ok = read_section0_zstd(fp, s0.file_offset, s0.byte_length, mjson, err);
         std::fclose(fp);

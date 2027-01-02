@@ -2,10 +2,9 @@
 // around mac-kern's kernels (GEMVs, the hyper-connection read, QSA, MoE, the head):
 //
 //   mtp_rms      y[r] = x[r] * rsqrt(mean(x[r]^2) + eps) * w        rows of width n (w: (1 + w) folded by the host)
-//   mtp_xprep    xprep (units.metal) of rows read with a stride: the prepared activation of one stream of rows
+//   mtp_xprep    raw rows for the BF16/Q8_0 fc_embedding and fc_hidden matrices, plus an optional raw FP16 plane
 //   mtp_combine  R[t][c][d] = h[c][t][d] + e[t][d]                  the streams of fc_hidden plus fc_embedding
 //
-// Prepared activations: [4 kinds][n_tok][n] then S16 [n_tok][n / 16] (units.metal's xprep layout).
 
 #include <metal_stdlib>
 using namespace metal;
@@ -54,12 +53,14 @@ kernel void mtp_rms_b(device const float* x [[buffer(0)]], device const float* w
     device float* yr = y + tg.x * a.n;
     for (int j = 0; j < NJ; ++j) yr[tid + 256 * j] = xv[j] * rs * wv[j];
 }
+template [[host_name("mtp_rms_b8")]] kernel decltype(mtp_rms_b<8>) mtp_rms_b<8>;
 template [[host_name("mtp_rms_b10")]] kernel decltype(mtp_rms_b<10>) mtp_rms_b<10>;
+template [[host_name("mtp_rms_b32")]] kernel decltype(mtp_rms_b<32>) mtp_rms_b<32>;
 template [[host_name("mtp_rms_b40")]] kernel decltype(mtp_rms_b<40>) mtp_rms_b<40>;
 
-struct XpArgs { uint n; uint n_tok; uint plane_tok; uint stride; };
+struct XpArgs { uint n; uint n_tok; uint plane_tok; uint stride; uint kind; int k16; };
 
-// one thread per 16 values of one row: row t at x + t * stride; out planes of plane_tok rows
+// one thread per 16 values of one row: write only the format-selected planes (BF16/Q8_0 use raw x only)
 kernel void mtp_xprep(device const float* x [[buffer(0)]], device float* xp [[buffer(1)]], constant XpArgs& a [[buffer(2)]],
                       uint gid [[thread_position_in_grid]]) {
     const uint per = a.n / 16;
@@ -67,28 +68,42 @@ kernel void mtp_xprep(device const float* x [[buffer(0)]], device float* xp [[bu
     const uint t = gid / per, i = gid % per;
     device const float* src = x + t * a.stride + 16 * i;
     const uint plane = a.plane_tok * a.n;
-    device float* raw = xp + t * a.n + 16 * i;
+    const uint idx = t * a.n + 16 * i;
+    device float* raw = xp + idx;
     float v[16];
     for (int j = 0; j < 16; ++j) v[j] = src[j];
-    float s0 = 0, s1 = 0;
-    for (int j = 0; j < 16; j += 2) { s0 += v[j]; s1 += v[j + 1]; }
     const float q2s[8] = {1.0f, 0.25f, 0.0625f, 0.015625f, 0.00390625f, 0.0009765625f, 0.000244140625f, 0.00006103515625f};
     const float p4s[4] = {1.0f, 0.00390625f, 1.52587890625e-05f, 5.9604644775390625e-08f};
+    float s0 = 0.0f, s1 = 0.0f;
     for (int j = 0; j < 16; ++j) {
         raw[j] = v[j];
-        raw[plane + j] = v[j] * q2s[j & 7];
-        raw[2 * plane + j] = v[j] * p4s[j & 3];
-        raw[3 * plane + j] = (j & 1) ? v[j] * 0.00390625f : v[j];
+        if (a.kind == 1) xp[plane + idx + j] = v[j] * q2s[j & 7];
+        else if (a.kind == 2) xp[2 * plane + idx + j] = v[j] * p4s[j & 3];
+        else if (a.kind == 3) xp[3 * plane + idx + j] = (j & 1) ? v[j] * 0.00390625f : v[j];
+        if (a.kind != 0) {
+            if ((j & 1) == 0) s0 += v[j];
+            else s1 += v[j];
+        }
     }
-    xp[4 * plane + t * per + i] = s0 + s1;
+    if (a.kind != 0) xp[4 * plane + t * (a.n / 16) + i] = s0 + s1;
+    if (a.k16 >= 0) {
+        device half* x16 = (device half*)(xp + 4 * plane + plane / 16);
+        for (int j = 0; j < 16; ++j) {
+            const float h = a.k16 == 1 ? v[j] * (j % 4 == 0 ? 1.0f : j % 4 == 1 ? 0.25f : j % 4 == 2 ? 0.0625f : 0.015625f)
+                           : a.k16 == 2 ? ((j & 1) ? v[j] * 0.00390625f : v[j]) : v[j];
+            const uint plane16 = uint(a.k16) * plane;
+            x16[plane16 + idx + j] = half(h);
+        }
+    }
 }
 
-struct CombArgs { uint n; uint hc; uint n_tok; uint h_stride; };   // h: stream c's rows at h + c * h_stride
+struct CombArgs { uint n; uint hc; uint n_tok; uint h_stride; };   // h_stride=0: token-major [t][c][n]; else stream-major [c][h_stride][n]
 
 kernel void mtp_combine(device const float* h [[buffer(0)]], device const float* e [[buffer(1)]], device float* R [[buffer(2)]],
                         constant CombArgs& a [[buffer(3)]], uint gid [[thread_position_in_grid]]) {
     const uint per = a.hc * a.n;
     if (gid >= a.n_tok * per) return;
     const uint t = gid / per, c = (gid % per) / a.n, d = gid % a.n;
-    R[gid] = h[c * a.h_stride + t * a.n + d] + e[t * a.n + d];
+    const uint hi = a.h_stride ? c * a.h_stride + t * a.n : (t * a.hc + c) * a.n;
+    R[gid] = h[hi + d] + e[t * a.n + d];
 }

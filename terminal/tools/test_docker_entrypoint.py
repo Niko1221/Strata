@@ -55,9 +55,10 @@ class Entrypoint(unittest.TestCase):
         self.script.write_text(text, encoding="utf-8")
 
     def env(self, **extra):
-        env = {k: v for k, v in os.environ.items() if k not in ("MODEL", "API_KEY", "CONTEXT", "VISION", "TUNE", "PORT", "GPU", "GPUS")}
+        env = {k: v for k, v in os.environ.items() if k not in ("MODEL", "API_KEY", "CONTEXT", "VISION", "TUNE", "PORT", "GPU", "GPUS", "LOOP", "FAMILY")}
         env.update(STUB_LOG=str(self.log), STRATA_CPUINFO=str(self.tmp / "cpuinfo"), **extra)
         (self.tmp / "cpuinfo").write_text("flags : fpu avx2 sse4_2\n")
+        env["VISION_TOKENS"] = extra.get("VISION_TOKENS", "")
         return env
 
     def start(self, **extra) -> subprocess.Popen:
@@ -97,6 +98,15 @@ class Entrypoint(unittest.TestCase):
         self.assertIn("launch --stop --preset office", self.log.read_text())
         self.assertIn("stopped", self.log.read_text())
 
+    def test_picture_budget_reaches_launch_with_an_existing_docker_preset(self):
+        p = self.start(STUB_PRESET="1", VISION_TOKENS="1024")
+        line = self.launch_line(self.wait_for("--show-key"))
+        self.assertIn("--preset docker", line)
+        self.assertIn("--vision-tokens 1024", line)
+        self.assertNotIn("--vision ", line)
+        code, _, err = self.stop(p)
+        self.assertEqual(code, 0, err)
+
     def test_drafting_and_draft_vocab_become_flags(self):
         """#5786: DRAFTING and DRAFT_VOCAB reach strata launch as --drafting / --draft-vocab."""
         p = self.start(MODEL="IQ3_XXS", DRAFTING="dflash2", DRAFT_VOCAB="latin")
@@ -105,6 +115,49 @@ class Entrypoint(unittest.TestCase):
         self.assertIn("--draft-vocab latin", line)
         code, _out, err = self.stop(p)
         self.assertEqual(code, 0, err)
+
+    def test_loop_on_and_off_reach_strata_launch_as_loop(self):
+        """LOOP=on|off becomes `launch --loop on|off` (the path the app and the Terminal use, so Off clears an earlier On); the usual spellings work; unset passes nothing"""
+        for given, want in (("on", "--loop on"), ("off", "--loop off"), ("ON", "--loop on"), ("Off", "--loop off"), ("yes", "--loop on"), ("0", "--loop off"), ("true", "--loop on"), ("false", "--loop off")):
+            with self.subTest(LOOP=given):
+                self.log.unlink(missing_ok=True)
+                p = self.start(MODEL="Balanced", FAMILY="qwen4-35b-a3b", LOOP=given)
+                line = self.launch_line(self.wait_for("--show-key"))
+                self.assertIn(want + " ", line + " ")
+                self.assertIn("--save-preset", line)
+                code, _out, err = self.stop(p)
+                self.assertEqual(code, 0, err)
+        self.log.unlink(missing_ok=True)
+        p = self.start(MODEL="Balanced", FAMILY="qwen4-35b-a3b")
+        line = self.launch_line(self.wait_for("--show-key"))
+        self.assertNotIn("--loop", line, "off by default: nothing is passed when LOOP is not set")
+        self.stop(p)
+
+    def test_loop_without_a_family_goes_to_the_launcher_which_knows_the_model(self):
+        p = self.start(MODEL="Balanced", LOOP="on")
+        self.assertIn("--loop on", self.launch_line(self.wait_for("--show-key")))
+        self.stop(p)
+
+    def test_loop_is_ignored_with_one_line_for_another_family(self):
+        p = self.start(MODEL="IQ3_XXS", FAMILY="qwen", LOOP="on")
+        line = self.launch_line(self.wait_for("--show-key"))
+        self.assertNotIn("--loop", line)
+        code, out, err = self.stop(p)
+        self.assertEqual(code, 0, err)
+        said = [l for l in (out + err).splitlines() if "LOOP=on is for Qwen4-35B-A3B only" in l]
+        self.assertEqual(len(said), 1, said)
+        self.assertIn("FAMILY=qwen", said[0])
+
+    def test_bad_loop_value_is_a_plain_error(self):
+        r = subprocess.run([SH, str(self.script)], env=self.env(LOOP="maybe"), capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("LOOP=maybe is not one of on, off", r.stderr)
+
+    def test_the_documents_name_loop(self):
+        text = (ROOT.parent / "docs" / "DOCKER.md").read_text(encoding="utf-8")
+        self.assertRegex(text, r"\| `LOOP` \|[^\n]*Qwen4-35B-A3B only")
+        head = (ROOT.parent / "tools" / "docker" / "entrypoint.sh").read_text(encoding="utf-8").split("set -u", 1)[0]
+        self.assertIn("#   LOOP ", head)
 
     def test_saved_preset_is_reused_and_a_tuned_one_is_not_tuned_again(self):
         p = self.start(STUB_PRESET="1", STUB_TUNED="tuned 2026-10-17", TUNE="quick", MODEL="Q2_0")
@@ -129,6 +182,7 @@ class Entrypoint(unittest.TestCase):
         log = self.wait_for("--show-key")
         self.assertIn("--save-preset docker", self.launch_line(log))
         self.assertNotIn("--model ", self.launch_line(log))
+        self.assertNotIn("--vision-tokens", self.launch_line(log))
         code, out, err = self.stop(p)
         self.assertIn("No MODEL was set", err)
         self.assertIn("made one", err)                                   # no API_KEY given: told how to show the generated key
@@ -161,14 +215,35 @@ class Entrypoint(unittest.TestCase):
         install = self.tmp / "data" / "install"
         install.mkdir(parents=True)
         (install / "strata-q2_0.json").write_text('{"gpu": 3, "args": []}')
-        (install / "strata-iq3_s.json").write_text('{"gpu": 1, "args": []}')
+        (install / "strata-iq3_s.json").write_text('{"gpu": 3, "args": []}')
         p = self.start(MODEL="Q2_0", GPU="1")
         line = self.launch_line(self.wait_for("--show-key"))
         self.assertIn("--gpu 1", line)
         code, out, err = self.stop(p)
         self.assertIn("making them again", out)
-        self.assertFalse((install / "strata-q2_0.json").exists())          # card 3 -> 1: made again from the files
-        self.assertTrue((install / "strata-iq3_s.json").exists())          # already card 1: kept
+        self.assertFalse((install / "strata-q2_0.json").exists())          # target Q2_0 card 3 -> 1: made again
+        self.assertTrue((install / "strata-iq3_s.json").exists())          # #12331: unrelated IQ3_S kept even with card 3
+
+    def test_gpu_roles_only_drops_target_model_and_ignores_omitted_helper(self):
+        """#12331: GPU_ROLES must never wipe unrelated models on a shared /data volume or false-wipe omitted helper keys."""
+        install = self.tmp / "data" / "install"
+        install.mkdir(parents=True)
+        (install / "strata-nemochonk-balanced.json").write_text('{"family": "nemochonk", "model": "Balanced", "gpu_roles": {"0": "main"}}')
+        (install / "strata-qwen4-35b-a3b-balanced.json").write_text('{"family": "qwen4-35b-a3b", "model": "Balanced", "gpu_roles": {"1": "main"}}')
+        p = self.start(FAMILY="qwen4-35b-a3b", MODEL="Balanced", GPU_ROLES="1=main,0=helper")
+        line = self.launch_line(self.wait_for("--show-key"))
+        self.assertIn("--gpu-roles 1=main,0=helper", line)
+        self.stop(p)
+        self.assertTrue((install / "strata-nemochonk-balanced.json").exists(), "unrelated model config preserved")
+        self.assertTrue((install / "strata-qwen4-35b-a3b-balanced.json").exists(), "omitted helper does not trigger 0:None->helper wipe")
+        # Genuine conflict on the target model DOES regenerate only the target config
+        (install / "strata-qwen4-35b-a3b-balanced.json").write_text('{"family": "qwen4-35b-a3b", "model": "Balanced", "gpu_roles": {"0": "main", "1": "helper"}}')
+        self.log.unlink(missing_ok=True)
+        p = self.start(FAMILY="qwen4-35b-a3b", MODEL="Balanced", GPU_ROLES="1=main,0=helper")
+        self.wait_for("--show-key")
+        self.stop(p)
+        self.assertTrue((install / "strata-nemochonk-balanced.json").exists(), "unrelated model still untouched")
+        self.assertFalse((install / "strata-qwen4-35b-a3b-balanced.json").exists(), "conflicting target config regenerated")
 
     def test_all_cards_leaves_the_saved_run_settings_alone(self):
         install = self.tmp / "data" / "install"
@@ -297,6 +372,48 @@ class Entrypoint(unittest.TestCase):
         self.assertEqual(r.returncode, 0)
         self.assertIn("launch --plan --model q2_0", self.log.read_text())
         self.assertNotIn("--no-tui", self.log.read_text())
+
+
+class EntrypointGpuRolesCrossOs(unittest.TestCase):
+    """Cross-OS tests (run on Windows, macOS, and Linux) verifying entrypoint.sh's embedded Python target matching and GPU_ROLES diff (#12331)."""
+
+    def _extract_py(self, marker: str) -> str:
+        text = (ROOT.parent / "tools" / "docker" / "entrypoint.sh").read_text(encoding="utf-8")
+        idx = text.index(marker)
+        start = text.index('"$PYBIN" -c \'', idx) + len('"$PYBIN" -c \'')
+        end = text.index("\n'", start)
+        return text[start:end]
+
+    def test_target_matching_scopes_to_requested_model_only(self):
+        code = self._extract_py("cfg_matches_target()")
+        with tempfile.TemporaryDirectory() as tmp:
+            p_nemo = Path(tmp) / "strata-nemochonk-balanced.json"
+            p_q4 = Path(tmp) / "strata-qwen4-35b-a3b-balanced.json"
+            p_q2 = Path(tmp) / "strata-q2_0.json"
+            p_nemo.write_text('{"family": "nemochonk", "model": "Balanced"}', encoding="utf-8")
+            p_q4.write_text('{"family": "qwen4-35b-a3b", "model": "Balanced"}', encoding="utf-8")
+            p_q2.write_text('{"gpu": 3}', encoding="utf-8")
+
+            run = lambda path, fam, mod: subprocess.run([sys.executable, "-c", code, str(path), fam, mod]).returncode
+            self.assertEqual(run(p_q4, "qwen4-35b-a3b", "Balanced"), 0)
+            self.assertNotEqual(run(p_nemo, "qwen4-35b-a3b", "Balanced"), 0)
+            self.assertNotEqual(run(p_q2, "qwen4-35b-a3b", "Balanced"), 0)
+            self.assertEqual(run(p_q2, "", "Q2_0"), 0)
+            self.assertNotEqual(run(p_q4, "", "Q2_0"), 0)
+            self.assertEqual(run(p_nemo, "", ""), 0)
+
+    def test_gpu_roles_diff_handles_omitted_helper_and_real_conflicts(self):
+        code = self._extract_py("mismatch=$(")
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "strata-target.json"
+            run = lambda data, roles: (cfg.write_text(data, encoding="utf-8"),
+                                       subprocess.run([sys.executable, "-c", code, str(cfg), roles], capture_output=True, text=True).stdout.strip())[1]
+            self.assertEqual(run('{"gpu_roles": {"1": "main", "0": "helper"}}', "1=main,0=helper"), "")
+            self.assertEqual(run('{"gpu_roles": {"1": "main"}}', "1=main,0=helper"), "")          # #12331: omitted helper != wipe
+            self.assertEqual(run('{"gpu_roles": {"1": "main", "0": "off"}}', "1=main,0=helper"), "0:off->helper")
+            self.assertEqual(run('{"gpu_roles": {"0": "main", "1": "helper"}}', "1=main,0=helper"), "1:helper->main")
+            self.assertEqual(run('{"gpu_roles": {"1": "main", "0": "helper"}}', "1=main"), "0:helper->off")
+            self.assertEqual(run('{"gpu": 0}', "1=main,0=helper"), "missing")
 
 
 if __name__ == "__main__":

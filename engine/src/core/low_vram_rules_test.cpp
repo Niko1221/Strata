@@ -58,6 +58,9 @@ int main() {
     CHECK(!l3_pf_auto_default(nullptr, 12 * GiB, 13000, kTotal, 16));    // >= 50% VRAM resident: OFF
     CHECK(l3_pf_auto_default("1", 24 * GiB, 24000, kTotal, 4));          // explicit =1 wins
     CHECK(!l3_pf_auto_default("0", 12 * GiB, 2560, kTotal, 16));         // explicit =0 wins
+    CHECK(!l3_pf_auto_default(nullptr, 8 * GiB, 2670, kTotal, 9, true)); // hybrid P+E mixed pool: OFF (static slices stall P-cores)
+    CHECK(!l3_pf_auto_default(nullptr, 12 * GiB, 2560, kTotal, 15, true));
+    CHECK(l3_pf_auto_default("1", 8 * GiB, 2670, kTotal, 9, true));      // explicit =1 still overrides hybrid guard
 
     // 5. #6128/#5915 Windows WDDM discrete free-VRAM safety floor
     CHECK(is_wddm_discrete(true, false, false));
@@ -91,6 +94,13 @@ int main() {
     CHECK(wddm_late_alloc_mib(true, false) <= wddm_late_alloc_mib(false, false));   // never more than the plain rule's price (#6836)
     CHECK(wddm_late_alloc_mib(false, false) == 256);
     CHECK(wddm_late_alloc_mib(true, true) == 0);
+
+    // #10531: never suggest a --vram-reserve-mib that exceeds free VRAM at sizing time or when cache has 0 slots.
+    CHECK(!vram_reserve_advice_safe(812, 540, 151));
+    CHECK(!vram_reserve_advice_safe(540, 540, 151));
+    CHECK(!vram_reserve_advice_safe(400, 1200, 0));
+    CHECK(vram_reserve_advice_safe(912, 4096, 1200));
+    CHECK(vram_reserve_advice_safe(912, -1, 1200));
 
     if (fails == 0) std::printf("low_vram_rules_test: ok\n");
     return fails ? 1 : 0;

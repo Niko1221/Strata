@@ -250,7 +250,7 @@ class OwnPathModel(Base):
     def test_it_joins_the_own_path_families(self):
         self.assertEqual(self.result.registered, ["qwen35-test"])
         self.assertIs(self.setup.PREVIEW_FAMILIES, self.setup.OWN_PATH_FAMILIES)
-        self.assertEqual(list(self.setup.OWN_PATH_FAMILIES), ["qwen36", "qwen35-test"])
+        self.assertEqual(list(self.setup.OWN_PATH_FAMILIES), ["qwen36", "ornith", "qwen35-test"])
         self.assertEqual((self.fam["arch"], self.fam["mtp"], self.fam["kv_bytes_per_token"], list(self.fam["models"])), ("qwen35moe", 2, 90112, ["UD-Q4"]))
         self.assertEqual(self.fam["file"].format(q="UD-Q4"), "Q4-model.gguf")
         url = self.fam["hf"] + "Q4-model.gguf"
@@ -411,12 +411,34 @@ class TerminalAndApp(Base):
         s._hardware = lambda: {"os": "TestOS 1", "ram_gb": ram, "cpu": {"name": "Fake CPU", "cores": 12, "avx2": True, "avx512": False},
                                "gpus": [{"index": 0, "name": "NVIDIA GeForce RTX 5070", "vram_gb": 11.9, "arch": "120", "vendor": "nvidia",
                                          "problem": None, "usable": True}]}
-        return s, s.model_table({"ram_gb": ram, "gpus": [{"index": 0, "name": "x", "vram_gb": 12.0, "usable": True}]})
+        return s, s.model_table({"ram_gb": ram, "gpus": [{"index": 0, "name": "x", "vram_gb": 12.0, "vendor": "nvidia", "usable": True}]})
+
+    @contextlib.contextmanager
+    def ling32_released(self, released):
+        """The shipped Ling-3.2-Air switch (terminal/data/ling32-sources.json "released") pinned: 0.2.25 ships it true, false is the build that does not publish the model."""
+        from strata_control import ling32_family
+        import strata_mcp as M
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {}):
+            os.environ.pop(ling32_family.SOURCE_ENV, None)
+            os.environ.pop("STRATA_LING32_SHOW", None)
+            f = Path(d) / "ling32-sources.json"
+            f.write_text(json.dumps({"released": released, "sources": [{"kind": "http", "base": "https://example.invalid/ling"}]}), encoding="utf-8")
+            with mock.patch.object(ling32_family, "SOURCES_FILE", f), mock.patch.object(M.Strata, "data_dir", return_value=Path(d) / "no-such-strata-dir"):
+                yield
 
     def test_without_a_list_the_table_is_the_same(self):
-        s, rows = self.table()
+        # released (0.2.25): Ling-3.2-Air is in every list, after Hy4-Flash and Inkling
+        with self.ling32_released(True):
+            s, rows = self.table()
         ref = fresh_setup("setup_reference")
-        self.assertEqual([r["family"] for r in rows], [*ref.FAMILIES, *ref.OWN_PATH_FAMILIES, *ref.HY4_FAMILIES, *ref.INKLING_FAMILIES])
+        self.assertEqual([r["family"] for r in rows], [*ref.FAMILIES, *ref.OWN_PATH_FAMILIES, *ref.HY4_FAMILIES, *ref.INKLING_FAMILIES, *ref.LING32_FAMILIES, *ref.NEMOCHONK_FAMILIES, *ref.QWEN4_FAMILIES, *ref.GLIMMER_FAMILIES, *ref.DSV41_FAMILIES])      # 0.2.26+: Qwen4, Glimmer, DeepSeek-V4.1
+        self.assertTrue(all("available" not in r for r in rows))
+
+    def test_without_a_list_and_with_ling_unreleased_the_table_is_without_it(self):
+        with self.ling32_released(False):
+            s, rows = self.table()
+        ref = fresh_setup("setup_reference_unreleased")
+        self.assertEqual([r["family"] for r in rows], [*ref.FAMILIES, *ref.OWN_PATH_FAMILIES, *ref.HY4_FAMILIES, *ref.INKLING_FAMILIES, *ref.NEMOCHONK_FAMILIES, *ref.QWEN4_FAMILIES, *ref.GLIMMER_FAMILIES, *ref.DSV41_FAMILIES])      # Ling unreleased, Qwen4/Glimmer/DeepSeek-V4.1 released
         self.assertTrue(all("available" not in r for r in rows))
 
     def test_a_cached_list_adds_its_sizes_after_the_built_in_ones_and_hides_what_cannot_run(self):

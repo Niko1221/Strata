@@ -2,16 +2,25 @@
 // Token equality, image identity, and steering mode are all required for reuse.
 #pragma once
 
+#include "strata/core/ckpt_cow.hpp"
 #include "strata/core/conversation_buffer.hpp"
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <charconv>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#ifdef STRATA_Q4_LITE
+#include <cstring>
+#endif
 #include <deque>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string_view>
 #include <system_error>
 #include <type_traits>
@@ -35,6 +44,15 @@ inline bool release_free_heap() {
 #else
     return false;
 #endif
+}
+
+/// STRATA_CONV_CACHE_GDSF: opt-in constraint-aware GDSF eviction for parked conversations (default off).
+inline bool conv_cache_gdsf_flag(const char* v) noexcept {
+    return v != nullptr && v[0] == '1' && v[1] == '\0';
+}
+inline bool conv_cache_gdsf_env() noexcept {
+    const char* v = std::getenv("STRATA_CONV_CACHE_GDSF");
+    return v != nullptr && v[0] == '1' && v[1] == '\0';
 }
 
 struct ConversationImageKey {
@@ -68,10 +86,13 @@ struct ConversationCheckpoint {
     // Ordinary layer-split checkpoints retain each device's running state.
     // Whole-session parking is currently single-GPU and rejects these parts.
     std::vector<ConversationCheckpoint> stage_parts;
+    // STRATA_CKPT_COW=1 (opt-in, default off): immutable shared payload backing for zero-copy multi-slot checkpoints.
+    std::shared_ptr<const CheckpointSharedPayload> shared_payload;
 
     size_t bytes() const {
         size_t n = ids.capacity() * sizeof(int32_t) + imgs.capacity() * sizeof(ConversationImageKey) +
                gdn.capacity() + ple.capacity() + tails.capacity() + dead.capacity() + block_pos.capacity() +
+               (shared_payload ? shared_payload->bytes() : 0) +
                stage_parts.capacity() * sizeof(ConversationCheckpoint);
         for (const auto& part : stage_parts) n += part.bytes();
         return n;
@@ -106,6 +127,10 @@ struct ConversationKvReuse {
     // The conversation the image was captured from (the first stage's only): a park reuses it only for the prefix it
     // shares with the conversation then in the main session (a batch slot may have replaced that session's K/V since).
     std::vector<int32_t> ids;
+#ifdef STRATA_WITH_LOOP
+    // Loop execution mode compatibility key (0 when --loop-adapter is off; prevents cross-mode K/V reuse).
+    uint64_t loop_key = 0;
+#endif
     size_t bytes() const {
         size_t n = kv.capacity() * sizeof(ConversationKv) + stages.capacity() * sizeof(ConversationKvReuse) +
                    ids.capacity() * sizeof(int32_t);
@@ -160,6 +185,7 @@ inline ConversationCheckpointSplit conversation_checkpoints_split(std::vector<Co
             dst.gdn = std::move(src.gdn); dst.dev_tag = src.dev_tag; dst.ple = std::move(src.ple);
             dst.tails = std::move(src.tails); dst.dead = std::move(src.dead);
             dst.block_pos = std::move(src.block_pos);
+            dst.shared_payload = std::move(src.shared_payload);
         }
         c.stage_parts.clear();
         out.stage0.push_back(std::move(c));
@@ -215,8 +241,19 @@ struct SavedConversation {
     int64_t layer_lo = 0, layer_hi = 0;
     ConversationCheckpoint live;
     std::vector<ConversationCheckpoint> checkpoints;
-    std::vector<ConversationKv> kv; // main layers followed by the draft layer
+    std::vector<ConversationKv> kv; // this stage's main layers; the draft layer is appended only to the image that owns it
     bool cvec = true;
+#ifdef STRATA_WITH_LOOP
+    uint64_t loop_key = 0; // looped adapter execution mode key (0 = stock, 1 = T=1 bypass, >=2 = looped config hash)
+#endif
+#ifdef STRATA_Q4_LITE
+    // True for a short conversation that ran while a long live one was held in place, and was parked before the long one
+    // came back (park_aside in generate.cpp).  It is stored under stricter rules than the others: see make_room_aside.
+    bool aside = false;
+#endif
+    // STRATA_CONV_CACHE_GDSF metadata (only read/updated when GDSF is enabled; placed before pending/live_pending).
+    uint64_t gdsf_touched = 0;
+    uint32_t gdsf_hits = 0;
     // with a layer split, the later stages' own images, one per stage, in stage order
     std::vector<SavedConversation> stage_images;
     // STRATA_PARK_ASYNC: set while a background copy fills this image's K/V; its deleter waits for that copy, and as
@@ -240,6 +277,41 @@ struct SavedConversation {
         return n;
     }
 };
+
+#ifdef STRATA_Q4_LITE
+// #12745: Verify that float32 running-state vectors in a checkpoint/snapshot contain only finite values
+// before persisting to or restoring from the SSD spill tier so a transient GPU fault (e.g. gfx1031)
+// cannot poison restarts until the spill directory is manually deleted.
+inline bool float_bytes_are_finite(const std::vector<uint8_t>& buf) noexcept {
+    if (buf.empty()) return true;
+    if ((buf.size() % sizeof(float)) != 0) return false;
+    const size_t n = buf.size() / sizeof(float);
+    for (size_t i = 0; i < n; ++i) {
+        float v = 0.0f;
+        std::memcpy(&v, buf.data() + i * sizeof(float), sizeof(float));
+        if (!std::isfinite(v)) return false;
+    }
+    return true;
+}
+
+inline bool conversation_checkpoint_is_finite(const ConversationCheckpoint& c) noexcept {
+    if (!float_bytes_are_finite(ckpt_gdn(c)) || !float_bytes_are_finite(ckpt_ple(c)) ||
+        !float_bytes_are_finite(ckpt_tails(c)) || !float_bytes_are_finite(ckpt_dead(c)))
+        return false;
+    for (const auto& sp : c.stage_parts)
+        if (!conversation_checkpoint_is_finite(sp)) return false;
+    return true;
+}
+
+inline bool saved_conversation_is_finite(const SavedConversation& img) noexcept {
+    if (!conversation_checkpoint_is_finite(img.live)) return false;
+    for (const auto& c : img.checkpoints)
+        if (!conversation_checkpoint_is_finite(c)) return false;
+    for (const auto& si : img.stage_images)
+        if (!saved_conversation_is_finite(si)) return false;
+    return true;
+}
+#endif
 
 /// `c` holds the state `ids` (with `images`) describes, or a continuation of it: its tokens start with `ids` and
 /// its pictures below ids.size() are exactly `images`.  What an idle batch slot holds is then parked already (or
@@ -290,6 +362,71 @@ inline constexpr size_t conversation_cache_swap_block_bytes(int mib) {
     return (size_t) mib << 20;
 }
 
+#ifdef STRATA_Q4_LITE
+/// Two token streams agree on their first `same` tokens and then differ.  Is that before the end of the first turn after the leading
+/// system turns?  Then they are two conversations on one system prompt (two agents of one client, each with its own task).  The same
+/// conversation, a turn on or with a reply the client rendered anew, has that turn in common.  Known by Qwen's tokens (<|im_start|>,
+/// then "system"); false for any other stream, so the rule below decides as before.
+inline bool conversation_differs_in_first_turn(const std::vector<int32_t>& ids, size_t same) {
+    constexpr int32_t turn = 248045, system = 8678;
+    if (same < 2 || ids[0] != turn || ids[1] != system) return false;
+    bool first = false;   // inside the first turn that is not a system turn
+    for (size_t i = 2; i < same; ++i)
+        if (ids[i] == turn) {
+            if (first) return false;   // they have the whole turn in common
+            first = i + 1 < same && ids[i + 1] != system;
+        }
+    return true;
+}
+#endif
+
+/// The conversation `e` snapshots was continued by the request whose tokens are `ids` (checkpoint chain `checks`), but not by
+/// appending: a client (an agent harness) re-renders the reply the engine generated, so `e`'s live tokens agree with `ids` up to
+/// a point L and differ after it, and `e`'s checkpoints deeper than L (taken in that rewritten tail) can never be a prefix of a
+/// request that follows `ids`.  Then `e` adds nothing the outgoing chain does not hold when
+///  - the rewritten tail is a minority of `e` (at most a quarter of its live tokens: a conversation that only shares a system
+///    prompt with `e` differs after that prompt and is kept), and
+///  - (q4_lite, #12649) `ids` is not another conversation that only shares a system prompt with `e`
+///    (conversation_differs_in_first_turn: beside a long system prompt the rest of `e` is a minority too), and
+///  - the deepest checkpoint of `e` that `ids` extends exists and the chain holds it (or `ids` is it): every resume `e` could
+///    give a request that follows `ids` is then given by the chain, as for a deepest checkpoint held (#342).
+/// Same pictures below that checkpoint; a pinned shared prefix is kept.  `e` is a SavedConversation or a spill Entry.
+template<class E>
+bool conversation_rewritten_tail_held(const E& e, const std::vector<int32_t>& ids,
+                                      const std::vector<ConversationImageKey>& images,
+                                      const std::vector<ConversationCheckpoint>& checks) {
+    const size_t n = e.live.ids.size();
+    if (n == 0) return false;
+    for (const auto& c : e.checkpoints) if (c.pinned) return false;
+    const size_t lim = std::min(n, ids.size());
+    size_t l = 0;
+    while (l < lim && e.live.ids[l] == ids[l]) ++l;
+#ifdef STRATA_Q4_LITE
+    if (n - l > n / 4 || (l < lim && conversation_differs_in_first_turn(ids, l))) return false;
+#else
+    if (n - l > n / 4) return false;
+#endif
+    const ConversationCheckpoint* p = nullptr;
+    for (const auto& c : e.checkpoints) {
+        if (c.ids.empty() || c.ids.size() > l || (p && c.ids.size() <= p->ids.size())) continue;
+        if (!std::equal(c.ids.begin(), c.ids.end(), ids.begin())) continue;
+        size_t within = 0;
+        for (const auto& m : images) if (m.start < (int64_t) c.ids.size()) ++within;
+        if (within != c.imgs.size()) continue;
+        bool ok = true;
+        for (const auto& k : c.imgs) {
+            bool found = false;
+            for (const auto& m : images) if (m == k) { found = true; break; }
+            if (!found) { ok = false; break; }
+        }
+        if (ok) p = &c;
+    }
+    if (!p) return false;
+    if (p->ids.size() == ids.size() && p->imgs == images) return true;
+    for (const auto& k : checks) if (k.ids == p->ids && k.imgs == p->imgs) return true;
+    return false;
+}
+
 class ConversationCache {
 public:
     struct Match {
@@ -300,7 +437,18 @@ public:
     };
 
     ConversationCache(size_t budget, size_t slots, int64_t min_tokens = 0)
-        : budget_(budget), slots_(slots), min_tokens_(min_tokens) {}
+        : budget_(budget), slots_(slots), min_tokens_(min_tokens), gdsf_(conv_cache_gdsf_env()) {
+        if (enabled() && gdsf_) {
+            static std::atomic<bool> logged{false};
+            if (!logged.exchange(true, std::memory_order_relaxed)) {
+                std::fprintf(stderr,
+                             "strata serve: conversation cache: STRATA_CONV_CACHE_GDSF=1 active "
+                             "(constraint-aware GDSF eviction)\n");
+            }
+        }
+    }
+    void set_gdsf(bool on) { gdsf_ = on; }
+    bool gdsf_enabled() const { return gdsf_; }
     bool enabled() const { return budget_ != 0 && slots_ != 0; }
     /// `--conversation-cache-min-tokens`: whether a conversation of this length is worth one of `slots`.  Every
     /// parked conversation costs a whole slot whatever its length, so a client that interleaves short side requests
@@ -334,10 +482,20 @@ public:
     // `stage_kv`: with a layer split, the later stages' restored K/V (one per stage), retained with the first's.
     // `ids`: the conversation the K/V belongs to (take_reuse_for refuses it for any other; none: never reused).
     void retain(std::vector<ConversationKv>&& kv, int64_t tokens,
+#ifdef STRATA_WITH_LOOP
+                std::vector<std::vector<ConversationKv>>&& stage_kv = {}, std::vector<int32_t> ids = {},
+                uint64_t loop_key = 0) {
+#else
                 std::vector<std::vector<ConversationKv>>&& stage_kv = {}, std::vector<int32_t> ids = {}) {
+#endif
         reuse_ = {};
+#ifdef STRATA_WITH_LOOP
+        ConversationKvReuse candidate{std::move(kv), tokens, tokens, {}, std::move(ids), loop_key};
+        for (auto& k : stage_kv) candidate.stages.push_back(ConversationKvReuse{std::move(k), tokens, tokens, {}, {}, loop_key});
+#else
         ConversationKvReuse candidate{std::move(kv), tokens, tokens, {}, std::move(ids)};
         for (auto& k : stage_kv) candidate.stages.push_back(ConversationKvReuse{std::move(k), tokens, tokens, {}, {}});
+#endif
         if (enabled() && candidate.bytes() <= budget_ - bytes_) reuse_ = std::move(candidate);
     }
     void limit_reuse(int64_t first_dirty) {
@@ -350,8 +508,15 @@ public:
     // from, and nothing when they share none.  Without this a park after a batch slot gave its conversation back to the
     // main session wrote the RESTORED conversation's K/V into the new one's image (#1503, a cross-conversation leak).
     template<class Token>
+#ifdef STRATA_WITH_LOOP
+    ConversationKvReuse take_reuse_for(const std::vector<Token>& live, uint64_t loop_key = 0) {
+#else
     ConversationKvReuse take_reuse_for(const std::vector<Token>& live) {
+#endif
         ConversationKvReuse r = std::exchange(reuse_, {});
+#ifdef STRATA_WITH_LOOP
+        if (r.loop_key != loop_key) return {};
+#endif
         const int64_t n = std::min<int64_t>((int64_t) r.ids.size(), (int64_t) live.size());
         int64_t same = 0;
         while (same < n && (int64_t) r.ids[(size_t) same] == (int64_t) live[(size_t) same]) ++same;
@@ -364,8 +529,13 @@ public:
     int64_t retained_tokens() const { return reuse_.kv.empty() ? 0 : reuse_.unchanged_tokens; }
     // take_reuse_for can use a positive prefix exactly when the first tokens match.
     template<class Token>
+#ifdef STRATA_WITH_LOOP
+    bool has_reuse_for(const std::vector<Token>& live, uint64_t loop_key = 0) const {
+        return retained_tokens() > 0 && reuse_.loop_key == loop_key && !reuse_.ids.empty() && !live.empty() &&
+#else
     bool has_reuse_for(const std::vector<Token>& live) const {
         return retained_tokens() > 0 && !reuse_.ids.empty() && !live.empty() &&
+#endif
                (int64_t) reuse_.ids.front() == (int64_t) live.front();
     }
     bool can_fit(size_t incoming, size_t held = 0) const {
@@ -374,13 +544,22 @@ public:
     }
 
     template<class Token>
+#ifdef STRATA_WITH_LOOP
+    Match best(const std::vector<Token>& prompt, const std::vector<ConversationImageKey>& images, bool cvec,
+               uint64_t loop_key = 0) const {
+#else
     Match best(const std::vector<Token>& prompt, const std::vector<ConversationImageKey>& images, bool cvec) const {
+#endif
         Match best;
         // Ties prefer the most recently parked branch. The caller prefers its
         // already-active state when that offers the same prefix length.
         for (size_t i = entries_.size(); i-- > 0;) {
             const auto& e = entries_[i];
+#ifdef STRATA_WITH_LOOP
+            if (e.cvec != cvec || e.loop_key != loop_key) continue;
+#else
             if (e.cvec != cvec) continue;
+#endif
             auto consider = [&](const ConversationCheckpoint& c, bool live) {
                 const int64_t n = conversation_prefix(c, prompt, images);
                 if (n > best.tokens) best = {i, n, live, serials_[i]};
@@ -394,9 +573,18 @@ public:
     /// A parked conversation holds this state already (its live tokens or one of its checkpoints start with `ids`,
     /// same pictures, same steering): see conversation_covers.  Read-only; no LRU effect.
     template<class Token>
+#ifdef STRATA_WITH_LOOP
+    bool holds(const std::vector<Token>& ids, const std::vector<ConversationImageKey>& images, bool cvec,
+               uint64_t loop_key = 0) const {
+#else
     bool holds(const std::vector<Token>& ids, const std::vector<ConversationImageKey>& images, bool cvec) const {
+#endif
         for (const auto& e : entries_) {
+#ifdef STRATA_WITH_LOOP
+            if (e.cvec != cvec || e.loop_key != loop_key) continue;
+#else
             if (e.cvec != cvec) continue;
+#endif
             if (conversation_covers(e.live, ids, images)) return true;
             for (const auto& c : e.checkpoints)
                 if (conversation_covers(c, ids, images)) return true;
@@ -408,6 +596,7 @@ public:
         SavedConversation out = std::move(entries_.at(index));
         bytes_ -= out.bytes();
         erase(index);
+        if (gdsf_) record_taken(out);
         return out;
     }
 
@@ -430,6 +619,8 @@ public:
     }
     // The entry with this identity: its index (SIZE_MAX: gone), or the entry itself (nullptr: gone; the pointer is
     // valid until the cache changes).
+    /// the serial of the i-th parked conversation (0 past the end), to walk the cache without taking anything
+    uint64_t serial_at(size_t i) const { return i < serials_.size() ? serials_[i] : 0; }
     size_t index_of(uint64_t serial) const {
         for (size_t i = 0; i < entries_.size(); ++i)
             if (serials_[i] == serial) return i;
@@ -443,17 +634,33 @@ public:
     // it: guard() it.  When the outgoing image fits only without it, make_room refuses before evicting anything and
     // guard_blocked() says so: the caller then takes the entry as before, so the conversation that was active a
     // moment ago keeps its place.
-    void guard(uint64_t serial) { guarded_ = serial; guard_blocked_ = false; }
+    void guard(uint64_t serial) { guarded_ = serial; last_guarded_ = serial; guard_blocked_ = false; }
     void unguard() { guarded_ = 0; }
     bool guard_blocked() const { return guard_blocked_; }
+#if defined(STRATA_Q4_LITE)
+    bool guarding() const { return guarded_ != 0; }
+#endif
     size_t borrowed() const { return borrowed_; }
-    void count_borrow() { ++borrowed_; }
+    void count_borrow(uint64_t serial = 0) {
+        ++borrowed_;
+        if (gdsf_) {
+            const uint64_t target = serial != 0 ? serial : last_guarded_;
+            if (target != 0) {
+                const size_t i = index_of(target);
+                if (i != SIZE_MAX) {
+                    entries_[i].gdsf_touched = ++tick_;
+                    if (entries_[i].gdsf_hits < 8u) ++entries_[i].gdsf_hits;
+                }
+            }
+            last_guarded_ = 0;
+        }
+    }
 
     // Reserve before allocating a snapshot. held is an incoming image removed
     // with take() but still alive during the exchange; count it against RAM too.
     bool make_room(size_t incoming, size_t held = 0) {
         if (!enabled() || held > budget_ || incoming > budget_ - held) return false;
-        auto stays = [&](size_t i) { return entries_[i].pinned() || (guarded_ != 0 && serials_[i] == guarded_); };
+        auto stays = [&](size_t i) { return sticky(i); };
         if (guarded_ != 0 && index_of(guarded_) != SIZE_MAX) {
             // with everything else gone, would it fit beside the entries that stay (the guarded donor and any pinned
             // shared prefix)?  If not, evict nothing
@@ -476,13 +683,48 @@ public:
         trim_pool(held + incoming);
         if (bytes() > budget_ - held - incoming) reuse_ = {};
         while (!entries_.empty() && (entries_.size() >= slots_ || bytes_ > budget_ - held - incoming)) {
-            // the oldest entry that does not hold a pinned shared prefix leaves; with only pinned ones left the new
-            // image does not fit (the caller skips parking it - the pinned prefix is what the queries come back to)
-            if (!drop_oldest()) return false;
+            // the oldest entry that does not hold a pinned shared prefix leaves, then the oldest pinned one but the
+            // newest (#2255); with only the newest pinned one and the guarded donor left the new image does not fit
+            if (!drop_oldest(entries_.size() < slots_)) return false;
         }
         trim_pool(held + incoming);   // (an evicted image that lived in the pool left its bytes idle)
         return true;
     }
+
+#ifdef STRATA_Q4_LITE
+    // Makes room for the conversation of a side request (#12734).  A long conversation is slow to read again and a short
+    // one is quick, so a side request must never cost a longer one its place.  It may take:
+    //   - a free slot, and bytes of the budget nobody uses;
+    //   - the place of another one that is short, or shorter than it (`tokens`), the oldest first;
+    //   - then the place of any other side request's conversation, the oldest first.
+    // Returns false when only longer conversations could make room; nothing is evicted then.
+    static constexpr size_t kAsideTokens = 4096;   // "short": below the shortest chat that is held in place (side_preserve)
+    bool make_room_aside(size_t incoming, size_t tokens) {
+        if (!enabled() || incoming > budget_) return false;
+        // A side request's conversation can be longer than kAsideTokens itself: the prefix it runs in grows with the long
+        // chat (#12460).  Then a shorter one is quicker to read again than this one.
+        const size_t shorter_than = std::max(kAsideTokens, tokens);
+        // may entry i be replaced?  Never one that is pinned or guarded for the current request
+        auto is_short = [&](size_t i) { return entries_[i].live.ids.size() < shorter_than; };
+        auto yields = [&](size_t i) { return !sticky(i) && !entries_[i].pinned() && (entries_[i].aside || is_short(i)); };
+        // First count what has to stay (with the K/V retained for the live conversation's next park).  If that alone leaves
+        // no slot or not enough bytes, give up here, before anything is evicted for nothing.
+        size_t kept = 0, kept_bytes = reuse_.bytes();
+        for (size_t i = 0; i < entries_.size(); ++i)
+            if (!yields(i)) { ++kept; kept_bytes += entries_[i].bytes(); }
+        if (kept >= slots_ || kept_bytes > budget_ - incoming) return false;
+        trim_pool(incoming);
+        // Now evict those that may go, only until the new one fits: the short ones first, so a row of tiny requests does not
+        // push out a longer side conversation.  drop_at(i) moves the next entry to i, so i advances only past one that stays.
+        for (const bool short_only : {true, false})
+            for (size_t i = 0; i < entries_.size() && (entries_.size() >= slots_ || bytes() > budget_ - incoming);) {
+                if (yields(i) && (is_short(i) || !short_only)) drop_at(i);
+                else ++i;
+            }
+        trim_pool(incoming);
+        return true;
+    }
+#endif
 
     // The parked conversation that has gone unused the longest, for the callers that free RAM one entry at a time
     // and read MemAvailable after each (the physical-RAM admission gate in generate.cpp, session_save_reclaim).
@@ -491,17 +733,16 @@ public:
     // the heap's top - an entry below a newer one stayed resident and the gate read no change.  So the freed memory
     // is handed back here (release_free_heap).  make_room() drops entries without it: its room is for the image
     // that is allocated right after, which reuses that memory.
-    // False when none can go (empty, or only entries that hold a pinned shared prefix are left).
+    // False when none can go (empty, or only the newest entry that holds a pinned shared prefix and the guarded donor are left).
     bool evict_oldest() {
-        if (!drop_oldest()) return false;
+        if (!drop_oldest(true)) return false;
         release_free_heap();
         return true;
     }
     /// The bytes the next evict_oldest() frees (0: nothing can go) - for the RAM gate's progress check (evict_for_ram)
     size_t oldest_evictable_bytes() const {
-        for (size_t i = 0; i < entries_.size(); ++i)
-            if (!entries_[i].pinned() && !(guarded_ != 0 && serials_[i] == guarded_)) return entries_[i].bytes();
-        return 0;
+        const size_t i = pick_victim(true);
+        return i == SIZE_MAX ? 0 : entries_[i].bytes();
     }
     /// #2253 (PR by alanthinker, from Arthur031221's #1394): what evict_oldest() could give back in all - every parked entry
     /// that may go (the same rule as oldest_evictable_bytes: no pinned shared prefix, not the guarded donor).  The RAM gate
@@ -509,7 +750,7 @@ public:
     size_t evictable_bytes() const {
         size_t n = 0;
         for (size_t i = 0; i < entries_.size(); ++i)
-            if (!entries_[i].pinned() && !(guarded_ != 0 && serials_[i] == guarded_)) n += entries_[i].bytes();
+            if (!sticky(i)) n += entries_[i].bytes();
         return n;
     }
 
@@ -521,6 +762,10 @@ public:
         serials_.clear();
         bytes_ = 0;
         reuse_ = {};
+        last_guarded_ = 0;
+        tick_ = 0;
+        taken_head_ = 0;
+        taken_ring_ = {};
         return n;
     }
 
@@ -553,32 +798,75 @@ public:
         }
         return true;
     }
+    /// STRATA_SUPERSEDE_DEBUG: one line per parked entry saying how it relates to the outgoing conversation (`ids`, `checkpoints`):
+    /// live tokens, the common prefix with `ids`, its checkpoint sizes, whether each rule would drop it.  Changes nothing.
+    std::string debug_supersede(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,
+                                const std::vector<ConversationCheckpoint>& checkpoints, bool cvec) const {
+        std::string out;
+        char b[160];
+        for (size_t i = 0; i < entries_.size(); ++i) {
+            const auto& e = entries_[i];
+            size_t l = 0;
+            while (l < e.live.ids.size() && l < ids.size() && e.live.ids[l] == ids[l]) ++l;
+            std::snprintf(b, sizeof b, "  entry %zu: live %zu, common prefix %zu, cvec %d, prefix-ext %d, tail-held %d, checkpoints [", i,
+                          e.live.ids.size(), l, (int) (e.cvec == cvec), (int) live_extended_by(e, ids, images),
+                          (int) conversation_rewritten_tail_held(e, ids, images, checkpoints));
+            out += b;
+            for (const auto& c : e.checkpoints) { std::snprintf(b, sizeof b, "%zu ", c.ids.size()); out += b; }
+            out += "]; chain [";
+            for (const auto& c : checkpoints) { std::snprintf(b, sizeof b, "%zu ", c.ids.size()); out += b; }
+            out += "]\n";
+        }
+        return out;
+    }
+#if defined(STRATA_Q4_LITE)
+    using Taken = std::pair<uint64_t, SavedConversation>;   // an entry drop_superseded() took out, with its serial
+    /// Puts it back as it was: its serial, its place in the eviction order (serials only grow), its use counts.
+    void restore(Taken&& t) {
+        const auto at = std::lower_bound(serials_.begin(), serials_.end(), t.first) - serials_.begin();
+        const size_t n = t.second.bytes();
+        serials_.insert(serials_.begin() + at, t.first);
+        try { entries_.insert(entries_.begin() + at, std::move(t.second)); }
+        catch (...) { serials_.erase(serials_.begin() + at); throw; }
+        bytes_ += n;
+        --superseded_;
+    }
+#endif
     size_t drop_superseded(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,
                            const std::vector<ConversationCheckpoint>& checkpoints, bool cvec,
-                           std::vector<size_t>* dropped_tokens = nullptr) {
-        auto held = [&](const ConversationCheckpoint& c) {
-            if (c.ids == ids && c.imgs == images) return true;
-            for (const auto& k : checkpoints)
-                if (k.ids == c.ids && k.imgs == c.imgs) return true;
-            return false;
-        };
-        size_t dropped = 0;
-        for (size_t i = 0; i < entries_.size();) {
-            const auto& e = entries_[i];
-            const ConversationCheckpoint* deepest = nullptr;
-            for (const auto& c : e.checkpoints)
-                if (!deepest || c.ids.size() > deepest->ids.size()) deepest = &c;
-            if (e.cvec == cvec && !(guarded_ != 0 && serials_[i] == guarded_) &&
-                ((deepest && !deepest->ids.empty() && held(*deepest)) || live_extended_by(e, ids, images))) {
-                if (dropped_tokens) dropped_tokens->push_back(e.live.ids.size());
-                bytes_ -= e.bytes();
-                erase(i);
-                ++dropped;
-                continue;
-            }
-            ++i;
+#ifdef STRATA_WITH_LOOP
+                           std::vector<size_t>* dropped_tokens = nullptr, uint64_t loop_key = 0
+#else
+                           std::vector<size_t>* dropped_tokens = nullptr
+#endif
+#if defined(STRATA_Q4_LITE)
+                           , std::vector<Taken>* taken = nullptr
+#endif
+                           ) {
+        bool had_sup = false;
+        uint32_t sup_hits = 0;
+        const size_t dropped = drop_superseded_impl(ids, images, checkpoints, cvec, dropped_tokens,
+                                                    gdsf_ ? &had_sup : nullptr, gdsf_ ? &sup_hits : nullptr
+#ifdef STRATA_WITH_LOOP
+                                                    , loop_key
+#endif
+#if defined(STRATA_Q4_LITE)
+                                                    , taken
+#endif
+                                                    );
+        if (gdsf_ && had_sup && !ids.empty()) {
+            TakenHint hint;
+            hint.valid = true;
+            hint.cvec = cvec;
+#ifdef STRATA_WITH_LOOP
+            hint.loop_key = loop_key;
+#endif
+            hint.live_len = ids.size();
+            hint.live_hash = token_prefix_hash(ids, hint.live_len, images);
+            hint.hits = sup_hits;
+            taken_ring_[taken_head_] = hint;
+            taken_head_ = (taken_head_ + 1u) % taken_ring_.size();
         }
-        superseded_ += dropped;
         return dropped;
     }
     // A batch slot's chain holds one checkpoint (the one its admission copied in), while the main session's parked copy of the same
@@ -588,7 +876,12 @@ public:
     // for a 5 K-token prefix).  True when drop_superseded(ids, images, checkpoints, cvec) would drop an entry that has a checkpoint the
     // given chain does not hold.  Nothing is changed.
     bool supersedes_richer(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,
+#ifdef STRATA_WITH_LOOP
+                           const std::vector<ConversationCheckpoint>& checkpoints, bool cvec,
+                           uint64_t loop_key = 0) const {
+#else
                            const std::vector<ConversationCheckpoint>& checkpoints, bool cvec) const {
+#endif
         auto held = [&](const ConversationCheckpoint& c) {
             if (c.ids == ids && c.imgs == images) return true;
             for (const auto& k : checkpoints)
@@ -600,8 +893,13 @@ public:
             const ConversationCheckpoint* deepest = nullptr;
             for (const auto& c : e.checkpoints)
                 if (!deepest || c.ids.size() > deepest->ids.size()) deepest = &c;
-            if (e.cvec != cvec || !deepest || deepest->ids.empty() || !held(*deepest) ||
-                (guarded_ != 0 && serials_[i] == guarded_))
+#ifdef STRATA_WITH_LOOP
+            if (e.cvec != cvec || e.loop_key != loop_key || (guarded_ != 0 && serials_[i] == guarded_) ||
+#else
+            if (e.cvec != cvec || (guarded_ != 0 && serials_[i] == guarded_) ||
+#endif
+                !((deepest && !deepest->ids.empty() && held(*deepest)) ||
+                  conversation_rewritten_tail_held(e, ids, images, checkpoints)))
                 continue;
             for (const auto& c : e.checkpoints)
                 if (!held(c)) return true;
@@ -614,10 +912,19 @@ public:
     /// park now would only rewrite what a turn from now drops: the prefix such an entry holds is this conversation's
     /// prefix, and the conversation only appends, so the copy stays usable for the reuse it was made for.
     size_t parked_prefix_tokens(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,
+#ifdef STRATA_WITH_LOOP
+                                const std::vector<ConversationCheckpoint>& checkpoints, bool cvec,
+                                uint64_t loop_key = 0) const {
+#else
                                 const std::vector<ConversationCheckpoint>& checkpoints, bool cvec) const {
+#endif
         size_t longest = 0;
         for (const auto& e : entries_) {
+#ifdef STRATA_WITH_LOOP
+            if (e.cvec != cvec || e.loop_key != loop_key) continue;
+#else
             if (e.cvec != cvec) continue;
+#endif
             const ConversationCheckpoint* deepest = nullptr;
             for (const auto& c : e.checkpoints)
                 if (!deepest || c.ids.size() > deepest->ids.size()) deepest = &c;
@@ -633,11 +940,32 @@ public:
     bool put(SavedConversation&& image, size_t held = 0) {
         const size_t n = image.bytes();
         if (!enabled() || held > budget_ || n > budget_ - held) return false;   // make_room's refusal, first
-        drop_superseded(image.live.ids, image.live.imgs, image.checkpoints, image.cvec);
+        bool had_sup = false;
+        uint32_t sup_hits = 0;
+#ifdef STRATA_WITH_LOOP
+        drop_superseded_impl(image.live.ids, image.live.imgs, image.checkpoints, image.cvec, nullptr,
+                             &had_sup, &sup_hits, image.loop_key);
+#else
+        drop_superseded_impl(image.live.ids, image.live.imgs, image.checkpoints, image.cvec, nullptr,
+                             &had_sup, &sup_hits);
+#endif
+#ifdef STRATA_Q4_LITE
+        // (a side request's conversation evicts only what make_room_aside allows; every other conversation follows the usual order)
+        if (!(image.aside ? make_room_aside(n, image.live.ids.size()) : make_room(n, held))) return false;
+#else
         if (!make_room(n, held)) return false;
-        entries_.push_back(std::move(image));
-        serials_.push_back(next_serial_++);
+#endif
+        // Published as one transaction (upstream PR #5530, aktalascloud d2fb1b9e4c), as put_exchanged below: the serial goes
+        // first and is undone when the image's push throws; the image moves last (a deque's push_back has no effect when its
+        // allocation throws, so the caller keeps its image); next_serial_ advances only when both are in.  Before, a bad_alloc
+        // in serials_.push_back after entries_.push_back left entries_ and serials_ out of step (find / index_of / guard then
+        // read the wrong entry) with the image already moved.  Same state as before on success.
+        serials_.push_back(next_serial_);
+        try { entries_.push_back(std::move(image)); }
+        catch (...) { serials_.pop_back(); throw; }
+        ++next_serial_;
         bytes_ += n;
+        if (gdsf_) stamp_gdsf(entries_.back(), had_sup, sup_hits);
         return true;
     }
 
@@ -660,7 +988,16 @@ public:
             image = std::move(staged);
             throw;
         }
-        drop_superseded(staged.live.ids, staged.live.imgs, staged.checkpoints, staged.cvec);
+        bool had_sup = false;
+        uint32_t sup_hits = 0;
+#ifdef STRATA_WITH_LOOP
+        drop_superseded_impl(staged.live.ids, staged.live.imgs, staged.checkpoints, staged.cvec, nullptr,
+                             &had_sup, &sup_hits, staged.loop_key);
+#else
+        drop_superseded_impl(staged.live.ids, staged.live.imgs, staged.checkpoints, staged.cvec, nullptr,
+                             &had_sup, &sup_hits);
+#endif
+        if (gdsf_) stamp_gdsf(staged, had_sup, sup_hits);
         entries_.back() = std::move(staged);
         ++next_serial_;
         bytes_ += n;
@@ -668,6 +1005,227 @@ public:
     }
 
 private:
+    struct TakenHint {
+        bool valid = false;
+        bool cvec = true;
+#ifdef STRATA_WITH_LOOP
+        uint64_t loop_key = 0;
+#endif
+        size_t live_len = 0;
+        uint64_t live_hash = 0;
+        size_t deep_len = 0;
+        uint64_t deep_hash = 0;
+        uint32_t hits = 0;
+    };
+
+    // O(1)-bounded prefix fingerprint (<= 128 token probes regardless of prompt length) covering head,
+    // strided interior, and exact tail of [0..len), so continuations match while siblings sharing a shorter
+    // system prompt diverge at the tail.
+    static uint64_t token_prefix_hash(const std::vector<int32_t>& ids, size_t len,
+                                      const std::vector<ConversationImageKey>& imgs) noexcept {
+        uint64_t h = UINT64_C(14695981039346656037) ^ static_cast<uint64_t>(len);
+        auto mix = [&](uint64_t v) noexcept { h ^= v; h *= UINT64_C(1099511628211); };
+        const size_t head = len < size_t{32} ? len : size_t{32};
+        for (size_t i = 0; i < head; ++i) mix(static_cast<uint64_t>(static_cast<uint32_t>(ids[i])));
+        const size_t tail_start = len > size_t{64} ? (len - size_t{64}) : head;
+        if (tail_start > head) {
+            const size_t span = tail_start - head;
+            const size_t step = span > size_t{32} ? (span / size_t{32}) : size_t{1};
+            for (size_t i = head, probes = 0; i < tail_start && probes < size_t{32}; i += step, ++probes)
+                mix(static_cast<uint64_t>(static_cast<uint32_t>(ids[i])));
+        }
+        for (size_t i = tail_start; i < len; ++i) mix(static_cast<uint64_t>(static_cast<uint32_t>(ids[i])));
+        size_t img_probes = 0;
+        for (const auto& im : imgs) {
+            if (im.start >= static_cast<int64_t>(len)) continue;
+            mix(static_cast<uint64_t>(im.start) ^ im.hash);
+            if (++img_probes >= size_t{16}) break;
+        }
+        return h;
+    }
+
+    void record_taken(const SavedConversation& out) noexcept {
+        if (out.live.ids.empty()) return;
+        TakenHint hint;
+        hint.valid = true;
+        hint.cvec = out.cvec;
+#ifdef STRATA_WITH_LOOP
+        hint.loop_key = out.loop_key;
+#endif
+        hint.live_len = out.live.ids.size();
+        hint.live_hash = token_prefix_hash(out.live.ids, hint.live_len, out.live.imgs);
+        // Only record a deepest checkpoint when the chain has >= 2 checkpoints so a single shared root
+        // checkpoint cannot falsely grant reuse credit to an unrelated sibling conversation.
+        if (out.checkpoints.size() >= 2) {
+            const ConversationCheckpoint* deepest = nullptr;
+            for (const auto& c : out.checkpoints)
+                if (!deepest || c.ids.size() > deepest->ids.size()) deepest = &c;
+            if (deepest && !deepest->ids.empty()) {
+                hint.deep_len = deepest->ids.size();
+                hint.deep_hash = token_prefix_hash(deepest->ids, hint.deep_len, deepest->imgs);
+            }
+        }
+        hint.hits = out.gdsf_hits;
+        taken_ring_[taken_head_] = hint;
+        taken_head_ = (taken_head_ + 1u) % taken_ring_.size();
+    }
+
+    void stamp_gdsf(SavedConversation& entry, bool had_sup, uint32_t sup_hits) noexcept {
+        bool reused = had_sup;
+        uint32_t base_hits = sup_hits;
+        if (!entry.live.ids.empty()) {
+            for (auto& h : taken_ring_) {
+                if (!h.valid || h.cvec != entry.cvec) continue;
+#ifdef STRATA_WITH_LOOP
+                if (h.loop_key != entry.loop_key) continue;
+#endif
+                bool match = (entry.live.ids.size() >= h.live_len &&
+                              token_prefix_hash(entry.live.ids, h.live_len, entry.live.imgs) == h.live_hash);
+                if (!match && h.deep_len > 0 && entry.live.ids.size() >= h.deep_len) {
+                    match = (token_prefix_hash(entry.live.ids, h.deep_len, entry.live.imgs) == h.deep_hash);
+                }
+                if (match) {
+                    reused = true;
+                    if (h.hits > base_hits) base_hits = h.hits;
+                    h.valid = false;
+                }
+            }
+        }
+        entry.gdsf_hits = reused ? (base_hits < 8u ? base_hits + 1u : 8u) : 0u;
+        entry.gdsf_touched = ++tick_;
+    }
+
+    double gdsf_score(size_t idx, bool by_bytes) const noexcept {
+        const auto& e = entries_[idx];
+        const size_t live_len = e.live.ids.size();
+        size_t covered = 0;
+        if (live_len > 0) {
+            const int32_t first_tok = e.live.ids.front();
+            for (size_t j = 0; j < entries_.size(); ++j) {
+                if (j == idx) continue;
+                const auto& o = entries_[j];
+#ifdef STRATA_WITH_LOOP
+                if (o.cvec != e.cvec || o.loop_key != e.loop_key) continue;
+#else
+                if (o.cvec != e.cvec) continue;
+#endif
+                auto cover_with = [&](const ConversationCheckpoint& c) {
+                    if (c.ids.empty() || c.ids.size() <= covered || c.ids.front() != first_tok) return;
+                    if (conversation_covers(c, e.live.ids, e.live.imgs)) {
+                        covered = live_len;
+                        return;
+                    }
+                    const int64_t p = conversation_prefix(c, e.live.ids, e.live.imgs);
+                    if (p > 0 && static_cast<size_t>(p) > covered) covered = static_cast<size_t>(p);
+                };
+                cover_with(o.live);
+                if (covered >= live_len) break;
+                for (const auto& c : o.checkpoints) {
+                    cover_with(c);
+                    if (covered >= live_len) break;
+                }
+                if (covered >= live_len) break;
+            }
+        }
+        const size_t uniq = live_len > covered ? (live_len - covered) : 0;
+        const double prefill_ms = uniq > 0 ? (95.0 + 0.0585 * static_cast<double>(uniq)) : 1.0;
+        const uint32_t hits = e.gdsf_hits < 8u ? e.gdsf_hits : 8u;
+        const double reuse_mult = 1.0 + 0.5 * static_cast<double>(hits);
+        const double gamma = hits >= 1u ? 0.90 : 0.60;
+        const uint64_t age = tick_ >= e.gdsf_touched ? (tick_ - e.gdsf_touched) : 0;
+        const uint64_t age_cap = hits >= 1u ? uint64_t{512} : uint64_t{256};
+        const uint64_t clamped_age = age < age_cap ? age : age_cap;
+        double score = prefill_ms * reuse_mult * std::pow(gamma, static_cast<double>(clamped_age));
+        if (by_bytes) {
+            const size_t b = e.bytes();
+            const double mib = static_cast<double>(b > size_t{1024} ? b : size_t{1024}) / 1048576.0;
+            score /= mib;
+        }
+        return score;
+    }
+
+    size_t pick_victim(bool by_bytes) const noexcept {
+#ifdef STRATA_Q4_LITE
+        // Side requests' conversations go first, even when another one is older: parking them must not cost any other
+        // conversation its place.
+        // Without one in the cache, the choice below is what it always was.
+        for (size_t i = 0; i < entries_.size(); ++i)
+            if (entries_[i].aside && !sticky(i)) return i;
+#endif
+        size_t best_idx = SIZE_MAX;
+        double best_score = 0.0;
+        uint64_t best_touched = 0;
+        for (size_t i = 0; i < entries_.size(); ++i) {
+            if (entries_[i].pinned() || sticky(i)) continue;
+            if (!gdsf_) return i;
+            const double score = gdsf_score(i, by_bytes);
+            if (best_idx == SIZE_MAX || score < best_score ||
+                (score == best_score && entries_[i].gdsf_touched < best_touched)) {
+                best_idx = i;
+                best_score = score;
+                best_touched = entries_[i].gdsf_touched;
+            }
+        }
+        if (best_idx != SIZE_MAX) return best_idx;
+        for (size_t i = 0; i < entries_.size(); ++i)
+            if (!sticky(i)) return i;
+        return SIZE_MAX;
+    }
+
+    size_t drop_superseded_impl(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,
+                                const std::vector<ConversationCheckpoint>& checkpoints, bool cvec,
+                                std::vector<size_t>* dropped_tokens, bool* had_dropped, uint32_t* max_hits
+#ifdef STRATA_WITH_LOOP
+                                , uint64_t loop_key = 0
+#endif
+#if defined(STRATA_Q4_LITE)
+                                , std::vector<Taken>* taken = nullptr
+#endif
+                                ) {
+        auto held = [&](const ConversationCheckpoint& c) {
+            if (c.ids == ids && c.imgs == images) return true;
+            for (const auto& k : checkpoints)
+                if (k.ids == c.ids && k.imgs == c.imgs) return true;
+            return false;
+        };
+        size_t dropped = 0;
+        for (size_t i = 0; i < entries_.size();) {
+            const auto& e = entries_[i];
+            const ConversationCheckpoint* deepest = nullptr;
+            for (const auto& c : e.checkpoints)
+                if (!deepest || c.ids.size() > deepest->ids.size()) deepest = &c;
+#ifdef STRATA_WITH_LOOP
+            if (e.cvec == cvec && e.loop_key == loop_key && !(guarded_ != 0 && serials_[i] == guarded_) &&
+#else
+            if (e.cvec == cvec && !(guarded_ != 0 && serials_[i] == guarded_) &&
+#endif
+                ((deepest && !deepest->ids.empty() && held(*deepest)) || live_extended_by(e, ids, images) ||
+                 conversation_rewritten_tail_held(e, ids, images, checkpoints))) {
+                if (dropped_tokens) dropped_tokens->push_back(e.live.ids.size());
+                if (had_dropped) *had_dropped = true;
+                if (max_hits && e.gdsf_hits > *max_hits) *max_hits = e.gdsf_hits;
+#if defined(STRATA_Q4_LITE)
+                const size_t n = e.bytes();
+                if (taken) taken->emplace_back(serials_[i], std::move(entries_[i]));
+                bytes_ -= n;
+                erase(i);
+                ++dropped;
+                ++superseded_;
+#else
+                bytes_ -= e.bytes();
+                erase(i);
+                ++dropped;
+#endif
+                continue;
+            }
+            ++i;
+        }
+#if !defined(STRATA_Q4_LITE)
+        superseded_ += dropped;
+#endif
+        return dropped;
+    }
+
     // gives the pool's idle bytes back as far as images + idle + `incoming` would pass the budget (images alone never
     // need more than the loop in make_room leaves them)
     void trim_pool(size_t incoming_and_held) {
@@ -676,18 +1234,43 @@ private:
         if (incoming_and_held > budget_ || total > budget_ - incoming_and_held) pool_->shrink(total - (budget_ - std::min(budget_, incoming_and_held)));
     }
     // evict_oldest() without handing the memory back (make_room's loop)
-    bool drop_oldest() {
-        // the oldest entry that holds no pinned shared prefix and is not the guarded (borrowed) donor
-        for (size_t i = 0; i < entries_.size(); ++i) {
-            if (entries_[i].pinned() || (guarded_ != 0 && serials_[i] == guarded_)) continue;
-            bytes_ -= entries_[i].bytes();
-            SavedConversation victim = sink_ ? std::move(entries_[i]) : SavedConversation{};
-            erase(i);
-            ++evictions_;
-            if (sink_) sink_(std::move(victim));   // (its RAM is freed when the sink is done with it)
-            return true;
-        }
-        return false;
+    bool drop_oldest(bool by_bytes = false) {
+        // the oldest (or lowest GDSF-score when STRATA_CONV_CACHE_GDSF=1) entry that holds no pinned shared prefix
+        // and is not the guarded (borrowed) donor; else the oldest pinned entry that is neither the newest pinned
+        // one nor the donor (#2255)
+        const size_t i = pick_victim(by_bytes);
+        if (i == SIZE_MAX) return false;
+#ifdef STRATA_Q4_LITE
+        drop_at(i);
+        return true;
+    }
+    // Evicts entry i, whoever chose it (drop_oldest and make_room_aside), and hands it to the sink when there is one.
+    void drop_at(size_t i) {
+        bytes_ -= entries_[i].bytes();
+        SavedConversation victim = sink_ ? std::move(entries_[i]) : SavedConversation{};
+        erase(i);
+        ++evictions_;
+        if (sink_) sink_(std::move(victim));   // (its RAM is freed when the sink is done with it)
+    }
+#else
+        bytes_ -= entries_[i].bytes();
+        SavedConversation victim = sink_ ? std::move(entries_[i]) : SavedConversation{};
+        erase(i);
+        ++evictions_;
+        if (sink_) sink_(std::move(victim));   // (its RAM is freed when the sink is done with it)
+        return true;
+    }
+#endif
+    // #2255: the newest parked conversation that holds a pinned shared prefix stays, so the prefix stays findable.
+    // Older holders may go after every unpinned conversation: a client that pins its prompt on every request (an
+    // agent, a voice assistant) otherwise fills every slot with pinned conversations and nothing is parked again.
+    size_t newest_pinned() const noexcept {
+        for (size_t i = entries_.size(); i-- > 0;)
+            if (entries_[i].pinned()) return i;
+        return SIZE_MAX;
+    }
+    bool sticky(size_t i) const noexcept {
+        return (entries_[i].pinned() && i == newest_pinned()) || (guarded_ != 0 && serials_[i] == guarded_);
     }
     void erase(size_t index) {
         entries_.erase(entries_.begin() + (std::ptrdiff_t) index);
@@ -697,11 +1280,56 @@ private:
     int64_t min_tokens_ = 0;   // --conversation-cache-min-tokens: 0 parks every conversation, whatever its size
     std::deque<SavedConversation> entries_; // least recently active first
     std::deque<uint64_t> serials_;          // entries_[i]'s identity, never reused
-    uint64_t next_serial_ = 1, guarded_ = 0;
+    uint64_t next_serial_ = 1, guarded_ = 0, last_guarded_ = 0;
     bool guard_blocked_ = false;
+    bool gdsf_ = false;                     // STRATA_CONV_CACHE_GDSF=1 (opt-in constraint-aware GDSF eviction)
+    uint64_t tick_ = 0;
+    size_t taken_head_ = 0;
+    std::array<TakenHint, 16> taken_ring_{};
     ConversationKvReuse reuse_;
     SegmentPoolBudget* pool_ = nullptr;   // STRATA_PARK_SEGPOOL_MIB (not owned)
     std::function<void(SavedConversation&&)> sink_;   // P2: where an evicted conversation goes (set_evict_sink)
 };
+
+#if defined(STRATA_Q4_LITE)
+/// The parked copies a new snapshot of the same conversation supersedes, out of the cache while it is decided where the snapshot
+/// goes, so the cache and its budget are as if they had been dropped.  release() drops them: the snapshot is safe (on the SSD
+/// tier or in RAM), or it needs their memory (make_way).  Without it they go back to their place.
+class SupersededCopies {
+public:
+    explicit SupersededCopies(ConversationCache& cache) : cache_(cache) {}
+    SupersededCopies(const SupersededCopies&) = delete;
+    SupersededCopies& operator=(const SupersededCopies&) = delete;
+    ~SupersededCopies() { for (auto& c : copies_) try { cache_.restore(std::move(c)); } catch (...) {} }
+    void take(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,
+              const std::vector<ConversationCheckpoint>& checkpoints, bool cvec, std::vector<size_t>* tokens = nullptr,
+              uint64_t loop_key = 0) {
+#ifdef STRATA_WITH_LOOP
+        (void) cache_.drop_superseded(ids, images, checkpoints, cvec, tokens, loop_key, &copies_);
+#else
+        (void) loop_key;
+        (void) cache_.drop_superseded(ids, images, checkpoints, cvec, tokens, &copies_);
+#endif
+    }
+    std::optional<uint64_t> without(std::optional<uint64_t> available) const {
+        if (available) for (const auto& c : copies_) *available += c.second.bytes();
+        return available;
+    }
+    template <class Safe>
+    bool make_way(std::optional<uint64_t> available, uint64_t need, Safe safe, size_t* released) {
+        if (available && *available >= need) return true;
+        const auto most = without(available);
+        if (!most || *most < need || !safe()) return false;
+        *released = release();
+        return true;
+    }
+    size_t release() { return std::exchange(copies_, {}).size(); }
+    size_t size() const { return copies_.size(); }
+
+private:
+    ConversationCache& cache_;
+    std::vector<ConversationCache::Taken> copies_;
+};
+#endif
 
 } // namespace strata::core

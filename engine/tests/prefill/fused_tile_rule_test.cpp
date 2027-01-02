@@ -62,6 +62,17 @@ int main() {
     CHECK(pick(pro5000, 61430, E).ww == 2 && pick(pro5000, 81910, E).ww == 2 && pick(pro5000, 81910, E).why == Why::kS120Large);
     CHECK(pick(Card{true, false, 99}, 61430, E).ww == 4 && pick(Card{true, false, 100}, 61430, E).ww == 2);   // 99 / 100 SMs
     CHECK(pick(Card{true, false, 149}, 61430, E).ww == 2 && pick(Card{true, false, 150}, 61430, E).ww == 4);  // 149 / 150 SMs
+    // ---- mid_all (STRATA_PF_S120_MID_ALL): the 150+ SM cards (RTX 5090 170, RTX PRO 6000 188) take the 100-149 SM mid rule too, for the wide K-quant pairs only (the wide argument); off (the default Card) = as above
+    for (const int sms : {150, 170, 188}) {
+        const Card on{true, false, sms, false, true};
+        CHECK(pick(on, 57344, E, false, true).ww == 2 && pick(on, 57344, E, false, true).why == Why::kBand && pick(on, 57345, E, false, true).ww == 2 && pick(on, 57345, E, false, true).why == Why::kS120Mid);   // the old band to 112 rows, the mid rule above it: no gap
+        CHECK(pick(on, 61430, E, false, true).ww == 2 && pick(on, 81868, E, false, true).ww == 2 && pick(on, 81910, E, false, true).why == Why::kS120Large);
+        CHECK(pick(on, 61430, E).ww == 4 && pick(on, 57345, E, true, false).ww == 4);   // not a wide pair: the rule as it was
+        CHECK(pick(Card{true, false, sms}, 61430, E, false, true).ww == 4 && pick(Card{true, false, sms}, 57345, E, false, true).ww == 4);   // flag off
+    }
+    CHECK(pick(Card{true, false, 99, false, true}, 61430, E, false, true).ww == 4);   // under 100 SMs the flag changes nothing
+    // Qwen4 (256 experts, top 8): a 4,096-token prompt = 127.97 an expert
+    CHECK(pick(Card{true, false, 170, false, true}, 4095 * 8, 256, false, true).ww == 2 && pick(Card{true, false, 170}, 4095 * 8, 256, false, true).ww == 4);
 
     // ---- sm_86 (A6000 84 SMs, A4000 48 SMs: not sm_120, so the SM count does not matter), HIP builds: the old band only
     for (const Card& c : {a6000, a4000, hip}) {
@@ -69,7 +80,8 @@ int main() {
         CHECK(pick(c, 61430, E).ww == 4 && pick(c, 81910, E).ww == 4 && pick(c, 320000, E).ww == 4);
         CHECK(pick(c, 81910, E).why == Why::kBand);
     }
-    // ---- sm_121 (GB10): 128 rows from 65,536 routed rows, whatever the SM count
+    // ---- sm_121 (GB10): 128 rows in the 56-112 band (4096-token chunks on 512-expert models) and from 65,536 routed rows up
+    CHECK(pick(gb10, 28672, E).ww == 4 && pick(gb10, 28673, E).ww == 2 && pick(gb10, 40950, E).ww == 2 && pick(gb10, 57344, E).ww == 2 && pick(gb10, 57345, E).ww == 4);
     CHECK(pick(gb10, 65535, E).ww == 4 && pick(gb10, 65536, E).ww == 2 && pick(gb10, 65536, E).why == Why::kS121);
     CHECK(pick(Card{true, true, 48}, 65535, E).ww == 4 && pick(Card{true, true, 48}, 65536, E).ww == 2);       // s121 wins over s120
     // ---- no experts: the average is rows themselves, never a division by zero
@@ -380,7 +392,7 @@ int main() {
     // every class, every launch size: staged = false gives the rule of commit 083b1ac82 exactly as before the argument existed, for the sm_86 cards too (the new flag does not move them)
     {
         long long cmp = 0, diff = 0;
-        for (const Card& c : {a6000, a4000, Card{false, false, 48, true}, Card{false, false, 84, true}, Card{false, false, 28, true}, pro6000, pro5000, rtx5090, rtx5080, gb10, hip})
+        for (const Card& c : {a6000, a4000, Card{false, false, 48, true}, Card{false, false, 84, true}, Card{false, false, 28, true}, pro6000, pro5000, rtx5090, rtx5080, hip})
             for (int ne : {1, 64, 256, 512, 1024})
                 for (int64_t n = 0; n <= 700000; n += 13) {
                     ++cmp;
@@ -390,9 +402,9 @@ int main() {
         std::printf("fused_tile_rule_test: staged = false: %lld launches compared against the previous rule (%lld differing)\n", cmp, diff);
     }
 
-    // ---- "nothing changes": every class except the 40-79 SM one gives, for every launch size, what the rule of commit 083b1ac82 gave
+    // ---- "nothing changes": every class except the 40-79 SM and sm_121 band gives, for every launch size, what the rule of commit 083b1ac82 gave
     long long compared = 0, differing = 0;
-    for (const Card& c : {pro6000, rtx5090, rtx5080, pro5000, a6000, a4000, gb10, hip, rtx5060ti, Card{true, false, 39}, Card{true, false, 80}, Card{true, false, 99},
+    for (const Card& c : {pro6000, rtx5090, rtx5080, pro5000, a6000, a4000, hip, rtx5060ti, Card{true, false, 39}, Card{true, false, 80}, Card{true, false, 99},
                           Card{true, false, 100}, Card{true, false, 149}, Card{true, false, 150}, Card{false, false, 0}, Card{false, false, 200}})
         for (int ne : {1, 64, 256, 512, 1024})
             for (int64_t n = 0; n <= 700000; n += 13) {
@@ -400,6 +412,14 @@ int main() {
                 if (pick(c, n, ne).ww != legacy(c, n, ne)) ++differing;
             }
     CHECK(differing == 0);
+    // sm_121 differs from legacy only inside the 56-112 rows/expert band below 65,536 routed rows (where it takes 128)
+    for (int ne : {1, 64, 256, 512, 1024})
+        for (int64_t n = 0; n <= 700000; n += 13) {
+            const double avg = (double) n / (ne > 1 ? ne : 1);
+            const int got = pick(gb10, n, ne).ww;
+            const int want = (n >= 65536 || (avg > 56.0 && avg <= 112.0)) ? 2 : 4;
+            CHECK(got == want);
+        }
     // and the new class differs from the old rule exactly where intended: below 119.9 rows only in the old band (64 now), above it only above the band (128 now)
     long long new_class = 0, wrong = 0;
     for (const Card& c : {rtx5070, rtx5070ti, Card{true, false, 40}, Card{true, false, 79}})

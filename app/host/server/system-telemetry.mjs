@@ -1,10 +1,9 @@
 /** Host counters. CPU sockets are measured only when their logical CPU IDs are known. */
 import os from 'node:os';
-import { spawn } from 'node:child_process';
-import { createPowerShellLoop, endWithHost } from './windows-poll.mjs';
 import { readFile, readdir } from 'node:fs/promises';
 import { availableMemoryGb } from './hardware.mjs';
 import { probe } from './util.mjs';
+import { win32BridgeRequest } from './win32-bridge.mjs';
 
 export function cpuUtilization(previous, current, ids) {
   if (!previous || !ids.length) return null;
@@ -48,29 +47,60 @@ export function parseWindowsDiskLine(line) {
   return m?{read:Number(m[1]),write:Number(m[2])}:null;
 }
 
-/** The disk counters, read by one long-lived PowerShell (windows-poll.mjs; #3939). */
-export function createWindowsDiskReader({ spawnFn=spawn, intervalSec=4, maxStarts=3, now=Date.now }={}) {
-  let latest=null;
-  const script=`while($true){$d=Get-CimInstance Win32_PerfRawData_PerfDisk_PhysicalDisk -Filter "Name='_Total'";if($d){[Console]::Out.WriteLine(([string]$d.DiskReadBytesPersec)+' '+([string]$d.DiskWriteBytesPersec));[Console]::Out.Flush()};Start-Sleep -Seconds ${intervalSec}}`;
-  const loop=createPowerShellLoop({script,spawnFn,maxStarts,onLine:line=>{
-    const parsed=parseWindowsDiskLine(line);
-    if(parsed)latest={...parsed,at:now()};
-    return !!parsed;
-  }});
+/** Native Win32 bridge PDH disk counter reader (zero PowerShell, #12270). */
+export function createWindowsDiskReader({
+  fetchCounters = () => win32BridgeRequest('/shell/win32/disk-counters', { timeoutMs: 3000 }),
+  intervalSec = 4,
+  now = Date.now,
+} = {}) {
+  let latest = null, timer = null, inFlight = false, starts = 0;
+
+  const sample = async () => {
+    if (inFlight) return;
+    inFlight = true;
+    starts++;
+    try {
+      const res = await fetchCounters();
+      if (res?.ok && Number.isFinite(Number(res.read)) && Number.isFinite(Number(res.write))) {
+        latest = { read: Number(res.read), write: Number(res.write), at: Number.isFinite(Number(res.at)) ? Number(res.at) : now() };
+      }
+    } catch { /* bridge unavailable */ }
+    finally { inFlight = false; }
+  };
+
   return {
-    read() { loop.start(); return latest&&now()-latest.at<5*intervalSec*1000?latest:null; },
-    stop() { loop.stop(); },
-    get starts() { return loop.starts; },
+    read() {
+      if (!timer) {
+        void sample();
+        timer = setInterval(() => { void sample(); }, intervalSec * 1000);
+        timer.unref?.();
+      }
+      return latest && now() - latest.at < 5 * intervalSec * 1000 ? latest : null;
+    },
+    refresh() { return sample(); },
+    stop() { if (timer) { clearInterval(timer); timer = null; } },
+    get starts() { return starts; },
   };
 }
 
-let windowsReader=null;
-function windowsDisks() {
-  windowsReader??=endWithHost(createWindowsDiskReader());
-  return windowsReader.read();
+let windowsReader = null;
+async function windowsDisks() {
+  const direct = await win32BridgeRequest('/shell/win32/disk-counters', { timeoutMs: 3000 });
+  if (direct?.ok && Number.isFinite(Number(direct.read)) && Number.isFinite(Number(direct.write))) {
+    return { read: Number(direct.read), write: Number(direct.write), at: Number.isFinite(Number(direct.at)) ? Number(direct.at) : Date.now() };
+  }
+  return null;
 }
 
-async function disks() {
+/** Ends any Windows disk-counter polling timer when the Monitor has been idle. */
+export function stopSystemTelemetry() {
+  if (windowsReader) {
+    windowsReader.stop();
+    windowsReader = null;
+  }
+}
+
+async function disks({ windowsPoll = true } = {}) {
   try {
     if(process.platform==='linux') {
       const [raw,devices]=await Promise.all([readFile('/proc/diskstats','utf8'),readdir('/sys/block')]);
@@ -78,7 +108,8 @@ async function disks() {
     }
     if(process.platform==='darwin')return parseMacDiskCounters(await probe('ioreg',['-r','-c','IOBlockStorageDriver','-l'],1500));
     if(process.platform==='win32') {
-      return windowsDisks();
+      if (!windowsPoll) return null;
+      return await windowsDisks();
     }
   } catch { /* An unsupported counter stays unavailable. */ }
   return null;
@@ -86,12 +117,12 @@ async function disks() {
 
 export function createSystemSampler() {
   let previousCpu=null,previousDisk=null,lastRate={readMbs:null,writeMbs:null};
-  return async processors => {
+  return async (processors, { windowsPoll = true } = {}) => {
     const current=os.cpus(),time=Date.now();
     const cpuLoad=cpuUtilization(previousCpu,current,current.map((_,i)=>i));
     const cpus=processors.map(p=>({id:p.id,utilizationPct:cpuUtilization(previousCpu,current,p.logicalIds??(processors.length===1?current.map((_,i)=>i):[]))}));
     previousCpu=current;
-    const [available,counters]=await Promise.all([availableMemoryGb(process.platform),disks()]);
+    const [available,counters]=await Promise.all([availableMemoryGb(process.platform),disks({ windowsPoll })]);
     let rate=lastRate;
     if(!(counters&&counters.at!==undefined&&previousDisk?.counters?.at===counters.at)) {
       rate=diskRate(previousDisk,counters,time);

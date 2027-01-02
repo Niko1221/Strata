@@ -7,6 +7,7 @@ This is the source map for the current `strata status`, `strata monitor`, and `s
 | Display / JSON field | Server source | Unit and scope | Sensitivity / freshness | Missing or older-server behavior |
 | --- | --- | --- | --- | --- |
 | Model and loaded state (`model.id`, `model.loaded`) | `/v1/status` as normalized into v1 | Model identifier and Boolean for this server instance | Identifier can reveal the served model; current snapshot | `--` / `null`; never infer load from a config file |
+| Image input (`model.vision`) | `/v1/status` vision state as normalized into v1 | Boolean capability for the reported model | Operational metadata; current snapshot | Omitted if the server does not report it |
 | Context (`model.context`) | Status cache limit | Tokens, current model | Operational metadata; current snapshot | `--` / `null` |
 | Instance ID/state (`instance.id`, `instance.state`) | Server-assigned boot identity and drain state | One running server; `ready` or `draining` | ID is operational metadata; current snapshot | Legacy has boot time but no reliable restart identity; client-derived rate stays unavailable |
 | Requested/effective slots (`work.slots_requested`, `slots_effective`) | Requested serving configuration; actual engine/status concurrency | Slot counts for this instance | Operational; after load, may differ because engine reduced concurrency | Requested is unavailable in legacy; effective may be reported by status |

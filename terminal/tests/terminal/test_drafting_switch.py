@@ -17,13 +17,13 @@ from strata_control import drafting
 
 
 class TheChoiceStaysWithItsFamily(unittest.TestCase):
-    def test_qwen_gyro_and_unsloth_keep_it(self):
-        for family in ("qwen", "gyro", "unsloth"):
+    def test_qwen_gyro_unsloth_and_the_coder_keep_it(self):
+        for family in ("qwen", "gyro", "unsloth", "coder"):          # the Coder has the Drafting step too (owner 2026-12-15: "Auto = DFlash2 + menu")
             for choice in (None, "auto", "mtp", "dflash2", "off"):
                 self.assertEqual(modelstate.drafting_for_family(choice, family), choice, (family, choice))
 
     def test_every_other_family_goes_back_to_auto(self):
-        for family in ("coder", "swift", "nvfp4"):
+        for family in ("swift", "nvfp4"):
             for choice in ("auto", "mtp", "dflash2", "off"):
                 self.assertIsNone(modelstate.drafting_for_family(choice, family), (family, choice))
         self.assertEqual(modelstate.drafting_for_family("mtp", None), "mtp", "no family yet: nothing to decide")
@@ -31,19 +31,19 @@ class TheChoiceStaysWithItsFamily(unittest.TestCase):
     def test_the_model_list_does_it_when_the_person_changes_model(self):
         from strata_cli.launch.screens import ModelScreen
         rows = [SimpleNamespace(family=f, model="m", verdict="fits", title=f) for f in ("qwen", "coder", "gyro")]
-        for target, choice, want in (("coder", "off", None), ("gyro", "dflash2", "dflash2"), ("qwen", "mtp", "mtp")):
+        for target, choice, want in (("coder", "off", "off"), ("gyro", "dflash2", "dflash2"), ("qwen", "mtp", "mtp")):      # the Coder keeps it too (it has the Drafting step)
             s = S.LaunchSettings(family="qwen", model="m", drafting=choice)
             fake = SimpleNamespace(ctx=SimpleNamespace(settings=s, notes=[], refresh_disk=lambda: None), rows=rows, input_open=lambda: False,
                                    menu=lambda target=target: SimpleNamespace(current=SimpleNamespace(key=(target, "m"))))
             ModelScreen.commit(fake)
             self.assertEqual((s.family, s.drafting), (target, want), (target, choice))
-        # and back to Qwen after the Coder: Auto (the choice that was made for the other model is gone), which the person can change again
+        # and back to Qwen after the Coder: the Coder has the Drafting step too (owner 2026-12-15), so the choice made stays through both
         s = S.LaunchSettings(family="qwen", model="m", drafting="mtp")
         for target in ("coder", "qwen"):
             fake = SimpleNamespace(ctx=SimpleNamespace(settings=s, notes=[], refresh_disk=lambda: None), rows=rows, input_open=lambda: False,
                                    menu=lambda target=target: SimpleNamespace(current=SimpleNamespace(key=(target, "m"))))
             ModelScreen.commit(fake)
-        self.assertIsNone(s.drafting)
+        self.assertEqual(s.drafting, "mtp")
 
 
 class AQwenLaunchWritesItsDraftingChoice(unittest.TestCase):

@@ -353,6 +353,16 @@ class Engine(unittest.TestCase):
         self.assertEqual(eng, self.root / "engine")
         self.assertEqual((self.root / "engine" / setup.EXE).read_bytes(), b"old")
 
+    def test_an_installed_engine_needs_no_acquisition(self):
+        """get_prebuilt returns an installed engine without acquiring: the update's refresh child (STRATA_NO_ACQUIRE=1) keeps it."""
+        from strata_control import acquisition
+        (self.root / "engine" / "BUILD.json").write_text(json.dumps(
+            {"version": ".".join(map(str, setup.MIN_ENGINE)), "archs": [89]}))
+        (self.root / "engine" / setup.EXE).write_bytes(b"old")
+        with mock.patch.dict(setup.os.environ, {acquisition.ENV: "1"}):
+            eng, _ = quiet(setup.get_prebuilt, setup.PREBUILT_URL, {"arch": 89}, "gpu")
+        self.assertEqual(eng, self.root / "engine")
+
 
 class Requirements(unittest.TestCase):
     def test_every_package_is_pinned(self):
@@ -442,9 +452,12 @@ class Requirements(unittest.TestCase):
         lines = setup.requirement_lines()
         legacy = sorted(setup.PY_PACKAGES) + ["nvidia-cublas==13.0.2.14"]
         deps = {"markupsafe", "certifi", "charset-normalizer", "idna", "urllib3", "colorama"}
-        # the packages it has stay as they are; only truststore (#3722: the operating system's certificates) is new, and it is wanted
-        self.assertEqual(self.pip(legacy, lines, installed=deps)[0], ['truststore==0.10.5; python_version >= "3.10"'])
+        # the packages it has stay as they are; only what is new and wanted is installed: zstandard (the Mac converters read the .strata manifest with it, 0.2.26)
+        # and truststore (#3722: the operating system's certificates)
+        self.assertEqual(self.pip(legacy, lines, installed=deps)[0], ['zstandard==0.25.0', 'truststore==0.10.5; python_version >= "3.10"'])
         deps.add("truststore")
+        self.assertEqual(self.pip(legacy, lines, installed=deps)[0], ['zstandard==0.25.0'])
+        deps.add("zstandard")
         self.assertEqual(self.pip(legacy, lines, installed=deps)[0], [])
         missing = [p for p in legacy if p != "psutil"]                         # an older list without psutil
         ran, _ = self.pip(missing, lines, installed=deps)

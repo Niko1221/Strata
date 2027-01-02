@@ -21,7 +21,10 @@ test('HTTP gateway lists all models, routes both protocols exactly, and isolates
   const config={beginner:{...engine.beginner,contextLength:'32k'},expert:engine.expert.map(p=>({id:p.id,value:p.id==='ctx.length'?'32K':p.value})),extra:{headroom:'shared'}};
   const hardware=(await call('/api/hardware')).body;
   const a=await call('/api/runtime/load',{variantId:'qwen38-q4_k_m',gpuIds:hardware.gpus.map(g=>g.id??`${g.vendor}:${g.index}`),config,executionMode:'multiple'});assert.equal(a.status,200,JSON.stringify(a.body));
-  const b=await call('/api/runtime/load',{variantId:'qwen36-q4_k_m',gpuIds:[],config,executionMode:'multiple'});assert.equal(b.status,200,JSON.stringify(b.body));
+  const noGPU=await call('/api/runtime/load',{variantId:'qwen36-q4_k_m',gpuIds:[],config,executionMode:'multiple'});
+  assert.equal(noGPU.status,409);
+  assert.match(noGPU.body.error,/detected GPU/);
+  const b=await call('/api/runtime/load',{variantId:'qwen36-q4_k_m',gpuIds:[hardware.gpus[1].id],config,executionMode:'multiple'});assert.equal(b.status,200,JSON.stringify(b.body));
   const list=(await call('/v1/models')).body.data;assert.equal(list.length,2);assert.deepEqual(new Set(list.map(i=>i.id)),new Set([a.body.instance.apiModelId,b.body.instance.apiModelId]));
   assert.equal((await call('/v1/chat/completions',{model:'missing',messages:[{role:'user',content:'hello'}]})).status,409);
   assert.equal((await call('/v1/messages',{messages:[{role:'user',content:'hello'}]})).status,409);
@@ -39,7 +42,7 @@ test('HTTP gateway lists all models, routes both protocols exactly, and isolates
   await call(`/api/runtime/${a.body.instance.id}/unload`,{});
   assert.equal((await call('/v1/models')).body.data[0].id,b.body.instance.apiModelId);
   assert.equal((await call('/api/runtime')).body.instances.length,1);
-  const switched=await call('/api/runtime/load',{variantId:'qwen38-q4_k_m',gpuIds:[],config});assert.equal(switched.status,200,JSON.stringify(switched.body));
+  const switched=await call('/api/runtime/load',{variantId:'qwen38-q4_k_m',gpuIds:[hardware.gpus[0].id],config});assert.equal(switched.status,200,JSON.stringify(switched.body));
   assert.equal(switched.body.state.instances.length,1);assert.equal(switched.body.state.instances[0].variantId,'qwen38-q4_k_m');assert.equal(switched.body.state.defaultId,switched.body.instance.id);
   const legacy=await call('/api/models/qwen36-q4_k_m/load',{});assert.equal(legacy.status,200,JSON.stringify(legacy.body));
   assert.equal((await call('/v1/models')).body.data.length,1);assert.equal((await call('/api/runtime')).body.instances[0].variantId,'qwen36-q4_k_m');

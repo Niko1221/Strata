@@ -13,11 +13,14 @@
 
 namespace strata::kernels {
 
+constexpr float kSamplerMinTemperature = 1e-4f;
+inline bool sampler_temperature_greedy(float t) { return !(t >= kSamplerMinTemperature); }
+
 struct SamplerParams {
     int top_k = 20;              // sampled path: 1..64 as given; 0 (off) or more than 64 keep the widest list, 64
     float top_p = 0.95f;         // 1.0 disables the filter
     float min_p = 0.0f;          // 0 disables; keeps tokens with p >= min_p * p_max (a prefix of the top_k list)
-    float temperature = 1.0f;    // <= 0 means greedy
+    float temperature = 1.0f;    // <= 0, NaN, or below kSamplerMinTemperature means greedy (sampler_temperature_greedy)
     int min_keep = 1;            // top_p keeps at least this many
     int penalty_last_n = 0;      // 0 disables; the window over `history` to count occurrences in
     float penalty_repeat = 1.0f;

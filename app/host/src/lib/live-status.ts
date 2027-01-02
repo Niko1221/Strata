@@ -7,6 +7,7 @@ import { tr } from './i18n';
  * show something that stopped being true.
  */
 export interface StatusFrame {
+  requestId?: string;
   seq: number;
   phase: string;
   code: string;
@@ -26,27 +27,38 @@ const emit = () => listeners.forEach(fn => fn());
 export function applyStatusFrame(sessionId: string, raw: Record<string, unknown>, now = Date.now()): boolean {
   const seq = Number(raw.seq);
   const phase = String(raw.phase ?? '');
-  const current = frames.get(sessionId);
+  const requestId = typeof raw.requestId === 'string' ? raw.requestId : undefined;
+  const current = statusOf(sessionId, requestId);
+  const local = raw.type !== 'status' && raw.inferred === true;
   if (Number.isFinite(seq) && current && seq < current.seq) return false;
   if (phase === 'idle' || !phase) { const had = frames.delete(sessionId); if (had) emit(); return had; }
   frames.set(sessionId, {
-    seq: Number.isFinite(seq) ? seq : (current?.seq ?? 0) + 1,
+    requestId,
+    seq: Number.isFinite(seq) ? seq : (current?.seq ?? 0) + (local ? 0 : 1),
     phase, code: String(raw.code ?? phase), text: String(raw.text ?? ''),
     args: raw.args && typeof raw.args === 'object' ? raw.args as Record<string, unknown> : undefined,
     tokens: typeof raw.tokens === 'number' ? raw.tokens : undefined,
-    elapsedMs: Number(raw.elapsedMs) || 0, receivedAt: now,
+    elapsedMs: Number(raw.elapsedMs) || 0,
+    receivedAt: current && phase === current.phase && current.code === (raw.code ?? phase) &&
+      current.args?.target === (raw.args as StatusFrame['args'])?.target && current.tokens === raw.tokens &&
+      current.args?.bytes === (raw.args as StatusFrame['args'])?.bytes ? current.receivedAt : now,
   });
   emit();
   return true;
 }
 
-export function clearStatus(sessionId: string) { if (frames.delete(sessionId)) emit(); }
-export const statusOf = (sessionId: string | null | undefined): StatusFrame | null => (sessionId ? frames.get(sessionId) ?? null : null);
+export function clearStatus(sessionId: string, requestId?: string) {
+  if (statusOf(sessionId, requestId) && frames.delete(sessionId)) emit();
+}
+export function statusOf(sessionId: string | null | undefined, requestId?: string): StatusFrame | null {
+  const frame = sessionId ? frames.get(sessionId) : undefined;
+  return frame && (!requestId || requestId === frame.requestId) ? frame : null;
+}
 
-export function useLiveStatus(sessionId: string | null | undefined): StatusFrame | null {
+export function useLiveStatus(sessionId: string | null | undefined, requestId?: string): StatusFrame | null {
   return useSyncExternalStore(
     fn => { listeners.add(fn); return () => { listeners.delete(fn); }; },
-    () => statusOf(sessionId),
+    () => statusOf(sessionId, requestId),
     () => null,
   );
 }
@@ -103,4 +115,44 @@ export function statusWords(frame: StatusFrame, rotation = 0): string {
 export function elapsedText(startedAt: number, now: number): string {
   const total = Math.max(0, Math.round((now - startedAt) / 1000));
   return total < 60 ? `${total}s` : `${Math.floor(total / 60)}m ${String(total % 60).padStart(2, '0')}s`;
+}
+
+/** Formats turn duration with hours when >= 60 minutes ("1h 09m" instead of "69m 27s"). */
+export function formatTurnElapsed(startedAt: number, now: number): string {
+  const total = Math.max(0, Math.round((now - startedAt) / 1000));
+  if (total < 3600) return elapsedText(startedAt, now);
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  return `${h}h ${String(m).padStart(2, '0')}m`;
+}
+
+export interface LiveStatusContext {
+  stageTitle?: string | null;
+  completedStages?: number;
+  enginePhase?: string | null;
+  tps?: number | null;
+  stalledSec?: number;
+  hasContent?: boolean;
+  hasReasoning?: boolean;
+}
+
+/**
+ * Resolves the user-facing status phrase with live engine/stage awareness so active GPU prefill
+ * or multi-step work shows concrete stage feedback instead of passive "Waiting for the model…".
+ */
+export function activeStatusWords(frame: StatusFrame, rotation = 0, ctx: LiveStatusContext = {}): string {
+  if (ctx.stalledSec && ctx.stalledSec >= 45 && frame.phase === 'waiting') {
+    return tr('No activity for {0}s', [ctx.stalledSec]);
+  }
+  if ((frame.phase === 'answering' || frame.code === 'answering') && ctx.hasContent === false && ctx.hasReasoning) {
+    return tr('Thinking…');
+  }
+  if (frame.phase === 'waiting' && frame.code === 'model-working') {
+    if (ctx.enginePhase === 'prompt' || ctx.enginePhase === 'prefill') return tr('Reading context…');
+    if (ctx.stageTitle) return `${ctx.stageTitle}…`;
+    if ((ctx.completedStages && ctx.completedStages > 0) || (ctx.enginePhase && ctx.enginePhase !== 'idle' && ctx.enginePhase !== 'unavailable')) {
+      return tr('Generating next step…');
+    }
+  }
+  return statusWords(frame, rotation);
 }

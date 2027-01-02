@@ -14,5 +14,6 @@
  "pic13": "The picture files could not be downloaded. Try again.",
  "pic14": "Picture files ready",
  "pic15": "Load the model again to read pictures.",
- "pic16": "Picture reading is ready."
+ "pic16": "Picture reading is ready.",
+ "pic17": "The model did not start with picture reading on this computer, so it started without it. Pictures stay off until you load it again with more memory free."
 }

@@ -30,13 +30,22 @@ bool vhead_bitplane_enabled();
 
 /// Build a lossless bit-plane view from a device Q8_0 (ggml_type == 8) or Q6_K (ggml_type == 14) output.weight
 /// matrix of shape [n_out, n_in] (n_in must be a multiple of 256). Returns nullptr if unsupported or OOM.
-BitplaneHeadHandle* vhead_bitplane_create(int ggml_type, const void* d_weights, int n_in, int n_out);
+/// `runtime_max_rows` (0 = compile-time cap) sizes scratch buffers via WindowWidthContract so a single wide
+/// binary pays zero extra scratch overhead on narrow runs.
+BitplaneHeadHandle* vhead_bitplane_create(int ggml_type, const void* d_weights, int n_in, int n_out,
+                                          int runtime_max_rows = 0);
 
 /// Free all device buffers owned by `h`. Safe on nullptr.
 void vhead_bitplane_destroy(BitplaneHeadHandle* h);
 
 /// Approximate VRAM bytes held by `h` (for diagnostics / accounting).
 size_t vhead_bitplane_bytes(const BitplaneHeadHandle* h);
+
+#ifdef STRATA_Q4_LITE
+/// Every row's logit for `T` tokens (1..8) from the 4-bit planes of a Q6_K handle: `logits[t * n_out + row]`.
+/// Used for the DFlash2 draft head (#12732): approximate logits for draft selection; exact head still verifies.
+bool vhead_bitplane_logits(const BitplaneHeadHandle* h, const void* x_q8_1, int T, float* logits, void* stream);
+#endif
 
 /// Exact greedy argmax over all `n_out` vocabulary rows for `T` tokens (`1 <= T <= 16`).
 /// `x_q8_1` holds `T` contiguous rows of `n_in / 32` `block_q8_1` structs (matching `native_quantize_q8_1`).

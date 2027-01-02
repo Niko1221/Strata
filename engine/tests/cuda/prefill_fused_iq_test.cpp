@@ -507,6 +507,45 @@ void own_only_check(const Pair& p, const Err& ev, const Err& ef, bool sample) {
         throw std::runtime_error(std::string(p.name) + ": the fused path is further from FP32 than the int8-rounded model (no-MMQ rule)" + where);
 }
 
+bool signed_iq_down(ggml_type t) {
+    return t == GGML_TYPE_IQ2_XXS || t == GGML_TYPE_IQ2_XS || t == GGML_TYPE_IQ2_S ||
+           t == GGML_TYPE_IQ3_XXS || t == GGML_TYPE_IQ3_S;
+}
+
+// Isolate down from gate/up rounding. Read the actual signed int8 H and its
+// two FP32 scales per 64 values, then multiply by ggml's dequantized rows.
+void check_down(const Pair& p, const Geo& geo, const FusedBufs& fb, const std::vector<std::vector<uint8_t>>& blobs,
+                const std::vector<int32_t>& ids, const std::vector<int32_t>& slot, const std::vector<float>& y) {
+    const size_t stride = fused::act_bytes(1, FF);
+    std::vector<uint8_t> h(slot.size() * stride);
+    ck(cudaMemcpy(h.data(), fb.ha.p, h.size(), cudaMemcpyDeviceToHost), "download H");
+    std::vector<float> x(FF), weight(FF);
+    double err2 = 0, ref2 = 0, got2 = 0, dot = 0, max_abs = 0;
+    for (size_t i = 0; i < slot.size(); i += 127) {
+        const size_t row = slot[i];
+        for (int k = 0; k < FF; ++k) {
+            const uint8_t* block = h.data() + row * stride + (k / 64) * 80;
+            float scale;
+            std::memcpy(&scale, block + 64 + 4 * ((k / 32) & 1), sizeof(scale));
+            x[k] = (int8_t) block[k % 64] * scale;
+        }
+        for (int o = 0; o < N; ++o) {
+            ggml_get_type_traits(p.d)->to_float(blobs[ids[i]].data() + geo.down_off + o * geo.d_row, weight.data(), FF);
+            double ref = 0;
+            for (int k = 0; k < FF; ++k) ref += (double) x[k] * weight[k];
+            const double got = y[row * N + o], delta = got - ref;
+            err2 += delta * delta;
+            ref2 += ref * ref;
+            got2 += got * got;
+            dot += ref * got;
+            max_abs = std::max(max_abs, std::fabs(delta));
+        }
+    }
+    const double rel = std::sqrt(err2 / ref2), cosine = dot / std::sqrt(ref2 * got2);
+    std::printf("  down alone: max abs %.8g  rel L2 %.8g  cosine %.12f\n", max_abs, rel, cosine);
+    if (!(rel < 1e-5 && cosine > 0.999999)) throw std::runtime_error("down differs from ggml reference");
+}
+
 // part 1: against the double-precision reference
 void reference_part(const Pair& p, cudaStream_t s, int T = 256, int E = 64, int ZERO = 77) {
     const Geo geo(p);
@@ -553,6 +592,8 @@ void reference_part(const Pair& p, cudaStream_t s, int T = 256, int E = 64, int 
     const std::vector<int32_t> slot = download_i(fb.slot, (size_t) rows), fsrc = download_i(fb.src, (size_t) rows);
     for (int64_t i = 0; i < rows; ++i)
         if (fsrc[(size_t) slot[(size_t) i]] != (int32_t) (i / K)) throw std::runtime_error("group: slot/src disagree");
+
+    if (signed_iq_down(p.d)) check_down(p, geo, fb, host, ids, slot, y_f);
 
     // the reference, an expert at a time on all cores
     std::vector<float> ref((size_t) rows * N), ref2((size_t) rows * N);   // ref2: the same with the kernels' int8 rounding
@@ -1142,11 +1183,25 @@ int main(int argc, char** argv) {
             // UD-Q6_K_XL's layers (and UD-Q5_K_XL's one Q6_K layer): STRATA_PF_FUSED_Q6K=1 on CUDA sm_80+ (opt-in); MMQ = the K-quant library.
             // Named with "+" so the _kq entry's --only="K / Q" does not take it
             {GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, "Q6_K + Q8_0"},
+            // q4_lite (kKqDownGeo, STRATA_PF_FUSED_KQD): Q4_K / Q5_K gate/up with Q4_K down. Named with "+" so _kq's --only="K / Q" does not take them on non-q4_lite builds
+            {GGML_TYPE_Q4_K, GGML_TYPE_Q4_K, "Q4_K + Q4_K"},       {GGML_TYPE_Q5_K, GGML_TYPE_Q4_K, "Q5_K + Q4_K"},
             // Gyro-S (TQK6 gate/up, TQK7 down) and Gyro-M (TQ2_T both): STRATA_PF_FUSED_TQ=1 on CUDA sm_80+ (opt-in); MMQ = the overlay's trellis
             // instances; the ids are agentionai's (the pinned ggml.h has no enumerators for them)
             {(ggml_type) 145, (ggml_type) 146, "TQK6 + TQK7"},       {(ggml_type) 144, (ggml_type) 144, "TQ2_T + TQ2_T"},
+            {GGML_TYPE_IQ3_S, GGML_TYPE_IQ2_XXS, "IQ down IQ2_XXS"},
+            {GGML_TYPE_IQ3_S, GGML_TYPE_IQ2_XS, "IQ down IQ2_XS"},
+            {GGML_TYPE_IQ3_S, GGML_TYPE_IQ2_S, "IQ down IQ2_S"},
+            {GGML_TYPE_IQ3_S, GGML_TYPE_IQ3_XXS, "IQ down IQ3_XXS"},
+            {GGML_TYPE_IQ3_S, GGML_TYPE_IQ3_S, "IQ down IQ3_S"},
             // NVFP4 (ModelOpt packs: gate/up and down NVFP4, the blob's tail = the per-expert scales); STRATA_PF_FUSED=1 as the test sets it; CUDA sm_80+; against the reference alone
-            {GGML_TYPE_NVFP4, GGML_TYPE_NVFP4, "NVFP4 / NVFP4"}};
+            {GGML_TYPE_NVFP4, GGML_TYPE_NVFP4, "NVFP4 / NVFP4"},
+            // Qwen4 UD-IQ3_XXS on Turing (STRATA_PF_FUSED_SM75: the IQ3_S / IQ4_XS / Q4_K downs)
+            {GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S, "IQ3_XXS / IQ3_S"}, {GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_XS, "IQ3_S / IQ4_XS"},
+            {GGML_TYPE_IQ4_XS, GGML_TYPE_Q4_K, "IQ4_XS / Q4_K"},
+            // Qwen4 R5c pairs: UD-Q3_K_XL (24 IQ3_S / Q4_K layers) & UD-Q4_K_S / UD-Q4_K_M / UD-Q5_K_S (8 IQ4_XS / Q5_K layers)
+            {GGML_TYPE_IQ3_S, GGML_TYPE_Q4_K, "IQ3_S / Q4_K"}, {GGML_TYPE_IQ4_XS, GGML_TYPE_Q5_K, "IQ4_XS / Q5_K"},
+            // Qwen4 UD-Q4_K_XL (the K-quant downs, STRATA_PF_FUSED_KQ=1)
+            {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, "Q4_K / Q5_K"}, {GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, "Q4_K / Q6_K"}, {GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, "Q5_K / Q6_K"}};
         const char* only = nullptr;   // --only=NAME: the pairs whose name contains NAME
         for (int i = 1; i < argc; ++i)
             if (std::strncmp(argv[i], "--only=", 7) == 0) only = argv[i] + 7;
@@ -1195,16 +1250,22 @@ int main(int argc, char** argv) {
             if (only ? std::string(p.name).find(only) == std::string::npos : p.gu == GGML_TYPE_Q4_K || p.gu == GGML_TYPE_Q5_K) continue;
             // the i-quant / Q8_0 and Q8_0 / Q8_0 pairs run only when --only names them (ctest prefill_fused_iq_test_q8d / _q8gu), so every
             // other entry runs what it ran
-            if (!only && ((p.d == GGML_TYPE_Q8_0 && !kq_gu(p)) || tq_type(p.gu) || nvfp4_pair(p))) continue;   // (and the trellis pairs: _tq; the NVFP4 pair: _nvfp4)
+            if (!only && (signed_iq_down(p.d) || (p.d == GGML_TYPE_Q8_0 && !kq_gu(p)) || tq_type(p.gu) || nvfp4_pair(p))) continue;   // (and the trellis pairs: _tq; the NVFP4 pair: _nvfp4)
             if (!fused::native_supported((int) p.gu, (int) p.d)) {
                 // the Q2_0 / Q2_0 pair is the Turing opt-in's (STRATA_PF_FUSED_SM75=1; the only pair set up there) or, on sm_80+,
                 // STRATA_PF_FUSED_Q2N=1's: skip what this device does not take (--only=NAME still insists)
                 const bool turing_pair = p.gu == GGML_TYPE_Q2_0 && p.d == GGML_TYPE_Q2_0;
                 const bool q50_pair = p.d == GGML_TYPE_Q5_0;   // (STRATA_PF_FUSED_Q50=1 only: off by default on CUDA and gfx12)
+                // the Qwen4 kKqDownGeo pairs above (Turing's set + R5c IQ3_S/Q4_K & IQ4_XS/Q5_K; sm_80+ takes them only where kKqDownGeo / KQD / KQP set them up):
+                // on sm_80+ skipped where not set up, also under --only (ctest _kq's "K / Q").  Exactly these pairs, so the other IQ-down entries still fail loudly
+                const bool dn_pair = (p.gu == GGML_TYPE_IQ3_XXS && p.d == GGML_TYPE_IQ3_S) || (p.gu == GGML_TYPE_IQ3_S && p.d == GGML_TYPE_IQ4_XS) ||
+                                     ((p.gu == GGML_TYPE_IQ4_XS || p.gu == GGML_TYPE_IQ3_S) && p.d == GGML_TYPE_Q4_K) ||
+                                     (p.gu == GGML_TYPE_IQ4_XS && p.d == GGML_TYPE_Q5_K) ||
+                                     ((p.gu == GGML_TYPE_Q4_K || p.gu == GGML_TYPE_Q5_K) && (p.d == GGML_TYPE_Q5_K || p.d == GGML_TYPE_Q6_K));
                 int major = 0;
                 (void)cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0);
                 major = strata::cc_major_of(major);   // (STRATA_EMULATE_CC=75 on a bigger card: the pairs Turing has no kernels for are skipped as on the real card)
-                if ((major < 8 || turing_pair || q50_pair) && (!only || turing_only)) { std::printf("%s: not set up on this device (skipped)\n", p.name); continue; }
+                if (((major < 8 || turing_pair || q50_pair) && (!only || turing_only)) || (dn_pair && major >= 8)) { std::printf("%s: not set up on this device (skipped)\n", p.name); continue; }
                 throw std::runtime_error(std::string(p.name) + ": not covered by the native kernels");
             }
             ++pairs_run;

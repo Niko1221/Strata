@@ -21,6 +21,7 @@
 #pragma once
 
 #include "strata/kernels/qsa.hpp"
+#include "strata/kernels/window_limits.hpp"
 #include "strata/kernels/qsa_decode_attn.hpp"
 
 #include <cstdint>
@@ -82,6 +83,15 @@ inline uint64_t kv_stream_map_bytes(int64_t n_slots) { return (uint64_t) n_slots
 /// Every block evicted: page table all -1, slots free, counters zero.
 void kv_stream_reset(const KvStreamMap& m, void* stream);
 
+/// Maximum query rows that can safely share one `kv_stream_resolve` + attention pass without overflowing `n_slots`.
+/// Each query can touch at most `ceil(cap / page_size) + 2` distinct blocks (selected cells plus boundary blocks).
+inline int kv_stream_max_rows_per_chunk(int64_t n_slots, int64_t cap, int64_t page_size) {
+    if (n_slots <= 0 || cap <= 0 || page_size <= 0) return 1;
+    const int64_t blocks_per_q = (cap + page_size - 1) / page_size + 2;
+    const int64_t rows = n_slots / blocks_per_q;
+    return rows > 1 ? (int) rows : 1;
+}
+
 /// Make every block named by the selections of `n_q` queries resident (ids [n_q][cap], width from
 /// steps[q * kStepCount + kStepWidth]). Capturable. `n_slots` must hold the distinct blocks of one call
 /// (n_q x (cap / page_size + 2)); a call that cannot sets ctl[3] (see `kv_stream_counters`).
@@ -89,17 +99,20 @@ void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const Kv
                        const int32_t* ids, const int32_t* steps, int64_t n_q, int64_t cap, const QsaShapes& s,
                        void* stream);
 
-/// Multi-slot grouped KV resolve: resolves up to kKvResolveMaxGroups distinct streamed slots in
-/// one resolve launch (`grid = ng`) and one copy launch (`grid = (copy_x, ng)`). Every group in `g` MUST name a
-/// distinct KvStreamMap (cross-slot disjointness) and satisfy `ntok[i] * max_pages_per_q <= map[i].n_slots`.
-inline constexpr int kKvResolveMaxGroups = 8;
+/// Multi-slot grouped KV resolve: resolves up to kKvResolveMaxBatchGroups distinct streamed slots in
+/// chunks of at most kKvResolveMaxGroups per kernel launch (`grid = chunk_ng` / `grid = (copy_x, chunk_ng)`),
+/// keeping per-kernel argument structs strictly <= 2048 B while scaling smoothly across C8/C16/C32/C64 batches.
+/// Every group in `g` MUST name a distinct KvStreamMap (cross-slot disjointness) and satisfy
+/// `ntok[i] * max_pages_per_q <= map[i].n_slots`.
+inline constexpr int kKvResolveMaxGroups = kWindowMaxT < 16 ? kWindowMaxT : 16;
+inline constexpr int kKvResolveMaxBatchGroups = kWindowMaxT <= 64 ? kWindowMaxT : 64;
 struct KvResolveGroups {
-    KvStreamMap  map[kKvResolveMaxGroups] = {};
-    QsaAttnPools slots[kKvResolveMaxGroups] = {};
-    KvHostPools  host[kKvResolveMaxGroups] = {};
-    int fmt[kKvResolveMaxGroups] = {};
-    int first[kKvResolveMaxGroups] = {};
-    int ntok[kKvResolveMaxGroups] = {};
+    KvStreamMap  map[kKvResolveMaxBatchGroups] = {};
+    QsaAttnPools slots[kKvResolveMaxBatchGroups] = {};
+    KvHostPools  host[kKvResolveMaxBatchGroups] = {};
+    int fmt[kKvResolveMaxBatchGroups] = {};
+    int first[kKvResolveMaxBatchGroups] = {};
+    int ntok[kKvResolveMaxBatchGroups] = {};
     int ng = 0;
 };
 

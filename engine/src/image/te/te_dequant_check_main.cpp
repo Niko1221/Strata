@@ -156,7 +156,7 @@ int main(int argc, char** argv) {
         uint64_t bad = 0;
         for (auto& [type, t] : tally) {
             std::printf("type %-6s: %3d tensors, %llu values, %llu mismatches, device decode %.1f GB/s of f16\n",
-                        strata::ggml_type_name(type), t.tensors, (unsigned long long) t.values,
+                        strata::gguf_type_name(type), t.tensors, (unsigned long long) t.values,
                         (unsigned long long) t.mismatches, t.dev_s > 0 ? t.values * 2 / t.dev_s / 1e9 : 0.0);
             bad += t.mismatches;
         }

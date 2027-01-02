@@ -5,6 +5,7 @@ import json
 import os
 import socket
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -12,7 +13,8 @@ from unittest import mock
 from strata_cli.launch import settings as S
 from strata_cli.launch import runner as R
 from strata_cli.launch.catalog import Catalog
-from strata_cli.launch.runner import LaunchError, Runner
+from strata_cli.launch.runner import Cancelled, LaunchError, Runner
+from strata_control.profiles import ProfileError
 from tests.terminal.launch_support import HW_12, Home, catalog
 
 
@@ -96,6 +98,64 @@ class FailedStart(unittest.TestCase):
             with self.assertRaises(LaunchError):
                 r.start()
         self.assertEqual(calls, ["stop", "cleanup"])
+
+    def test_stopping_a_load_ends_the_background_host(self):
+        """Ctrl+C with --no-tui, and Stop on the screens: the host is detached, so only a stop ends it, also when it is created after the stop was asked for."""
+        for how in (KeyboardInterrupt, Cancelled):
+            with self.subTest(how=how.__name__):
+                r = self.runner()
+                r.config_path = None
+                asked, created, ended = threading.Event(), threading.Event(), threading.Event()
+                self.addCleanup(asked.set)
+                self.addCleanup(ended.set)
+
+                def press(event):
+                    if event.text.startswith("Loading the model"):
+                        if how is KeyboardInterrupt:
+                            raise KeyboardInterrupt
+                        r.cancel.set()
+
+                def start(name, wait=0):                     # the engine files are checked first; the host comes after that
+                    asked.wait(20)
+                    created.set()
+                    ended.wait(20)
+                    return {}
+
+                def stop(name, timeout=0):
+                    asked.set()
+                    if not created.is_set():
+                        raise ProfileError("runtime is not managed or is stopped", 3)
+                    ended.set()
+                r.emit_cb = press
+                with mock.patch("strata_control.runtime.status", return_value={"state": "stopped"}), \
+                     mock.patch.object(Runner, "check_port_free"), \
+                     mock.patch("strata_control.runtime.start", side_effect=start), \
+                     mock.patch("strata_control.runtime.stop", side_effect=stop), \
+                     mock.patch("strata_control.runtime.cleanup"):
+                    with self.assertRaises(how):
+                        r.start()
+                    self.assertTrue(ended.is_set(), "the host was left running")
+
+    def test_a_second_ctrl_c_does_not_leave_the_model_loading(self):
+        """The stop is sent before anything is waited for: here every wait is cut short by a Ctrl+C, the first and the second."""
+        r = self.runner()
+        r.config_path = None
+        started, stopped = threading.Event(), threading.Event()
+        self.addCleanup(stopped.set)
+
+        class Pressed(threading.Event):
+            def wait(self, timeout=None):
+                started.wait(20)
+                raise KeyboardInterrupt
+        with mock.patch("strata_control.runtime.status", return_value={"state": "stopped"}), \
+             mock.patch.object(Runner, "check_port_free"), \
+             mock.patch.object(R, "threading", mock.Mock(Event=Pressed, Thread=threading.Thread)), \
+             mock.patch("strata_control.runtime.start", side_effect=lambda n, wait=0: started.set() or stopped.wait(20)), \
+             mock.patch("strata_control.runtime.stop", side_effect=lambda n, timeout=0: stopped.set()), \
+             mock.patch("strata_control.runtime.cleanup"):
+            with self.assertRaises(KeyboardInterrupt):
+                r.start()
+        self.assertTrue(stopped.is_set(), "the second press left the host running")
 
 
 class FolderChangeMovesNothing(unittest.TestCase):
@@ -291,6 +351,21 @@ class ReusedDataLine(unittest.TestCase):
         r, cfg = self.runner(["--pack", str(self.base / "o" / "packs" / "x")], model_path=str(self.base / "docs"))
         r.say_reused_data(cfg)
         self.assertEqual(r.said, [])
+
+    def test_no_already_stored_line_when_pack_was_freshly_prepared_in_this_run(self):
+        import time
+        other = self.base / "other-data" / "packs" / "x"
+        other.mkdir(parents=True)
+        now = time.time()
+        # Freshly prepared in this run -> mtime >= started_at -> must not say "already stored"
+        r_fresh, cfg = self.runner(["--pack", str(other)], model_path=str(self.base / "docs"), data_dir=str(self.base / "c08-data"))
+        r_fresh.say_reused_data(cfg, started_at=now - 10.0)
+        self.assertEqual(r_fresh.said, [])
+        # Pre-existing pack -> mtime < started_at -> still says "already stored"
+        r_old, cfg2 = self.runner(["--pack", str(other)], model_path=str(self.base / "docs"), data_dir=str(self.base / "c08-data"))
+        r_old.say_reused_data(cfg2, started_at=now + 60.0)
+        self.assertEqual(len(r_old.said), 1)
+        self.assertIn("already stored in", r_old.said[0].lower())
 
 
 if __name__ == "__main__":

@@ -154,8 +154,8 @@ class TestCompatibility(StoreCase):
         self.assertIn("linux-x86_64", reasons[0])
 
     def test_a_backend_that_is_not_committed_to_on_a_platform_is_refused(self):
-        """Windows SYCL and Intel Macs are explicitly not supported, not merely untested."""
-        ok, why = C.backend_supported("sycl", "windows-x86_64")
+        """Intel Macs (and SYCL on a Mac) are explicitly not supported, not merely untested; Windows SYCL is committed to since Ling on Intel ships."""
+        ok, why = C.backend_supported("sycl", "macos-arm64")
         self.assertFalse(ok)
         self.assertIn("not a supported combination", why)
         ok, why = C.backend_supported("metal", "macos-x86_64")

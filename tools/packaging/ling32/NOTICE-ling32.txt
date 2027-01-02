@@ -1,0 +1,11 @@
+Strata engine for Ling-3.2-Air (strata-ling32)
+
+This program runs the Ling-3.2-Air model in Strata's own .strata format.  It does not link llama.cpp or ggml (the package check looks for ggml in the program).
+
+Model: Ling-3.2-Air by inclusionAI (https://huggingface.co/inclusionAI/Ling-3.2-air), under the terms of its model card.
+MTP sidecar (Ling-3.2-Air-MTP.strata): derived from the MTP (multi-token prediction) layer of inclusionAI/Ling-3.2-air
+(Hugging Face revision ff099487f6f57165e6fa9386ad61fddfafc78b76), licensed MIT as declared in the model card; re-encoded with Strata's codecs.
+The sidecar carries the same text in its Section 0 manifest key "license" {spdx, text, attribution}.
+
+Third-party libraries that travel in this package (the CUDA / ROCm runtime libraries the program imports, the Microsoft Visual C++ runtime on Windows) keep their own licences:
+see the notices folder of the Strata release.

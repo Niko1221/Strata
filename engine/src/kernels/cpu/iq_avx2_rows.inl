@@ -86,9 +86,9 @@ inline void row_dot(const uint8_t* row, int nblocks, const block_q8_K* const* y,
     for (int i = 0; i < nblocks; ++i) {
         const uint8_t* blk = row + (size_t) i * Fmt32<TY>::bytes;
         rows_ahead(blk, pf);
-        // EX: independent integer accumulators a token (A of them) cut the dependent madd+add chain from eight steps to 8/A -
-        // few tokens have too little else in flight to hide it (integer sums, the same bits)
-        constexpr int A = EX ? (NT == 1 ? 4 : NT == 2 ? 2 : 1) : 1;
+        // Independent integer accumulators per token (A of them) cut the dependent madd+add / vpdpwssd chain from eight
+        // steps to 8/A for small NT (integer sums are associative, so 0-ULP bit-exact for both EX and Default).
+        constexpr int A = NT == 1 ? 4 : NT == 2 ? 2 : 1;
         __m256i acci[NT][A];
         for (int t = 0; t < NT; ++t)
             for (int a = 0; a < A; ++a) acci[t][a] = _mm256_setzero_si256();

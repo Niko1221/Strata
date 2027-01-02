@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import statistics
 import subprocess
 import sys
@@ -29,6 +30,7 @@ import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+REPO_ROOT = ROOT.parent if (ROOT.parent / "README.md").is_file() else ROOT
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from ab_engine import wait_ready  # noqa: E402
 
@@ -99,15 +101,55 @@ SESSIONS = [
 ]
 
 
+_SKIP_DIRS = frozenset({".git", "node_modules", "__pycache__", ".pytest_cache", "dist", "build"})
+
+
+def _resolve_corpus_path(arg: str) -> Path:
+    """Resolve a corpus target across terminal/, repo root, engine/, and tools/ (#10607)."""
+    candidates = [ROOT / arg, REPO_ROOT / arg, REPO_ROOT / "engine" / arg, ROOT / "tools" / arg]
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    raise FileNotFoundError(
+        f"agent_turns_bench corpus file {arg!r} not found under {REPO_ROOT} or {ROOT}; "
+        "run this benchmark from a Strata source checkout")
+
+
+def _python_grep(root: Path, pattern: str) -> list[str]:
+    """Fallback regex grep when running outside a git work tree (#10607)."""
+    rx = re.compile(pattern)
+    hits: list[str] = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d not in _SKIP_DIRS)
+        for fn in sorted(filenames):
+            p = Path(dirpath) / fn
+            try:
+                raw = p.read_bytes()
+            except OSError:
+                continue
+            if b"\x00" in raw[:4096]:
+                continue
+            rel = p.relative_to(root).as_posix()
+            for lineno, line in enumerate(raw.decode("utf-8", errors="replace").splitlines(), 1):
+                if rx.search(line):
+                    hits.append(f"{rel}:{lineno}:{line}")
+                    if len(hits) > 200:
+                        return hits
+    return hits
+
+
 def tool_result(tool: str, arg: str) -> str:
     if tool == "read_file":
-        lines = (ROOT / arg).read_text(encoding="utf-8", errors="replace").splitlines()
+        lines = _resolve_corpus_path(arg).read_text(encoding="utf-8", errors="replace").splitlines()
         text = "\n".join(lines[:2000])
         return text + (f"\n... (truncated: lines 1-2000 of {len(lines)})" if len(lines) > 2000 else "")
     if tool == "grep":
-        r = subprocess.run(["git", "-C", str(ROOT), "grep", "-n", "-I", "-E", arg], capture_output=True, text=True,
+        r = subprocess.run(["git", "-C", str(REPO_ROOT), "grep", "-n", "-I", "-E", arg], capture_output=True, text=True,
                            encoding="utf-8", errors="replace")
-        lines = r.stdout.splitlines()
+        if r.returncode in (0, 1):
+            lines = r.stdout.splitlines()
+        else:
+            lines = _python_grep(REPO_ROOT, arg)
         return "\n".join(lines[:200]) + (f"\n... ({len(lines) - 200} more lines)" if len(lines) > 200 else "")
     raise ValueError(tool)
 

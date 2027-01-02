@@ -3,6 +3,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { removeLast, stopFirst } from './helpers/scratch.mjs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { build, transform } from 'esbuild';
@@ -29,7 +30,7 @@ test('#6516 Popover outside-click check ignores clicks inside a portaled modal d
       name: 'stub',
       setup(b) {
         b.onResolve({ filter: /^(\.\/ui|\.\.\/lib\/i18n|\.\.\/lib\/overlay-place)$/ }, args => ({ path: args.path, namespace: 'stub' }));
-        b.onLoad({ filter: /.*/, namespace: 'stub' }, () => ({ contents: 'export const tr = x => x; export const IconBtn = () => null; export const measureFrame = () => ({ scale: 1, viewport: { width: 1280, height: 800 } });', loader: 'js' }));
+        b.onLoad({ filter: /.*/, namespace: 'stub' }, () => ({ contents: 'export const tr = x => x; export const IconBtn = () => null; export const measureFrame = () => ({ scale: 1, viewport: { width: 1280, height: 800 } }); export const placeAnchored = () => ({ left: 16, top: 64, maxHeight: 600 });', loader: 'js' }));
       },
     }],
   });
@@ -163,8 +164,7 @@ test('#6516 visible conversation thread orders user messages and helper replies 
 });
 
 test('#6516 idle-parent follow-up tracks helper replies and supports per-helper interrupt without stopping parent', async t => {
-  const dir = mkdtempSync(join(tmpdir(), 'strata-idle-helper-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 3 }));
+  const dir = removeLast(t, mkdtempSync(join(tmpdir(), 'strata-idle-helper-')));
 
   const rpcs = [];
   const followListeners = new Map();
@@ -194,15 +194,19 @@ test('#6516 idle-parent follow-up tracks helper replies and supports per-helper 
     env: process.env,
     startRuntimeImpl: async () => fakeRuntime,
   });
+  stopFirst(t, () => bridge.close());
   // Seed a persisted parent session and live runtime (parent chat is idle: no active turn).
   const dbg = bridge._debug();
   dbg.sessionMap['chat-idle'] = { sessionId: 'parent-sess-1', cwd: dir };
   // Inject runtime via a minimal helper check using startRuntimeImpl path or direct state check:
   // Verify through real bridge messageHelper + stopHelper when rt is active:
   const bridgeSrc = readFileSync(new URL('../server/agent/agent-bridge.mjs', import.meta.url), 'utf8');
-  assert.match(bridgeSrc, /function watchIdleHelper\(c, runtime, parentSessionId, helperId\)/);
+  assert.match(bridgeSrc, /function watchIdleHelper\(c, runtime, parentSessionId, helperId, messageId\)/);
+  assert.match(bridgeSrc, /followSession\(runtime\.gw,/);
   assert.match(bridgeSrc, /await interruptChild\(rt, idle\.parentSessionId, id\)/);
   assert.match(bridgeSrc, /subagents\/interruptByParent/);
+  const rowSrc = readFileSync(new URL('../src/components/SubagentRow.tsx', import.meta.url), 'utf8');
+  assert.match(rowSrc, /<p>\{tr\(a\.description\)\}<\/p>/);
   // Also verify helper-idle when no runtime is alive (parent idle & Harness stopped) gives actionable explanation
   await assert.rejects(
     () => bridge.messageHelper({ chatId: 'chat-idle', helperId: 'child-9', text: 'Follow up' }),

@@ -30,20 +30,25 @@ static inline void hcf_apply(device float* R, device const float* inj, constant 
     }
 }
 
+#ifndef GEO_NJ
+#define GEO_NJ 10
+#endif
+
 // R' (every stream, token) -> xn.  NTH threads (128 or 256); part: 4 * 8 floats of threadgroup memory
 template <int NTH>
 static inline void hcf_norm(device const float* R, device const float* w_norm, device float* xn, constant HcfArgs& h, int ntok,
                             ushort tid, ushort sg, ushort lane, threadgroup float* part) {
-    constexpr int NV = 256 / NTH, NJ = 10;
+    constexpr int NV = 256 / NTH, MAX_NJ = GEO_NJ;
     const int n = int(h.n_embd);
+    const int nj = min(n >> 8, MAX_NJ);
     for (int t = 0; t < ntok; ++t) {
-        float v[4][NV][NJ];
+        float v[4][NV][MAX_NJ];
         for (int c = 0; c < 4; ++c) {
             device const float* r = R + (t * 4 + c) * n;
             for (int m = 0; m < NV; ++m) {
                 const int vt = int(tid) + NTH * m;
                 float ss = 0.0f;
-                for (int j = 0; j < NJ; ++j) {
+                for (int j = 0; j < nj; ++j) {
                     const float x = r[vt + 256 * j];
                     v[c][m][j] = x;
                     ss = fma(x, x, ss);
@@ -61,7 +66,7 @@ static inline void hcf_norm(device const float* R, device const float* w_norm, d
             device const float* w = w_norm + c * n;
             for (int m = 0; m < NV; ++m) {
                 const int vt = int(tid) + NTH * m;
-                for (int j = 0; j < NJ; ++j) {
+                for (int j = 0; j < nj; ++j) {
                     const int d = vt + 256 * j;
                     o[d] = v[c][m][j] * w[d] * rs;
                 }

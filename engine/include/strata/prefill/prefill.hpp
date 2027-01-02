@@ -9,6 +9,8 @@
 //
 // Requires the native weights (`--native`): every quantized projection must carry its GGUF blocks.
 #pragma once
+#include "strata/execution/runtime_policy.hpp"
+#include "strata/execution/qwen4_engine.hpp"
 
 #include <array>
 
@@ -23,9 +25,16 @@
 #include <future>
 #include <memory>
 #include <string>
+#ifdef STRATA_Q4_LITE
+#include <utility>
+#include <vector>
+#endif
 
 namespace strata::core { class PeerExperts; }
 namespace strata::kernels::cpu { class ExpertPool; }
+#ifdef STRATA_WITH_LOOP
+namespace strata::kernels { struct LoopVisit; }
+#endif
 
 namespace strata::prefill {
 
@@ -49,6 +58,10 @@ struct PrefillStats {
 namespace strata::core { class MtpDrafter; }
 namespace strata::prefill {
 
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+struct TerminalRead;   // (src/prefill/terminal.hpp)
+#endif
+
 /// HIP: one tiny BF16 and one tiny FP16 product on a private handle, so the first prompt does not pay hipBLAS's one-time
 /// library loads (about 2.5 s on an R9700); once per device, later calls wait for the first and return.  Safe to call from a
 /// thread before the expert arena loads.  STRATA_PREFILL_WARM=0 makes it a no-op.  Nothing on CUDA / SYCL.
@@ -56,6 +69,13 @@ void warm_gemm_libraries(int device);
 
 
 class Prefill {
+    operations::PrefillOp prefill_policy_{};
+    operations::PrefillSchedule schedule_{};
+    operations::PreparedPrefill prepared_;
+    operations::SelectorOp selector_op_{};
+    execution::CompiledEngine compiled_engine_{};
+    bool compiled_nvfp4_w4a4_for(int layer) const noexcept;
+    void sync_compiled_overrides() noexcept;
 public:
     /// E-9: the draft layer's K/V for prompt cells [cell0, cell0 + n) from their final residual rows `R_rows`
     /// (device) and `next_tokens` (host: the token at cell+1), in batches through this path's GEMMs and its idle
@@ -66,6 +86,23 @@ public:
     bool draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t* next_tokens, int64_t n, int64_t cell0,
                   std::string& err, const char** why = nullptr);
     Prefill();
+    explicit Prefill(const execution::RuntimePolicy& policy):Prefill(){
+        prefill_policy_=policy.prefill;
+        schedule_=policy.schedule;
+        prepared_=policy.prepared;
+        selector_op_=policy.selector;
+    }
+    explicit Prefill(const execution::CompiledEngine& engine) : Prefill(engine.plan.runtime_policy) {
+        bind_compiled_engine(engine);
+    }
+    void bind_compiled_engine(const execution::CompiledEngine& engine) {
+        prefill_policy_ = engine.plan.runtime_policy.prefill;
+        schedule_ = engine.plan.runtime_policy.schedule;
+        prepared_ = engine.plan.runtime_policy.prepared;
+        selector_op_ = engine.plan.runtime_policy.selector;
+        compiled_engine_ = engine;
+        sync_compiled_overrides();
+    }
     ~Prefill();
     Prefill(const Prefill&) = delete;
     Prefill& operator=(const Prefill&) = delete;
@@ -74,6 +111,8 @@ public:
     /// run again - with a smaller chunk when the first one did not fit.  The stage range (`set_stage`) and the
     /// callbacks stay.  The device `init` ran on must be current.
     void reset();
+    /// Redirect the prompt compute stream (and optional dequant side stream) between idle runs (#8962).
+    void set_compute_stream(void* stream, void* side_stream = nullptr);
 
     /// `host_res`: the static residency table (n_layers x n_expert, slot or -1) or null; `cache` its slots.
     /// `borrow`/`borrow_bytes`: device memory to carve every buffer from (the top slots of the expert cache,
@@ -81,14 +120,31 @@ public:
     bool init(const core::WeightTable& wt, const core::ModelGeometry& g, core::SessionState& ss,
               core::ExpertSource* src, const core::ExpertCache* cache, const int32_t* host_res, int64_t chunk,
               void* stream, std::string& err, void* borrow = nullptr, uint64_t borrow_bytes = 0,
-              bool borrow_spill = false);
+              bool borrow_spill = false, int64_t kv_stage_cells = 0);
 
     /// With borrowed buffers: lay them out again for chunks of `chunk` tokens (at most `init`'s) in `borrow` - a
     /// request lends only the slots its prompt needs.  The stream must be idle (between prompts).
     /// `tail` (>= 0, a fused layout only): the MMQ rows, in tokens, the layout holds for a chunk below the stream floor
     /// (loan_rules.hpp: a lent layout is sized for its segment's own short last chunk, not for floor - 1); -1: floor - 1.
-    bool relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::string& err, int64_t tail = -1);
+    /// `kv_stage_cells` (> 0, streamed KV only, A24.8 #11074): size the borrowed KV staging buffer to `kv_stage_cells`
+    /// cells (prompt end) instead of the full `max_context` (0 = full `q0.n_pages`).
+    bool relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::string& err, int64_t tail = -1,
+                  int64_t kv_stage_cells = 0);
+    // On the owning device, after graph capture and before lending any expert slots.
+    uint64_t prepare_residency(int64_t chunk,execution::ExecutionBudget budget);
     int64_t chunk() const;
+    /// Streamed-KV staging capacity (in cells) of the layout currently carved (0 if non-streamed or full-context).
+    int64_t kv_stage_cells() const;
+#ifdef STRATA_RTX30_CUDA
+    int64_t chunk_max() const;
+    /// Opt-in RTX 30 (STRATA_RTX30_Q4=1) spilling-card layer-major prefill auto mode (off by default).
+    static void set_rtx30_lm_auto(bool on);
+    static bool rtx30_lm_auto();
+    /// Extra device bytes needed for layer-major super-chunk `S` (matching lm_prepare::dev_bytes + slack).
+    static uint64_t lm_device_bytes(int64_t S, int64_t T, bool r_dev, bool fused_act = true);
+    /// True if current borrowed tail can hold layer-major buffers for `S` tokens with R in VRAM.
+    bool lm_borrow_fits(int64_t S, int64_t T) const;
+#endif  // STRATA_RTX30_CUDA
     /// The tail the layout in place was carved with (-1: the default, floor - 1), and the MMQ tokens a chunk below the
     /// floor may bring into it (a layout that is not fused takes any chunk it has: INT64_MAX).
     int64_t layout_tail() const;
@@ -176,10 +232,46 @@ public:
     /// slots is written over by the lender's own bytes, and a prompt pass still reading them would take the DMA.
     bool idle(std::string& err);
 
+    /// `pp_note_stg_slot` borrowed-slot safety invariant (0.1.88 / #10519):
+    /// True if a lent ExpertCache slot spanning `[rel_lo, rel_hi)` bytes from the borrowed base was written during
+    /// prefill and must be restored from host RAM/source; false guarantees the slot is 100% untouched (zero-copy restore).
+    bool borrow_slot_touched(uint64_t rel_lo, uint64_t rel_hi) const;
+#ifdef STRATA_Q4_LITE
+#if defined(STRATA_HAVE_Q4S) && defined(STRATA_XMX_SG16)
+    // Reuse the prompt stager after idle(). If handled stays false the caller
+    // issues the original slot copies. A failure can leave some slots written.
+    bool refill_q4s(core::ExpertCache& cache, int32_t first,
+                    const std::vector<std::pair<int32_t, int32_t>>& lent, bool& handled, std::string& err,
+                    bool touched_only = true, bool overlap = false,
+                    int32_t* device_map = nullptr, const int32_t* next_map = nullptr);
+    bool wait_q4s_layer(int64_t layer) const;
+    void finish_q4s_refill();
+#endif
+#endif
+    /// Clear touched-slot tracking after `refill()` has finished restoring all dirty lent slots.
+    void reset_borrow_tracking();
+#ifdef STRATA_Q4_LITE
+#if defined(STRATA_HAVE_Q4S) && defined(STRATA_XMX_SG16)
+    void begin_q4s_loan(int32_t first);
+#endif
+#endif
+    /// Highest staging slot index + 1 written since last reset (for diagnostics/telemetry).
+    int pp_stg_used_hi() const;
+
+    /// Rebinds this prompt path's target SessionState to a batch slot session (STRATA_BATCH_DIRECT_SLOT=1).
+    /// Graph-free and allocation-free: validates matching layer range, context cap, and expert k.
+    bool set_session(core::SessionState* ss, std::string& err);
+
     /// Device bytes `init` needs for a chunk of `chunk` tokens (what a borrowed region must hold).  `src`: init gets an
-    /// ExpertSource (carve picks the fused MoE layout only then).
+    /// ExpertSource (carve picks the fused MoE layout only then).  `kv_stage_cells` (> 0, A24.8 #11074): size the
+    /// streamed-KV staging pool to this prompt end instead of full `max_context`.
     static uint64_t bytes_needed(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk,
-                                 bool src = true, int64_t tail = -1);
+                                 bool src = true, int64_t tail = -1, int64_t kv_stage_cells = 0);
+
+    /// Before init, reserve a compact full-residency slab only if it leaves keep bytes free.
+    /// Returns its size or zero (unchanged layout). The caller must not lend cache slots on success.
+    uint64_t reserve_resident_slab(const core::ModelGeometry& g, const core::SessionState& ss,
+                                   int64_t chunk, uint64_t keep);
 
     /// The same without the streamed ring: what the chunk's own buffers cost.  The auto chunk scan sizes the chunk
     /// first and hands the ring what the chunk leaves over, so it needs the chunk priced on its own.
@@ -222,7 +314,13 @@ public:
 
     /// Positions [pos0, pos0 + n) holding `tokens`; `ss.ple_prev` must be the two tokens before pos0 (oldest
     /// first, -1 for none) and is advanced to the last two of these.
-    bool run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err);
+    bool run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err, bool allow_cached_images = true);
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+    /// STRATA_START_PRE: gathers the n-gram rows of the first chunk of a read that will start with `tokens` (at most `n` of them; `prev0`,
+    /// `prev1`: the two tokens before, -1 for none) on a thread, now.  run() takes them when its first chunk is a prefix of these
+    /// tokens with the same two before it, and gathers its own otherwise.  Only where the prompt path has its own buffers.
+    void prestart_ngram(const int64_t* tokens, int64_t n, int32_t prev0, int32_t prev1);
+#endif
     /// SYCL: run eligible neighboring chunks together within this request's checkpoint bounds.
     bool run_expert_window(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err,
                            int64_t next_checkpoint, int64_t checkpoint_interval, int64_t prompt_end,
@@ -243,10 +341,15 @@ public:
     /// mean of the hc streams) for the prompt rows at positions >= `first_pos`, at most `cap_rows` rows per chunk (a staging buffer of
     /// cap_rows x layers x n_embd floats is allocated at the first chunk).  After each chunk that has such rows, on_taps(taps
     /// [rows][layers][n_embd] device, rows, first position, err) runs with the stream synchronized.  clear_taps frees the staging.
-    void set_taps(const std::vector<int>& layers, int64_t first_pos, int64_t cap_rows) { tap_layers_ = layers; tap_first_ = first_pos; tap_cap_ = cap_rows; }
+    void set_taps(const std::vector<int>& layers, int64_t first_pos, int64_t cap_rows, bool block_input = false) {
+        tap_layers_ = layers; tap_first_ = first_pos; tap_cap_ = cap_rows; tap_block_ = block_input;
+    }
+    /// R9700 QSA-sparse drafter: also tap strided prompt landmarks in [0, end_pos) at every `stride`-th token.
+    void set_landmark_taps(int64_t end_pos, int stride) { tap_land_end_ = end_pos; tap_land_stride_ = stride; }
+    std::function<bool(const float* taps, int64_t rows, int64_t pos0, int stride, std::string& err)> on_landmark_taps;
     void clear_taps();
     /// Allocate the staging now (serve: so a request never fails on it): `cap_rows` rows of `layers` x `n_embd` floats.  False: the card has no room.
-    bool reserve_taps(const std::vector<int>& layers, int64_t cap_rows, int64_t n_embd, std::string& err);
+    bool reserve_taps(const std::vector<int>& layers, int64_t cap_rows, int64_t n_embd, std::string& err, bool block_input = false);
     std::function<bool(const float* taps, int64_t rows, int64_t pos0, std::string& err)> on_taps;
 
     /// Layer split: called by every stage when it has read a chunk, with the position reached, while its own state
@@ -289,6 +392,49 @@ public:
         stage_lb_ = layer_begin; stage_le_ = layer_end; next_ = next;
     }
 
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+    /// STRATA_PP_TWIN: TWO UNITS ON ONE CARD.  The layer split's pipeline with both stages on the same device: this path
+    /// runs layers [0, k) of chunk c + 1 while `second` runs layers [k, end) of chunk c, each on a stream of its own with
+    /// work buffers of its own, on the same weights, session and expert cache.  `second` is set up like a last stage:
+    /// set_lane(1), set_stage(k, -1, nullptr), init on this path's session, cache and chunk, with another stream and no
+    /// loan.  Chosen per run: a prompt of one chunk, and any read the two cannot share (twin_off), goes through this path
+    /// alone, all layers, as without it.  A chunk is handed on device to device with everything the next layer starts
+    /// from in the single unit, so that layer's kernels read the same bytes.  `on_chunk` stays on this path and is called
+    /// for the second unit's chunks, on its thread.  false and `why`: not possible here (nothing changed).  CUDA only.
+    bool set_twin(Prefill* second, int64_t k, std::string& why);
+    /// This unit's index into the scratch buffers that exist once per device (strata/core/scratch_lane.hpp): 0 for the
+    /// first unit and every other prompt path, 1 for the second.  Before `init`.
+    void set_lane(int lane) { lane_ = lane; }
+    /// True while a run goes through both units.
+    bool twin_running() const { return next_ != nullptr && next_ == twin_; }
+    /// The unit whose buffers hold the chunk `on_chunk` reports (its scratch is the one that is idle then).
+    Prefill& last_unit() { return twin_running() ? *twin_ : *this; }
+    /// The first unit is a chunk or more ahead when `on_chunk` reports a position, so a checkpoint there takes each
+    /// unit's layers when that unit is at it.  `on_twin_begin`: a run through both units starts.  `twin_part_due(done, T)`:
+    /// the first unit has queued the chunk of T tokens that ends at `done`; true asks for its part.  `on_twin_part(done,
+    /// ready)` follows in every case then, once, on the same thread: its layers' state is at `done` and its stream idle
+    /// (`ready`), or the stream failed.
+    std::function<void()> on_twin_begin;
+    std::function<bool(int64_t done, int64_t T)> twin_part_due;
+    std::function<void(int64_t done, bool ready)> on_twin_part;
+#endif
+
+#ifdef STRATA_WITH_LOOP
+    /// CYCLIC LAYER SPLIT (a looped adapter with a stage boundary inside its recurrent core): `paths[s]` is stage s's
+    /// prompt path (0 = the first) and `stage_begin[s]` its first layer.  A prompt's chunks then run the itinerary of
+    /// kernels::build_loop_itinerary: each stage reads its visits of a chunk in order, on a thread of its own, once the
+    /// visit before has handed its rows on, and starts the next chunk after its last visit of this one.  `run` on the
+    /// first path reads the prompt; `on_chunk` stays on the last.  Call after set_stage, before `init`.
+    static void set_cyclic(const std::vector<Prefill*>& paths, const std::vector<int64_t>& stage_begin,
+                           const core::ModelGeometry& g);
+
+    /// Per-request Looped adapter configuration (propagated to every stage in a layer split):
+    /// `passes == 1` bypasses the recurrent core & LoRAs for exact stock 48-layer prefill; `passes >= 2` runs the
+    /// loaded looped depth with per-token LoopCD-Hidden (`cd_omega`, optional `<think>`-span gating starting from
+    /// `in_thinking` at `pos0`). No-op when `--loop-adapter` is not loaded.
+    void set_loop_request(int passes, float cd_omega, bool cd_thinking, bool in_thinking);
+
+#endif
     /// LAYER SPLIT: `helper` is another stage's prompt path (another GPU).  A prompt of one chunk runs the stages one
     /// after the other, so while this stage reads it the helper's GPU idles: it then streams a share of this stage's
     /// non-resident experts over its own PCIe link into its own (lent) prompt buffers, computes their rows, and sends
@@ -344,6 +490,23 @@ public:
     /// when the layer-major walk does not apply (then nothing was read; the caller reads the prompts one by one).
     bool run_multi(const std::vector<Seg>& segs, std::string& err);
 
+    /// Single-prompt prefill directly into a batch slot's SessionState `dst_ss` (0-ULP bit-identical to `run()` at the
+    /// exact single-prompt M, zero `session_copy` D2D traffic; borrows main session's read-only PLE table/weights/scratch
+    /// while updating `dst_ss.ple_hist` and `dst_ss.ple_prev` in place). Single-GPU only.
+    bool run_into_slot(core::SessionState& dst_ss, const int64_t* tokens, int64_t n, int64_t pos0, std::string& err);
+
+    /// Optional per-segment chunk callback invoked by `run_suffix_batch` after each packed slice finishes its layers
+    /// (with the prefill stream synchronized), allowing followers to populate their own `slot_mtp` draft KV.
+    std::function<bool(size_t seg_idx, const float* R_rows, int64_t T, int64_t pos0, std::string& err)> on_multi_chunk;
+
+    /// Check whether `run_suffix_batch` can run `segs` on this instance without mutating any session state.
+    bool suffix_batch_can_run(const std::vector<Seg>& segs, std::string* why = nullptr) const;
+
+    /// Opt-in (STRATA_SUFFIX_BATCH_PREFILL=1): zero-extra-VRAM 0-ULP chunk-major batched suffix prefill across
+    /// multiple segments (each with its own `pos0` and `stage_ss[0]`). Runs PLE/HC/attention/router/shared-expert
+    /// per segment at exact M=S_i and runs routed MoE experts ONCE across all packed tokens in existing `m.T` buffers.
+    bool run_suffix_batch(const std::vector<Seg>& segs, std::string& err);
+
     bool layer_major_mid() const {
         const Prefill* p = this;
         while (p->next_ != nullptr) p = p->next_;
@@ -352,13 +515,14 @@ public:
 
 private:
     static uint64_t bytes_needed_impl(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk,
-                                      bool owned_pages, bool src, int64_t tail = -1);
+                                      bool owned_pages, bool src, int64_t tail = -1, bool compact = false,
+                                      int64_t kv_stage_cells = 0);
     kernels::cpu::ExpertPool* cpu_pool_ = nullptr;   ///< set_cpu_pool
     // Layer-major prefill: the super-chunk's buffers for an n-token prompt (its size, 0 = not this prompt: `why`),
     // the run, and the buffers given back after it.  `cap` (> 0): at most that many tokens (a layer split's stages
     // share one size); lm_prepare_chain sizes every stage of a split.
-    int64_t lm_prepare(int64_t n, std::string& why, int64_t cap = 0);
-    int64_t lm_prepare_chain(int64_t n, std::string& why);
+    int64_t lm_prepare(int64_t n, std::string& why, bool has_img, int64_t cap = 0);
+    int64_t lm_prepare_chain(int64_t n, std::string& why, bool has_img);
     void lm_release_chain();
     bool run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err);
     struct LmSub { int seg = 0; int64_t c0 = 0, T = 0, t0 = 0; };   ///< a sub-chunk: prompt, first token, tokens, row in the super-chunk
@@ -377,10 +541,15 @@ private:
     bool drain_pipeline(std::string& err);
 
     int64_t stage_lb_ = 0, stage_le_ = -1;
+    bool tap_block_ = false;
     std::vector<int> tap_layers_;
     std::vector<int> tap_local_;                  ///< the tapped layers this stage runs (run)
     int64_t tap_first_ = 0, tap_cap_ = 0;
     float* tap_dev_ = nullptr;
+    int64_t tap_land_end_ = 0;
+    int tap_land_stride_ = 0;
+    float* tap_land_dev_ = nullptr;
+    int64_t tap_land_cap_ = 0;
     Prefill* next_ = nullptr;
     Prefill* helper_ = nullptr;         ///< set_stage_helper
     bool single_chunk_ = false;         ///< a later stage: the prompt is one chunk (set by the stage before)
@@ -400,6 +569,43 @@ private:
     std::future<bool> next_run_;
     int hand_buf_ = 0;
 
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+    // STRATA_PP_TWIN (set_twin)
+    Prefill* twin_ = nullptr;                    ///< the first unit: the second one; next_ is it while a run goes through both
+    int64_t twin_k_ = 0;                         ///< the second unit's first layer
+    int lane_ = 0;                               ///< set_lane
+    const TerminalRead* twin_bound_ = nullptr;   ///< the second unit: the first one's consumer bound (its own is per thread)
+    int twin_l39_said_ = -1;                     ///< the second unit: the last STRATA_PF_PRUNE_L39 state it logged
+    const char* twin_off_said_ = nullptr;        ///< the reason logged last for a run on one unit
+    struct TwinHand {                            ///< what the layer loop holds between two layers, handed on with the rows
+        bool on = false;
+        bool r16 = false;                        ///< the residual is in scaled FP16 (STRATA_PF_R16)
+        bool normed = false;                     ///< the next layer's norm is in grs and xn16
+        bool xn_fp8 = false;                     ///< ... in xn16 as MXFP8 (STRATA_PF_MXFP8_HCDOWN)
+        bool inj = false;                        ///< its inject projection is made
+    } twin_hand_;
+    const char* twin_off(int64_t chunk) const;   ///< why a run in chunks of `chunk` tokens stays on one unit (nullptr: both)
+    bool twin_begin(int64_t n);                  ///< links the second unit for a run of n tokens; false: one unit
+    void twin_end();
+#endif
+
+#ifdef STRATA_WITH_LOOP
+    struct Cyc;                                       ///< set_cyclic: the itinerary and a run's progress (every stage's)
+    std::shared_ptr<Cyc> cyc_;
+    int cyc_stage_ = 0;
+    const kernels::LoopVisit* cyc_vis_ = nullptr;     ///< the visit run_impl reads (null: the stage's own layers)
+    float* cyc_out_ = nullptr;                        ///< ... its rows' hand-off (null on the final visit)
+    float* cyc_mprev_out_ = nullptr;                  ///< ... the m_prev it relays to the next visit
+    const float* cyc_mprev_in_ = nullptr;             ///< ... the m_prev relayed to it
+    const float* cyc_cd_omega_ = nullptr;             ///< ... per-token LoopCD omega slice for this chunk
+    bool loop_req_set_ = false;                       ///< true after set_loop_request()
+    bool loop_bypass_ = false;                        ///< per-request loop_passes == 1 stock 48-layer bypass
+    float loop_cd_omega_ = 0.0f;                      ///< per-request LoopCD-Hidden weight
+    bool loop_cd_thinking_ = false;                   ///< per-request <think>-only LoopCD-Hidden gating
+    bool loop_cd_in_thinking_ = false;                ///< thinking-span state at pos0 of this run/chunk
+    bool run_cyclic(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err);
+
+#endif
     bool carve(std::size_t T, void* alloc);   // the device buffers of a chunk (prefill.cpp's Alloc)
     void release();                          // the destructor's cleanup (also `reset`'s)
     struct Impl;

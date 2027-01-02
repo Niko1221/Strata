@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { previewFile, rawFile, parseCsv, createAttachments, withAttachments } from '../server/chat-files.mjs';
+import { previewFile, rawFile, parseCsv, createAttachments, stagedPdfs, withAttachments } from '../server/chat-files.mjs';
 
 const NL = String.fromCharCode(10);
 
@@ -26,6 +26,23 @@ test('previews: html and markdown as text, csv as a table, pictures and pdf as r
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+test('table truncation counts records, including quoted newlines and CR-only separators', () => {
+  const root = mkdtempSync(join(tmpdir(), 'strata-table-'));
+  try {
+    const rows = Array(500).fill('a,"two\nlines"');
+    writeFileSync(join(root, 'full.csv'), rows.join(NL) + NL);
+    const full = previewFile(root, 'full.csv', 's');
+    assert.equal(full.rows.length, 500);
+    assert.equal(full.truncated, false);
+
+    writeFileSync(join(root, 'extra.tsv'), Array(501).fill('a\tb').join('\r'));
+    const extra = previewFile(root, 'extra.tsv', 's');
+    assert.equal(extra.truncated, true);
+    assert.equal(extra.rows.length, 500);
+    assert.deepEqual(extra.rows[499], ['a', 'b']);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
 test('attach as context: the files are named in the next message once, then forgotten', () => {
   const a = createAttachments();
   a.add('c', '/p/a.html'); a.add('c', '/p/a.html'); a.add('c', '/p/with space.md');
@@ -33,4 +50,21 @@ test('attach as context: the files are named in the next message once, then forg
   assert.equal(withAttachments('improve it', a.take('c')), '@/p/a.html @"/p/with space.md" improve it');
   assert.deepEqual(a.take('c'), []); assert.equal(withAttachments('hi', []), 'hi');
   a.add('d', 'x'); assert.deepEqual(a.remove('d', 'x'), []);
+});
+
+test('a staged PDF reaches the agent with the normal file syntax only on its selected turn', () => {
+  const root = mkdtempSync(join(tmpdir(), 'strata-staged-'));
+  try {
+    const dir = join(root, '.strata', 'attachments');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'test report.pdf'), '%PDF');
+    assert.deepEqual(stagedPdfs(root, undefined), []);
+    const selected = stagedPdfs(root, ['test report.pdf', 'test report.pdf']);
+    assert.equal(selected.length, 1);
+    assert.equal(withAttachments('read this', selected), `@"${selected[0]}" read this`);
+    assert.throws(() => stagedPdfs(root, ['test report.pdf', '../other.pdf']));
+    assert.throws(() => stagedPdfs(root, ['missing.pdf']));
+    assert.throws(() => stagedPdfs(root, ['file.md']));
+    assert.deepEqual(stagedPdfs(root, []), []);
+  } finally { rmSync(root, { recursive: true, force: true }); }
 });

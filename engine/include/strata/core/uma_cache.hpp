@@ -61,4 +61,77 @@ inline uint64_t uma_pinned_complement_budget_bytes(uint64_t kv_pinned_bytes) {
     return cap > 0 ? cap : 1;
 }
 
+/// STRIX HALO 96/32 BIOS SPLIT (Windows & Linux HIP, integrated gfx1151, #9719): when the BIOS carve-out holds >= 60 GiB
+/// (`gpu_free_bytes >= 60 GiB`) while the OS sees < 40 GiB of system RAM (`host_total_bytes < 40 GiB`), and the entire
+/// expert pack (`expert_bytes`) plus 16 GiB of headroom for prefill/KV/MTP fits inside `gpu_free_bytes` with
+/// `no_prefill_borrow` active (no cache slots lent to prefill), every expert lives permanently in the dedicated GPU
+/// carve-out (`xcache`). Skipping the duplicate host RAM arena (`o.mmap_experts = true` for the one-shot startup fill
+/// into `xcache`) keeps ~20 GiB of scarce host RAM free for KV, MTP, PLE row cache and the OS instead of hitting the
+/// host RAM floor or sizing the Linux auto cache to 0 slots. A 64/64 split (`host_total_bytes >= 40 GiB`) keeps its
+/// existing shared-RAM rule.
+constexpr bool uma_carveout_all_vram_default(bool igpu_gfx1151, bool no_prefill_borrow, bool shared_arena_requested,
+                                             uint64_t host_total_bytes, uint64_t gpu_free_bytes, uint64_t expert_bytes,
+                                             uint64_t gpu_pool_free_bytes = 0) {
+    constexpr uint64_t GiB = 1ull << 30;
+    if (!igpu_gfx1151 || !no_prefill_borrow || shared_arena_requested || expert_bytes == 0) return false;
+    if (host_total_bytes == 0 || host_total_bytes >= 40 * GiB) return false;
+    const uint64_t pool_free = gpu_pool_free_bytes > gpu_free_bytes ? gpu_pool_free_bytes : gpu_free_bytes;
+    if (pool_free < 60 * GiB) return false;
+    return expert_bytes + 16 * GiB <= gpu_free_bytes;
+}
+
+/// #9719 (A19) / #12545: on a Linux 96/32 BIOS carve-out Strix Halo (`gfx1151`), the 96 GiB GPU memory is a dedicated
+/// hardware carve-out excluded from `/proc/meminfo` (`MemTotal < 40 GiB`), NOT a GTT pool competing with `MemAvailable`.
+/// Identify the 96/32 carve-out from `max(gpu_pool_free_bytes, gpu_free_bytes) >= 60 GiB` (so allocating batch slot
+/// sessions beforehand does not hide the 96 GiB pool when post-slot free dips just below 60 GiB, #12545), while still
+/// verifying `expert_bytes + 16 GiB <= gpu_free_bytes` against current free VRAM. A 64/64 split (`host_total_bytes >= 40 GiB`)
+/// keeps the standard shared-RAM clamp.
+constexpr bool uma_carveout_skip_host_ram_clamp(bool igpu_gfx1151, uint64_t host_total_bytes,
+                                                uint64_t gpu_free_bytes, uint64_t expert_bytes,
+                                                uint64_t gpu_pool_free_bytes = 0) {
+    constexpr uint64_t GiB = 1ull << 30;
+    if (!igpu_gfx1151 || expert_bytes == 0) return false;
+    if (host_total_bytes == 0 || host_total_bytes >= 40 * GiB) return false;
+    const uint64_t pool_free = gpu_pool_free_bytes > gpu_free_bytes ? gpu_pool_free_bytes : gpu_free_bytes;
+    if (pool_free < 60 * GiB) return false;
+    return expert_bytes + 16 * GiB <= gpu_free_bytes;
+}
+
+/// #8724: MiB an integrated GPU's load allocates AFTER the auto cache, out of system RAM, that the device figures do not show.  Radeon 890M (gfx1150,
+/// 64 GB, Linux, Qwen4-35B-A3B UD-Q4_K_XL, 262,144 context, MTP): MemAvailable fell 2.4-2.5 GiB from the cache's sizing to the end of the verify
+/// windows' capture (almost all of it at the first, 1-token window), against the 256 MiB kLateAllocMib prices, and the start ended 3.3 GiB under
+/// the desktop reserve.  STRATA_UMA_LATE_MIB=N sets it (0: only kLateAllocMib).
+constexpr int64_t kUmaLateAllocMib = 2560;
+inline int64_t uma_late_alloc_mib(const char* env_mib = std::getenv("STRATA_UMA_LATE_MIB")) {
+    if (env_mib != nullptr && env_mib[0] != '\0') {
+        char* end = nullptr;
+        const long long v = std::strtoll(env_mib, &end, 10);
+        if (end != env_mib && *end == '\0' && v >= 0) return (int64_t) v;
+    }
+    return kUmaLateAllocMib;
+}
+
+/// #10935: byte cap for the native-pack sizing loop on an integrated GPU whose auto cache was sized from system RAM.
+/// Using `slots * blob` (where `blob` is the floored mean layer size) can be a few KiB below the true sum of per-layer
+/// strided slot sizes when every expert fits, dropping the last expert (e.g. 10,239 of 10,240) and turning off the
+/// all-resident paths and zero-doorbell verify graph.  Pricing the cap from the actual UMA room `auto_cache_slots`
+/// itself used (`uma_free_b - reserve_b - post_cache_late_b`, or 0 when `auto_slots <= 0`) preserves the #8724 desktop
+/// and late-allocation reserves while letting all-resident packs open every slot.
+inline int64_t uma_auto_cache_cap_bytes(int64_t auto_slots, int64_t uma_free_b, int64_t reserve_b, int64_t post_cache_late_b) noexcept {
+    if (auto_slots <= 0) return 0;
+    const int64_t kept = reserve_b + (post_cache_late_b > 0 ? post_cache_late_b : 0);
+    return uma_free_b > kept ? (uma_free_b - kept) : 0;
+}
+
+/// #8724: the byte cap of the native-pack sizing loop, which walks the profile's pairs with each layer's own slot size.  `asked_budget`: the
+/// slots asked for, priced at the largest slot (an explicit --expert-cache N); `free_room`: the device's free figure less what stays free;
+/// `uma_cache_b`: the bytes an integrated GPU's auto sizing gave the cache, -1 when that sizing did not run.  With auto the device figure is
+/// the cap, except on an integrated GPU, whose device figure is the GTT pool (nearly all of the RAM): there the UMA bytes are kept, or the
+/// loop fills the whole profile into the RAM the auto sizing left to the OS.
+inline uint64_t native_cache_cap_bytes(bool auto_cache, uint64_t asked_budget, uint64_t free_room, int64_t uma_cache_b) {
+    if (!auto_cache) return asked_budget < free_room ? asked_budget : free_room;
+    if (uma_cache_b >= 0) return (uint64_t) uma_cache_b < free_room ? (uint64_t) uma_cache_b : free_room;
+    return free_room;
+}
+
 }  // namespace strata::core

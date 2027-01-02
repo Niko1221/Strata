@@ -1,0 +1,70 @@
+/* One preview at the same aspect ratio as the exported image. */
+.snapshot {
+  width: min(568px, calc(100vw - 24px - env(safe-area-inset-left) - env(safe-area-inset-right)));
+  max-width: none;
+  max-height: calc(100vh - 24px);
+  max-height: calc(100dvh - 24px - env(safe-area-inset-top) - env(safe-area-inset-bottom));
+  overflow: auto;
+  overscroll-behavior: contain;
+  color: var(--st-ink);
+  background: var(--st-surface);
+  border: 1px solid var(--st-line);
+  box-shadow: var(--st-sh-pop);
+  padding: clamp(14px, 3vw, 22px);
+  border-radius: var(--st-r-lg);
+  font-size: var(--st-fs-md);
+}
+.snapshot::backdrop { background: rgb(10 14 18 / .44); }
+.snapshot-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.snapshot-head h2 { font-size: var(--st-fs-lg); font-weight: 620; margin: 0; letter-spacing: -.025em; }
+.snapshot-head button { flex-shrink: 0; margin-inline-end: -6px; }
+.snapshot-card {
+  display: block;
+  width: 100%;
+  height: auto;
+  margin: 12px 0;
+  border-radius: var(--st-r-md);
+  outline: 1px solid var(--st-line);
+  outline-offset: -1px;
+}
+.snapshot label { display: flex; align-items: center; gap: 8px; min-height: 38px; cursor: pointer; }
+.snapshot input { width: 17px; height: 17px; margin: 0; accent-color: var(--st-ink); }
+.snapshot p { margin: 4px 0 0; color: var(--st-ink-muted); font-size: var(--st-fs-sm); overflow-wrap: anywhere; }
+.snapshot p[data-error] { color: var(--st-danger-text); }
+.snapshot-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-block: 14px 0; }
+.snapshot-actions .st-btn { flex: 1 1 auto; height: 40px; padding: 0 11px; gap: 6px; font-size: var(--st-fs-sm); }
+.snapshot-actions [aria-busy="true"] { cursor: progress; opacity: .7; }
+.snapshot-text .snapshot-actions { display: block; }
+.snapshot-text .snapshot-actions .st-btn { width: 100%; }
+.snapshot-text textarea { min-height: 7em; }
+.snapshot-actions .snapshot-primary { background: var(--st-ink); color: var(--st-surface); }
+.snapshot-actions .st-btn.snapshot-primary:hover:not(:disabled) { background: var(--st-ink-soft); }
+.snapshot textarea { margin-top: 12px; height: auto; width: 100%; padding: 10px 12px; resize: vertical; font-size: 16px; }
+@media (max-width: 470px), (pointer: coarse) {
+  .snapshot label, .snapshot-head button, .snapshot-actions .st-btn { min-height: 44px; }
+  .snapshot-head button { min-width: 44px; }
+}
+@media (max-width: 470px) {
+  .snapshot-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .snapshot-actions .st-btn { padding: 0 5px; }
+  .snapshot-actions[data-odd] .snapshot-primary { grid-column: 1/-1; }
+}
+@media (min-width: 650px) and (max-height: 520px) {
+  .snapshot[open]:not(.snapshot-text) {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(235px, 40%);
+    grid-template-rows: auto auto auto auto 1fr;
+    column-gap: 18px;
+    width: min(748px, calc(100vw - 24px - env(safe-area-inset-left) - env(safe-area-inset-right)));
+    padding: 14px;
+  }
+  .snapshot-head { grid-column: 1/-1; }
+  .snapshot-card { grid-area: 2 / 1 / 7 / 2; align-self: start; margin-block: 4px; }
+  .snapshot-actions { gap: 6px; margin-top: 10px; }
+  .snapshot-actions .st-btn { padding: 0 6px; min-height: 40px; }
+  .snapshot textarea, .snapshot p { grid-column: 2; }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .snapshot[open] { animation: snapshot-in var(--st-dur) var(--st-ease); }
+  @keyframes snapshot-in { from { opacity: 0; transform: translateY(5px); } }
+}

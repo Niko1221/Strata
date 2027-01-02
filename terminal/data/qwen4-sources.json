@@ -1,0 +1,9 @@
+{
+ "note": "Download sources for Qwen4-35B-A3B (Qwen4-35B-A3B-Compact / Balanced / Ultra.strata, the PLE-Q4 / PLE-Q8_0 .gguf tables, -MTP.strata, -Vision.strata, -Loop.safetensors and tokenizer/*). THE RELEASE SWITCH is the word `released`: true (0.2.26, flipped for the release) = the family is in every model list and these sources are used; false = the model is not published, the sources below are ignored, and the family is offered only for files on the disk, a source set by hand (STRATA_QWEN4_SOURCE, the config key qwen4_source) or STRATA_QWEN4_SHOW=1. The three sources hold the same files, byte for byte (size and SHA-256 are pinned in strata_control/qwen4_family.py and checked whichever host served a file): the Hugging Face repo and its copies on ModelScope (www.modelscope.ai, www.modelscope.cn). All three are public repos: no key, no token. The order they are tried in is the person's Download source setting (auto = the three are measured at download time and the fastest goes first; see strata_control/qwen4_hosts.py). Never the owner's R2 bucket: it is internal only.",
+ "released": true,
+ "sources": [
+  {"kind": "http", "site": "huggingface", "base": "https://huggingface.co/strata-engine/Qwen4-35B-A3B-Strata/resolve/main"},
+  {"kind": "http", "site": "modelscope.cn", "base": "https://www.modelscope.cn/models/strata-engine/Qwen4-35B-A3B-Strata/resolve/master"},
+  {"kind": "http", "site": "modelscope.ai", "base": "https://www.modelscope.ai/models/strata-engine/Qwen4-35B-A3B-Strata/resolve/master"}
+ ]
+}

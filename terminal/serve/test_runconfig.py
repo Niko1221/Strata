@@ -62,8 +62,14 @@ class Apply(unittest.TestCase):
                 runconfig.apply(CFG, changes)
         with self.assertRaises(ValueError):                              # one bad value: nothing is applied
             runconfig.apply(CFG, {"fit_max_tokens": True, "sampling.top_k": 0})
-        with self.assertRaises(ValueError):
-            runconfig.apply({**CFG, "vision": {"gpu": True}}, {"lazy_load": True})
+
+    def test_lazy_load_with_vision(self):
+        vision = {"gpu": True}
+        new, changed = runconfig.apply({**CFG, "vision": vision, "idle_unload_s": 60}, {"lazy_load": True})
+        self.assertEqual(changed, ["lazy_load"])
+        self.assertIs(new["lazy_load"], True)
+        self.assertEqual(new["vision"], vision)
+        self.assertEqual(new["idle_unload_s"], 60)
 
     def test_view(self):
         v = runconfig.view({**CFG, "args": CFG["args"] + ["--vram-reserve-mib", "1500"]}, "x/strata-q2_0.json")
@@ -159,6 +165,50 @@ class Http(unittest.TestCase):
         for el in ("cfg-card", "cfg-form", "cfg-save", "cfg-msg"):
             self.assertIn(f'id="{el}"', html)
         self.assertIn('fetch("config", {method: "POST", headers: headers(true)', js)
+
+
+class PpFloorTokS(unittest.TestCase):
+    """#12541: configurable pp_floor_tok_s (run config + STRATA_PP_FLOOR_TOK_S env + replicas/split propagation)."""
+
+    def test_config_and_env_parsing(self):
+        import os
+        from unittest import mock
+        from serve.server import PP_FLOOR_TOK_S, pp_floor_tok_s
+
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("STRATA_PP_FLOOR_TOK_S", None)
+            self.assertEqual(pp_floor_tok_s({}), PP_FLOOR_TOK_S)
+            self.assertEqual(pp_floor_tok_s({"pp_floor_tok_s": None}), PP_FLOOR_TOK_S)
+            self.assertEqual(pp_floor_tok_s({"pp_floor_tok_s": 0}), PP_FLOOR_TOK_S)
+            self.assertEqual(pp_floor_tok_s({"pp_floor_tok_s": 1100}), 1100.0)
+        with mock.patch.dict(os.environ, {"STRATA_PP_FLOOR_TOK_S": "900"}):
+            self.assertEqual(pp_floor_tok_s({}), 900.0)
+            self.assertEqual(pp_floor_tok_s({"pp_floor_tok_s": 1200}), 1200.0)
+        with mock.patch.dict(os.environ, {"STRATA_PP_FLOOR_TOK_S": "0"}):
+            self.assertEqual(pp_floor_tok_s({}), PP_FLOOR_TOK_S)
+        for bad in (-1, -0.5, True, False, "fast", float("inf"), float("nan")):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                pp_floor_tok_s({"pp_floor_tok_s": bad})
+        with mock.patch.dict(os.environ, {"STRATA_PP_FLOOR_TOK_S": "not-a-num"}), self.assertRaises(ValueError):
+            pp_floor_tok_s({})
+
+    def test_runconfig_editable_and_propagation(self):
+        from serve.replicas import ReplicaEngine
+        from serve.split import SplitEngine
+        from strata_cli.launch.runner import WEB_SETTINGS_KEYS
+
+        new, changed = runconfig.apply(CFG, {"pp_floor_tok_s": 1100})
+        self.assertEqual(changed, ["pp_floor_tok_s"])
+        self.assertEqual(new["pp_floor_tok_s"], 1100)
+        reset, changed = runconfig.apply(new, {"pp_floor_tok_s": None})
+        self.assertEqual(changed, ["pp_floor_tok_s"])
+        self.assertNotIn("pp_floor_tok_s", reset)
+        for bad in (-5, True, "50"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                runconfig.apply(CFG, {"pp_floor_tok_s": bad})
+        self.assertIn("pp_floor_tok_s", WEB_SETTINGS_KEYS)
+        self.assertIn("pp_floor_tok_s", ReplicaEngine.PROPAGATE)
+        self.assertIn("pp_floor_tok_s", SplitEngine.PROPAGATE)
 
 
 if __name__ == "__main__":

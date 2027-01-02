@@ -21,6 +21,17 @@ test('the group heading: Control\'s title for Qwen, the model\'s catalog title f
     assert.doesNotMatch(engineGroupTitle(g, catalog), /shape:/);
 });
 
+test('one engine (owner 2026-12-14): without a catalog title the q4_lite engine group is named after its model on NVIDIA, Intel and Mac, never q4_lite; AMD keeps the shape name', () => {
+  const eng = backend => ({ version: '0.1.80', backend, platform: 'x', folder: 'f', active: true, bytes: 1 });
+  for (const backend of ['cuda', 'sycl', 'metal']) {
+    const title = engineGroupTitle({ family: 'shape:q4_lite', shape: 'q4_lite', title: null, engines: [eng(backend)] }, null);
+    assert.equal(title, 'Qwen4-35B-A3B', backend);
+    assert.doesNotMatch(title, /q4[-_]lite/i, backend);
+  }
+  assert.equal(engineGroupTitle({ family: 'shape:q4_lite', shape: 'q4_lite', title: null, engines: [] }, null), 'Qwen4-35B-A3B', 'no engine listed: the model name');
+  assert.equal(engineGroupTitle({ family: 'shape:q4_lite', shape: 'q4_lite', title: null, engines: [eng('hip')] }, null), 'q4_lite', 'AMD keeps the shape name');
+});
+
 test('switch and delete take a shape family and pass it to Control; anything else is still refused', async () => {
   const calls = [];
   const control = { useEngine: async a => { calls.push(['use', a]); return { status: 'switched' }; }, removeEngine: async a => { calls.push(['remove', a]); return { status: 'deleted' }; } };
@@ -34,13 +45,12 @@ test('switch and delete take a shape family and pass it to Control; anything els
 
 test('the page: Control\'s title when it has one (no change for an install without shape engines), the catalog-derived one otherwise', () => {
   const page = read(new URL('../src/components/SettingsEngine.tsx', import.meta.url), 'utf8');
-  assert.match(page, /\{groups\.length > 1 \? <h3 className="engine-group__title">\{group\.title \? tr\(group\.title\) : engineGroupTitle\(group, native\?\.catalog\?\.families\)\}<\/h3> : null\}/);
+  assert.match(page, /group.title \? tr\(group.title\) : engineGroupTitle\(group, native\?\.catalog\?\.families\)/);
+  assert.match(page, /title\(review.group\)/);
+  assert.match(page, /models\(review.group\)/);
 });
 
-test('the Use dialog (owner 11-09): a shape group says "{model} runs on engine {version} from its next start." with the group title; Strata keeps its sentence', () => {
-  const page = read(new URL('../src/components/SettingsEngine.tsx', import.meta.url), 'utf8');
-  assert.match(page, /const useGroup = use \? groups\.find\(g => g\.family === use\.family\) : undefined;/);
-  assert.match(page, /useGroup\?\.family\.startsWith\('shape:'\) \? tr\("\{0\} runs on engine \{1\} from its next start\. Your models and settings stay as they are\. You can switch back at any time\.", \[engineGroupTitle\(useGroup, native\?\.catalog\?\.families\), use\?\.version \?\? ''\]\) : tr\("Models you start from now on run on engine \{0\}\. Your models and settings stay as they are\. You can switch back at any time\."/);
+test('existing translated shape explanations remain available', () => {
   // the words as the person reads them, with the owner's example
   const en = JSON.parse(read(new URL('../src/locales/engine-en.json', import.meta.url), 'utf8'));
   const key = Object.keys(en).find(k => en[k] === '{0} runs on engine {1} from its next start. Your models and settings stay as they are. You can switch back at any time.');

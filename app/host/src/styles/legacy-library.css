@@ -1,0 +1,17 @@
+.legacy-version {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  min-width: 0;
+}
+.legacy-version > .select {
+  width: auto;
+  max-width: 100%;
+  min-width: 0;
+  min-height: 32px;
+  font-size: var(--st-fs-sm);
+}
+.legacy-models .library-row__buttons .st-btn--icon:only-child { min-width: 0; }
+.run-toolbar-summary > .model-logo { display: grid; align-items: center; flex: none; }
+.managed-models__actions:has(> .muted) { flex-shrink: 1; }

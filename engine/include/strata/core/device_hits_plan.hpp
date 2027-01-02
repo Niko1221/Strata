@@ -26,6 +26,150 @@ inline bool device_hits_env_on(const char* env) {
     return env != nullptr && std::atoi(env) != 0;
 }
 
+inline bool device_pcie_fill_env_on(const char* env) {
+    return env != nullptr && std::atoi(env) != 0;
+}
+
+/// Opt-in `STRATA_BATCH_U70` (default off): extends `STRATA_DEVICE_PCIE_FILL` (U70 on-device lookup+fill +
+/// `doorbell_publish_skip` + `h_dev_skip_[k]`) to batch windows (`batch_rec == true`).
+inline bool batch_u70_env_on(const char* env) {
+    return env != nullptr && env[0] != '\0' && std::atoi(env) != 0;
+}
+
+/// Resolve solo vs batch U70 enablement from (`STRATA_DEVICE_PCIE_FILL`, `STRATA_BATCH_U70`):
+///   - Both unset / "0"              -> solo=false, batch=false (stock)
+///   - PCIE_FILL=1, BATCH_U70 unset  -> solo=true,  batch=false (solo-only behavior)
+///   - PCIE_FILL=1, BATCH_U70=1      -> solo=true,  batch=true
+///   - PCIE_FILL unset, BATCH_U70=1  -> solo=false, batch=true
+///   - PCIE_FILL=0, BATCH_U70=1      -> solo=false, batch=false (explicit disable respected)
+inline void resolve_pcie_fill_modes(const char* pcie_fill_env, const char* batch_u70_env, bool& solo_on,
+                                    bool& batch_on) {
+    const bool pf_set = (pcie_fill_env != nullptr && pcie_fill_env[0] != '\0');
+    const bool pf_explicit_off = pf_set && std::atoi(pcie_fill_env) == 0;
+    solo_on = pf_set && !pf_explicit_off;
+    batch_on = !pf_explicit_off && batch_u70_env_on(batch_u70_env);
+}
+
+/// Optional `STRATA_DEVICE_PCIE_FILL_MAX_M` cutoff (`<= per` staging slots) for the empirical `M*` crossover
+/// against Copy-Engine DMA (`pcie_mode == 0`). Unset, empty, or negative uses the full staging capacity `per`.
+inline int device_pcie_fill_max_m_env(const char* env, int per) {
+    if (per <= 0) return 0;
+    if (env == nullptr || env[0] == '\0') return per;
+    const int m = std::atoi(env);
+    if (m < 0) return per;
+    return m < per ? m : per;
+}
+
+/// Strict eligibility predicate for `STRATA_DEVICE_PCIE_FILL=1` / `STRATA_BATCH_U70=1` (fixed-placement pinned
+/// PCIe-only miss groups, `pcie_mode == 2`, single-stage full model, zero adaptive fetch/eviction, zero CPU-mixed
+/// share, no peer/remote GPU). Defaults (`batch_u70_on = false`, `solo_env_on = true`) keep 19-arg callers identical.
+inline bool device_pcie_fill_eligible(bool env_on, bool ar_on, bool always_publish, bool batch_rec, bool tree_rec,
+                                      bool loop_on, bool no_pcie_share, bool pcie_only_share, int pcie_mode,
+                                      bool has_remote, bool has_adapt_gate, bool has_bal, bool has_peer,
+                                      bool single_stage, bool has_d_res, bool has_cache_base, bool has_host_alias,
+                                      bool has_skip, int tail_skip_rank, bool batch_u70_on = false,
+                                      bool solo_env_on = true) {
+    const bool mode_ok = batch_rec ? batch_u70_on : solo_env_on;
+    return env_on && mode_ok && !ar_on && !always_publish && !tree_rec && !loop_on && !no_pcie_share &&
+           pcie_only_share && pcie_mode == 2 && !has_remote && !has_adapt_gate && !has_bal && !has_peer &&
+           single_stage && has_d_res && has_cache_base && has_host_alias && has_skip && tail_skip_rank == 0;
+}
+
+/// Host reference of `kernels::resident_plan_pcie` (matching `expert_pool_dispatch_multi` verbatim on pinned
+/// PCIe-only fixed-placement groups with `M <= max_m` distinct misses).
+/// Returns `true` when the device can execute the group without host coordination (`*skip = ring`); returns `false`
+/// (clean fallback to host doorbell, `*skip = 0`) on any out-of-range id, unpinned miss (`host_alias_layer[e] == 0`),
+/// or `M > max_m` overflow.
+inline bool build_device_pcie_fill_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_layer,
+                                        int n_expert, uintptr_t cache_base, const unsigned long long* slot_off,
+                                        long long blob, const unsigned long long* host_alias_layer, int max_m,
+                                        int32_t* plan, long long capx, long long dst2_off) {
+    if (n_entries < 0 || n_entries > capx || k <= 0 || n_expert <= 0 || max_m < 0 || res_layer == nullptr ||
+        host_alias_layer == nullptr || plan == nullptr) {
+        return false;
+    }
+    int32_t* counts = plan;
+    int32_t* start = plan + 4;
+    int32_t* dst = start + capx + 1;
+    int32_t* tok = dst + capx;
+    const long long ptr_off = ((4 + (capx + 1) + 2 * capx) + 1) & ~1ll;
+    unsigned long long* ptr = reinterpret_cast<unsigned long long*>(plan + ptr_off);
+    unsigned long long* ptr2 = ptr + capx;
+    int32_t* start2 = plan + ptr_off + 4 * capx;
+    unsigned long long* dst2 = reinterpret_cast<unsigned long long*>(plan + dst2_off);
+
+    // Pass 1: validate every entry id, verify all missed experts are pinned (`host_alias_layer[e] != 0`),
+    // and count distinct missed experts `n_miss`.
+    int n_miss = 0;
+    for (int i = 0; i < n_entries; ++i) {
+        const int32_t e = ids[i];
+        if (e < 0 || e >= n_expert) return false;
+        if (res_layer[e] < 0) {
+            if (host_alias_layer[e] == 0ull) return false;
+            bool seen = false;
+            for (int j = 0; j < i; ++j) {
+                if (ids[j] == e) { seen = true; break; }
+            }
+            if (!seen) ++n_miss;
+        }
+    }
+    if (n_miss > max_m) return false;
+
+    // Pass 2: VRAM hit groups in first-occurrence routing order.
+    int groups = 0;
+    int entries = 0;
+    for (int i = 0; i < n_entries; ++i) {
+        const int32_t e = ids[i];
+        const int32_t slot = res_layer[e];
+        if (slot < 0) continue;
+        bool seen = false;
+        for (int j = 0; j < i; ++j) {
+            if (ids[j] == e) { seen = true; break; }
+        }
+        if (seen) continue;
+        ptr[groups] = (unsigned long long) cache_base +
+                      (slot_off != nullptr ? slot_off[slot] : (unsigned long long) slot * (unsigned long long) blob);
+        start[groups] = entries;
+        for (int m = i; m < n_entries; ++m) {
+            if (ids[m] == e) {
+                dst[entries] = m;
+                tok[entries] = m / k;
+                ++entries;
+            }
+        }
+        ++groups;
+    }
+    start[groups] = entries;
+
+    // Pass 3: pinned PCIe miss groups in first-occurrence routing order, continuing dst/tok after VRAM hits.
+    int fetches = 0;
+    for (int i = 0; i < n_entries; ++i) {
+        const int32_t e = ids[i];
+        if (res_layer[e] >= 0) continue;
+        bool seen = false;
+        for (int j = 0; j < i; ++j) {
+            if (ids[j] == e) { seen = true; break; }
+        }
+        if (seen) continue;
+        ptr2[fetches] = host_alias_layer[e];
+        start2[fetches] = entries;
+        dst2[fetches] = 0ull;   // fixed placement: staging slot only, never a VRAM cache slot
+        for (int m = i; m < n_entries; ++m) {
+            if (ids[m] == e) {
+                dst[entries] = m;
+                tok[entries] = m / k;
+                ++entries;
+            }
+        }
+        ++fetches;
+    }
+    start2[fetches] = entries;
+    counts[0] = groups;
+    counts[1] = entries;
+    counts[2] = fetches;
+    return true;
+}
+
 inline bool route_tail_renorm_env_on(const char* env) {
     return env != nullptr && std::atoi(env) != 0;
 }

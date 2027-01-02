@@ -26,7 +26,7 @@ const bundle = await build({
   bundle: true, write: false, platform: 'node', format: 'cjs', jsx: 'automatic', external: ['katex', 'katex/dist/katex.min.css'],
   plugins: [{ name: 'stub', setup(b) {
     b.onResolve({ filter: /^\.\/ui$/ }, () => ({ path: 'ui', namespace: 'test-stub' }));
-    b.onLoad({ filter: /.*/, namespace: 'test-stub' }, () => ({ contents: 'export const IconBtn = () => null; export const Btn = () => null; export const Icon = () => null;' }));
+    b.onLoad({ filter: /.*/, namespace: 'test-stub' }, () => ({ contents: 'export const Dialog = () => null; export const IconBtn = () => null; export const Btn = () => null; export const Icon = () => null;' }));
   } }],
 });
 const dir = mkdtempSync(join(tmpdir(), 'strata-crlf-'));
@@ -71,4 +71,19 @@ test('a list line the item pattern rejects is shown and passed, never an endless
     const r = render(text);
     assert.ok(r.ok, JSON.stringify(text) + ' ' + r.err.slice(0, 120));
   }
+});
+
+test('nonempty one-line code fences offer wrapping without wrapping by default', () => {
+  const output = render('```text\nhttps://example.test/' + 'a'.repeat(220) + '\n```');
+  assert.ok(output.ok, output.err);
+  const { html } = JSON.parse(output.out);
+  assert.match(html, /aria-pressed="false" aria-label="Wrap lines"/);
+  assert.doesNotMatch(html, /data-wrapped=|is-wrapped/);
+  assert.match(html, /aria-label="Copy code"/);
+});
+
+test('empty code fences do not offer wrapping', () => {
+  const output = render('```text\n \n```');
+  assert.ok(output.ok, output.err);
+  assert.doesNotMatch(JSON.parse(output.out).html, /aria-label="Wrap lines"/);
 });

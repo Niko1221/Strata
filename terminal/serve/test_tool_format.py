@@ -105,10 +105,12 @@ class Detection(unittest.TestCase):
 
 class Selection(unittest.TestCase):
     def test_shipped_templates_keep_the_class_they_had(self):
+        from serve.dsml import DsmlOutputParser
         for src in [(ROOT / "serve" / "chat_template.jinja").read_text(encoding="utf-8"),
-                    *(fixture_template(n) for n in ("fn_unsloth_ud_q4_k_xl", "fn_swift_iq3_s", "q36_ud_q4_k_xl", "ds41_ud_q8_k_xl")),
+                    *(fixture_template(n) for n in ("fn_unsloth_ud_q4_k_xl", "fn_swift_iq3_s", "q36_ud_q4_k_xl")),
                     NO_TOOLS, ODD, "", None]:
             self.assertIs(parser_for_template(src), OutputParser)
+        self.assertIs(parser_for_template(fixture_template("ds41_ud_q8_k_xl")), DsmlOutputParser)
 
     def test_json_template_gets_the_json_parser(self):
         self.assertIs(parser_for_template(HERMES), JsonOutputParser)
@@ -144,14 +146,14 @@ class UnknownPreTokenizerAtStart(unittest.TestCase):
         import io
         from serve import server
         with tempfile.TemporaryDirectory() as d:
-            t = self.pack(Path(d), "qwen4")
+            t = self.pack(Path(d), "qwen5")
             err = io.StringIO()
             with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as cm:
                 server.main(["--engine", "mock", "--tokenizer", str(t), "--port", "0"])
             self.assertEqual(cm.exception.code, 2)
-            self.assertIn("'qwen4'", err.getvalue())
+            self.assertIn("'qwen5'", err.getvalue())
             self.assertIn("so it isn't loaded", err.getvalue())
-            self.assertIn("Strata doesn't have yet ('qwen4')", err.getvalue())
+            self.assertIn("Strata doesn't have yet ('qwen5')", err.getvalue())
             self.assertIn("the model's tokenizer (", err.getvalue())
             self.assertNotIn("Traceback", err.getvalue())
 

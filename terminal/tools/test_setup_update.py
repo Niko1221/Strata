@@ -26,7 +26,7 @@ class Update(unittest.TestCase):
         rt.mkdir(parents=True)
         p = d / "strata-iq3_s.json"
         p.write_text(json.dumps({"model_name": "Qwen IQ3_S", "exe": str(d / "engine" / setup.EXE),
-                                 "args": ["--native", "x", "--mtp", str(rt)], **extra}), encoding="utf-8")
+                                 "args": ["--native", "x", "--mtp", str(rt)], "state_epoch": setup.state_epoch.CURRENT, **extra}), encoding="utf-8")
         return p
 
     def run_update(self, have, argv=()):
@@ -134,6 +134,24 @@ class Update(unittest.TestCase):
         code, up = self.run_main_update(7)           # new code came: the update ran in the new setup.py, its exit code is ours
         self.assertEqual(code, 7)
         up.assert_not_called()
+
+    def test_update_auto_refreshes_untouched_stale_config_and_skips_hand_edited(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            args = ["--native", "x", "--max-context", "65536"]
+            p_clean = self.config(root, args=list(args), args_written=list(args), state_epoch=1, user_args=["--spec", "2"])
+            p_edit = root / "strata-edited.json"
+            edited = {"model_name": "Hand Edited", "exe": str(root / "engine" / setup.EXE),
+                      "args": [*args, "--my-flag"], "args_written": list(args), "state_epoch": 1}
+            p_edit.write_text(json.dumps(edited), encoding="utf-8")
+            with mock.patch.object(setup, "refresh_untouched_config", return_value=True) as ref:
+                rc, _pip, _eng, _dv, _start, _call, out = self.run_update([p_clean, p_edit])
+        self.assertEqual(rc, 0)
+        ref.assert_called_once()
+        self.assertEqual(ref.call_args[0][0], p_clean)
+        self.assertIn("refreshed to current defaults", out)
+        self.assertIn("Hand Edited:", out)
+        self.assertIn("changed by hand", out)
 
 
 class SettingsLine(unittest.TestCase):

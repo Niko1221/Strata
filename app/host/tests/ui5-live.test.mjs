@@ -26,10 +26,17 @@ test('item 5: a number travels between two readings in a short ease-out, never p
 });
 
 const reply = (extra = {}) => ({ role: 'assistant', at: new Date(1_000_000).toISOString(), content: 'x', ...extra });
-test('item 5: during a goal the chat follows the Monitor even though the engine names another session', () => {
-  const session = { id: 'chat-a', statsAvailable: true, tokensIn: 5000, tokensOut: 400, messages: [{ role: 'user', content: 'goal' }, reply({ inputTokens: 5000, tokens: 400, tps: 41, contextMax: 65536, durationMs: 9000, reasoningMs: 3000 }), reply({ streaming: true, tokens: 120, inputTokens: 5200, reasoningStartedAt: 1_070_000 })] };
+test('a goal with a different engine session can provide speeds only when its request matches', () => {
+  const session = { id: 'chat-a', statsAvailable: true, tokensIn: 5000, tokensOut: 400, messages: [{ role: 'user', content: 'goal' }, reply({ inputTokens: 5000, tokens: 400, tps: 41, contextMax: 65536, durationMs: 9000, reasoningMs: 3000 }), reply({ streaming: true, requestId: 'goal-123', tokens: 120, inputTokens: 5200, reasoningStartedAt: 1_070_000 })] };
   const monitor = { phase: 'generating', outputTps: 47.4, context: { sessionId: 'harness-xyz', usedTokens: 9100, maxTokens: 65536 } };
+  monitor.promptTps = 404;
+  const unrelated = chatMetrics(session, monitor);
+  assert.equal(unrelated.speed, null);
+  assert.equal(unrelated.promptSpeed, null);
+  assert.equal(unrelated.used, 5320);
+  monitor.context.requestId = 'goal-123';
   const m = chatMetrics(session, monitor, 65536, 1_100_000);
+  assert.equal(m.promptSpeed, 404);
   assert.equal(m.speed, 47.4, 'the live speed comes from the Monitor');
   assert.equal(m.used, 9100, 'and so does the context in use');
   assert.equal(m.llmMs, 9000 + 100_000, 'a reply being written counts its running time');
@@ -56,5 +63,19 @@ test('items 15, 16, 17: counts on the Subagents title row, Privacy as plain text
   assert.match(bar, /title=\{visible\.length \|\| archived\.length \? "Subagents" : "No subagents recorded"\}\s+detail=\{visible\.length/); assert.ok(!/subagents-overview-summary/.test(bar), 'no second line of counts');
   assert.match(pop, /telepop__detail/);
   assert.ok(!/Icon/.test(privacy), 'no icons in Privacy');
-  assert.ok(!/>\{tr\("Latest"\)\}</.test(chat) && (chat.match(/aria-label=\{tr\("Scroll to the latest message"\)\}/g) ?? []).length === 2, 'the Latest button is a round arrow');
+  assert.ok(!/>\{tr\("Latest"\)\}</.test(chat) && (chat.match(/aria-label=\{tr\("Scroll to the latest message"\)\}/g) ?? []).length === 1 && (chat.match(/\{toLatest\}/g) ?? []).length === 2, 'the Latest button is a round arrow');
+});
+
+test('prompt processing and generation are independent and missing speeds do not reuse an older reply', () => {
+  const prior = reply({ tps: 12, promptTps: 340 });
+  const session = { id: 'chat', messages: [prior] };
+  assert.equal(chatMetrics(session, null).promptSpeed, 340);
+  session.messages.push(reply({ streaming: true, requestId: 'current' }));
+  const monitor = { phase: 'reading', outputTps: 91, promptTps: 512, context: { sessionId: 'chat', requestId: 'old' } };
+  assert.equal(chatMetrics(session, monitor).promptSpeed, null);
+  monitor.context.requestId = 'current';
+  assert.equal(chatMetrics(session, monitor).promptSpeed, 512);
+  assert.equal(chatMetrics(session, monitor).speed, null);
+  monitor.phase = 'generating';
+  assert.equal(chatMetrics(session, monitor).speed, 91);
 });

@@ -1,6 +1,6 @@
 # Install Strata
 
-This page is for anyone installing or updating Strata (version 0.2.21). Use the **desktop app** for a graphical
+This page is for anyone installing or updating Strata (version 0.2.49). Use the **desktop app** for a graphical
 interface, or the **Terminal** for `strata launch` and coding tools. Both use released engine packages. A normal
 install does not need a source checkout or a startup `.bat` file.
 
@@ -8,11 +8,25 @@ install does not need a source checkout or a startup `.bat` file.
 
 | I want | Do this |
 | --- | --- |
-| A window with chat | Download the installer from the [latest release](https://github.com/Niko1221/Strata/releases/latest) ([steps](#the-app)) |
+| A window with chat | Run `winget install Niko1221.Strata` on Windows, or download the installer from the [latest release](https://github.com/Niko1221/Strata/releases/latest) ([steps](#the-app)) |
 | The terminal, or my coding tool | Run the one-line install, then `strata launch` ([steps](#the-terminal)) |
 
-[Requirements](#what-you-need) · [Desktop app](#the-app) · [Terminal](#the-terminal) ·
+[Requirements](#what-you-need) · [Official download sources](#official-download-sources) · [Desktop app](#the-app) · [Terminal](#the-terminal) ·
 [Update](#updating) · [Files and folders](#where-things-are-stored) · [Build from source](SOURCE_INSTALL.md)
+
+## Official download sources
+
+Strata has **no standalone download website**. Obtain Strata installers, scripts, containers, and models **only** from
+these official sources:
+
+- **GitHub Releases (installers, Terminal scripts, engine packages):** [github.com/Niko1221/Strata/releases](https://github.com/Niko1221/Strata/releases/latest)
+- **Windows Package Manager (WinGet):** `winget install Niko1221.Strata`
+- **Official Docker images:** `ghcr.io/niko1221/strata` ([Docker guide](DOCKER.md))
+- **Model files:** [huggingface.co/strata-engine](https://huggingface.co/strata-engine) and the SHA-256-pinned Hugging Face and ModelScope repositories built into Strata ([Safety and privacy](SAFETY.md#how-downloads-are-checked))
+
+Third-party lookalike websites using Strata's name (such as `strata-ai[.]net`) are **not affiliated with Strata** and
+have been reported distributing malware. Verify the URL is `github.com/Niko1221/Strata` before downloading or running
+any installer.
 
 ## What you need
 
@@ -21,7 +35,7 @@ install does not need a source checkout or a startup `.bat` file.
 | Windows 10/11 or Linux x86-64 with an NVIDIA RTX GPU | Use the app or the Terminal. The engine for your card is downloaded for you. [Older NVIDIA cards](OLDER_GPUS.md) use the CUDA 12 engine. |
 | Windows or Linux x86-64 with a supported AMD Radeon | [AMD guide](AMD_HIP.md), including the card-to-package table. |
 | Linux x86-64 with Intel Arc | [Intel Arc guide](INTEL_ARC.md); install the driver/compute runtime and check model preparation requirements |
-| Apple Silicon Mac, macOS 15 or newer | [Mac guide](MAC.md). Intel Macs are not supported by the Mac package. |
+| Apple Silicon Mac, macOS 15 or newer | [Mac guide](MAC.md). macOS 15 is supported; on it the Qwen engine reads prompts more slowly (about 10x on our measurement) because a macOS 26 feature is off. Intel Macs are not supported by the Mac package. |
 | AMD Ryzen AI Max / Strix Halo | [Strix Halo guide](STRIX_HALO.md) |
 | NVIDIA DGX Spark (Linux ARM64) | [DGX Spark guide](DGX_SPARK_LINUX.md). Use the Terminal; there is no desktop app for ARM64 Linux. |
 
@@ -35,12 +49,23 @@ hardware drivers. Models and updates need an internet connection to download.
 
 ## The app
 
+**Windows (WinGet — recommended):**
+
+```powershell
+winget install Niko1221.Strata
+```
+
+WinGet verifies the installer's SHA-256 hash against Microsoft's package repository and installs Strata without browser
+SmartScreen prompts. Update later with `winget upgrade Niko1221.Strata` or inside the app.
+
+**Direct installers (Windows, Linux, Mac):**
+
 1. Open the [latest release](https://github.com/Niko1221/Strata/releases/latest).
 2. Download the one installer for your system. There is one per system, not one per graphics card:
-   - **Windows:** run `Strata-0.2.21-windows-x64-setup.exe`. It installs for your user and needs no administrator rights.
-   - **Linux:** make `Strata-0.2.21-linux-x86_64.AppImage` executable, then open it. If FUSE is unavailable, run the
+   - **Windows:** run `Strata-0.2.49-windows-x64-setup.exe`. It installs for your user and needs no administrator rights.
+   - **Linux:** make `Strata-0.2.49-linux-x86_64.AppImage` executable, then open it. If FUSE is unavailable, run the
      downloaded file with `--appimage-extract-and-run`. [Linux help](TROUBLESHOOTING.md).
-   - **Mac:** open `Strata-0.2.21-macos-arm64.dmg`, drag Strata into Applications, then open it. [Mac help](MAC.md).
+   - **Mac:** open `Strata-0.2.49-macos-arm64.dmg`, drag Strata into Applications, then open it. [Mac help](MAC.md).
 3. On Windows and Linux the installer has no engine inside. On first start the app shows the engine for your
    graphics card with its size and one **Download** button, with progress and resume. If you already downloaded the
    engine file, choose **I already have the file** and it installs without internet. The Mac file keeps its small
@@ -105,7 +130,8 @@ restart it. A restart interrupts current answers. See [all launch options](TERMI
 
 ## Updating
 
-**Desktop app:** open Settings and find the update controls, check for updates, and use the offered app or engine update.
+**Desktop app:** open Settings and find the update controls, check for updates, and use the offered app or engine update
+(on Windows with WinGet, you can also run `winget upgrade Niko1221.Strata`).
 Unload running models before replacing the engine. Your model files and settings are kept.
 
 **Terminal:**
@@ -123,6 +149,8 @@ monitor and the start screen show one quiet line when a newer engine is availabl
 In a script nothing is asked: `--yes` alone never stops a model (exit 7, nothing changed); `--stop-model` lets the update stop it
 and `--start-again` starts it again afterwards (exit 8 if it did not start again). The next Terminal command uses the updated
 Control component. The app, Control and engine have separate version numbers, so they can differ.
+Engines for specific models, such as Qwen4, are separate components with their own versions. To see which engines
+are installed, open **Settings → Engine** or run `strata components engines`.
 
 Use `strata components rollback` to return to the previous engine. See [update details](../tools/packaging/UPDATES.md).
 Source checkouts have a [separate update workflow](SOURCE_INSTALL.md#updating).
@@ -141,6 +169,12 @@ The desktop app normally proposes `Documents/Strata/Models` for a new library. T
 folders from earlier installs. Use the path shown by the app or `strata models list`, not an assumed folder name.
 `--data-dir` changes where new downloads go; it does not move existing models unless you add `--move-data`.
 See [model discovery](TERMINAL_LAUNCH.md#models-you-already-have).
+
+## Older CPUs
+
+Prebuilt x86-64 Strata engines require **AVX2, FMA, and F16C** for CPU expert kernels (Intel Haswell / 4th-gen Core 2013 or newer, AMD Excavator / Zen 2017 or newer). Older x86-64 processors (such as Intel Ivy Bridge / Xeon E5 v2, Sandy Bridge, or Nehalem) will exit at engine startup with an ISA error.
+
+Running on older CPUs is **experimental and substantially slower**. If you want to test on a pre-AVX2 CPU, build from a [source checkout](SOURCE_INSTALL.md) and pass `STRATA_ISA_FLOOR` (for example `STRATA_ISA_FLOOR=avx` or `STRATA_ISA_FLOOR=sse41`) so CMake compiles the CPU kernels for your processor's instruction set.
 
 ## More options
 

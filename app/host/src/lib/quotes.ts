@@ -16,6 +16,14 @@
  *   → Reply: what the person wrote
  *
  * One quote keeps the form above in both modes. The sources of the numbers ({n, messageId, role}) are kept with the message as data.
+ *
+ * With "Inline quotes" on (#6334, off by default), Quote keeps no card at all: it writes one line per passage into the message box itself, and the
+ * person answers right after the arrow, so each passage sits directly above its own answer and the order is the correspondence:
+ *
+ *   Quoting the assistant: [the first passage]→ Correct.
+ *   Quoting you: [the second passage]→ Agreed.
+ *
+ * The message goes out exactly as typed. The label is the app's own translated copy, so the line follows the interface language.
  */
 export const MAX_QUOTES = 8;
 export const MAX_QUOTE_CHARS = 4000;
@@ -25,7 +33,7 @@ export interface Quote { id: string; text: string; messageId: string; role: 'use
 /** The quote as it is carried: trimmed, bounded, and with the corner brackets of the form turned into other brackets so a quote cannot end itself early. */
 export function cleanQuote(text: string): string {
   const flat = String(text ?? '').replace(/\r\n?/g, '\n').replace(/\n{3,}/g, '\n\n').trim().replace(/「/g, '『').replace(/」/g, '』');
-  return flat.length > MAX_QUOTE_CHARS ? `${flat.slice(0, MAX_QUOTE_CHARS - 1).trimEnd()}…` : flat;
+  return flat.length > MAX_QUOTE_CHARS ? `${flat.slice(0, MAX_QUOTE_CHARS - 1).replace(/[\ud800-\udbff]$/, '').trimEnd()}…` : flat;
 }
 
 export function composeQuoted(quotes: readonly string[], reply: string): string {
@@ -80,4 +88,19 @@ export function addToQuotes(list: readonly Quote[], quote: Omit<Quote, 'id'> & {
   const text = cleanQuote(quote.text);
   if (!text || list.length >= MAX_QUOTES || list.some(q => q.text === text && q.messageId === quote.messageId)) return [...list];
   return [...list, { id: quote.id ?? `q_${Math.random().toString(36).slice(2, 9)}`, text, messageId: quote.messageId, role: quote.role }];
+}
+
+/** The inline line of "Inline quotes" (#6334): the source's own label, the passage between square brackets, an arrow; the answer follows the arrow. An empty passage makes no line. */
+export function inlineQuoteLine(label: string, text: string): string {
+  const passage = cleanQuote(text);
+  return passage ? `${label}: [${passage}]→` : '';
+}
+
+/** Puts an inline quote line into the draft at the caret, always on a line of its own; the answer text around the caret stays where it was, and the new caret is after the arrow. */
+export function insertInlineQuote(draft: string, caret: number, line: string): { draft: string; caret: number } {
+  const at = Math.max(0, Math.min(Math.trunc(caret) || 0, draft.length));
+  const before = draft.slice(0, at), after = draft.slice(at);
+  const lead = before && !before.endsWith('\n') ? '\n' : '';
+  const trail = after && !after.startsWith('\n') ? '\n' : '';
+  return { draft: before + lead + line + trail + after, caret: (before + lead + line).length };
 }

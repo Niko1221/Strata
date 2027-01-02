@@ -17,7 +17,7 @@ from _paths import gguf_lib
 import iq_pack                         # needs numpy + gguf_reader only: import it unguarded
 
 try:
-    _gguf = gguf_lib()                  # tools/strata_gguf.py (STRATA_GGUF_PY selects llama.cpp's gguf-py; it exits when that is not a gguf-py folder)
+    _gguf = gguf_lib()                  # tools/strata_gguf.py
     GGUFWriter, Q, quants = _gguf.GGUFWriter, _gguf.GGMLQuantizationType, _gguf.quants
 except SystemExit:
     GGUF_PY = None
@@ -30,12 +30,13 @@ def require_gguf_py(test):
     @classmethod
     def setUpClass(cls):
         if GGUF_PY is None:
-            raise unittest.SkipTest("STRATA_GGUF_PY does not name a gguf-py folder")
+            raise unittest.SkipTest("no GGUF library")
     return setUpClass
 
 
-def write_gguf(path, tensors, split=None, arch=True):
-    """`split` = (no, count, tensors): llama.cpp's gguf-split keys (0-based split.no)."""
+def write_gguf(path, tensors, split=None, arch=True, trailing=False):
+    """`split` = (no, count, tensors): llama.cpp's gguf-split keys (0-based split.no).
+    `trailing`: store every tensor with n_dims 4 and trailing singleton dims (numpy leading ones), as some community converters do."""
     writer = GGUFWriter(path, "qwen4exp")
     if not arch:                                   # a later shard of a split: no model metadata
         writer.remove_key("general.architecture")
@@ -44,6 +45,8 @@ def write_gguf(path, tensors, split=None, arch=True):
         writer.add_uint16("split.count", split[1])
         writer.add_int32("split.tensors.count", split[2])
     for name, values, kind in tensors:
+        if trailing:
+            values = np.asarray(values).reshape((1,) * (4 - np.ndim(values)) + np.shape(values))
         writer.add_tensor(name, quants.quantize(values, kind), raw_dtype=kind)
     writer.write_header_to_file()
     writer.write_kv_data_to_file()
@@ -380,7 +383,7 @@ def expert(seed, shape):
     return np.random.default_rng(seed).standard_normal((N_EXPERT, *shape)).astype(np.float32)
 
 
-def split_model(root, name="model", split_layer=True, dup=False, split_no=None, gate1=None, seed=0):
+def split_model(root, name="model", split_layer=True, dup=False, split_no=None, gate1=None, seed=0, trailing=False):
     """Writes the 4 shards; returns their paths."""
     gate1 = Q.Q8_0 if gate1 is None else gate1      # not a default arg: the module imports without gguf-py
     gu, dn = (32, 32), (32, 32)
@@ -399,7 +402,7 @@ def split_model(root, name="model", split_layer=True, dup=False, split_no=None, 
     for i, tensors in enumerate(shards):
         p = root / f"{name}-{i + 1:05d}-of-00004.gguf"
         no = split_no.get(i, i) if split_no else i
-        write_gguf(p, tensors, split=(no, 4, total), arch=i == 0)
+        write_gguf(p, tensors, split=(no, 4, total), arch=i == 0, trailing=trailing)
         paths.append(p)
     return paths
 
@@ -657,6 +660,60 @@ class SplitArtifactTests(unittest.TestCase):
             self.assertEqual((pack / "experts.bin").read_bytes(), want)
 
 
+class TrailingSingletonDims(unittest.TestCase):
+    """Community converters store every tensor with n_dims 4 and trailing 1s (nerkyor/Qwen4-35B-A3B-Agentic387:
+    token_embd [2048, 248320, 1, 1], routed experts [*, *, 256, 1]).  Model trims them once on load, so the packer
+    sees the ordinary 1-D / 2-D / 3-D shapes; a file with the official shapes loads as it always did."""
+    setUpClass = require_gguf_py(unittest.TestCase)
+
+    def test_model_trims_trailing_singletons(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            root = Path(tmp)
+            plain_dir, trail_dir = root / "plain", root / "trail"
+            plain_dir.mkdir(); trail_dir.mkdir()
+            plain = split_model(plain_dir)
+            trail = split_model(trail_dir, trailing=True)
+            raw_plain = iq_pack.G.GGUFFile(plain[1])                               # shard 1 is metadata only; the tensors start in shard 2
+            raw_trail = iq_pack.G.GGUFFile(trail[1])
+            self.assertEqual(len(raw_trail.tensors), 6)
+            self.assertTrue(all(len(t.shape) == 4 and t.shape[-1] == 1 for t in raw_trail.tensors))
+            self.assertIn([32, 32, 4, 1], [list(t.shape) for t in raw_trail.tensors])     # an expert: [*, *, 256, 1] in the real file
+            m = iq_pack.Model(trail[0])
+            for name, (g, t, mm, p) in m.where.items():
+                self.assertLessEqual(len(t.shape), 3, name)                             # no trailing 1 left
+            self.assertEqual(list(m.where["blk.0.ffn_gate_exps.weight"][1].shape), [32, 32, 4])
+            self.assertEqual(list(m.where["blk.0.ffn_gate_inp.weight"][1].shape), [32, 4])
+            self.assertEqual(list(m.where["output_norm.weight"][1].shape), [32])
+            # an official-shaped file keeps every shape untouched
+            m_plain = iq_pack.Model(plain[0])
+            for t in raw_plain.tensors:
+                self.assertEqual(list(m_plain.where[t.name][1].shape), list(t.shape), t.name)
+            for t in iq_pack.G.GGUFFile(plain[3]).tensors:
+                self.assertEqual(list(m_plain.where[t.name][1].shape), list(t.shape), t.name)
+
+    def test_pack_from_a_trailing_singleton_file_matches_the_ordinary_pack(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            root = Path(tmp)
+            plain_dir, trail_dir = root / "plain", root / "trail"
+            plain_dir.mkdir(); trail_dir.mkdir()
+            plain = split_model(plain_dir)
+            trail = split_model(trail_dir, trailing=True)
+            pa, pb = root / "pack-plain", root / "pack-trail"
+            rc, log = run_pack(plain[0], pa, "--experts-bin")
+            self.assertEqual(rc, 0, log)
+            rc, log = run_pack(trail[0], pb, "--experts-bin")                           # refused with "the index holds three" before the trim
+            self.assertEqual(rc, 0, log)
+            for name in ("index.txt", "dense.bin", "experts.bin"):
+                with self.subTest(name):
+                    self.assertEqual((pb / name).read_bytes(), (pa / name).read_bytes())
+            # the native_experts table is the same too, but its absolute shard offsets move: the extra dims make the
+            # trailing file's tensor-info header larger (the layout is otherwise identical)
+            a_lines, b_lines = ((p / "native_experts.txt").read_text().splitlines() for p in (pa, pb))
+            self.assertEqual(b_lines[0], a_lines[0])
+            keep = lambda lines: [[f[0], f[1], f[2], f[4], f[8]] for f in (ln.split() for ln in lines[1:])]
+            self.assertEqual(keep(b_lines), keep(a_lines))
+
+
 class HadamardTests(unittest.TestCase):
     """prism.hadamard (Agention's APR files) -> hadamard.txt; anything the engine cannot rotate is refused."""
     N_EMBD, N_FF = 256, 128
@@ -722,14 +779,17 @@ class V31HeaderOnlyLayoutTests(unittest.TestCase):
             m = iq_pack.Model.__new__(iq_pack.Model)
             m.where = {}
             first = None
+            first_file = None
             for s in FX.load()["sets"][set_name]["shards"]:
                 if not s["header"]:
                     continue
                 p = FX.materialize(s, Path(t) / s["name"])
                 g = G.GGUFFile(p)
                 first = first or p
+                first_file = first_file or g
                 for ti in g.tensors:
                     m.where[ti.name] = (g, ti, Map, p)
+            m.files = [first_file]                     # expert_layout reads the first shard's metadata (the in-file MTP block of Qwen4-35B-A3B, 3e862df6e8)
             return iq_pack.expert_layout(m, first)
 
     def test_gate_and_up_must_agree_ud_iq1_s_is_refused(self):

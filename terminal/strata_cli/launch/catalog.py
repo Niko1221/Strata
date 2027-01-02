@@ -9,11 +9,16 @@ words instead of guessing.
 
 from __future__ import annotations
 
+import contextlib
+import copy
+import functools
+import hashlib
 import importlib.util
 import json
 import os
 import re
 import sys
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -22,6 +27,13 @@ from strata_cli.launch import settings as S
 
 
 def _merge_families(cat: Any, families: dict) -> dict:
+    """_merged_families, worked out once per list (Catalog.one_look); a stand-in catalog without that merges every time."""
+    if getattr(type(cat), "_looked", None) is None:
+        return _merged_families(cat, families)
+    return dict(cat._looked("families", lambda: _merged_families(cat, families)))
+
+
+def _merged_families(cat: Any, families: dict) -> dict:
     """Flash-Next families plus own-path families (Qwen3.6, Hy4-Flash) so CLI/plan/resolve handle every family setup knows (works with StubCatalog and monkeypatched Catalog)."""
     all_fams = dict(families)
     try:
@@ -30,12 +42,21 @@ def _merge_families(cat: Any, families: dict) -> dict:
             all_fams.update(strata.own_families())
             s = strata.setup_module()
             if s is not None:
-                for tbl in ("OWN_PATH_FAMILIES", "HY4_FAMILIES", "INKLING_FAMILIES"):
+                for tbl in ("OWN_PATH_FAMILIES", "HY4_FAMILIES", "INKLING_FAMILIES", "LING32_FAMILIES", "NEMOCHONK_FAMILIES", "QWEN4_FAMILIES", "GLIMMER_FAMILIES", "DSV41_FAMILIES"):
                     for f, d in (getattr(s, tbl, None) or {}).items():
                         all_fams.setdefault(f, d)
     except Exception:                                  # noqa: BLE001
         pass
     return all_fams
+
+
+def _one_look(method):
+    """A Catalog method that asks for the tables and the data folder once per model: they are read once for the whole call (Catalog.one_look)."""
+    @functools.wraps(method)
+    def held(self, *args, **kw):
+        with self.one_look():
+            return method(self, *args, **kw)
+    return held
 
 
 class CatalogUnavailable(RuntimeError):
@@ -125,10 +146,24 @@ class ModelRow:
     disk_free_gb: float | None = None   # ... and what is free in the data folder's drive
     mem_verdict: str = ""         # verdict "disk": the memory verdict it replaced (fits / tight / slower), "" when the disk mark is not set
     mem_words: str = ""
+    offered: bool = True          # False: a quant 0.2.23 no longer offers (Inkling-2-Mini); it is listed only because it is installed, never recommended, never downloaded
+    update: bool = False          # installed, and the installed file is an older one than the one offered now (SQ-20 of 0.2.22 against SQv2-20): never deleted, offered on request
+    update_hint: str = ""         # a Qwen4 Compact / Balanced v2 on an AMD card the v3 file no longer fits: "v3 may run slower on this PC." (qwen4_family.tier_update_hint)
+    credit: str = ""              # the line of credit shown with the model (GSQ-RCO: "GSQ + RCO by IST Austria DASLab, Apache-2.0")
+    custom: bool = False          # a custom build: the person's own compatible .strata / .gguf files; `id` is its run config's id, `model` its base model
+    display_name: str = ""        # ... and the name they gave it
+    custom_bytes: int = 0         # ... and the size of its files (the fit figures are the base model's, scaled by this)
 
     @property
     def title(self) -> str:
+        if self.custom:
+            return f"{self.family_title} {self.display_name or self.id}"
         return f"{self.family_title} {self.model}"
+
+    @property
+    def key(self) -> tuple:
+        """What a menu row stands for: (family, model), and for a custom build the id as a third part (the official build of the same base model stays its own row)."""
+        return (self.family, self.model, self.id) if self.custom else (self.family, self.model)
 
     def without_disk(self) -> "ModelRow":
         """This row as it is when the download does fit after all (another drive, or the person's own files): the memory verdict alone."""
@@ -148,6 +183,16 @@ class ModelRow:
                 text += ". It may also run slower on this computer, because it is more than the memory holds"
             return text
         return self.words
+
+
+def pick_row(rows, s) -> "ModelRow | None":
+    """The list row these settings stand for: the custom build's own row when they name one, else the official row of (family, model)."""
+    cid = getattr(s, "custom_id", None)
+    if cid:
+        found = next((x for x in rows if getattr(x, "custom", False) and x.id == cid), None)
+        if found is not None:
+            return found
+    return next((x for x in rows if not getattr(x, "custom", False) and x.family == s.family and x.model == s.model), None)
 
 
 @dataclass
@@ -204,6 +249,16 @@ class Computer:
             return " · ".join((self._fit_name(g[0].get("name", "Apple silicon"), "", rest, width), rest))
         name = g[0].get('name', 'GPU').replace('NVIDIA GeForce ', '').replace('AMD Radeon ', '') if g else "no usable graphics card found"
         tail = (f" {g[0].get('vram_gb', 0):.0f} GB" + (f" x{len(g)}" if len(g) > 1 else "")) if g else ""
+        def short(c):
+            return str(c.get("name", "GPU")).replace('NVIDIA GeForce ', '').replace('AMD Radeon ', '')
+        if len(g) > 1 and len({(short(c), round(float(c.get("vram_gb") or 0))) for c in g}) > 1:
+            # cards that are not alike (a 7900 XT beside a 6700 XT): each kind by its own name and memory, not "<first card> x2" (QA0234 boxia)
+            kinds: dict[tuple, int] = {}
+            for c in g:
+                key = (short(c), round(float(c.get("vram_gb") or 0)))
+                kinds[key] = kinds.get(key, 0) + 1
+            name = " + ".join(f"{n} {v:.0f} GB" + (f" x{k}" if k > 1 else "") for (n, v), k in kinds.items())
+            tail = ""
         ram = f"{self.ram_gb:.0f} GB RAM" if self.ram_gb else "RAM unknown"
         disk = f"{self.disk_free_gb:,.0f} GB free" if self.disk_free_gb is not None else ""
         rest = " · ".join(x for x in (ram, disk) if x)
@@ -250,7 +305,7 @@ def install_root(explicit: str | os.PathLike | None = None, src: str | os.PathLi
 # Zero sysman) is used when it can be read, and the kernel does not always tell an ordinary user. The discrete cards are listed (the same ids as sycl/setup_intel.py; tests/terminal/test_intel_cards_029.py keeps the two in step).  An id that is not
 # here is NOT counted: it is skipped, because an Intel chip built into the processor shares this vendor id and must never be named as a card.
 # (A770: the 8 GB model shares the id of the 16 GB one, so the smaller figure is used.)
-INTEL_ARC = {"0x56a1": ("Arc A750", 8.0), "0x56a2": ("Arc A580", 8.0), "0x56a0": ("Arc A770", 8.0), "0x56a5": ("Arc A380", 6.0),
+INTEL_ARC = {"0x56a1": ("Arc A750", 8.0), "0x56be": ("Arc A750E", 8.0), "0x56a2": ("Arc A580", 8.0), "0x56a0": ("Arc A770", 8.0), "0x56a5": ("Arc A380", 6.0),
              "0x56a6": ("Arc A310", 4.0), "0x5690": ("Arc A770M", 16.0), "0xe20b": ("Arc B580", 12.0), "0xe20c": ("Arc B570", 10.0),
              "0xe223": ("Arc Pro B70", 32.0), "0xe222": ("Arc Pro B65", 32.0), "0xe221": ("Arc Pro B60", 24.0), "0xe211": ("Arc Pro B60", 24.0),
              "0xe212": ("Arc B50", 16.0)}
@@ -277,7 +332,8 @@ def _arc_entry(did: str) -> tuple[str, float] | None:
 #: Files under /sys/class/drm/cardN that hold an Intel card's own memory size in bytes, where the kernel lets an ordinary user read them
 #: (xe: the tile's physical VRAM; i915: the local memory total). A card's PCI BAR is not used: it is a power of two (a 24 GB card has a
 #: 32 GiB BAR) or a 256 MiB window.
-ARC_VRAM_FILES = ("device/tile0/physical_vram_size_bytes", "lmem_total_bytes", "device/lmem_total_bytes")
+ARC_VRAM_FILES = ("device/tile0/physical_vram_size_bytes", "device/tile0/gt0/lmem_total_bytes",
+                  "lmem_total_bytes", "device/lmem_total_bytes")
 _PCI_ADDRESS = re.compile(r"[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]")
 _SYSMAN_TOTAL: dict[str, int | None] = {}
 
@@ -312,6 +368,57 @@ def arc_vram_gb(card: Path) -> float | None:
             pci = ""
         size = _sysman_total(pci) if _PCI_ADDRESS.fullmatch(pci) else None
     return round(size / 2**30, 1) if size and size > 0 else None
+
+
+#: Intel Xe / Xe2 / Xe3 integrated GPUs (Arrow Lake, Lunar Lake, Panther Lake; U6). Kept separate from INTEL_ARC so discrete
+#: card scans (intel_arc_cards) never confuse an iGPU with a discrete card beside a B65/B70; Linux setup falls back to intel_igpu_cards()
+#: only when no discrete Arc card is present.
+INTEL_IGPU = {
+    "0x7d51": "Arc 140T", "0x7d55": "Arc Graphics", "0x7dd5": "Arc Graphics",
+    "0x64a0": "Arc 140V", "0x64b0": "Arc 130V",
+    "0xb080": "Arc B390", "0xb081": "Arc B370", "0xb082": "Arc B390", "0xb083": "Arc B365", "0xb086": "Arc Pro B390",
+}
+
+
+def intel_igpu_cards(root: str = "/sys/class/drm", meminfo_path: str = "/proc/meminfo") -> list[dict]:
+    """Supported Intel Xe/Xe2/Xe3 integrated GPUs on Linux (/sys/class/drm), reporting shared UMA memory (half of system RAM when readable)."""
+    cards: list[dict] = []
+    try:
+        entries = sorted(Path(root).glob("card[0-9]*"), key=lambda p: (len(p.name), p.name))
+    except OSError:
+        return cards
+    ram_gib = 16.0
+    try:
+        for line in Path(meminfo_path).read_text(encoding="utf-8", errors="ignore").splitlines():
+            if line.startswith("MemTotal:"):
+                ram_gib = round(int(line.split()[1]) / (1024.0 * 1024.0), 1)
+                break
+    except (OSError, ValueError):
+        pass
+    shared_gb = round(max(4.0, ram_gib * 0.5), 1)
+    for card in entries:
+        if "-" in card.name:
+            continue
+        dev = card / "device"
+        try:
+            if (dev / "vendor").read_text().strip().lower() != "0x8086":
+                continue
+            did = (dev / "device").read_text().strip().lower()
+        except OSError:
+            continue
+        name = INTEL_IGPU.get(did)
+        if name is None:
+            try:
+                val = int(did, 16)
+            except ValueError:
+                continue
+            if 0xb080 <= val <= 0xb08f:
+                name = "Arc Xe3 iGPU"
+            else:
+                continue
+        gb = arc_vram_gb(card) or shared_gb
+        cards.append({"vendor": "intel", "name": "Intel " + name, "vram_gb": gb, "usable": True, "uma": True, "integrated": True, "index": len(cards)})
+    return cards
 
 
 def intel_arc_cards(root: str = "/sys/class/drm") -> list[dict]:
@@ -371,9 +478,35 @@ class Catalog:
                 sys.stdout = real
         self.mcp = mod
         self.strata = mod.Strata(self.root, self.src)
+        self._look = threading.local()                # one_look: the answers of the list being made on this thread
         self._mcp_data_dir = self.strata.data_dir
         self.strata.data_dir = self.data_dir          # one answer to "where is the data folder" for every caller, the app's included
         self._hardware_override = hardware
+        self._engine_report: dict | None = None       # the last engine_component.status(), kept until the components folder says otherwise (engine_report below)
+        self._engine_world: tuple | None = None       # what that report was read from (engine_world below)
+
+    # ---- one look at the disk for one list
+    @contextlib.contextmanager
+    def one_look(self):
+        """While this is open, the tables, the merged families and the data folder are worked out once and that answer is used again.  Each of them reads
+        the settings files and every family's data/*-sources.json, and the model list asks for them several times per model: about 1,400 times for one list.
+        Only this thread, and only until the outermost block ends: the next list reads the files again, so a changed setting is seen."""
+        if getattr(self._look, "seen", None) is not None:     # inside another list: that one's answers
+            yield
+            return
+        self._look.seen = {}
+        try:
+            yield
+        finally:
+            self._look.seen = None
+
+    def _looked(self, key: str, read):
+        seen = getattr(self._look, "seen", None)
+        if seen is None:
+            return read()
+        if key not in seen:
+            seen[key] = read()
+        return seen[key]
 
     # ---- the computer
     def hardware(self, fresh: bool = False) -> dict:
@@ -381,17 +514,25 @@ class Catalog:
             hw = dict(self._hardware_override)
             hw.setdefault("disk_free_gb", self.strata.disk_free(self.strata.data_dir()))
             return hw
-        hw = dict(self.strata.hardware(fresh=fresh))
+        # #7183: a screen that lives for hours never waits for a re-read: an answer older than ten minutes is shown at once and the PC is read
+        # again in the background (a read is 12 s on a Windows PC with a slow PowerShell start-up)
+        hw = dict(self.strata.hardware(fresh=fresh, stale_ok=True))
         hw["gpus"] = self._admit_old_nvidia(list(hw.get("gpus") or []))
         if not str(hw.get("os", "")).startswith("Windows"):
             arc = intel_arc_cards()
-            have = list(hw.get("gpus") or [])
-            if arc and not any(g.get("vendor") == "intel" for g in have):
-                # the shared hardware reader adds the Arc only on a PC with no usable NVIDIA / AMD card and the Intel engine
-                # (strata_control/intel_app.py cards_to_add, the same reader); the rest get it here, also beside other makes (the plan
-                # then says the Intel cards exist and how to use them: --backend intel); their numbers are the Intel engine's own
-                # (0, 1, ...). Added once: an A750 with the Intel engine was listed twice ("Arc A750 8 GB x2", p1006 11-16).
-                hw["gpus"] = have + arc
+        else:
+            try:
+                from strata_control import intel_app
+                arc = intel_app.windows_arc_cards()
+            except Exception:                                # noqa: BLE001
+                arc = []
+        have = list(hw.get("gpus") or [])
+        if arc and not any(g.get("vendor") == "intel" for g in have):
+            # the shared hardware reader adds the Arc only on a PC with no usable NVIDIA / AMD card and the Intel engine
+            # (strata_control/intel_app.py cards_to_add, the same reader); the rest get it here, also beside other makes (the plan
+            # then says the Intel cards exist and how to use them: --backend intel); their numbers are the Intel engine's own
+            # (0, 1, ...). Added once: an A750 with the Intel engine was listed twice ("Arc A750 8 GB x2", p1006 11-16).
+            hw["gpus"] = have + arc
         return hw
 
     @staticmethod
@@ -419,14 +560,62 @@ class Catalog:
                         os=str(hw.get("os") or ""), avx2=(hw.get("cpu") or {}).get("avx2"), raw=hw,
                         engine_vendor=self.engine_vendor(hw))
 
-    def installed_backend(self) -> str | None:
-        """The installed engine's backend (cuda, hip, sycl, cpu, metal), None when there is no usable engine yet."""
+    # ---- the installed engine, asked once
+    # engine_component.status() proves an engine is complete by walking the file list of every installed package. On the
+    # AMD Windows PC this was measured on there are 9 engine packages and 5 model-shape engines: one question walked
+    # 6,375 manifest entries and cost 1.35 s, and a package costs some 50 ms whether its list has 5 files or 1,050. The
+    # screens ask "which engine is installed" while they draw their title line (#5109), so every cursor move paid it -
+    # the same trap as hashing the engine's big files on every key, which strata_control/engine_component.py records for
+    # #6278 and #5940; #7622 moved the hashing of a start, not this walk. The answer is kept and used again while the
+    # components folder says the same thing as it did then - engine_world() below is a fingerprint of the small files the
+    # report is read from, the rule #7614 already uses for `strata update` (strata_control/updater.py:638-664) - and
+    # fresh=True asks now.
+
+    def engine_world(self) -> tuple:
+        """A cheap fingerprint of everything `engine_component.status()` reads, delegated to `engine_component.engine_world`
+        (#9631, #11807): every engine package's folder name and manifest content, the engines of every model shape, the
+        update state file, and the backend this computer was read as."""
+        from strata_control import engine_component as ec
+        root = ec.components_dir()
+        return ((str(root), str(self.hardware().get("backend") or "")),) + ec.engine_world(root, include_shapes=True)
+
+    def engine_report(self, fresh: bool = False) -> dict:
+        """The installed engine's report (`engine_component.status()` of the components folder of this computer), asked once
+        and kept while the components folder says the same thing (engine_world above): a report that could not be made is
+        not kept, so the next question tries again, and every caller gets its own copy."""
+        try:
+            world = self.engine_world()
+        except Exception:                                    # noqa: BLE001 - nothing to compare against: ask, and ask again next time
+            world = None
+        if self._engine_report is not None and world is not None and world == self._engine_world and not fresh:
+            return copy.deepcopy(self._engine_report)
         try:
             from strata_control import engine_component as ec
             rep = ec.status()
+        except Exception:                                    # noqa: BLE001 - nothing to remember: the next question asks again
+            return {}
+        if not isinstance(rep, dict):                        # a stand-in that answers with something else: same, ask again next time
+            return {}
+        self._engine_report, self._engine_world = rep, world
+        return copy.deepcopy(rep)
+
+    def installed_backend(self) -> str | None:
+        """The installed engine's backend (cuda, hip, sycl, cpu, metal), None when there is no usable engine yet."""
+        try:
+            rep = self.engine_report()
             if rep.get("usable"):
                 return (rep.get("engine") or {}).get("backend")
-        except Exception:                                    # noqa: BLE001
+        except Exception:                                    # noqa: BLE001 - a report that is not shaped like one
+            pass
+        return None
+
+    def installed_engine_root(self) -> str | None:
+        """The folder of the installed engine (where its BUILD.json is), None when there is no usable engine yet."""
+        try:
+            rep = self.engine_report()
+            if rep.get("usable"):
+                return (rep.get("engine") or {}).get("root")
+        except Exception:                                    # noqa: BLE001 - a report that is not shaped like one
             pass
         return None
 
@@ -446,8 +635,11 @@ class Catalog:
 
     # ---- the tables
     def tables(self):
-        models, families, contexts, source = self.strata.tables()
-        return models, families, list(contexts), source
+        cached = getattr(self, "_plan_tables", None)
+        if cached is not None:
+            return cached
+        models, families, contexts, source = self._looked("tables", self.strata.tables)
+        return models, dict(families), list(contexts), source
 
     def contexts(self) -> list[int]:
         return [int(c) for c in self.tables()[2]]
@@ -455,40 +647,105 @@ class Catalog:
     def contexts_for(self, family: str | None, model: str | None = None) -> list[int]:
         """The context sizes to offer for this model: Hy4-Flash's own list (8K..128K), else the shared list."""
         if family == "hy4-flash":
-            from strata_control import hy4_family
-            return list(hy4_family.CONTEXTS)
+            from strata_control import hy4_gguf
+            return list(hy4_gguf.CONTEXTS)
         if family == "inkling-2-mini":
             from strata_control import inkling_family
             return list(inkling_family.CONTEXTS)
+        if family == "ling-3.2-air":
+            from strata_control import ling32_family
+            return list(ling32_family.CONTEXTS)
+        if family == "nemochonk":
+            from strata_control import nemochonk_family
+            return list(nemochonk_family.CONTEXTS)
+        if family == "glimmer":
+            from strata_control import glimmer_family
+            return list(glimmer_family.CONTEXTS)
+        if family == "deepseek41":
+            from strata_control import dsv41_family
+            return list(dsv41_family.CONTEXTS)
+        if family == "qwen4-35b-a3b":
+            from strata_control import qwen4_fit
+            return qwen4_fit.contexts_for(model)                 # one maximum per source (qwen4_fit.contexts_for: 1M for every build today)
         return self.contexts()
 
     def recommendation(self, hw: dict | None = None) -> dict:
         return self.strata.recommend(hw or self.hardware())
 
+    @_one_look
     def rows(self, hw: dict | None = None, own: tuple[str, str] | None = None) -> list[ModelRow]:
         """The model list for this computer. `own`: (family, model) of the files in the person's own folder (apply_disk: no download for it)."""
-        hw = hw or self.hardware()
-        comp = Computer(ram_gb=hw.get("ram_gb"), gpus=list(hw.get("gpus") or []), engine_vendor=self.engine_vendor(hw))
-        vram = comp.main_vram_gb
-        rec = self.recommendation(hw)
-        out: list[ModelRow] = []
-        # #5869: every family of the shared table, Qwen3.6-35B-A3B (an engine path of its own) included, as the app lists them: its rows
-        # are a group of their own (family_title), the Flash-Next rows are as before
-        for fam in self.strata.model_table(hw):
-            for size in fam["sizes"]:
-                f = fit_on(size, hw.get("ram_gb"), vram)
-                cat, words = verdict(size.get("on_this_pc"))
-                out.append(ModelRow(
-                    family=fam["family"], family_title=fam["title"], model=size["model"], id=size["id"],
-                    about=size["about"], download_gb=float(size["download_gb"]), need_vram_gb=f["vramUseGb"],
-                    need_ram_gb=f["ramUseGb"], spill_gb=f["spillGb"], verdict=cat, words=words,
-                    experimental=bool(size.get("experimental") or fam.get("experimental")), images=bool(size.get("images")),
-                    installed=self.installed_with_files(str(size["id"])), mem_total=bool(size.get("mem_total")),
-                    memory_gb=float(size.get("memory_gb") or 0), fit_gb=float(size.get("fit_gb") or size.get("memory_gb") or 0),
-                    recommended=(rec.get("family") == fam["family"] and rec.get("model") == size["model"])))
-        self.apply_disk(out, hw, own)
-        return out
+        own_dd = getattr(self, "_plan_data_dir_choice", None) is None
+        if own_dd:
+            try:
+                self._plan_data_dir_choice = self.data_dir_choice()
+            except Exception:                              # noqa: BLE001
+                own_dd = False
+        try:
+            hw = hw or self.hardware()
+            comp = Computer(ram_gb=hw.get("ram_gb"), gpus=list(hw.get("gpus") or []), engine_vendor=self.engine_vendor(hw))
+            vram = comp.main_vram_gb
+            rec = self.recommendation(hw)
+            out: list[ModelRow] = []
+            # #5869: every family of the shared table, Qwen3.6-35B-A3B (an engine path of its own) included, as the app lists them: its rows
+            # are a group of their own (family_title), the Flash-Next rows are as before
+            for fam in self.strata.model_table(hw):
+                for size in fam["sizes"]:
+                    f = fit_on(size, hw.get("ram_gb"), vram)
+                    cat, words = verdict(size.get("on_this_pc"))
+                    out.append(ModelRow(
+                        family=fam["family"], family_title=fam["title"], model=size["model"], id=size["id"],
+                        about=size["about"], download_gb=float(size["download_gb"]), need_vram_gb=f["vramUseGb"],
+                        need_ram_gb=f["ramUseGb"], spill_gb=f["spillGb"], verdict=cat, words=words,
+                        experimental=bool(size.get("experimental") or fam.get("experimental")), images=bool(size.get("images")),
+                        installed=self.installed_with_files(str(size["id"])), mem_total=bool(size.get("mem_total")),
+                        memory_gb=float(size.get("memory_gb") or 0), fit_gb=float(size.get("fit_gb") or size.get("memory_gb") or 0),
+                        recommended=(rec.get("family") == fam["family"] and rec.get("model") == size["model"]),
+                        offered=size.get("offered", True) is not False, credit=str(size.get("credit") or ""), update=bool(size.get("update_available")),
+                        update_hint=str((size.get("qwen4") or {}).get("update_hint") or "") if size.get("update_available") else ""))
+            self.apply_disk(out, hw, own)
+            for row in self.custom_rows(out, hw):                  # under the family of their base model, after its official builds
+                at = max((i for i, r in enumerate(out) if r.family == row.family), default=len(out) - 1)
+                out.insert(at + 1, row)
+            return out
+        finally:
+            if own_dd:
+                self._plan_data_dir_choice = None
 
+    def custom_rows(self, official: list[ModelRow], hw: dict | None = None) -> list[ModelRow]:
+        """The custom builds installed here (the person's own .strata / .gguf files), one row each, grouped with the family of their base model. Their fit
+        figures are the base model's, scaled to the size of the person's files; the verdict is the base model's. They need no download."""
+        import dataclasses
+        from strata_cli.launch import custom
+        rows: list[ModelRow] = []
+        for e in custom.entries(self):
+            base = next((r for r in official if r.family == e["base_family"] and r.model == e["base_model"]), None)
+            if base is None:
+                continue
+            gb = e["bytes"] / 1e9
+            ratio = (gb / base.download_gb) if gb > 0 and base.download_gb > 0 else 1.0
+            vram, ram, spill, memory, fit = (round(base.need_vram_gb * ratio, 1), round(base.need_ram_gb * ratio, 1), round(base.spill_gb * ratio, 1),
+                                            base.memory_gb * ratio, base.fit_gb * ratio)
+            if hw and e["bytes"] > 0 and e["base_family"] in ("inkling-2-mini", "hy4-flash"):
+                try:                                       # the closest published build's rules with the real size of the files (strata_control/custom_models.py)
+                    from strata_control import custom_models
+                    card = Computer(ram_gb=hw.get("ram_gb"), gpus=list(hw.get("gpus") or []), engine_vendor=self.engine_vendor(hw)).main_vram_gb
+                    placed = custom_models.fit_placement(e["cfg"], float(card) if card else None, float(hw.get("ram_gb") or 0))
+                    if isinstance(placed, dict) and "vram_gb" in placed and "ram_gb" in placed:
+                        vram, ram, spill = round(float(placed["vram_gb"]), 1), round(float(placed["ram_gb"]), 1), round(float(placed.get("ssd_gb") or 0), 1)
+                        memory = fit = vram + ram
+                except Exception:                          # noqa: BLE001 - the scaled figures above stand
+                    pass
+            rows.append(dataclasses.replace(
+                base, id=e["id"], custom=True, display_name=e["display_name"], custom_bytes=e["bytes"], installed=self.installed_with_files(e["id"]),
+                recommended=False, offered=True, update=False, experimental=False, credit="", download_gb=round(gb, 1) if gb > 0 else base.download_gb,
+                need_vram_gb=vram, need_ram_gb=ram, spill_gb=spill, memory_gb=memory, fit_gb=fit,
+                about="your own build of this model's family, run with the settings of " + base.model + " (memory figures follow the size of your files)"))
+        order = {r.family: i for i, r in enumerate(official)}
+        rows.sort(key=lambda r: (order.get(r.family, 99), r.display_name.lower()))
+        return rows
+
+    @_one_look
     def apply_disk(self, rows: list[ModelRow], hw: dict, own: tuple[str, str] | None = None) -> None:
         """T10: "fits" said nothing about the disk. A model that is not on this computer yet and whose download (what is still missing, plus room
         to work) is more than the free space of the data folder's drive gets the verdict `disk`, whatever its memory verdict (T10b: "may run slower"
@@ -509,24 +766,80 @@ class Catalog:
             base = Path(self.data_dir())
         except Exception:                                  # noqa: BLE001
             base = None
+        def _on_disk_gb(folder: Path, expected_map: dict[str, int]) -> float:
+            """Bytes already on disk in `folder` across completed files AND `.part` files (deduped & clamped, #12131)."""
+            total_b = 0
+            for fname, exp in expected_map.items():
+                exp_i = int(exp or 0)
+                p = folder / fname
+                part = folder / (fname + ".part")
+                try:
+                    if p.is_file():
+                        sz = p.stat().st_size
+                        total_b += min(sz, exp_i) if exp_i else sz
+                    elif part.is_file():
+                        sz = part.stat().st_size
+                        total_b += min(sz, exp_i) if exp_i else sz
+                except OSError:
+                    pass
+            return total_b / 1e9
+
+        all_families = _merge_families(self, self.tables()[1])
         for r in rows:
             if r.installed or r.verdict in (NO, DISK) or (own is not None and (r.family, r.model) == tuple(own)):
                 continue
             got = 0.0
             if base is not None:
                 try:
-                    folder = self.model_folder(base, r.family, r.model)
+                    folder = self.model_folder_trace(base, r.family, r.model, all_families=all_families)["folder"]
                     if r.family == "hy4-flash":
-                        from strata_control import hy4_family
-                        got = sum(f.stat().st_size for f in folder.glob("*.strata")
-                                  if f.name in hy4_family.FILES) / 1e9
+                        from strata_control import hy4_family, hy4_gguf
+                        gguf_build = hy4_gguf.canonical(r.model)
+                        if gguf_build:
+                            exp_map = {n: hy4_gguf.size_of(n) or 0 for n in hy4_gguf.files_of(gguf_build, True)}
+                            got = _on_disk_gb(folder, exp_map)
+                        else:
+                            exp_map = {n: hy4_family.FILES[n][0] for n in hy4_family.FILES}
+                            got = _on_disk_gb(folder, exp_map)
                     elif r.family == "inkling-2-mini":
                         from strata_control import inkling_family
-                        got = sum(f.stat().st_size for f in folder.glob("*.strata")
-                                  if f.name in inkling_family.FILES) / 1e9
+                        exp_map = {n: inkling_family.ALL_FILES[n][0] for n in inkling_family.ALL_FILES}
+                        got = _on_disk_gb(folder, exp_map)
+                    elif r.family == "ling-3.2-air":
+                        from strata_control import ling32_family
+                        exp_map = {n: ling32_family.FILES[n][0] for n in ling32_family.FILES}
+                        got = _on_disk_gb(folder, exp_map)
+                    elif r.family == "nemochonk":
+                        from strata_control import nemochonk_family
+                        need_names = set(nemochonk_family.files_of(r.model, True, True)) if r.model in nemochonk_family.ALL_MODEL_FILES else set(nemochonk_family.ALL_FILES)
+                        exp_map = {n: nemochonk_family.size_of(n) for n in need_names}
+                        got = _on_disk_gb(folder, exp_map)
+                    elif r.family == "glimmer":
+                        from strata_control import glimmer_family
+                        resolved_g = glimmer_family.resolve_build(r.model)
+                        need_names = set(glimmer_family.files_of(resolved_g, True, True)) if resolved_g else set(glimmer_family.FILE_BYTES)
+                        exp_map = {n: glimmer_family.size_of(n) or 0 for n in need_names}
+                        got = _on_disk_gb(folder, exp_map)
+                    elif r.family == "deepseek41":
+                        from strata_control import dsv41_family
+                        resolved_d = dsv41_family.resolve_build(r.model)
+                        need_names = set(dsv41_family.files_of(resolved_d, vision=True, dspark=True, engram="iq4_nl")) if resolved_d else set(dsv41_family.FILE_BYTES)
+                        exp_map = {n: dsv41_family.size_of(n) or 0 for n in need_names}
+                        got = _on_disk_gb(folder, exp_map)
+                    elif r.family == "qwen4-35b-a3b":
+                        from strata_control import qwen4_family
+                        exp_map = {n: qwen4_family.FILES[n][0] for n in qwen4_family.FILES}
+                        for v in qwen4_family.gguf_files(r.model).values():
+                            exp_map[v[0].rsplit("/", 1)[-1]] = v[1]
+                        got = _on_disk_gb(folder, exp_map)
                     else:
-                        got = sum(f.stat().st_size for f in folder.glob("*.gguf")
-                                  if not f.name.lower().startswith("mmproj")) / 1e9
+                        done_names = {f.name for f in folder.glob("*.gguf") if not f.name.lower().startswith("mmproj")}
+                        got_b = sum((folder / name).stat().st_size for name in done_names)
+                        for p in folder.glob("*.gguf.part"):
+                            base_name = p.name[:-5]
+                            if not base_name.lower().startswith("mmproj") and base_name not in done_names:
+                                got_b += p.stat().st_size
+                        got = got_b / 1e9
                 except OSError:
                     got = 0.0
             need = max(r.download_gb - got, 0.0) + DISK_ROOM_GB
@@ -549,6 +862,46 @@ class Catalog:
 
     def resolve(self, model: str, family: str | None = None) -> tuple[str, str]:
         """`iq3_xxs` or `IQ3_XXS` (and an optional family) -> (family, model); raises ValueError with the closest match."""
+        if family == "hy4-flash":
+            from strata_control import hy4_fit, hy4_gguf
+            hit = hy4_gguf.canonical(model)
+            if hit:
+                return family, hit
+            legacy = next((b for b in hy4_fit.BUILDS if b.lower() == model.lower()), None)
+            if legacy:
+                return family, legacy
+        if family is None:
+            from strata_control import hy4_fit
+            legacy = next((b for b in hy4_fit.BUILDS if b.lower() == model.lower()), None)
+            if legacy:
+                return "hy4-flash", legacy
+        if family == "nemochonk":                       # official GSQ-RCO shorthands & community sizes setup itself accepts
+            from strata_control import nemochonk_family
+            resolved_n = nemochonk_family.resolve_build(model)
+            if resolved_n in nemochonk_family.ALL_BUILDS:
+                return family, resolved_n
+            gsq_short = {
+                "iq3_s": "GSQ-RCO-IQ3_S",
+                "iq3_xxs": "GSQ-RCO-IQ3_XXS",
+                "iq2_s": "GSQ-RCO-IQ2_S",
+                "iq2_xs": "GSQ-RCO-IQ2_XS",
+                "iq2_xxs": "GSQ-RCO-IQ2_XXS",
+            }.get(model.strip().lower())
+            if gsq_short:
+                return family, gsq_short
+            own = next((n for n in nemochonk_family.COMMUNITY_SIZES if n.lower() == model.lower()), None)
+            if own:
+                return family, own
+        if family == "glimmer":
+            from strata_control import glimmer_family
+            resolved_g = glimmer_family.resolve_build(model)
+            if resolved_g:
+                return family, resolved_g
+        if family == "deepseek41":
+            from strata_control import dsv41_family
+            resolved_d = dsv41_family.resolve_build(model)
+            if resolved_d:
+                return family, resolved_d
         models, families, _ctx, _src = self.tables()
         all_families = _merge_families(self, families)
         names = list(dict.fromkeys([*models, *self.strata.own_size_names()]))
@@ -578,7 +931,9 @@ class Catalog:
         fam = _merge_families(self, self.tables()[1]).get(family) or {}
         return f"{fam.get('name', family)}-{model.lower()}"
 
-    def tag_of(self, family: str, model: str) -> str:
+    def tag_of(self, family: str, model: str, custom_id: str | None = None) -> str:
+        if custom_id:                                      # a custom build has a run config of its own, never the official one's
+            return str(custom_id).lower()
         _m, families, _c, _s = self.tables()
         all_families = _merge_families(self, families)
         return (all_families[family].get("tag", "") + model).lower()
@@ -589,17 +944,20 @@ class Catalog:
         only in case is found (#3996). When none exists yet it is setup's own name, because that is where the download will go."""
         return self.model_folder_trace(base, family, model)["folder"]
 
-    def model_folder_trace(self, base: Path, family: str, model: str) -> dict:
+    def model_folder_trace(self, base: Path, family: str, model: str, *, all_families: dict | None = None) -> dict:
         """model_folder's lookup with its steps (#4887, `strata models explain`): {"folder", "rule", "tried": [{"path", "rule", "exists"}]}. rule: "exact" (setup's
         spelling), "lower" (the run-config tag), "case" (a folder that differs only in letter case) or "fallback" (none is there: setup's spelling, where a download goes)."""
-        _m, families, _c, _s = self.tables()
-        all_families = _merge_families(self, families)
+        if all_families is None:
+            _m, families, _c, _s = self.tables()
+            all_families = _merge_families(self, families)
         models = Path(base) / "models"
-        if all_families.get(family, {}).get("hy4") or all_families.get(family, {}).get("inkling"):
+        fam_meta = all_families.get(family, {})
+        if any(fam_meta.get(k) for k in ("hy4", "inkling", "ling32", "qwen4", "dsv41", "glimmer", "nemochonk")) or family in ("deepseek41", "glimmer", "nemochonk"):
             fam_dir = models / family
             return {"folder": fam_dir, "rule": "exact" if fam_dir.is_dir() else "fallback", "tried": [{"path": fam_dir, "rule": "exact", "exists": fam_dir.is_dir()}]}
-        own = models / (all_families[family].get("tag", "") + model)
-        lower = models / self.tag_of(family, model)
+        tag = all_families[family].get("tag", "")
+        own = models / (tag + model)
+        lower = models / (tag + model).lower()
         tried = []
         for candidate, rule in ((own, "exact"), (lower, "lower")):
             if any(t["path"] == candidate for t in tried):
@@ -624,10 +982,21 @@ class Catalog:
         """The conversation memory for this many tokens, in GB (setup.py's UD_FIT_KV_BYTES: 13 attention layers; Hy4-Flash: hy4_fit)."""
         if family == "hy4-flash":
             from strata_control import hy4_fit
-            return tokens * hy4_fit.KV_GB_PER_TOKEN
+            return hy4_fit.swa_ring_kv_gib(tokens, kv or "fp16") * hy4_fit.GIB_TO_GB
         if family == "inkling-2-mini":
             from strata_control import inkling_fit
             return inkling_fit.kv_cache_gb(tokens)
+        if family == "ling-3.2-air":
+            from strata_control import ling32_fit
+            return tokens * ling32_fit.LATENT_BYTES_PER_TOKEN / 1e9          # the 7 MLA layers' float32 latent cache; the 35 KDA layers keep a fixed state
+        if family == "nemochonk":
+            from strata_control import nemochonk_fit
+            from strata_control import nemochonk_family
+            fmt = kv if kv in nemochonk_fit.KV_LAYER_BYTES else nemochonk_family.DEFAULT_KV                      # nothing said (or another model's word, int8 ...) is the engine's own default, bf16
+            return nemochonk_fit.kv_gib(tokens, fmt, dmtp5=False) * 1.073741824      # the DSA cache grows with context, the GDP layers keep a fixed state
+        if family == "qwen4-35b-a3b":
+            from strata_control import qwen4_fit
+            return tokens * qwen4_fit.kv_bytes_per_token(kv) / 1e9           # the 10 full-attention layers' K/V by format; the 30 GDN layers keep a fixed state
         mod = self.strata.setup_module()
         table = getattr(mod, "UD_FIT_KV_BYTES", None) or {"fp16": 2112, "int8": 1056, "q4_0": 576, "k8v4": 816}
         return tokens * 13 * table.get(kv, 1056) / 1e9
@@ -637,14 +1006,56 @@ class Catalog:
         the one rule of the app, the Terminal and setup). A Mac keeps its unified-memory rule."""
         from strata_control import default_context
         hw = hw or self.hardware()
-        if hw.get("mac") and hw.get("ram_gb") and family not in ("hy4-flash", "inkling-2-mini"):
+        if hw.get("mac") and hw.get("ram_gb") and family not in ("hy4-flash", "inkling-2-mini", "ling-3.2-air", "nemochonk", "qwen4-35b-a3b"):
             mac = self.strata.mac()                           # a Mac: the context by unified memory (strata_control/mac_fit.py)
             if mac is not None:
                 return int(mac.recommend_context(float(hw["ram_gb"])))
         if family == "inkling-2-mini":
-            from strata_control import inkling_family
-            return inkling_family.DEFAULT_CONTEXT
+            return self.inkling_context(str(model or ""), hw)["context"]       # 128K, or the largest size that fits this computer (inkling_fit.default_context)
         return default_context.pick(self.contexts_for(family, model))
+
+    def inkling_context(self, model: str, hw: dict | None = None, ctx: int | None = None,
+                        *, explicit_gpus: bool = False) -> dict:
+        """Inkling-2-Mini's start context on this computer (owner, 2026-12-02): with `ctx` None the default, 128K or the largest size of the bucket list that fits this machine's memory
+        ({"context", "stepped", "note"}: the note is the one plain line saying why it stepped down); with `ctx` named by the person, the check that refuses it with the number that would fit
+        ({"fits", "fits_at", "message"}). The same planner as setup's (strata_control/inkling_fit.py); a failed look keeps 128K and accepts the named size."""
+        from strata_control import inkling_family, inkling_fit
+        top = inkling_family.DEFAULT_CONTEXT
+        try:
+            hw = hw or self.hardware()
+            comp = Computer(ram_gb=hw.get("ram_gb"), gpus=list(hw.get("gpus") or []), engine_vendor=self.engine_vendor(hw))
+            gpus = list(hw.get("gpus") or []) if explicit_gpus else comp.usable_gpus
+            g0 = gpus[0] if gpus else {}
+            if explicit_gpus:
+                unified = bool(hw.get("mac") or any(
+                    g.get("unified_gb") or g.get("uma") or g.get("unified") or g.get("unified_memory") for g in gpus
+                ))
+            else:
+                unified = bool(hw.get("mac") or g0.get("unified_gb") or g0.get("uma") or g0.get("unified") or g0.get("unified_memory"))
+            ram = float(comp.ram_gb or 0.0)
+            vendor = str(comp.engine_vendor or "")
+            backend = "metal" if hw.get("mac") else {"amd": "hip", "intel": "sycl"}.get(vendor, "cuda" if gpus else None)
+            arch = str(g0.get("arch") or "")
+            kw = dict(backend=backend, sm=int(arch) if arch.isdigit() else None)
+            if unified:
+                vram = None
+            else:
+                main_vram = float(g0.get("vram_gb") or 0.0) if explicit_gpus else float(comp.main_vram_gb or 0.0)
+                vram = max(0.0, main_vram - 0.75) if gpus else 0.0               # the driver and the desktop keep about 0.75 GiB (as the slot plan)
+                if explicit_gpus:
+                    extra_vram = sum(float(g.get("vram_gb") or 0.0) for g in gpus[1:])
+                    if extra_vram > 0:
+                        kw["extra_vram_gib"] = extra_vram
+                kw["desktop"] = True
+                if inkling_fit.engine_elastic_experts(self.installed_engine_root()):      # the installed engine says "elastic_experts": true in its BUILD.json
+                    kw["elastic_experts"] = True
+            if ctx is None:
+                return inkling_fit.default_context(model, vram, ram, unified, **kw)
+            return inkling_fit.context_check(model, int(ctx), vram, ram, unified, **kw)
+        except Exception:                                    # noqa: BLE001 - a plan that cannot be made keeps the old behaviour
+            if ctx is None:
+                return {"context": top, "default": top, "stepped": False, "note": None}
+            return {"fits": True, "fits_at": int(ctx), "refuse": False, "message": None}
 
     # ---- pictures
     def engine_backend(self) -> str | None:
@@ -662,13 +1073,12 @@ class Catalog:
     def reader_state(self, family: str | None = None) -> str:
         """"present" when the installed engine carries the picture reader (strata-vision; built into strata-hy4 for Hy4-Flash), "missing" when an engine is installed without it,
         "unknown" before any engine is installed (the first launch fetches one that has it)."""
-        if family in ("hy4-flash", "inkling-2-mini"):
+        if family in ("glimmer", "hy4-flash", "inkling-2-mini", "ling-3.2-air", "nemochonk", "qwen4-35b-a3b"):
             return "present"
         try:
-            from strata_control import engine_component as ec
-            rep = ec.status()
+            rep = self.engine_report()
             exe = (rep.get("engine") or {}).get("exe") if rep.get("usable") else None
-        except Exception:                                    # noqa: BLE001
+        except Exception:                                    # noqa: BLE001 - a report that is not shaped like one
             exe = None
         if not exe:
             return "unknown"
@@ -680,22 +1090,23 @@ class Catalog:
         """The picture setting nobody chose: off for a model that cannot read pictures or an engine without the reader; else on, with the
         reader the one rule of strata_control/vision_reader.py gives: the CPU reader under 24 GB of graphics memory, the GPU reader from 24 GB,
         on every make of card (owner decision 2026-10-18); on a Mac the Metal reader (unified memory). Without a usable graphics card there is nothing to read on: the CPU reader."""
-        if family in ("hy4-flash", "inkling-2-mini"):
+        if family in ("glimmer", "hy4-flash", "inkling-2-mini", "ling-3.2-air", "nemochonk", "qwen4-35b-a3b"):
             return "on" if images else "off"
         from strata_control import vision_reader as VR
         if not images or self.reader_state() == "missing" or self.pictures_not_on_card():
             return "off"
         if self.is_mac():
-            return VR.default_mode(None, unified=True)           # a Mac (unified memory): the Metal reader, nothing to keep free for a card
+            return VR.default_mode(None, unified=True, flash_next=True)  # a Mac (unified memory): the Metal reader, nothing to keep free for a card
         comp = self.computer()
         vram = comp.main_vram_gb
-        return VR.default_mode(vram, "intel" if comp.engine_vendor == "intel" else "") if vram > 0 else "cpu"      # no usable card: nothing to read on, the CPU reader
+        # Mature Qwen3.8-Flash-Next (the only family reaching here; active v0.2.47 families returned above) keeps its untouched 23 GiB / Intel CPU rule.
+        return VR.default_mode(vram, "intel" if comp.engine_vendor == "intel" else "", flash_next=True) if vram > 0 else "cpu"
 
     def pictures_not_on_card(self, family: str | None = None) -> bool:
         """T14: an Intel Arc card on Linux whose engine does not carry the picture reader (the engine route that builds the model's pack from the files itself
         fetches none) starts the engine text-only, so offering "Yes" would say "Pictures on" and then answer "I don't see a picture" (USERTEST-LIN, A750).
         An engine that carries the reader (reader_state "present", the B-series decision of 2026-10-22; or strata-hy4's native SYCL vision) keeps pictures on."""
-        if family in ("hy4-flash", "inkling-2-mini") or not sys.platform.startswith("linux"):
+        if family in ("glimmer", "hy4-flash", "inkling-2-mini", "ling-3.2-air", "nemochonk", "qwen4-35b-a3b") or not sys.platform.startswith("linux"):
             return False
         try:
             return self.engine_backend() == "sycl" and self.reader_state() != "present"
@@ -735,6 +1146,16 @@ class Catalog:
                 return p
         return None
 
+    def app_pictures_off(self, family: str, model: str, custom_id: str | None = None) -> bool:
+        """#11697: The app's Read pictures box is off for this installed Muse-Glimmer / DeepSeek-V4.1 (ui_vision_enabled false;
+        serve then drops the reader). A launch that does not choose pictures keeps that off instead of turning them on."""
+        try:
+            path = self.installed_config(self.tag_of(family, model, custom_id))
+            cfg = json.loads(path.read_text(encoding="utf-8-sig")) if path is not None else {}
+        except Exception:                                    # noqa: BLE001 - unreadable: no choice of the person's to keep
+            return False
+        return isinstance(cfg, dict) and cfg.get("ui_vision_enabled") is False and cfg.get("arch") in ("muse-glimmer", "deepseek41")
+
     def installed_with_files(self, tag: str) -> bool:
         """Is this model on this computer, as the list's "(installed)" tag means it (#6240)?  A run config that survived its files (deleted, or the
         data folder moved) is not: its weights or its prepared pack are named and not there.  A config that names no weights (nothing to check), or
@@ -753,8 +1174,11 @@ class Catalog:
     def data_dir_choice(self) -> tuple[Path, str]:
         """(the data folder, where it came from): the person's own setting, the desktop app's folder, a Documents/Strata that holds models,
         else the default beside the install. The same rule for every command."""
+        cached = getattr(self, "_plan_data_dir_choice", None)
+        if cached is not None:
+            return cached
         from strata_control import discovery
-        return discovery.data_dir(Path(self._mcp_data_dir()))
+        return self._looked("data_dir", lambda: discovery.data_dir(Path(self._mcp_data_dir())))
 
     def data_dir(self) -> Path:
         return self.data_dir_choice()[0]

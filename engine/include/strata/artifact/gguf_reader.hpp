@@ -23,6 +23,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -44,6 +45,7 @@
 #endif
 #include <windows.h>
 #else
+#include <cerrno>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -53,7 +55,7 @@
 namespace strata {
 
 // ---- ggml type ids we care about. 42 = Q2_0, the PrismML ternary 2-bit encoding this engine targets.
-inline const char* ggml_type_name(uint32_t t) {
+inline const char* gguf_type_name(uint32_t t) {
     switch (t) {
     case 0:
         return "F32";
@@ -115,6 +117,8 @@ inline const char* ggml_type_name(uint32_t t) {
         return "Q1_0";
     case 42:
         return "Q2_0";
+    case 43:
+        return "F8_E4M3";
     // Agention's llama.cpp fork: the APR trellis expert types (docs/GYRO.md)
     case 143:
         return "PTQ1_0";
@@ -228,6 +232,7 @@ inline bool block_geometry(uint32_t t, int& elems, int& bytes) {
         elems = 256;
         bytes = 56;
         return true;
+    case 43:   // F8_E4M3: one OCP FP8 value per byte (hy4-flash Engram table)
     case 24:   // I8: raw bytes (the FP8 PLE table of tools/ple_fp8_pack.py)
         elems = 1;
         bytes = 1;
@@ -239,6 +244,10 @@ inline bool block_geometry(uint32_t t, int& elems, int& bytes) {
     case 39:   // MXFP4: one E8M0 scale + 16 bytes of 4-bit values (Qwen3.6's MXFP4_MOE experts)
         elems = 32;
         bytes = 17;
+        return true;
+    case 41:   // Q1_0: 128 1-bit values + fp16 scale = 18 B (Hy4.1 GSQ-RCO experts)
+        elems = 128;
+        bytes = 18;
         return true;
     case 42:
         elems = 64;
@@ -290,7 +299,7 @@ struct TensorInfo {
         for (auto d : shape) n *= d;
         return n;
     }
-    const char* type_name() const { return ggml_type_name(type); }
+    const char* type_name() const { return gguf_type_name(type); }
 };
 
 // A bounds-checked cursor over the mmapped header region. Every read is checked, so a truncated or
@@ -414,6 +423,8 @@ public:
     uint32_t version() const { return version_; }
     uint64_t data_start() const { return data_start_; }
     uint64_t file_size() const { return size_; }
+    /// How many tensors the file's own directory lists (before split_qwen4_merged).
+    uint64_t listed_tensors() const { return listed_; }
     uint64_t alignment() const { return alignment_; }
     const std::string& path() const { return path_; }
 
@@ -442,6 +453,35 @@ public:
         return it == meta_.end() ? nullptr : &it->second;
     }
     const uint8_t* tensor_data(const TensorInfo& t) const { return base_ + data_start_ + t.offset; }
+
+    // On POSIX read into the owning pool without faulting the model mapping into RSS.
+    bool pread_at(uint64_t offset, void* dst, std::size_t bytes) const {
+        if (offset > size_ || bytes > size_ - offset) return false;
+#ifdef _WIN32
+        std::memcpy(dst, base_ + offset, bytes);
+#else
+        auto* out = static_cast<uint8_t*>(dst);
+        while (bytes) {
+            const auto n = ::pread(fd_, out, std::min<std::size_t>(bytes, 1u << 30), offset);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) return false;
+            out += n;
+            offset += n;
+            bytes -= n;
+        }
+#endif
+        return true;
+    }
+
+    /// Release mapped/cached file pages back to the OS (useful on unified-memory devices before large GPU allocations).
+    void drop_pages() const {
+#ifndef _WIN32
+        if (base_ && size_ > 0) ::madvise(const_cast<uint8_t*>(base_), size_, MADV_DONTNEED);
+#if defined(POSIX_FADV_DONTNEED)
+        if (fd_ >= 0) ::posix_fadvise(fd_, 0, 0, POSIX_FADV_DONTNEED);
+#endif
+#endif
+    }
 
 private:
     void open() {
@@ -522,8 +562,18 @@ private:
             tensors_.push_back(std::move(t));
         }
         uint64_t align = 32;
-        if (const MetaValue* a = get("general.alignment"))
-            if (a->u) align = a->u;
+        if (const MetaValue* a = get("general.alignment")) {
+            // The file's value, and it feeds the round-up below: near 2^64 the sum wraps and data_start_ lands inside
+            // the header; a value that is not a power of two puts every tensor off its boundary.  gguf-py and the app
+            // host's importer (app/host/server/gguf.mjs) refuse both.  No power of two wraps the round-up, and one that
+            // puts the data start past the end meets the check below.  No 4096 cap here: metal_repack.py writes 16384.
+            if (!a->is_num() || a->type == MetaType::F32 || a->type == MetaType::F64)
+                throw std::runtime_error("GGUF: general.alignment is not an integer in " + path_);
+            if (a->u == 0 || (a->u & (a->u - 1)) != 0)
+                throw std::runtime_error("GGUF: general.alignment " + std::to_string(a->u) + " is not a power of two in " +
+                                         path_);
+            align = a->u;
+        }
         alignment_ = align;
         data_start_ = (c.pos() + align - 1) / align * align;
         if (data_start_ > size_) {
@@ -534,11 +584,82 @@ private:
             if (n_tensors != 0) throw std::runtime_error("GGUF: data section starts past EOF");
             data_start_ = size_;
         }
+        listed_ = n_tensors;
+        split_qwen4_merged();
+    }
+
+    // A Qwen4 GGUF as llama.cpp publishes it merges some projections along the output rows (attn_qkv_gate, ssm_beta_alpha,
+    // hc_*_down_inject) and counts its draft layer as a block.  A row is stored whole, so each part is a byte range of the
+    // merged tensor: the directory is rewritten to name the parts, and no weight is copied.  The result is the directory
+    // tools/qwen4_split_gguf.py writes into a trunk view (the draft layer's own tensors are left out; tools/qwen4_direct.py
+    // maps them).  A file without merged tensors - a trunk view, every other model - is not touched.
+    void split_qwen4_merged() {
+        const MetaValue* arch = get("general.architecture");
+        if (!arch || arch->s != "qwen4exp") return;
+        const std::string p = "qwen4exp.";
+        const auto num = [&](const char* k) -> uint64_t {
+            const MetaValue* v = get(p + k);
+            return v && v->is_num() ? v->u : 0;
+        };
+        const auto is_merged = [](const std::string& n) {
+            for (const char* s : {".attn_qkv_gate.weight", ".ssm_beta_alpha.weight", ".hc_attn_down_inject.weight",
+                                  ".hc_ffn_down_inject.weight"}) {
+                const size_t k = std::strlen(s);
+                if (n.size() > k && n.compare(n.size() - k, k, s) == 0) return true;
+            }
+            return false;
+        };
+        bool any = false;
+        for (const auto& t : tensors_) any = any || is_merged(t.name);
+        const uint64_t blocks = num("block_count"), mtp = num("nextn_predict_layers");
+        if (!any || mtp >= blocks) return;
+        const uint64_t trunk = blocks - mtp, inner = num("ssm.inner_size"), state = num("ssm.state_size"),
+                       group = num("ssm.group_count"), hc = num("hyper_connection.count"), lr = num("hyper_connection.low_rank");
+        if (!inner || !state || !group || !hc || !lr)
+            throw std::runtime_error("GGUF: merged Qwen4 tensors without their shape keys in " + path_);
+        std::vector<TensorInfo> out;
+        out.reserve(tensors_.size() + 8 * (size_t)trunk);
+        for (TensorInfo& t : tensors_) {
+            if (t.name.rfind("blk.", 0) == 0 && std::strtoull(t.name.c_str() + 4, nullptr, 10) >= trunk) continue;
+            if (!is_merged(t.name)) {
+                out.push_back(std::move(t));
+                continue;
+            }
+            const std::string blk = t.name.substr(0, t.name.find('.', 4) + 1), kind = t.name.substr(blk.size());
+            std::vector<std::pair<std::string, uint64_t>> parts;
+            if (kind == "attn_qkv_gate.weight") parts = {{"attn_qkv.weight", 2 * state * group + inner}, {"attn_gate.weight", inner}};
+            else if (kind == "ssm_beta_alpha.weight") parts = {{"ssm_beta.weight", inner / state}, {"ssm_alpha.weight", inner / state}};
+            else if (kind == "hc_attn_down_inject.weight") parts = {{"hc_attn_down.weight", lr}, {"hc_attn_inject.weight", hc}};
+            else parts = {{"hc_ffn_down.weight", lr}, {"hc_ffn_inject.weight", hc}};
+            int be = 0, bb = 0;
+            if (t.shape.size() != 2 || t.shape[1] != parts[0].second + parts[1].second || !block_geometry(t.type, be, bb) ||
+                t.shape[0] % (uint64_t)be)
+                throw std::runtime_error("GGUF: " + t.name + " does not have the merged shape its metadata says, in " + path_);
+            const uint64_t row = t.shape[0] / (uint64_t)be * (uint64_t)bb;
+            uint64_t at = t.offset;
+            for (const auto& part : parts) {
+                TensorInfo s = t;
+                s.name = blk + part.first;
+                s.shape[1] = part.second;
+                s.offset = at;
+                at += part.second * row;
+                out.push_back(std::move(s));
+            }
+        }
+        tensors_ = std::move(out);
+        meta_[p + "block_count"].u = trunk;
+        meta_.erase(p + "nextn_predict_layers");
+        for (const char* k : {"attention.compress_ratios", "attention.recurrent_layers"}) {
+            const auto it = meta_.find(p + k);
+            if (it == meta_.end() || it->second.type != MetaType::ARRAY || it->second.count <= trunk) continue;
+            it->second.count = trunk;
+            if (it->second.items.size() > trunk) it->second.items.resize((size_t)trunk);
+        }
     }
 
     std::string path_;
     const uint8_t* base_ = nullptr;
-    uint64_t size_ = 0, data_start_ = 0, alignment_ = 32;
+    uint64_t size_ = 0, data_start_ = 0, alignment_ = 32, listed_ = 0;
     uint32_t version_ = 0;
 #ifdef _WIN32
     void* file_ = nullptr;
@@ -596,6 +717,9 @@ public:
 
     size_t size() const { return shards_.size(); }
     const GgufFile& shard(size_t i) const { return *shards_[i]; }
+    void drop_pages() const {
+        for (const auto& s : shards_) s->drop_pages();
+    }
     /// The metadata shard: general.architecture and the model's keys.
     const GgufFile& meta() const { return *shards_[0]; }
     /// The tensor named `name` (its shard index in `*shard`), or nullptr.
@@ -640,12 +764,13 @@ private:
             const GgufFile& g = *shards_[i];
             const MetaValue* count = g.get("split.count");
             const MetaValue* no = g.get("split.no");
-            const MetaValue* tc = g.get("split.tensors.count");
-            if (!count || !no || count->u != n || no->u != i || (total && (!tc || tc->u != total->u)))
+            // #12271: a replacement shard (e.g. Unsloth's BF16 engram shard updated by set_split.py) may
+            // carry a stale per-shard split.tensors.count while its split.count/split.no and the summed
+            // tensor count across all shards still match shard 0's split.tensors.count.
+            if (!count || !no || count->u != n || no->u != i)
                 throw std::runtime_error("GGUF: " + g.path() + " does not declare itself shard " + std::to_string(i + 1) +
-                                         " of " + std::to_string(n) + " of this model (split.count / split.no / "
-                                         "split.tensors.count)");
-            tensors += g.tensors().size();
+                                         " of " + std::to_string(n) + " of this model (split.count / split.no)");
+            tensors += g.listed_tensors();
         }
         if (total && tensors != total->u)
             throw std::runtime_error("GGUF: the " + std::to_string(n) + " shards hold " + std::to_string(tensors) +
@@ -753,6 +878,75 @@ inline std::string check_architecture_qwen35moe(const GgufFile& g) {
     return {};
 }
 
+/// Require the metadata keys used to construct the hy4-flash geometry.
+inline std::string check_architecture_hy4_flash(const GgufFile& g) {
+    static const char* const nums[] = {
+        "hy_v4_flash.block_count", "hy_v4_flash.embedding_length", "hy_v4_flash.attention.head_count_kv",
+        "hy_v4_flash.leading_dense_block_count", "hy_v4_flash.expert_count", "hy_v4_flash.expert_used_count",
+        "hy_v4_flash.expert_latent_length", "hy_v4_flash.expert_feed_forward_length",
+        "hy_v4_flash.expert_shared_count", "hy_v4_flash.expert_gating_func",
+        "hy_v4_flash.rope.dimension_count",
+        "hy_v4_flash.embedding_length_per_layer_input", "hy_v4_flash.ple.ngram_size",
+        "hy_v4_flash.ple.heads_per_ngram",
+    };
+    for (const char* k : nums) {
+        const MetaValue* v = g.get(k);
+        if (!v) return std::string("missing ") + k;
+        if (!v->is_num()) return std::string(k) + " is not a number";
+    }
+    // Read the full per-layer arrays. The metadata preview retains only the first 64 elements.
+    static const char* const arrays[] = {
+        "hy_v4_flash.attention.head_count", "hy_v4_flash.attention.sliding_window_pattern",
+        "hy_v4_flash.attention.indexer.types", "hy_v4_flash.ple.layers", "hy_v4_flash.ple.head_offsets",
+        "hy_v4_flash.ple.head_vocab_sizes", "hy_v4_flash.ple.layer_multipliers",
+    };
+    for (const char* k : arrays) {
+        const MetaValue* v = g.get(k);
+        if (!v) return std::string("missing ") + k;
+        if (v->type != MetaType::ARRAY) return std::string(k) + " is not an array";
+        if (v->count > v->items.size())
+            return std::string(k) + " has " + std::to_string(v->count) + " entries but this reader keeps " +
+                   std::to_string(v->items.size()) + "; raise the array sample cap in gguf_reader.hpp first";
+    }
+
+    // One attention head count per layer, including the draft block where present.
+    const uint64_t blocks = g.get("hy_v4_flash.block_count")->u;
+    const MetaValue* mtp_v = g.get("hy_v4_flash.nextn_predict_layers");
+    if (mtp_v && !mtp_v->is_num()) return "hy_v4_flash.nextn_predict_layers is not a number";
+    const uint64_t mtp = mtp_v ? mtp_v->u : 0;
+    if (mtp >= blocks) return "hy_v4_flash.nextn_predict_layers is not smaller than hy_v4_flash.block_count";
+    const uint64_t columns = (g.get("hy_v4_flash.ple.ngram_size")->u - 1) *
+                             g.get("hy_v4_flash.ple.heads_per_ngram")->u;
+    if (columns == 0)
+        return "hy_v4_flash.ple.ngram_size and .heads_per_ngram give no lookup column (a hash needs a token, at "
+               "least one predecessor and at least one head)";
+    const uint64_t tables = g.get("hy_v4_flash.ple.layers")->count;
+    const struct {
+        const char* key;
+        uint64_t want;
+    } lengths[] = {
+        // Per block, the draft block included: its attention kind and head count.
+        {"hy_v4_flash.attention.head_count", blocks},
+        {"hy_v4_flash.attention.sliding_window_pattern", blocks},
+        // Compressed indexer flags cover trunk blocks only.
+        {"hy_v4_flash.attention.indexer.types", blocks - mtp},
+        {"hy_v4_flash.ple.head_vocab_sizes", tables * columns},
+        {"hy_v4_flash.ple.head_offsets", tables * columns},
+        {"hy_v4_flash.ple.layer_multipliers", tables * g.get("hy_v4_flash.ple.ngram_size")->u},
+    };
+    for (const auto& e : lengths)
+        if (g.get(e.key)->count != e.want)
+            return std::string(e.key) + " has " + std::to_string(g.get(e.key)->count) + " entries, not " +
+                   std::to_string(e.want);
+
+    // An Engram table on the MTP block would be a different hash contract (the draft block has no table).
+    for (const MetaValue& layer : g.get("hy_v4_flash.ple.layers")->items)
+        if (layer.u >= blocks - mtp)
+            return "hy_v4_flash.ple.layers names block " + std::to_string(layer.u) + ", past the " +
+                   std::to_string(blocks - mtp) + " trunk blocks";
+    return {};
+}
+
 // ---- the model's geometry from its metadata, and the architecture guard (P1.S2).  The engine runs ONE
 // architecture, qwen4exp.  Its dimensions are read from the file (llama.cpp's key names under the arch prefix)
 // and then checked against the shape the kernels are compiled for (core/geometry.hpp), so a file of another
@@ -818,6 +1012,27 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
     for (const Key& k : keys)
         if (!read_int(k.key, g.*k.field, k.required)) return err;
 
+    // An in-file MTP tail is not a trunk layer.  `qwen4exp` files may carry nextn_predict_layers (Qwen4-35B-A3B:
+    // block_count 41 = 40 trunk + blk.40), as qwen35moe already does; the kernels and the layer split are the
+    // trunk's.  Read it here so block_count, compress_ratios and the compiled shape are compared on the trunk.
+    // Only a build whose compiled geometry has an in-file MTP block (q4_lite) reads it; the other shapes keep the
+    // code they had (no key read, no trunk subtraction), so their binaries do not change.
+    constexpr bool kMtpTail = core::kCompiledGeometry.n_mtp_layers > 0;
+    if constexpr (kMtpTail) {
+        int64_t n_mtp = 0;
+        if (const MetaValue* v = f.get(p + "nextn_predict_layers")) {
+            if (!v->is_num() || v->type == MetaType::F32 || v->type == MetaType::F64 || v->type == MetaType::BOOL)
+                return p + "nextn_predict_layers is not an integer";
+            n_mtp = (int64_t) v->u;
+            if (n_mtp < 0) return p + "nextn_predict_layers = " + std::to_string(n_mtp) + ", it cannot be negative";
+        }
+        if (n_mtp >= g.n_layers)
+            return p + "nextn_predict_layers = " + std::to_string(n_mtp) + " leaves no trunk in block_count = " +
+                   std::to_string(g.n_layers);
+        g.n_mtp_layers = n_mtp;
+        g.n_layers -= n_mtp;
+    }
+
     int64_t value_length = g.head_dim, ff_shexp = g.n_ff;
     if (!read_int("attention.value_length", value_length, false) ||
         !read_int("expert_shared_feed_forward_length", ff_shexp, false))
@@ -855,9 +1070,15 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
     // The layer split, twice over: the interval, and a ratio per layer that is non-zero (the indexer's pooling
     // block) exactly on the full-attention layers.
     if (const MetaValue* v = f.get(p + "attention.compress_ratios")) {
-        if (v->type != MetaType::ARRAY || v->count != (uint64_t) g.n_layers || v->items.size() != v->count)
+        // One entry per trunk layer; a file with an in-file MTP tail may list the tail too (Qwen4-35B-A3B lists 41
+        // for 40 trunk layers).  Only the trunk entries are checked - the tail is not a trunk layer.
+        // Only where the compiled shape has an in-file MTP block (q4_lite); every other shape accepts exactly the one entry per layer it always did.
+        const uint64_t listed = kMtpTail ? (uint64_t) g.n_layers + (uint64_t) g.n_mtp_layers : (uint64_t) g.n_layers;
+        if (v->type != MetaType::ARRAY || (v->count != (uint64_t) g.n_layers && v->count != listed) ||
+            v->items.size() != v->count)
             return p + "attention.compress_ratios must list one entry for each of the " + std::to_string(g.n_layers) +
-                   " layers";
+                   (kMtpTail ? " layers (or the " + std::to_string(listed) + " blocks with an in-file MTP tail)"
+                             : std::string(" layers"));
         // A list of zeros only is a converter's placeholder, not a layer split (#2396: orcarouter's
         // Qwen3.8-Flash-Next-Uncensored GGUFs carry 48 zeros; 0.1.43 never read the key): it is treated as absent
         // and the compiled pooling block is used.  A list with any non-zero entry is checked in full below.
@@ -932,14 +1153,36 @@ inline std::string geometry_unsupported(const core::ModelGeometry& g) {
     return {};
 }
 
+/// Require the metadata keys Muse Glimmer's geometry is read from (dense 52-layer hybrid sliding/full attention).
+inline std::string check_architecture_muse_glimmer(const GgufFile& g) {
+    static const char* const scalar_keys[] = {
+        "muse-glimmer.block_count", "muse-glimmer.embedding_length", "muse-glimmer.feed_forward_length",
+        "muse-glimmer.attention.head_count", "muse-glimmer.attention.head_count_kv",
+        "muse-glimmer.attention.key_length", "muse-glimmer.attention.value_length",
+        "muse-glimmer.attention.layer_norm_rms_epsilon",
+        "muse-glimmer.attention.sliding_window", "muse-glimmer.logit_scale",
+    };
+    for (const char* k : scalar_keys) {
+        const MetaValue* v = g.get(k);
+        if (!v) return std::string("missing ") + k;
+        if (!v->is_num()) return std::string(k) + " is not a number";
+    }
+    if ((int64_t) g.get("muse-glimmer.block_count")->u <= 0) return "muse-glimmer.block_count must be positive";
+    if ((int64_t) g.get("muse-glimmer.attention.sliding_window")->u <= 0)
+        return "muse-glimmer.attention.sliding_window must be positive";
+    return {};
+}
+
 /// The architecture guard: "" when the engine can read the model whose metadata shard is `f`.  Qwen3.8-Flash-Next
-/// (qwen4exp) is read and checked against the shape the kernels are compiled for; Qwen3.6-35B-A3B (qwen35moe) must
-/// carry every key its geometry is read from (core::geometry_from_gguf).
+/// (qwen4exp) is read and checked against the shape the kernels are compiled for; Qwen3.6-35B-A3B (qwen35moe) and
+/// hy4-flash (hy_v4_flash) must carry every key their own geometry is read from.
 inline std::string check_architecture(const GgufFile& f) {
     const MetaValue* arch = f.get("general.architecture");
     if (!arch) return "missing general.architecture";
     const ModelFamily family = model_family_from_arch(arch->s);
     if (family == ModelFamily::Qwen35Moe) return check_architecture_qwen35moe(f);
+    if (family == ModelFamily::Hy4Flash) return check_architecture_hy4_flash(f);
+    if (family == ModelFamily::MuseGlimmer) return check_architecture_muse_glimmer(f);
     core::ModelGeometry g;   // anything else is refused by name by read_geometry
     std::string err = read_geometry(f, g);
     if (err.empty()) err = geometry_unsupported(g);

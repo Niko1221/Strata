@@ -1,0 +1,124 @@
+{
+  "component": "deepseek-harness",
+  "version": "0.2.1-alpha.3",
+  "commit": "571902028a75c64c1d767f4ae5fd099485f0ddf0",
+  "patches": [
+    {
+      "id": "strata-pi-ai-context-safety-v2",
+      "package": "@earendil-works/pi-ai",
+      "file": "node_modules/@earendil-works/pi-ai/dist/api/simple-options.js",
+      "afterSha256": "fe657e357bdf1f32c686da1b7f06dc4dc91a2ad5e55d13a6850e63fb12b0d1fb"
+    },
+    {
+      "id": "strata-fs-search-partial-v8",
+      "package": "@deepseek-ai/dsh-tool-fs-search",
+      "file": "node_modules/@deepseek-ai/dsh-tool-fs-search/lib/index.js",
+      "afterSha256": "491d3cfb4c5d2a63b12a145cf2d0538a6e654ab4e39f7ca16d01e7c5ff968dda"
+    },
+    {
+      "id": "strata-mcp-session-reconnect-v5",
+      "package": "@deepseek-ai/dsh-mcp-client",
+      "file": "node_modules/@deepseek-ai/dsh-mcp-client/lib/index.js",
+      "afterSha256": "da0bec731f579facb3fb94e587be1acdb9396ed9d1ac7a823b63abc432f1baed"
+    },
+    {
+      "id": "strata-pwsh-command-v13",
+      "package": "@deepseek-ai/dsh-pwsh-local",
+      "file": "node_modules/@deepseek-ai/dsh-pwsh-local/lib/index.js",
+      "afterSha256": "3244d6da467924efa868231c1b3cea8c39e74fdef5501aa204f664d00f951850"
+    },
+    {
+      "id": "strata-session-link-eperm-v1",
+      "package": "@deepseek-ai/dsh-session-persistence-jsonl",
+      "file": "node_modules/@deepseek-ai/dsh-session-persistence-jsonl/lib/index.js",
+      "afterSha256": "d687c9b1fc8c558ead666656638bf79faae3bcc763a3175921285fe5640133e2"
+    },
+    {
+      "id": "strata-fs-line-ends-v5",
+      "package": "@deepseek-ai/dsh-fs-local",
+      "file": "node_modules/@deepseek-ai/dsh-fs-local/lib/index.js",
+      "afterSha256": "09c35be1ad5a38b19643c66cb7c0dccf4e54a9bf67c7ad361175d08fb971865b"
+    },
+    {
+      "id": "strata-fetch-pages-v4",
+      "package": "@deepseek-ai/dsh-web-fetch-http",
+      "file": "node_modules/@deepseek-ai/dsh-web-fetch-http/lib/index.js",
+      "afterSha256": "860c4a8b168ccd24d41d22f1e0159525119ca1f929c886a997dae858dff4a47e"
+    },
+    {
+      "id": "strata-fetch-script-page-v2",
+      "package": "@deepseek-ai/dsh-tool-web",
+      "file": "node_modules/@deepseek-ai/dsh-tool-web/lib/index.js",
+      "afterSha256": "441bc579a8ae722c6bd285cd8b7b0e4c2141212edc6c692fb3eea016c0177d70"
+    },
+    {
+      "id": "strata-builtin-realm-v1",
+      "package": "node-addon-require-builtin",
+      "file": "node_modules/node-addon-require-builtin/lib/index.js",
+      "afterSha256": "0d4f6c638a28e96237f4682639450ee49ec0b9fb1e9fbb71dfc55faa80f8f186"
+    },
+    {
+      "id": "strata-no-acl-skill-v1",
+      "package": "@deepseek-ai/dsh-sandbox-local",
+      "file": "node_modules/@deepseek-ai/dsh-sandbox-local/lib/index.js",
+      "afterSha256": "c0d9c5ba966c60d2a19bc45b83e3fcecd8eeddb2156ca8e2eeda7a27393b4430"
+    },
+    {
+      "id": "strata-subagent-end-v1",
+      "package": "@deepseek-ai/dsh-tool-subagent",
+      "file": "node_modules/@deepseek-ai/dsh-tool-subagent/lib/index.js",
+      "afterSha256": "6f5c664512f9bcf021ad4ed481ba15159c768381905b9f961cbe705220049ef6"
+    },
+    {
+      "id": "strata-anthropic-cache-zero-v1",
+      "package": "@earendil-works/pi-ai",
+      "file": "node_modules/@earendil-works/pi-ai/dist/api/anthropic-messages.js",
+      "afterSha256": "49b07dcc8f8c5d7a2e639836e8a73ae4efb027827a01525166c5e392aafb5abb"
+    },
+    {
+      "id": "strata-responses-cache-zero-whole-calls-v1",
+      "package": "@earendil-works/pi-ai",
+      "file": "node_modules/@earendil-works/pi-ai/dist/api/openai-responses-shared.js",
+      "afterSha256": "a918c127f398b203bcacd7b4738442bad0f8de15f544ffe55a2468793c740817"
+    },
+    {
+      "id": "strata-pi-ai-cache-zero-v1",
+      "package": "@earendil-works/pi-ai",
+      "file": "node_modules/@earendil-works/pi-ai/dist/api/openai-completions.js",
+      "afterSha256": "8bb3cc454bfa72969be464a9353949f76f874b57ace45037904669d035c1fbdf"
+    },
+    {
+      "id": "strata-llm-cache-zero-v1",
+      "package": "@deepseek-ai/dsh-llm-pi-ai",
+      "file": "node_modules/@deepseek-ai/dsh-llm-pi-ai/lib/index.js",
+      "afterSha256": "2d2eea53f539fb405fe9821e59f0d9a2bf53d57bfdc84d8c8e09e74776e6217a"
+    }
+  ],
+  "note": "The Harness every installer ships (Windows, Linux AppImage, macOS DMG). stage-harness.mjs refuses another commit or patch set; tools/packaging/check_harness_bundle.py checks a finished installer against this file. Change it only together with a new Harness pin, and in the same commit as the scripts that stage it.",
+  "browser": {
+    "@playwright/mcp": "0.0.80",
+    "playwright": "1.63.0-alpha-2026-08-31",
+    "playwright-core": "1.63.0-alpha-2026-08-31"
+  },
+  "strata": {
+    "version": "0.4.0",
+    "protocol": 1,
+    "sessionFormat": 4,
+    "inputs": {
+      "lease.ts": "377f24b1446382d703d5f1346f44e15a25368a0e7967e5bd41db700a919d7ad8",
+      "win32.ts": "410402b1b28047db87bea4c7c60794d0f1f7338c7b736e06fa43e476f479f579",
+      "package.json": "5c8e049e0a522b2cf5f25fdd59758e07106c251ded8eb8afb55175fcfd5fb620",
+      "maintenance.mjs": "626f372e951f09b3d5e13f66052e5f0d7a7d1171b3ff0d2b957ad1dfe7102303",
+      "workspace.mjs": "4239c6f4a7c47ee837e26e712b3646f92ee38751a349718e144443f8693384ec",
+      "efficiency.mjs": "ec5b206d7db52720a980bbbcb45a43ba919f3a991d0957d4a19cad8b968a8b34"
+    },
+    "outputs": {
+      "lease.mjs": "05f0fd28df3bf482f762bdbaffbbeabb9c8f7c9a64660a56cfbb8e66a42ae339",
+      "win32.mjs": "f886b8168ab9b8c270cc657de2ea6231c90a16f399bf39e21b87b478e8d9b87a",
+      "package.json": "5c8e049e0a522b2cf5f25fdd59758e07106c251ded8eb8afb55175fcfd5fb620",
+      "maintenance.mjs": "626f372e951f09b3d5e13f66052e5f0d7a7d1171b3ff0d2b957ad1dfe7102303",
+      "workspace.mjs": "4239c6f4a7c47ee837e26e712b3646f92ee38751a349718e144443f8693384ec",
+      "efficiency.mjs": "ec5b206d7db52720a980bbbcb45a43ba919f3a991d0957d4a19cad8b968a8b34"
+    }
+  }
+}

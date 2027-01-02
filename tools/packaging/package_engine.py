@@ -40,6 +40,9 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import binary_deps  # noqa: E402
+import hip_runtime_check  # noqa: E402
+import lib_notices  # noqa: E402
+import elf_check  # noqa: E402
 from strata_control import engine_component as ec, shape_engine  # noqa: E402
 from strata_control.components import BACKEND_MATRIX, host_platform  # noqa: E402
 
@@ -163,12 +166,51 @@ def select(src: Path, entrypoint: str, *, tree: bool, include: list[str]) -> lis
     return [entrypoint] + sorted(chosen)
 
 
+#: the capability word of the engine package whose `strata` runs the Qwen4-35B-A3B .strata tiers on the main route (the Control's default route rule needs it: terminal/strata_control/qwen4_family.py)
+MAIN_ROUTE_FEATURE = "strata_on_main"
+Q4_LITE_SHAPE = "q4_lite"
+MAIN_ROUTE_BACKENDS = ("cuda", "hip", "sycl")
+#: the capability word of a CUDA q4_lite package whose main route keeps the experts without a cache slot in a page-locked RAM tier (engine 0.1.80+, oneeng-0232): the Control moves an
+#: installed v2 .strata file to the main route only when the engine declares it (qwen4_family.MAIN_ROUTE_FOR_LEGACY_BACKENDS)
+Q4S_TIER_FEATURE = "strata_q4s_tier"
+Q4S_TIER_BACKENDS = ("cuda",)
+#: the capability word of a CUDA q4_lite package whose `strata` takes --spec-long-ctx N (oneeng-0232): the Control's main route then runs --spec 3 --spec-long-ctx 3072 (qwen4_family.MAIN_SPEC_DEEP)
+SPEC_LONG_FEATURE = "strata_spec_long_ctx"
+SPEC_LONG_BACKENDS = ("cuda",)
+#: THE PACKAGING SWITCH of the one-engine decision (owner, 2026-12-14, release 0.2.32; AMD 2026-12-16, release 0.2.34): the backends whose q4_lite packages may carry the program `strata-q4-lite`: NONE.
+#: Every package holds `strata` alone and every Qwen4 .strata tier runs on it (qwen4_family.Q4LITE_BACKENDS / PACKAGE_PROGRAMS); build() refuses a q4_lite package that contains it, and no build script builds it
+#: (0.2.32 dropped it from cuda, sycl and metal; 0.2.33 still packed it for hip).  terminal/tools/test_qwen4_offered_builds.py pins the three tables to each other.
+Q4LITE_PROGRAM = "strata-q4-lite"
+Q4LITE_PACKAGE_BACKENDS: tuple = ()
+
+
+#: the capability word of a q4_lite SYCL package that carries the picture reader `strata-vision`: its main `strata` route reads pictures (qwen4_family.ENGINE_CAPABILITY_FLAGS["main_pictures"]).  A package without the reader
+#: (0.1.79, 0.1.80) declares no such word, and the Control keeps Read pictures on strata-q4-lite there.
+MAIN_PICTURES_FEATURE = "strata_vision"
+MAIN_PICTURES_BACKENDS = ("sycl",)
+
+
+def capability_words(shape: str, backend: str, features: list[str] | None = None, has_reader: bool = False) -> list[str]:
+    """The manifest's `features` words: the ones the caller names, plus `strata_on_main` for every q4_lite shape package on cuda / hip / sycl (the SYCL `port` variant too: its `strata` is the same q4_lite
+    geometry engine, with the Q4S expert route compiled in, and the Control's default main route on Intel needs the word; the port's own word `strata_tiers` is added by build_sycl_port_*)."""
+    words = list(features or [])
+    if shape == Q4_LITE_SHAPE and backend in MAIN_ROUTE_BACKENDS and MAIN_ROUTE_FEATURE not in words:
+        words.append(MAIN_ROUTE_FEATURE)               # the q4_lite package's `strata` runs the Qwen4 .strata tiers on the main route (Q4S): the Control reads this word (qwen4_family.ENGINE_CAPABILITY_FLAGS["strata_on_main"])
+    if shape == Q4_LITE_SHAPE and backend in Q4S_TIER_BACKENDS and Q4S_TIER_FEATURE not in words:
+        words.append(Q4S_TIER_FEATURE)                 # its strata has the page-locked tier (generate.cpp, Q4sExpertSource::pin_tier)
+    if shape == Q4_LITE_SHAPE and backend in SPEC_LONG_BACKENDS and SPEC_LONG_FEATURE not in words:
+        words.append(SPEC_LONG_FEATURE)                # its strata takes --spec-long-ctx (generate.cpp)
+    if has_reader and shape == Q4_LITE_SHAPE and backend in MAIN_PICTURES_BACKENDS and MAIN_PICTURES_FEATURE not in words:
+        words.append(MAIN_PICTURES_FEATURE)            # the package holds strata-vision: the main route reads pictures with it (CUDA / HIP packages need no word: the table says it)
+    return sorted(set(words))
+
+
 def build(src: Path, backend: str, version: str, target: str, out: Path, *, entry: str | None = None,
           archs: tuple[str, ...] = (), min_driver: dict | None = None, build_id: str | None = None,
           min_runtime: str | None = None, notes: str = "", tree: bool = False, include: list[str] | None = None,
           variant: str = "", search: list[Path] | None = None, allow_libs: list[str] | None = None,
           check_reader: bool = False, allow_stale_vision: bool = False, allow_no_reader: bool = False,
-          shape: str = "") -> Path:
+          shape: str = "", features: list[str] | None = None) -> Path:
     if shape:
         if not shape_engine.valid(shape):
             raise SystemExit(f"--shape {shape!r} is not a model shape name (the compiled geometry's name, like q4_lite: lower case, digits and _)")
@@ -176,9 +218,10 @@ def build(src: Path, backend: str, version: str, target: str, out: Path, *, entr
         raise SystemExit(f"unknown backend {backend!r}")
     if backend != "cpu" and not archs:
         raise SystemExit(f"a {backend} package needs at least one --arch (sm_86, gfx1201, ...)")
-    if backend == "cuda" and variant == "cuda12" and not any(a in ("sm_60", "sm_61", "sm_70") for a in archs):
+    if backend == "cuda" and variant == "cuda12" and shape != shape_engine.LING32_SHAPE and not any(a in ("sm_60", "sm_61", "sm_70") for a in archs):
         # #3503: the cuda12 package is what the feed and docs/DOCKER.md offer to GTX 10 / P100 / V100; one built for
         # sm_75 and up starts a restart loop on those cards ("this PC's GPU is sm_60")
+        # (not for the Ling-3.2-Air engine: it is built for Turing (sm_75) and newer, so its CUDA 12 package has no Pascal / Volta card to restart-loop on)
         raise SystemExit("refusing to package the cuda12 engine without sm_60, sm_61 or sm_70: it is the Pascal and Volta build "
                          "(CUDA 12.9, -DSTRATA_EXPERIMENTAL_SM60=ON, --arch sm_60 --arch sm_61 --arch sm_70 ...; see packaging/build_cuda_linux.sh)")
     if backend == "hip" and shape not in shape_engine.CUSTOM_SHAPES:         # custom shape runners (Hy4-Flash, Inkling-2-Mini) carry their own kernels (no hipBLASLt)
@@ -202,12 +245,50 @@ def build(src: Path, backend: str, version: str, target: str, out: Path, *, entr
     staging.mkdir(parents=True)
     try:
         files = []
-        for rel in select(src, entrypoint, tree=tree, include=include or []):
+        chosen = select(src, entrypoint, tree=tree, include=include or [])
+        if shape == Q4_LITE_SHAPE and backend not in Q4LITE_PACKAGE_BACKENDS and any(Path(rel).name.lower() in (Q4LITE_PROGRAM, Q4LITE_PROGRAM + ".exe") for rel in chosen):
+            raise SystemExit(f"refusing to package {Q4LITE_PROGRAM} in a {backend} {shape} package: one engine (owner decision 2026-12-14, AMD 2026-12-16), no package carries it "
+                             f"({', '.join(Q4LITE_PACKAGE_BACKENDS) or 'none'}); every Qwen4 .strata tier runs on `strata`")
+        for rel in chosen:
             destination = staging / rel
             destination.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(src / rel, destination)
             files.append({"path": rel, "sha256": sha256(destination), "bytes": destination.stat().st_size})
         files += _bundle_missing_libraries(staging, target, [f["path"] for f in files], search or [], allow_libs or [])
+        files += _vc_runtime_notice(staging, target, files)
+        files += lib_notices.ensure(staging, files, entrypoint, backend)       # every bundled library has its licence text in licenses/ (or the packaging stops); the static-code notice goes in every package
+        if target.startswith("linux"):                                  # every ELF looks for its libraries beside itself (), never in a folder of the build machine
+            bad = _build_machine_runpaths(staging, files)
+            if bad:
+                raise SystemExit("refusing to package: a program or library looks for libraries in a folder of the build machine (RUNPATH / RPATH), so a PC without them would not start it:\n  "
+                                 + "\n  ".join(bad) + "\nBuild with -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON -DCMAKE_INSTALL_RPATH='$ORIGIN' (see tools/packaging/elf_check.py).")
+            if backend == "hip":
+                bad_hip = hip_runtime_check.check_folder(staging)
+                if bad_hip:
+                    raise SystemExit("refusing to package Linux HIP engine with known-broken ROCm runtime (#12253/#12266/#12273/#12278):\n  "
+                                     + "\n  ".join(bad_hip))
+        # #10934: RDNA2 (gfx103x / rx6000 / rdna2) Inkling HIP archives must bundle rocBLAS so
+        # +2.97x RDNA2 FP16-out prompt GEMMs activate automatically with zero user setup.
+        if shape == "inkling2" and backend == "hip" and (
+            variant in ("rx6000", "rdna2")
+            or any(str(a).lower().startswith("gfx103") for a in archs)
+        ):
+            rel_paths = [f["path"].lower() for f in files]
+            if target.startswith("linux"):
+                has_rocblas = any(Path(p).name.startswith("librocblas.so") for p in rel_paths)
+                if not has_rocblas:
+                    raise SystemExit(
+                        "refusing to package Linux RDNA2 Inkling HIP engine without librocblas.so.5 "
+                        "(required for #10934 RDNA2 prompt GEMMs; bundle verified ROCm 7.14.1 librocblas.so.5 + rocblas/library)"
+                    )
+            elif target.startswith("windows"):
+                has_dll = any(Path(p).name == "rocblas.dll" for p in rel_paths)
+                has_lib = any("rocblas/library/" in p for p in rel_paths)
+                if not (has_dll and has_lib):
+                    raise SystemExit(
+                        "refusing to package Windows RDNA2 Inkling HIP engine without rocblas.dll and rocblas/library "
+                        "(required for #10934 RDNA2 prompt GEMMs)"
+                    )
         if target.startswith("macos"):
             _refuse_too_new_for_mac(staging)
         component_id = shape_engine.component_id(shape) if shape else ec.COMPONENT_ID     # the engine of a model shape is its own component (strata_control/shape_engine.py)
@@ -217,6 +298,9 @@ def build(src: Path, backend: str, version: str, target: str, out: Path, *, entr
                     "entrypoint": entrypoint, "files": files, "signature": None}
         if shape:
             manifest["shape"] = shape
+        words = capability_words(shape, backend, features, has_reader=any(f["path"] in READER_NAMES for f in files))
+        if words:
+            manifest["features"] = words
         if variant:
             manifest["variant"] = variant
         if min_runtime:
@@ -225,7 +309,7 @@ def build(src: Path, backend: str, version: str, target: str, out: Path, *, entr
             manifest["notes"] = notes
         (staging / ec.MANIFEST).write_text(json.dumps(manifest, indent=1) + "\n", encoding="utf-8")
         if os.name != "nt":
-            for exe_name in (entrypoint, "strata-vision", "strata-vision-hip"):      # the programs setup starts: executable in the tar
+            for exe_name in (entrypoint, "strata-vision", "strata-vision-hip", *shape_engine.extra_programs(shape)):      # the programs setup starts (a shape's second program too): executable in the tar
                 if (staging / exe_name).is_file():
                     (staging / exe_name).chmod(0o755)
         ec.verify(ec.read_manifest(staging, component_id), full=True)
@@ -237,14 +321,14 @@ def build(src: Path, backend: str, version: str, target: str, out: Path, *, entr
 
 
 def _default_search(target: str) -> list[Path]:
-    """Where a Windows build finds the redistributable DLLs its engine imports: the CUDA/HIP toolkits and PATH."""
+    """Where a Windows build finds the redistributable DLLs its engine imports: the CUDA/HIP/ROCm toolkits (incl. ROCm LLVM libomp140.x86_64.dll) and PATH."""
     if not target.startswith("windows"):
         return []
     found: list[Path] = []
-    for var in ("CUDA_PATH", "HIP_PATH"):
+    for var in ("CUDA_PATH", "HIP_PATH", "ROCM_PATH"):
         root = os.environ.get(var)
         if root:
-            found += [Path(root) / "bin" / "x64", Path(root) / "bin"]
+            found += [Path(root) / "bin" / "x64", Path(root) / "bin", Path(root) / "lib" / "llvm" / "bin"]
     found += [Path(x) for x in os.environ.get("PATH", "").split(os.pathsep) if x]
     return [d for d in found if d.is_dir()]
 
@@ -280,6 +364,47 @@ def _bundle_missing_libraries(staging: Path, target: str, rels: list[str], searc
         raise SystemExit("refusing to package: these libraries are neither bundled nor part of the OS or the GPU driver, so a clean PC could not "
                          f"start the engine (0xC0000135 / 'library not found'):\n{lines}\nGive --search <folder holding them> or fix the build.")
     return added
+
+
+VC_RUNTIME_DLLS = ("vcomp140*.dll", "vcruntime140*.dll", "msvcp140*.dll", "concrt140*.dll", "vcamp140*.dll", "vccorlib140*.dll")
+
+
+def _build_machine_runpaths(staging: Path, files: list[dict]) -> list[str]:
+    """One line per RUNPATH / RPATH entry of an ELF file of the package that is not $ORIGIN based (tools/packaging/elf_check.py)."""
+    out = []
+    for f in files:
+        if f["bytes"] < 64:
+            continue
+        try:
+            data = (staging / f["path"]).read_bytes()
+        except OSError:
+            continue
+        if elf_check.is_elf(data):
+            out += [f"{f['path']}: {entry}" for entry in elf_check.bad_entries(data)]
+            if not elf_check.dynstr_mapped(data):
+                out.append(f"{f['path']}: .dynstr (DT_STRTAB) is not covered by any PT_LOAD segment (strip before patchelf, #7663)")
+    return out
+
+
+def _vc_runtime_notice(staging: Path, target: str, files: list[dict]) -> list[dict]:
+    """A Windows package that carries the Microsoft Visual C++ runtime DLLs (VCOMP140.DLL for the Inkling-2 runner, VCRUNTIME140, MSVCP140 ...)
+    gets licenses/microsoft-vc-runtime.txt naming the ones it holds, whichever way they got in (copied by the search above or staged with the
+    engine).  Returns the manifest entry, or nothing for another platform or a package without them."""
+    if not target.startswith("windows"):
+        return []
+    held = sorted(f["path"] for f in files if "/" not in f["path"] and any(fnmatch.fnmatch(f["path"].lower(), p) for p in VC_RUNTIME_DLLS))
+    if not held:
+        return []
+    source = Path(__file__).resolve().parent / "notices" / "microsoft-vc-runtime.txt"
+    if not source.is_file():
+        raise SystemExit(f"refusing to package: {', '.join(held)} are bundled but {source} (their notice) does not exist")
+    rel = "licenses/microsoft-vc-runtime.txt"
+    if any(f["path"] == rel for f in files):
+        return []
+    dest = staging / rel
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(source.read_text(encoding="utf-8") + "".join(f"  {name}\n" for name in held), encoding="utf-8")
+    return [{"path": rel, "sha256": sha256(dest), "bytes": dest.stat().st_size}]
 
 
 def _refuse_too_new_for_mac(folder: Path) -> None:
@@ -321,12 +446,17 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--shape", default="", metavar="GEOMETRY",
                     help="package the engine of a model shape (the name the engine was compiled for, -DSTRATA_GEOMETRY=q4_lite): its own component strata-q4-lite, installed "
                          "next to the Strata engine and never in place of it (strata_control/shape_engine.py)")
+    ap.add_argument("--feature", action="append", default=[], metavar="WORD", help="a capability word for the manifest's features list (repeatable); a q4_lite shape package on cuda / hip / sycl always names strata_on_main")
     ap.add_argument("--include", action="append", default=[], metavar="GLOB", help="more files, relative to --src")
     ap.add_argument("--stamp-vision", type=Path, metavar="STAGE", help="write --vision-archs into STAGE/BUILD.json and exit")
     ap.add_argument("--vision-archs", default="", help="with --stamp-vision: the architectures the reader was built for, e.g. '60;61;70;75;80;86;89'")
     ap.add_argument("--allow-stale-vision", action="store_true",
                     help="package a CUDA picture reader whose BUILD.json vision_archs do not cover the package's archs (it will fail on those cards)")
     ap.add_argument("--no-picture-reader", action="store_true", help="ship a macOS package without strata-vision on purpose (pictures stay off)")
+    ap.add_argument("--hip-probe", action="store_true",
+                    help="with --verify on a Linux HIP package: execute isolated env -i hsa_init() + hipGetDeviceCount() probe")
+    ap.add_argument("--require-gpu", action="store_true",
+                    help="with --verify --hip-probe: fail if /dev/kfd is absent or hipGetDeviceCount() < 1")
     a = ap.parse_args(argv)
     if a.verify:
         try:
@@ -346,6 +476,22 @@ def main(argv: list[str] | None = None) -> int:
             for rel, name in bad:
                 print(f"{a.verify}: REFUSED: {rel} needs {name}, which is neither bundled nor an OS / GPU driver library")
             return 1
+        if component.platform.startswith("linux") and component.backend == "hip":
+            bad_hip = hip_runtime_check.check_folder(a.verify)
+            if bad_hip:
+                for line in bad_hip:
+                    print(f"{a.verify}: REFUSED: {line}")
+                return 1
+            if a.hip_probe:
+                probe_bad, probe_info = hip_runtime_check.probe_folder(a.verify, require_gpu=a.require_gpu)
+                if probe_bad:
+                    for line in probe_bad:
+                        print(f"{a.verify}: REFUSED: {line}")
+                    return 1
+                if probe_info.get("ok"):
+                    print(f"{a.verify}: HIP probe ok (hsa_init=0, hip_devices={probe_info.get('device_count')}, rocr={probe_info.get('rocr_build_id', 'unknown')})")
+                elif probe_info.get("skipped_no_kfd"):
+                    print(f"{a.verify}: HIP probe skipped (/dev/kfd absent)")
         print(f"{a.verify}: ok ({len(component.files)} files, manifest sha256 {package_sha256(a.verify)})")
         return 0
     if a.stamp_vision:
@@ -363,12 +509,14 @@ def main(argv: list[str] | None = None) -> int:
         if not vendor or not version:
             ap.error(f"--min-driver {item!r} is not VENDOR=VERSION")
         drivers[vendor] = version
+    if a.min_runtime and not re.fullmatch(r"\d+\.\d+\.\d+(\.\d+)?", a.min_runtime):
+        ap.error(f"--min-runtime {a.min_runtime!r} is not a Control version like 0.1.81")
     a.out.mkdir(parents=True, exist_ok=True)
     folder = build(a.src, a.backend, a.version, a.platform or host_platform(), a.out, entry=a.entrypoint,
                    archs=tuple(a.arch), min_driver=drivers, build_id=a.build_id, min_runtime=a.min_runtime,
                    notes=a.notes, tree=a.tree, include=a.include, variant=a.variant,
                    search=a.search, allow_libs=a.allow_lib, check_reader=True, allow_stale_vision=a.allow_stale_vision,
-                   allow_no_reader=a.no_picture_reader, shape=a.shape)
+                   allow_no_reader=a.no_picture_reader, shape=a.shape, features=a.feature)
     entries = [p for p in folder.rglob("*") if p.is_file()]
     total = sum(p.stat().st_size for p in entries)
     print(f"{folder}  ({total / (1 << 20):.1f} MiB, {len(entries)} files, manifest sha256 {package_sha256(folder)})")

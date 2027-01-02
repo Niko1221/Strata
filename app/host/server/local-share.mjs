@@ -8,8 +8,22 @@ import { badRequest, requestUrl } from './util.mjs';
 export const NO_KEY_WARNING = 'No API key is set, so any device on this network can use your model. Create an API key to protect it.';
 export function createLocalShare({ handle, hasKey, changed = () => {}, host = '0.0.0.0', port = 8792, allowResponses = false }) {
   let listener = null, active = false;
-  const address = () => Object.values(os.networkInterfaces()).flat().find(n => n?.family === 'IPv4' && !n.internal)?.address ?? '127.0.0.1';
-  const state = () => ({ active, url: active ? `http://${host === '127.0.0.1' ? host : address()}:${listener.address().port}/v1` : null, warning: active && !hasKey() ? NO_KEY_WARNING : null });
+  const state = () => {
+    if (!active) return { active, url: null, urls: [], warning: null };
+    const boundPort = listener.address().port;
+    const sharingUrl = address => `http://${address}:${boundPort}/v1`;
+    const urls = new Map();
+    if (host === '0.0.0.0') {
+      for (const [interfaceName, entries] of Object.entries(os.networkInterfaces())) {
+        for (const entry of entries ?? []) {
+          if (entry?.family !== 'IPv4' || entry.internal || urls.has(entry.address)) continue;
+          urls.set(entry.address, { interfaceName, url: sharingUrl(entry.address) });
+        }
+      }
+    }
+    const interfaces = [...urls.values()];
+    return { active, url: interfaces[0]?.url ?? sharingUrl(host === '0.0.0.0' ? '127.0.0.1' : host), urls: interfaces, warning: !hasKey() ? NO_KEY_WARNING : null };
+  };
   async function start() {
     if (active) return state();
     if (listener) throw new Error('Sharing is already starting.');

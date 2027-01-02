@@ -121,10 +121,10 @@ int main(int argc, char** argv) {
     // qsa_score_mm vs qsa_score at pos0 30000: the scores of every block <= n_bid
     {
         const uint32_t pos0 = 30000, MB = MAXC / 4 + 2, nb = (pos0 + T) / 4 + 1;
-        mtl::Buffer qidx = cx.alloc(4 * (size_t)T * 4 * 128), pooled = cx.alloc(4 * (size_t)MB * 128), dead = cx.alloc(4 * 128),
+        mtl::Buffer qidx = cx.alloc(4 * (size_t)T * 4 * 128), pooled = cx.alloc(2 * (size_t)MB * 128), dead = cx.alloc(4 * 128),
                     sa = cx.alloc(4 * (size_t)T * MB), sb = cx.alloc(4 * (size_t)T * MB);
         for (size_t i = 0; i < (size_t)T * 4 * 128; ++i) qidx.as<float>()[i] = r.sym();
-        for (size_t i = 0; i < (size_t)MB * 128; ++i) pooled.as<float>()[i] = r.sym();
+        for (size_t i = 0; i < (size_t)MB * 128; ++i) pooled.as<uint16_t>()[i] = ref::f32_to_f16(r.sym());
         for (int i = 0; i < 128; ++i) dead.as<float>()[i] = r.sym();
         QsaArgs a{pos0, 0, (uint32_t)MAXC, (uint32_t)T, 1e-6f};
         mtl::Pipeline ps = cx.pipeline(lib, "qsa_score"), psm = cx.pipeline(lib, "qsa_score_mm");
@@ -151,7 +151,7 @@ int main(int argc, char** argv) {
                     worst = std::max(worst, std::fabs(x - y) / (std::fabs(x) + 1.0));   // scores are O(10)
                 }
             }
-            const bool ok = worst < 1e-5;
+            const bool ok = worst < 3e-3;
             fails += !ok;
             std::printf("score pos0 %u, T %d: qsa_score_mm vs qsa_score worst rel %.2e  %s\n", pos0, T, worst, ok ? "PASS" : "FAIL");
         }

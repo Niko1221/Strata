@@ -26,6 +26,22 @@ CHECK = "  checking Qwen3.8-Flash-Next-Gyro-S-TQ1_0.gguf (SHA-256, 58.5 GB) ..."
 STEP6 = ["=== Step 6: preparing the model for Strata ==="]
 
 
+def _grow(fh, size: int) -> None:
+    """Make an open file `size` bytes long without writing them: truncate() on Windows writes the zeros (a model-sized file fills the disk), so mark it sparse and write only the last byte."""
+    if sys.platform != "win32":
+        fh.truncate(size)
+        return
+    import ctypes
+    import msvcrt
+    ctypes.windll.kernel32.DeviceIoControl(ctypes.c_void_p(msvcrt.get_osfhandle(fh.fileno())), 0x000900C4,  # FSCTL_SET_SPARSE
+                                           None, 0, None, 0, ctypes.byref(ctypes.c_ulong(0)), None)
+    if size <= 0:
+        fh.truncate(0)
+        return
+    fh.seek(size - 1)
+    fh.write(b"\0")
+
+
 def prog(lines):
     p = strata_mcp.install_progress(lines)
     return p, p.get("label"), p.get("phase")
@@ -155,7 +171,7 @@ class CombinedFigure(unittest.TestCase):
             # the .part says 1000 bytes here; make it say 1 GB without writing it
             import os
             with open(part, "r+b") as f:
-                f.truncate(1_000_000_000)
+                _grow(f, 1_000_000_000)
             out = strata_mcp.files_progress(prog_, {"total_gb": 1.0}, files)
             self.assertAlmostEqual(out["download"]["done_gb"], 0.5, places=2)
             self.assertEqual(out["download"]["percent"], 50)
@@ -175,9 +191,34 @@ class CombinedFigure(unittest.TestCase):
         reader = folder / "mmproj-F16.gguf"
         for path, size in ((model, 22_853_663_008), (reader if reader_done else reader.with_name(reader.name + ".part"), 899_283_584)):
             with open(path, "wb") as f:
-                f.truncate(size)
+                _grow(f, size)
         return [{"path": str(model), "bytes": 22_853_663_008, "role": "model"},
                 {"path": str(reader), "bytes": 899_283_584, "role": "vision"}]
+
+    def test_a_model_fetched_in_parts_counts_the_joined_bytes_and_the_part_in_flight(self):
+        """#7804: a file over 42 GiB is fetched as `<name>.part-NN` pieces, each joined into `<name>.joining`; `<name>` only appears at the very end.
+        The figure read 0.0 of 87.7 GB the whole time.  The joined bytes count, plus the part in flight by its piece ledger (not by its length)."""
+        import json
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            name = "Ling-3.2-Air-SQ-96.strata"
+            model = folder / name
+            with open(folder / (name + ".joining"), "wb") as f:
+                f.truncate(40_000_000)
+            flight = folder / (name + ".part-02.part")
+            with open(flight, "wb") as f:
+                f.truncate(30_000_000)                    # the length runs ahead of the pieces
+            (folder / (name + ".part-02.part.chunks")).write_text(json.dumps({"v": 1, "total": 30_000_000, "chunk": 1_000_000, "done": [[0, 5]]}))
+            (folder / (name + ".part-02.part.src")).write_text("x" * 50)
+            files = [{"path": str(model), "bytes": 100_000_000, "role": "model"}]
+            prog_ = {"step": "5/7: downloading X", "download": {"file": name + " (part 2 of 3)", "done_gb": 0.005, "total_gb": 0.03, "percent": 16}}
+            out = strata_mcp.files_progress(prog_, {"total_gb": 0.1}, files)
+            self.assertAlmostEqual(out["download"]["done_gb"], 0.045, places=3)
+            self.assertAlmostEqual(out["download"]["total_gb"], 0.1, places=3)
+            self.assertEqual(out["download"]["percent"], 45)
+            self.assertEqual(out["parts"][0]["state"], "downloading")
+            self.assertEqual(strata_mcp.split_file_bytes(folder / "other.strata"), 0)
 
     def test_the_picture_reader_counts_by_its_own_figure(self):
         """DL99: setup names the picture reader "vision encoder" in its progress line, not by its file name, so its .part (filled ahead by

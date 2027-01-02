@@ -369,24 +369,35 @@ def footprint(cfg: dict, config: Path | None = None) -> Footprint:
         v = _flag_value(args, flag)
         if v and v.lower().endswith(".gguf") and Path(v) not in fp.weights and flag != "--ple-gguf":
             fp.weights.append(Path(v))
-    if not fp.weights and str(cfg.get("arch") or "").lower() in ("hy4flash", "inkling2_loop"):
-        for flag in ("--native", "--engram"):
+    if not fp.weights and str(cfg.get("arch") or "").lower() in ("hy4flash", "inkling2_loop", "ling32", "qwen4exp_q4_lite", "nemochonk"):
+        for flag in ("--native", "--model", "--engram", "--dmtp5"):
             v = _flag_value(args, flag)
             if v and v.lower().endswith(".strata") and Path(v) not in fp.weights:
                 fp.weights.append(Path(v))
+    if str(cfg.get("arch") or "").lower() == "qwen4exp_q4_lite":      # Qwen4-35B-A3B: the PLE table is part of the model (a missing one is a missing weight)
+        v = _flag_value(args, "--ple-gguf")
+        if v and v.lower().endswith(".gguf") and Path(v) not in fp.weights:
+            fp.weights.append(Path(v))
     if not fp.weights:
         fp.weights = [Path(a) for a in args if a.lower().endswith(".gguf")][:1]
     pack = _flag_value(args, "--pack")
     fp.pack = Path(pack) if pack else None
     mtp = _flag_value(args, "--mtp")
-    fp.mtp = Path(mtp) if mtp and not mtp.isdigit() else None
+    fp.mtp = Path(mtp) if mtp and not mtp.isdigit() and not mtp.startswith("--") else None      # a Hy4-Flash GGUF's --mtp is a switch (--draft-tokens 3 follows), not a folder
+    if str(cfg.get("arch") or "").lower() == "qwen4exp_q4_lite":
+        fp.mtp = None                                                                            # Qwen4's sidecar (a file, or the GGUF build's rt folder) is a config key serve turns into flags, not a Flash-Next draft layer
     vision = cfg.get("vision")
     if isinstance(vision, dict) and vision.get("mmproj"):
         fp.mmproj = Path(str(vision["mmproj"]))
         fp.pictures_wanted = True
+    elif "--vision-shard" in args:
+        v = _flag_value(args, "--vision-shard")
+        if v and not v.startswith("--") and v.lower().endswith(".gguf"):
+            fp.mmproj = Path(v)
+        fp.pictures_wanted = True
     elif "--vision" in args:
         v = _flag_value(args, "--vision")
-        if v and not v.startswith("--") and v.lower().endswith(".strata"):
+        if v and not v.startswith("--") and (v.lower().endswith(".strata") or (v.lower().endswith(".gguf") and str(cfg.get("arch") or "").lower() == "qwen4exp_q4_lite")):
             fp.mmproj = Path(v)
         fp.pictures_wanted = True
     fp.data_dir = data_dir_of(fp)
@@ -410,6 +421,13 @@ def _models_chain(first: Path) -> tuple[Path, list[Path]]:
     return chain[-1].parent, chain
 
 
+def _usable_data_root(path: Path | None) -> Path | None:
+    """#11273: never infer a filesystem root (e.g. `/` from a Docker `/models/...` mount or `C:\\`) as a writable data folder."""
+    if path is None:
+        return None
+    return None if path == path.parent else path
+
+
 def data_dir_of(fp: Footprint) -> Path | None:
     """The data folder an installed model lives in: the parent of its ``packs`` folder, else the one holding ``models`` (a nest of
     ``models`` dirs counts as one, ``_models_chain``).  A ready-made pack downloaded into ``models/<owner>--<repo>/pack`` sits under
@@ -418,14 +436,22 @@ def data_dir_of(fp: Footprint) -> Path | None:
         if fp.pack.parent.name.lower() != "packs":
             for parent in fp.pack.parents:
                 if parent.name.lower() == "models":
-                    return _models_chain(parent)[0]
-        return fp.pack.parent.parent
+                    cand = _usable_data_root(_models_chain(parent)[0])
+                    if cand is not None:
+                        return cand
+        cand = _usable_data_root(fp.pack.parent.parent)
+        if cand is not None:
+            return cand
     if fp.mtp is not None and fp.mtp.name.lower() == "rt":
-        return fp.mtp.parent.parent
+        cand = _usable_data_root(fp.mtp.parent.parent)
+        if cand is not None:
+            return cand
     for w in fp.weights:
         for parent in w.parents:
             if parent.name.lower() == "models":
-                return _models_chain(parent)[0]
+                cand = _usable_data_root(_models_chain(parent)[0])
+                if cand is not None:
+                    return cand
     return None
 
 
@@ -481,6 +507,132 @@ def in_hf_cache(path: str | os.PathLike[str], environ=None) -> bool:
         return False
 
 
+def hf_cache_roots(environ=None) -> list[Path]:
+    """Existing Hugging Face Hub cache roots (read-only), in huggingface_hub precedence order."""
+    env = os.environ if environ is None else environ
+    raw: list[Path] = []
+    for name in ("HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE"):
+        v = (env.get(name) or "").strip()
+        if v:
+            raw.append(Path(v).expanduser())
+    hf_home = (env.get("HF_HOME") or "").strip()
+    if hf_home:
+        home_p = Path(hf_home).expanduser()
+        raw.append(home_p / "hub")
+        raw.append(home_p)
+    raw.append(Path.home() / ".cache" / "huggingface" / "hub")
+    out: list[Path] = []
+    seen: set[str] = set()
+    for root in raw:
+        try:
+            if not root.is_dir():
+                continue
+            key = os.path.normcase(str(root.resolve()))
+        except OSError:
+            continue
+        if key not in seen:
+            seen.add(key)
+            out.append(root)
+    return out
+
+
+def parse_hf_resolve_url(url: str, environ=None) -> tuple[str, str, str] | None:
+    """Parse a Hugging Face file resolve URL into ``(repo_id, revision, relpath)``, or None if not one.
+    Accepts huggingface.co, hf.co, hf-mirror.com and any configured HF_ENDPOINT host; rejects path traversal."""
+    import urllib.parse
+    parsed = urllib.parse.urlsplit(str(url or "").strip())
+    if parsed.scheme not in ("http", "https"):
+        return None
+    host = (parsed.hostname or "").lower()
+    env = os.environ if environ is None else environ
+    ep = (env.get("HF_ENDPOINT") or "").strip()
+    ep_host = (urllib.parse.urlsplit(ep).hostname or "").lower() if ep else ""
+    is_hf = (host == "huggingface.co" or host.endswith(".huggingface.co")
+             or host == "hf.co" or host.endswith(".hf.co")
+             or host == "hf-mirror.com" or host.endswith(".hf-mirror.com")
+             or (bool(ep_host) and host == ep_host))
+    if not is_hf:
+        return None
+    parts = [p for p in parsed.path.split("/") if p]
+    if len(parts) < 5 or parts[2] != "resolve":
+        return None
+    org, repo, _resolve, rev = parts[0], parts[1], parts[2], urllib.parse.unquote(parts[3])
+    rel_parts = [urllib.parse.unquote(p) for p in parts[4:]]
+    if not org or not repo or not rev or not rel_parts:
+        return None
+    if any(seg in ("", ".", "..") or "/" in seg or "\\" in seg for seg in (org, repo, rev, *rel_parts)):
+        return None
+    return f"{org}/{repo}", rev, "/".join(rel_parts)
+
+
+def _is_commit_sha(rev: str) -> bool:
+    return len(rev) == 40 and all(c in "0123456789abcdefABCDEF" for c in rev)
+
+
+def _sha256_path(path: Path) -> str:
+    import hashlib
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while True:
+            chunk = f.read(1 << 20)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest().lower()
+
+
+def find_in_hf_cache(url: str, *, expected_size: int | None = None, expected_sha256: str | None = None,
+                     hash_fn=None, environ=None) -> Path | None:
+    """Locate a verified copy of a Hugging Face file URL in the local HF Hub cache (read-only; never creates or writes).
+    Matches exact size + SHA-256 across snapshots when ``expected_sha256`` is provided, or exact 40-char commit snapshot
+    (with optional exact size check) when no SHA-256 is pinned."""
+    parsed = parse_hf_resolve_url(url, environ=environ)
+    if parsed is None:
+        return None
+    repo_id, rev, relpath = parsed
+    want_sha = expected_sha256.strip().lower() if expected_sha256 else None
+    rel_parts = relpath.split("/")
+    repo_dir_name = "models--" + repo_id.replace("/", "--")
+    for root in hf_cache_roots(environ=environ):
+        snaps_dir = root / repo_dir_name / "snapshots"
+        if not snaps_dir.is_dir():
+            continue
+        snaps: list[Path] = []
+        exact = snaps_dir / rev
+        if exact.is_dir():
+            snaps.append(exact)
+        try:
+            others = [p for p in snaps_dir.iterdir() if p.is_dir() and p != exact]
+            others.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+            snaps.extend(others)
+        except OSError:
+            pass
+        for snap in snaps:
+            cand = snap.joinpath(*rel_parts)
+            try:
+                if not cand.is_file():
+                    continue
+                size = cand.stat().st_size
+            except OSError:
+                continue
+            if want_sha:
+                if expected_size is not None and size != expected_size:
+                    continue
+                try:
+                    got = (hash_fn(cand, size) if hash_fn is not None else _sha256_path(cand))
+                except OSError:
+                    continue
+                if str(got or "").strip().lower() == want_sha:
+                    return cand
+            elif snap.name == rev and _is_commit_sha(rev):
+                if expected_size is not None:
+                    if size == expected_size:
+                        return cand
+                elif size > 0:
+                    return cand
+    return None
+
+
 def writable_beside(gguf: Path | None) -> Path | None:
     """The data folder guessed from where the person's own model file sits (`prepared_beside`'s "data_dir": the folder above a `models`
     folder), only when Strata may keep its own files there: it can write to it and neither it nor its models/ is inside a Hugging Face
@@ -510,12 +662,13 @@ def prepared_beside(gguf: Path, data_dirs: Iterable[str | os.PathLike[str] | Non
     for parent in folder.parents:
         if parent.name.lower() == "models":
             data, levels = _models_chain(parent)                # #3528: a nest of models dirs is one
-            out["data_dir"] = data
+            out["data_dir"] = _usable_data_root(data)
             tag = folder.name.lower() if folder not in levels else ""
-            if tag and (data / "packs" / tag).is_dir():
-                out["pack"] = data / "packs" / tag
-            if (data / "mtp" / "rt" / "experts.bin").is_file():
-                out["mtp"] = data / "mtp" / "rt"
+            if out["data_dir"] is not None:
+                if tag and (data / "packs" / tag).is_dir():
+                    out["pack"] = data / "packs" / tag
+                if (data / "mtp" / "rt" / "experts.bin").is_file():
+                    out["mtp"] = data / "mtp" / "rt"
             # the picture reader in any models level of the nest (innermost first, as before), then beside the model
             for cand in [c for level in levels for c in sorted(level.glob("mmproj*.gguf"))] + sorted(folder.glob("mmproj*.gguf")):
                 out["mmproj"] = cand

@@ -209,6 +209,51 @@ int main(int argc, char** argv) {
                     eh.l2(), untouched ? "yes" : "NO", same_y ? "yes" : "NO", nt, prefix ? "yes" : "NO", partial ? "yes" : "NO",
                     ok ? "PASS" : "FAIL");
     }
+    // A verify with a retained state must match an ordinary full commit, while
+    // leaving the original state available to replay any accepted prefix.
+    auto snapshot = cx.alloc(4 * st_elems);
+    const char* kn = std::getenv("GDN_IB8") ? "gdn_step8" : "gdn_step";
+    for (int nt = 2; nt <= MAXT; ++nt) {
+        auto plain = cx.pipeline(lib, kn, mtl::Constants().i(2, nt));
+        auto retained = cx.pipeline(lib, kn, mtl::Constants().i(2, nt).b(35, true));
+        auto verify = disp(retained, 0, 1, y2);
+        verify.args.push_back(mtl::Arg::B(state));
+        verify.args.push_back(mtl::Arg::B(state));
+        verify.args.push_back(mtl::Arg::B(snapshot));
+        bool ok = true;
+        for (int round = 0; round < 2; ++round) {
+            std::memcpy(state.ptr, st0.ptr, 4 * st_elems);
+            std::memcpy(hist.ptr, h0.ptr, 4 * C * 3);
+            cx.run({disp(plain, 0, 1, y)});
+            std::vector<float> committed(state.as<float>(), state.as<float>() + st_elems);
+            std::vector<float> history(hist2.as<float>(), hist2.as<float>() + C * 3);
+            std::memcpy(state.ptr, st0.ptr, 4 * st_elems);
+            std::memset(snapshot.ptr, 0xFF, 4 * st_elems);
+            cx.run({verify});
+            ok = ok && std::memcmp(state.ptr, st0.ptr, 4 * st_elems) == 0 &&
+                 std::memcmp(hist.ptr, h0.ptr, 4 * C * 3) == 0 &&
+                 std::memcmp(snapshot.ptr, committed.data(), 4 * st_elems) == 0 &&
+                 std::memcmp(hist2.ptr, history.data(), 4 * C * 3) == 0 &&
+                 std::memcmp(y.ptr, y2.ptr, 4 * HV * S * nt) == 0;
+            // Reuse the dispatch whose arguments point at these Buffer objects.
+            std::swap(state, snapshot);
+            ok = ok && std::memcmp(state.ptr, committed.data(), 4 * st_elems) == 0;
+            std::swap(state, snapshot);
+
+            auto prefix = cx.pipeline(lib, kn, mtl::Constants().i(2, nt - 1));
+            cx.run({disp(prefix, 0, 1, y2)});
+            std::vector<float> kept(state.as<float>(), state.as<float>() + st_elems);
+            std::vector<float> kept_history(hist2.as<float>(), hist2.as<float>() + C * 3);
+            std::memcpy(state.ptr, st0.ptr, 4 * st_elems);
+            cx.run({disp(plain, 0, 0x100 | (nt - 1), y)});
+            ok = ok && std::memcmp(state.ptr, kept.data(), 4 * st_elems) == 0 &&
+                 std::memcmp(hist2.ptr, kept_history.data(), 4 * C * 3) == 0;
+            // Keep the buffer exchanged for the next use of the cached verify.
+            std::swap(state, snapshot);
+        }
+        std::printf("GDN retained state ntok %d: %s\n", nt, ok ? "PASS" : "FAIL");
+        fails += !ok;
+    }
     std::printf("%s\n", fails ? "SOME FAILED" : "ALL PASS");
     return fails ? 1 : 0;
 }

@@ -24,8 +24,8 @@
 constexpr int I8H_BM = 64;            // entries of a tile
 constexpr int I8H_LDH = 136;          // halves per shared row: 128 + 8 (bank spread)
 constexpr int I8H_RS = 16;            // words per row of the scale records: 4 sub-blocks x {m0, m1, base, 0}
-// formats of the Volta form: the decodes with no per-32 minimum (the minimum formats Q4_K / Q5_K / Q5_1 keep the dp4a kernels)
-__host__ __device__ constexpr bool i8h_type(int t) { return !i8_min_type(t) && (i8_gu_type(t) || i8_d_type(t)); }
+// formats of the Volta form: the decodes with no per-32 minimum (the minimum formats Q2_K / Q4_K / Q5_K / Q5_1 keep the dp4a kernels)
+__host__ __device__ constexpr bool i8h_type(int t) { return t != 10 && t != 11 && !i8_min_type(t) && (i8_gu_type(t) || i8_d_type(t)); }
 
 template <int T>
 struct I8HSmem {
@@ -47,7 +47,7 @@ __device__ __forceinline__ uint2 i8h_cvt4(uint32_t w) {
     return make_uint2(*(const uint32_t*) &l, *(const uint32_t*) &h);
 }
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700 && __CUDA_ARCH__ < 750
 __device__ __forceinline__ void i8h_mma(float (&d)[8], uint2 a, uint2 b) {
     asm volatile("mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 {%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9}, {%10,%11}, {%0,%1,%2,%3,%4,%5,%6,%7};\n"
                  : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]), "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7])
@@ -60,7 +60,7 @@ __global__ void __launch_bounds__(I8_NT, 2)
 i8h_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start, const int32_t* __restrict__ n_groups,
            const int32_t* __restrict__ tile_off, const int32_t* __restrict__ ent_idx, const block_q8_1* __restrict__ A,
            block_q8_1* __restrict__ hq, float* __restrict__ out, NativeExpertLayout L) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700 && __CUDA_ARCH__ < 750
     using SM = I8HSmem<T>;
     extern __shared__ uint4 i8_dyn[];
     uint32_t* const smem = (uint32_t*) i8_dyn;
@@ -87,6 +87,15 @@ i8h_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __rest
     const int nv = e_hi - e_lo;
     I8P blob = i8_uniform(I8_GPTR(grp_ptr[g]));
     const int tid = threadIdx.x;
+    if (blob == nullptr) {
+        if (blockIdx.y == 0u && tid == 0) atomicAdd(&g_decode_null_expert_hits, 1u);
+        if constexpr (GU) {
+            iq_zero_hq_tile(hq, (int) (L.n_ff / 32), (int) blockIdx.y, e_lo, e_hi, tid, I8_NT);
+        } else {
+            iq_zero_down_rows(out, ent_idx, (int) L.n_embd, (int) blockIdx.y * 64, 64, e_lo, e_hi, tid, I8_NT);
+        }
+        return;
+    }
     const int K = GU ? (int) L.n_embd : (int) L.n_ff;
     const int ns = K / I8_KS;
     const size_t wrb = GU ? L.gu_row : L.d_row;

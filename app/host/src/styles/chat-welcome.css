@@ -1,0 +1,228 @@
+/* The first question lives in the same editor as every following turn. */
+.chatcol:has(> .composerwrap[data-start]) > .main__body.chat { visibility: hidden; }
+.chatsplit .chatcol > .composerwrap[data-start] {
+    top: 0;
+    max-height: none;
+    padding-block: 16px;
+    pointer-events: auto;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    scrollbar-gutter: stable both-edges;
+}
+@media (min-width: 768px) {
+    .app:not([data-focus=true]) .main:not(:has(> .connbar)) .chatcol > .composerwrap[data-start] { top: var(--st-header-h); }
+}
+.chatsplit .chatcol > .composerwrap[data-start] .composer {
+    flex: none;
+    margin-block: auto;
+    padding-block: 12px 40px;
+}
+.chatsplit .chatcol .composerwrap[data-start] .composer__inner {
+    max-width: min(756px, 100cqi - 2 * var(--chat-gap) - 12px);
+}
+.composerwrap[data-start] .first-chat-start { padding-block: 0; margin: 0; }
+.composerwrap[data-start] .first-chat-start h2 { font-size: clamp(24px, 4.3cqi, 31px); outline: none; }
+.composerwrap[data-start] .composer .st-composer { padding: 16px 14px 12px; }
+.composerwrap[data-start] .st-composer textarea { min-height: 48px; }
+.composerwrap[data-start] .composer__context { flex: none; }
+.composerwrap[data-start] .first-chat-starters { margin-block-start: 14px; }
+.composerwrap[data-start] .composer-send:disabled { opacity: .48; }
+.composerwrap[data-start] .st-composer .composer-send { min-width: 36px; }
+.composerwrap[data-start] .slashmenu-host { z-index: 3; }
+.composerwrap[data-start] .composer__busy-hint { margin-bottom: 12px; }
+.composer-destination, .composer-blocked {
+    font-size: var(--st-fs-sm);
+    line-height: 1.5;
+    color: var(--st-ink-soft);
+    overflow-wrap: anywhere;
+}
+.composer-destination { display: flex; align-items: center; gap: 7px; padding: 1px 5px 8px; border-bottom: 1px solid var(--chat-edge); }
+.composer-destination svg { flex: none; }
+.composer-blocked { text-align: center; margin: 8px auto 0; }
+.welcome-links, .welcome-tools, .welcome-links button, .welcome-model, .welcome-actions {
+    display: flex;
+    align-items: center;
+}
+.welcome-tools { flex: none; }
+.welcome-tools .onboard-language { min-width: 0; }
+.welcome-links { justify-content: center; flex-wrap: wrap; margin-block-start: 14px; gap: 3px 8px; }
+.welcome-tools .onboard-language .select__trigger, .welcome-links button, .welcome-model__name .select__trigger {
+    background: transparent;
+    border: 0;
+    border-radius: var(--st-r-item);
+    box-shadow: none;
+    color: var(--st-ink-muted);
+    font: 400 14px/1.35 var(--st-font);
+    cursor: pointer;
+    padding: 8px 11px;
+    min-height: 36px;
+    height: auto;
+    gap: 7px;
+    transition: background-color var(--st-t-control) var(--st-ease-standard);
+}
+.welcome-tools .onboard-language .select__trigger { max-width: 140px; width: auto; gap: 6px; }
+.welcome-links button:hover, .welcome-tools .onboard-language .select__trigger:hover, .welcome-model__name .select__trigger:hover {
+    background: var(--st-fill-hover); color: var(--st-ink);
+}
+.welcome-links button:focus-visible, .welcome-tools button:focus-visible, .chat-welcome button:focus-visible {
+    outline: 2px solid var(--st-ink-muted); outline-offset: 2px;
+}
+.chat-welcome { min-width: 0; }
+.chat-welcome > p { text-align: center; font-size: 16px; line-height: 1.5; margin: 0 auto 26px; color: var(--st-ink-muted); text-wrap: pretty; }
+.chat-welcome > p:empty { margin-bottom: 16px; }
+.chat-welcome > p.sr-only { margin: 0; }
+.chat-welcome > .error-notice { margin-block: 6px 12px; }
+.chat-welcome:has([data-browse]) ~ .welcome-links .welcome-browse { display: none; }
+.welcome-model {
+    min-width: 0;
+    gap: 14px;
+    padding: 15px 18px;
+    background: color-mix(in srgb, var(--chat-field) 75%, var(--chat-paper));
+    border: 1px solid var(--chat-edge);
+    border-radius: 19px;
+    color: var(--st-ink-soft);
+    text-align: start;
+}
+.chat-welcome:has(> .welcome-model):not(:has(.error-notice)) .welcome-model {
+    border-end-start-radius: 0;
+    border-end-end-radius: 0;
+    border-block-end: 0;
+}
+.chatcol .composer .chat-welcome:has(> .welcome-model):not(:has(.error-notice)) + .st-composer {
+    border-start-start-radius: 0;
+    border-start-end-radius: 0;
+}
+/* The same space as the model title, one line of details and card padding.
+   Keep the insertion point still while the model inventory arrives. */
+.chat-welcome:not([data-compact]) .welcome-model { min-height: 86px; }
+.welcome-model--checking { background: transparent; }
+@container conversation (max-width: 580px) {
+    .chat-welcome:not([data-compact]) .welcome-model { min-height: 125px; }
+}
+.welcome-model > svg { flex: none; }
+.welcome-model__name { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.welcome-model__name strong, .welcome-model__name .select__trigger {
+    display: block;
+    font: 500 16px/1.45 var(--st-font);
+    color: var(--st-ink);
+    letter-spacing: -.012em;
+}
+.welcome-model__picker {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    max-width: 100%;
+    margin-inline-start: -8px;
+    padding: 3px 8px;
+    border: 0;
+    border-radius: var(--st-r-item);
+    background: transparent;
+    color: var(--st-ink);
+    font: 500 16px/1.45 var(--st-font);
+    letter-spacing: -.012em;
+    cursor: pointer;
+    text-align: start;
+    transition: background-color var(--st-t-control) var(--st-ease-standard), color var(--st-t-control) var(--st-ease-standard);
+}
+.welcome-model__picker strong {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+.welcome-model__picker:hover,
+.welcome-model__picker[aria-expanded='true'] {
+    background: var(--st-fill-hover);
+}
+.welcome-model__chev {
+    flex: none;
+    color: var(--st-ink-muted);
+    transition: transform var(--st-t-control) var(--st-ease-standard);
+}
+.welcome-model__picker[aria-expanded='true'] .welcome-model__chev,
+.welcome-cloud-switch[aria-expanded='true'] .welcome-model__chev {
+    transform: rotate(180deg);
+}
+.welcome-cloud-switch {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+}
+.welcome-model__name .select__trigger { display: flex; margin-inline-start: -6px; padding: 3px 6px; min-height: 30px; gap: 6px; max-width: 100%; }
+.welcome-meta, .welcome-model__name small, .chat-welcome .model-reason {
+    font: 400 14px/1.5 var(--st-font);
+    color: var(--st-ink-muted);
+}
+.welcome-model__name small { display: block; }
+.welcome-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 0 1em; overflow: clip; overflow-clip-margin: 4px; }
+.welcome-meta > span { position: relative; }
+.welcome-meta > * + span::before { content: '·'; width: 1em; text-align: center; position: absolute; inset-inline-end: 100%; }
+.chat-welcome .welcome-model .model-reason { margin: 0; }
+.welcome-model .model-reason summary { min-height: 22px; color: inherit; }
+.welcome-model .model-reason[open] { flex-basis: 100%; }
+.welcome-model .model-reason[open] + span::before { content: none; }
+.welcome-actions { gap: 8px; flex-wrap: wrap; justify-content: flex-end; max-width: 49%; }
+.welcome-actions .st-btn { height: auto; min-height: 40px; white-space: normal; font-size: 14px; }
+.welcome-actions .st-btn--primary { padding-inline: 17px; }
+.welcome-percent { font-variant-numeric: tabular-nums; }
+.welcome-model progress { display: block; height: 5px; width: 100%; margin-top: 6px; accent-color: var(--st-ink-soft); }
+.chat-welcome[data-compact] { max-height: min(32vh, 240px); overflow-y: auto; }
+.chat-welcome[data-compact] .welcome-model { padding-block: 9px; }
+.chat-welcome[data-compact] > p:empty { display: none; }
+@media (prefers-reduced-motion: no-preference) {
+    :root:not([data-motion=reduced]) .chat-welcome .welcome-model { animation: chat-disclose 150ms var(--st-ease-standard); }
+}
+@container chat-controls (max-width: 650px) {
+    .welcome-tools .onboard-language .select__trigger { max-width: 97px; padding-inline: 5px; }
+    .main .chat-toolbar__conversation:has(.welcome-tools) h1 { flex: 0 1 98px; }
+    .main .chat-toolbar__conversation:has(.welcome-tools) .spacer { flex-basis: 0; }
+}
+@container chat-controls (max-width: 420px) {
+    .welcome-tools .onboard-language .select__trigger { max-width: 82px; }
+    .app .chat-toolbar__conversation:has(.welcome-tools) .chat-history-trigger { gap: 2px; padding-inline: 1px; }
+    .chat-toolbar__conversation:has(.welcome-tools) .sidebar-opener button + button { display: none; }
+}
+@container conversation (max-width: 580px) {
+    .welcome-model { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 11px; padding: 13px; }
+    .welcome-actions { grid-column: 1 / -1; max-width: none; }
+    .welcome-actions .st-btn:not(.st-btn--icon) { flex: 1; }
+    .welcome-links { column-gap: 2px; }
+    .welcome-links button { padding-inline: 7px; font-size: 14px; }
+    .welcome-links .st-icon { display: none; }
+    .chatcol .composerwrap[data-start] .first-chat-starters { gap: 2px; }
+    .chatcol .composerwrap[data-start] .first-chat-starter { padding: 6px; font-size: 14px; }
+}
+@media (max-height: 640px) {
+    .chatsplit .chatcol > .composerwrap[data-start] .composer { padding-block: 0; }
+    .chat-welcome > p { margin-bottom: 14px; }
+}
+/* The ordinary chat dock anchors popovers above its top edge. In a centered
+   empty chat that edge is the top of the window, so keep these in the flow. */
+.composerwrap[data-start]:is(:has(.slashmenu-host),:has(.composer-dictation-slot:not(:empty))) :is(.first-chat-start,.chat-welcome,.welcome-links,.first-chat-starters) {
+    display: none;
+}
+.chatsplit .chatcol > .composerwrap[data-start]:is(:has(.slashmenu-host),:has(.composer-dictation-slot:not(:empty))) .composer {
+    margin-top: 0;
+    padding-top: 0;
+}
+.composerwrap[data-start] :is(.slashmenu-host,.composer-dictation-slot:not(:empty)) {
+    flex: none;
+    order: -1;
+    margin: auto auto 0;
+    width: min(756px, 100cqi - 2 * var(--chat-gap) - 12px);
+    position: static;
+    padding: 0;
+}
+.chatcol .composerwrap[data-start] .slashmenu-host .slashmenu { max-height: clamp(120px, 42dvh, 360px); }
+.starter-options .select__detail {
+    display: block;
+    font: 400 var(--st-fs-sm)/1.45 var(--st-font);
+    color: var(--st-ink-muted);
+    margin-block-start: 2px;
+}
+.starter-options .select__opt { padding-block: 10px; }
+.starter-options .select__option-label { overflow-wrap: anywhere; }
+
+.welcome-model:has(.model-reason[open]) { align-items: flex-start; }
+.welcome-model:has(.model-reason[open]) > :first-child { margin-block-start: 4px; }
+.welcome-model:has(.model-reason[open]) .welcome-actions { padding-block-start: 4px; }

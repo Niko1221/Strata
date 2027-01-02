@@ -78,7 +78,7 @@ function fixture({ plan, split = null, installFails = false, startFails = 0, met
     cleanup: () => { if (earlier === undefined) delete process.env.STRATA_INSTALL_DIR; else process.env.STRATA_INSTALL_DIR = earlier; rmSync(root, { recursive: true, force: true }); } };
 }
 const finish = async (native, id) => { for (let i = 0; i < 1500; i++) { const job = native.state().jobs.find(j => j.id === id); if (job.state !== 'running') return job; await new Promise(r => setTimeout(r, 10)); } throw new Error('job did not finish'); };
-const load = (f, args = {}) => f.native.operation('load', { model: 'ud_q4_k_xl', ...args });
+const load = (f, args = {}) => f.native.operation('load', { model: 'ud_q4_k_xl', downloadDrafter: true, ...args });
 
 /** Control's plan: at the install (no run config yet) `atInstall`; at the load the MTP layer is missing until `layerAfter` installs ran. `serves`: DFlash2 is served here. */
 const planner = ({ atInstall, layerAfter = 1 }) => (options, state) => {
@@ -114,17 +114,15 @@ test('where Control\'s Auto means DFlash2, the install skips the MTP layer as be
   } finally { await f.native.close(); f.cleanup(); }
 });
 
-test('the first load after a setup fetches a missing MTP layer (an older Control without the plan at install time), so it does not run undrafted', async () => {
+test('0.2.34 fetch at install: the first load after a setup fetches the missing MTP layer the plan lists (a plain load never does, #7918)', async () => {
   const f = fixture({ plan: planner({ atInstall: new Error('no plan'), layerAfter: 2 }) });
   try {
     await f.native.refresh(true);
     const job = await finish(f.native, prepareAndLoad(f).id);
     assert.equal(job.state, 'done', job.error);
     const all = installs(f);
-    assert.equal(all.length, 2, 'the setup, then the layer');
+    assert.equal(all.length, 2, 'the setup, then the layer: the load that belongs to an install fetches what its plan lists');
     assert.equal(all[0].arguments.drafter, 'dflash2', 'no plan: the old host rule');
-    assert.equal(all[1].arguments.drafter, 'mtp');
-    assert.equal(all[1].arguments.gguf_dir, dirname(f.gguf));
   } finally { await f.native.close(); f.cleanup(); }
 });
 

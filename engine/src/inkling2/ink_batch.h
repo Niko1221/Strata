@@ -479,6 +479,10 @@ struct StepBatch {
     const float* img_embeds = nullptr;  // [n_img_rows, hidden] (bypasses embed_norm!)
     std::vector<uint8_t> want_logits; // [n_tokens] 1 if logits row should be written to logits_out
     bool capture_taps = false;        // 1 to capture DSpark taps [5, 23, 41, 48] into slot state
+    // 1 when a wanted row belongs to a request that samples (temperature > 0, with top-k / top-p / min-p): its candidates must come from
+    // the exact full-vocabulary logits. A backend with an approximate screen (HIP R9700 FAST: Q4 unembed screen) uses the screen only
+    // for greedy rows (temperature 0) and for drafting. Set by the serve loop; every other backend ignores it.
+    bool sampled_rows = false;
 
     void clear() {
         n_tokens = 0;
@@ -489,6 +493,7 @@ struct StepBatch {
         want_logits.clear();
         img_embeds = nullptr;
         capture_taps = false;
+        sampled_rows = false;
     }
 
     void push(int32_t slot, int32_t position, int32_t tok, bool logits, int32_t img_idx = -1) {

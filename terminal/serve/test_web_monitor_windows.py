@@ -43,7 +43,8 @@ class MonitorWindows(unittest.TestCase):
 
     def test_min_and_max_drop_an_extreme_the_server_no_longer_keeps(self):
         # 600 requests, oldest first; the slowest (1 t/s) is request 50, the fastest (999 t/s) request 550
-        rows = [{"id": f"r{i}", "time": 1000 + i, "decode_tok_s": 1 if i == 50 else 999 if i == 550 else 20 + i % 7,
+        rows = [{"id": f"r{i}", "time": 1000 + i, "output_tokens": 50,
+                 "decode_tok_s": 1 if i == 50 else 999 if i == 550 else 20 + i % 7,
                  "prompt_tokens": 1000, "reused": 200, "prompt_ms": 400} for i in range(600)]
         got = run(self.code + f"""
 let m = new Map(); for (const r of {json.dumps(rows)}) m.set(r.id, r);
@@ -63,13 +64,15 @@ process.stdout.write(JSON.stringify({{size: m.size, oldest: Math.min(...[...m.va
         polls = [(0, True, 100, [40, 50]), (1, True, 100, [40, 50]), (2, True, 200, [60, None]), (62, True, 300, [70, 70]),
                  (63, False, 900, [99, 99]), (64, False, 900, [99, 99]), (65, True, None, [80, 80])]
         got = run(self.code + f"""
-let now = 0; Date.now = () => now * 1000;
 const out = [];
 for (const [t, working, p, temps] of {json.dumps(polls)}) {{
-  now = t; sampleHw({{gpu_power: p, gpus: temps.map((x, i) => ({{index: i, temp: x, name: 'GPU ' + i}}))}}, working, '1|m');
+  sampleHw({{gpu_power: p, gpus: temps.map((x, i) => ({{index: i, temp: x, name: 'GPU ' + i}}))}}, working, '1|m', t);
+  renderHwAverages();
   out.push([$('sr-power').textContent, $('sr-temp').textContent]);
 }}
-process.stdout.write(JSON.stringify({{out, avg: hwAverages(hwWin), power: $('sr-power').title, temp: $('sr-temp').title}}));""")
+const avg = {{seconds: hwWin.seconds, power: hwWin.powerSeconds ? hwWin.power / hwWin.powerSeconds : null,
+  temps: hwWin.temps.map(x => x.seconds ? x.total / x.seconds : null)}};
+process.stdout.write(JSON.stringify({{out, avg, power: $('sr-power').title, temp: $('sr-temp').title}}));""")
         # weights: 1 (first poll), 1, 1, 2 (60 s gap capped), idle polls out, 1 (the poll after an idle one)
         avg = got["avg"]
         self.assertEqual(avg["seconds"], 6)
@@ -82,11 +85,10 @@ process.stdout.write(JSON.stringify({{out, avg: hwAverages(hwWin), power: $('sr-
 
     def test_a_new_totals_window_or_another_model_starts_afresh(self):
         got = run(self.code + """
-let now = 0; Date.now = () => now * 1000;
 const hw = (p) => ({gpu_power: p, gpus: [{index: 0, temp: 50, name: 'A'}]});
 const seen = [];
 for (const [t, p, key] of [[0, 100, '1|a'], [1, 100, '1|a'], [2, 300, '1|b'], [3, 300, '1|b'], [4, 500, '2|b']]) {
-  now = t; sampleHw(hw(p), true, key); seen.push($('sr-power').textContent);
+  sampleHw(hw(p), true, key, t); renderHwAverages(); seen.push($('sr-power').textContent);
 }
 process.stdout.write(JSON.stringify(seen));""")
         self.assertEqual(got, ["avg 100 W", "avg 100 W", "avg 300 W", "avg 300 W", "avg 500 W"])

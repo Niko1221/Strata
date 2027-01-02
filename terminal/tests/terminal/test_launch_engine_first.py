@@ -91,6 +91,26 @@ class EngineBeforeModel(unittest.TestCase):
         self.assertEqual(len(spawns), 1)
         self.assertIn("update", spawns[0])
 
+    def test_the_launch_asks_the_update_for_the_strata_engine_explicitly(self):
+        """rc1 fix #8: on an Inkling-only PC a plain `strata update` leaves the Strata engine out, so a Qwen launch must say that it wants it."""
+        spawns, err = self.run_ensure([UNUSABLE, USABLE], update_events("updated"))
+        self.assertIsNone(err)
+        self.assertIn("--want-engine", spawns[0])
+        self.assertIn("--no-control", spawns[0])
+
+    def test_an_update_that_left_the_engine_out_is_not_called_a_missing_graphics_card(self):
+        spawns, err, r = self.run_ensure_runner([UNUSABLE, UNUSABLE], update_events("not-used", "not installed: this PC has only the engine of a model of its own"))
+        self.assertIsNone(err)
+        self.assertIn("did not install the Strata engine", r.engine_problem)
+        self.assertIn("strata update --want-engine", r.engine_problem)
+        self.assertNotIn("graphics card", r.engine_problem)
+
+    def test_a_failed_engine_step_says_what_failed(self):
+        events = [{"event": "result", "exit_code": 0, "results": [{"component": "engine", "status": "failed", "error": "the package failed its checksum", "changed": False}]}]
+        spawns, err, r = self.run_ensure_runner([UNUSABLE, UNUSABLE], events)
+        self.assertIsNone(err)
+        self.assertEqual(r.engine_problem, "The engine download or install failed: the package failed its checksum.")
+
     def test_no_engine_and_the_feed_has_none_is_a_warning_not_a_refusal(self):
         note = "The feed has no engine package for this PC."
         spawns, err, r = self.run_ensure_runner([UNUSABLE, UNUSABLE], update_events("none-for-this-pc", note))

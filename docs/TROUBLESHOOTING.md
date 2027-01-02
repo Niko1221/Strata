@@ -15,10 +15,19 @@ strata launch --status
 
 ## The desktop app and the Terminal
 
+**On Windows, the app still uses the old Documents folder for its workspace.**
+If you moved Documents, create the folder you want to use, for example
+`D:\Documents\Strata\Workspace`. In Windows, open **Edit environment variables for your account** and add a user variable
+named `STRATA_WORKSPACE` whose value is the full path to that folder. Fully quit Strata and reopen it from a session that
+has picked up the variable. If needed, sign out of Windows and sign back in before reopening Strata.
+
+The app uses this folder as its default workspace. Files and workspaces you already saved stay at their existing paths.
+To use the relocated folder in an existing workspace list, choose **Add a workspace folder** in the sidebar.
+
 **I cannot find `START-HERE.bat` or `SETUP.bat`.**
 Open the installed Strata app, or run `strata launch`. Those wrappers are in the source repository and are not the
 startup path for the app. For a fresh desktop install, download the one installer for your system
-(`Strata-0.2.21-windows-x64-setup.exe`, `Strata-0.2.21-linux-x86_64.AppImage` or `Strata-0.2.21-macos-arm64.dmg`), not a
+(`Strata-0.2.49-windows-x64-setup.exe`, `Strata-0.2.49-linux-x86_64.AppImage` or `Strata-0.2.49-macos-arm64.dmg`), not a
 `strata-engine-…` archive.
 
 **`strata` is not found.**
@@ -35,6 +44,22 @@ selected GPU and driver, and check the [backend guide](INSTALL.md#what-you-need)
 Intel Arc on Linux, so do not assume every machine without an NVIDIA or AMD discrete card is unsupported. If the computer
 has no graphics card Strata can use (only an Intel UHD or Iris chip, a virtual machine, or Windows on ARM), Strata says so
 and there is nothing to install. Verify `strata launch --status` and `/health` before calling the installation successful.
+
+**The engine download times out at `github.com`.**
+From a browser or another computer that can reach the [release page](https://github.com/Niko1221/Strata/releases/latest),
+download the engine archive for your operating system, GPU and model. Copy the file to the affected computer without
+extracting it. On the app's first-run engine screen, select **Choose a downloaded file** or **I already have the file**.
+If you already have the `strata` command, you can install the archive from a terminal instead:
+
+```sh
+strata components install-file "path/to/engine-archive.tar.gz"
+```
+
+Strata verifies the signed package locally. This installs only the engine, so you can keep your downloaded model files.
+
+For Qwen4-35B-A3B, choose the `strata-q4-lite-…` archive for your backend. This is also the archive for
+a Compact, Balanced or Ultra model moved to the main `strata` executable. The moved run config still refers to
+`component:strata-q4-lite`. The `strata-engine-…` archive carries a different model geometry.
 
 **"This model needs a newer engine." (the app), or a button called Update engine.**
 Some models need an engine newer than the one installed: Gyro needs 0.1.45.1 or newer, NVFP4 needs 0.1.44, and NVFP4
@@ -80,10 +105,30 @@ Make the downloaded file executable. It may need FUSE 2 (`libfuse2` on Ubuntu 22
 package names vary by distribution). Without FUSE, run the file with `--appimage-extract-and-run`. For a crash log,
 run it with `--save-logs`; see [Logs and bug reports](#logs-and-bug-reports).
 
+**The desktop app window is slow, blank, or shows visual artifacts (Linux NVIDIA or Windows WebView2).**
+Open **Settings → General → Window drawing** and switch between **Automatic**, **Graphics card**, and **Processor**,
+then restart Strata:
+- **Linux (NVIDIA / Wayland / X11):** Automatic uses processor drawing when the NVIDIA driver is loaded to avoid blank
+  WebKitGTK windows. If your system has a newer WebKitGTK and NVIDIA driver where hardware drawing works cleanly, switch
+  to **Graphics card** for smooth typing and scrolling. If a graphics-card window crashes shortly after startup, Strata
+  retries once with **Processor** drawing and saves the fallback automatically. Setting `WEBKIT_DISABLE_DMABUF_RENDERER=0`
+  (force graphics card) or `WEBKIT_DISABLE_DMABUF_RENDERER=1` (force processor) in your environment always overrides the
+  saved setting. You can also launch with `--browser` (or `STRATA_UI=browser`) to use your normal browser instead of the
+  desktop window.
+- **Windows:** Choose **Processor** if the window shows rendering glitches (such as red dots or blank frames in WebView2)
+  to pass `--disable-gpu` to WebView2 on the next launch.
+
 **Checking what is installed: `strata doctor`.**
 It is a read-only check of the installed engine parts (it changes nothing): which engine and helper files a saved model
 needs, and whether they are there. `strata doctor --live` also asks the computer which graphics cards it sees and compares
 them with the cards the model is set to use; `--output json` prints the same as data. Put its output into a bug report.
+
+**Local Sharing returns HTTP 409 (model ID not loaded), even with Load on first request enabled.**
+In the desktop app, Load on first request controls when a running model server loads its weights; it does not start a
+server for a model that is only installed on disk. Start the model once in the app and leave its server running. Check
+`GET /v1/models` at the sharing address (with the API key if one is configured) and use the listed model ID in your client.
+To free memory between requests, set a positive **Unload after idle seconds** instead of pressing **Unload** in the app. The idle setting lets the running
+server load the model again on a request; the app's Unload action stops that instance and removes its API model ID.
 
 ## While installing or starting
 
@@ -191,6 +236,22 @@ without pictures: `strata launch --vision off` (source checkout: `START-HERE.bat
 requests run. Do not disable system-wide protection as a routine fix, and include the blocked file and the exact message in
 a bug report. Feed signatures and Windows code signing are different checks.
 
+**The in-app update says "Windows would not start the installer ... (Windows error 4551)", or the old version opens again (#10194).**
+The app stops its helpers, saves the installer in your temporary folder, starts it and closes. If Windows refuses to start it, Strata starts again as the
+old version and the update card gives Windows' reason with its number. 4551, 4552 and 1260 mean an application control policy (Smart App Control, App Control
+for Business or AppLocker) refused the installer: it is not code-signed yet (#8681), the same cause as the entry above. The old version keeps working and
+nothing is changed. Download `Strata-<version>-windows-x64-setup.exe` from the [release page](https://github.com/Niko1221/Strata/releases/latest), check its
+SHA-256 against the one on the page, and run it. If Windows blocks that too, the choices are the ones above. 193 means the downloaded installer is not a
+whole program: press Update again. 225, 5 and 32 usually mean security software is holding or removing the file: wait a minute and press Update again.
+With no number in the message (the installer started and then failed), open Settings, Save logs, and read the line that starts with `[shell] app update:`
+and the installer's own window.
+
+**"The installed engine is damaged" (a file is missing or changed), or a model that stopped loading after a broken engine download (#10186).**
+A start checks every file of the engine against the hashes in its signed manifest and refuses a copy that differs. Open Settings, About and press Update
+engine (Terminal: `strata update --check` names the damaged copy and the first file that differs, `strata update` replaces it). Strata downloads the engine
+again from the signed feed, checks the archive, the manifest, the signature and every file, puts the clean copy in place of the damaged one and removes the
+damaged one. Models and settings are not touched. You no longer need to delete the engine folder by hand.
+
 **UPDATE.bat / update.sh say "git pull did not succeed", or "has no commit in common" (#1276).**
 This is for a source checkout. The repository's history was cleaned up on 2026-10-06, so a clone made before that cannot
 be updated with `git pull`. The scripts from 0.1.40.2 handle it: when no tracked file is edited they keep your old commits
@@ -290,6 +351,15 @@ products are wrong (relative error 0.5 to 1.0 in the tests) with 13.2 and right 
 with 13.0. If you compile it yourself, use CUDA 13.0, 13.1 or 13.2.2 (13.2.2, nvcc build 13.2.86, fixes it; an older one can sit next to a newer: `STRATA_NVCC=<path to its nvcc>`);
 setup warns when it finds 13.2.0 or 13.2.1 for such a card, and takes an older 13.x when one is installed.
 
+**NVIDIA kernel log shows `NVRM: Xid` errors or `no CUDA-capable device is detected` after a fault (#8817, #9562).**
+Check `dmesg | grep -i xid` (Linux) or Windows Event Viewer when a card stops mid-load or mid-answer. Common NVIDIA Xid codes point to hardware, link or firmware events rather than a corrupted model file:
+
+| Xid code | Meaning | What to check first |
+| --- | --- | --- |
+| **79** | GPU has fallen off the PCIe bus | Power delivery, riser/x4 slot or clock/power spikes. Try capping power (`nvidia-smi -pl`) to ~70-80% and locking graphics clocks (`nvidia-smi -lgc 210,1400`), or reseating the card/cable. |
+| **62, 119, 120, 175** | GPU GSP / internal controller firmware fault or timeout | Update or switch the NVIDIA driver (e.g., Studio vs Game Ready), lock memory clocks (`nvidia-smi --lock-memory-clocks`), or try `--adapt-async 0`. |
+| **154** | GPU recovery action required (node / GPU reset needed) | Restart the PC (a server restart cannot recover the card until the OS resets the GPU; Strata stops retrying when CUDA reports `no CUDA-capable device is detected`). |
+
 ## AMD cards
 
 **"No AMD GPU found (the amdgpu driver's KFD topology is empty)" on Linux.**
@@ -342,9 +412,11 @@ in order, one at a time, and tell us what changed:
 See [AMD_HIP.md](AMD_HIP.md#model-and-serving-configuration): the mapped expert mode avoids the full pinned arena.
 
 **"verify: timed out at layer N" or "no progress for 60 s" on AMD (Linux), mostly with `--mmap-experts`.**
-Two reports fixed it with `"GPU_PINNED_MIN_XFER_SIZE": "1048576"` (RX 6800) or `"HSA_USERPTR_FOR_PAGED_MEM": "0"` (two
-R9700) in the `env` block of the server JSON, then a restart. Experimental, one machine each; on a systemd unit use
-`MemoryMax`, not `MemoryHigh`. Details: [AMD_HIP.md](AMD_HIP.md#linux-verify-timeouts-while-the-kernel-reclaims-host-memory).
+Two reports fixed it with `"GPU_PINNED_MIN_XFER_SIZE": "1048576"` (RX 6800) or pairing `"HSA_USERPTR_FOR_PAGED_MEM": "0"`
+with `"HSA_SVM_FOR_PAGED_MEM": "0"` (two R9700; always set both on ROCm 10.2+ — `HSA_USERPTR_FOR_PAGED_MEM=0` alone can
+deliver stale H2D copies over SVM, #5949) in the `env` block of the server JSON, then a restart. Experimental, one machine
+each; on a systemd unit use `MemoryMax`, not `MemoryHigh`. Details:
+[AMD_HIP.md](AMD_HIP.md#linux-verify-timeouts-while-the-kernel-reclaims-host-memory).
 
 ## Source-checkout problems
 

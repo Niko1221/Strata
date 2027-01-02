@@ -6,6 +6,9 @@
 //   3. lookup drafts that are always accepted are taken, and the window grows with them;
 //   4. match-length buckets learn separately (short matches failing does not stop long ones);
 //   5. the policy never proposes a window beyond its cap.
+#ifdef STRATA_Q4_LITE
+#include "strata/core/q4_tier_reset.hpp"
+#endif
 #include "strata/spec/draft_policy.hpp"
 
 #include <cmath>
@@ -80,6 +83,48 @@ int main() {
         check(saw6, "a stale wide size is tried again within a few hundred rounds");
     }
     {
+        // short requests first: the wide size's few rounds were cold (its graph captured, experts missed), then a long copy starts.
+        // Four sizes and rounds near an RTX 3090 Ti's: 4 rows 12 ms, 16 rows 45-60 ms cold and 17 ms warm.
+        auto run = [](bool retry, bool dear, int& wide, int& first) {
+            DraftPolicy p(16);
+            p.set_lookup_retry(retry);
+            p.set_sizes((1u << 1) | (1u << 2) | (1u << 3) | (1u << 4) | (1u << 16));
+            for (int i = 0; i < 60; ++i) p.observe(false, 4, 2, 0, 12.0);
+            for (const double ms : {60.0, 50.0, 45.0}) p.observe(true, 16, 15, 40, ms);
+            wide = 0, first = -1;
+            for (int i = 0; i < 280; ++i) {
+                const DraftPolicy::Pick k = p.choose(4, 15, 40);
+                if (k.t == 16) { ++wide; if (first < 0) first = i; }
+                p.observe(k.lookup, k.t, k.t - 1, 40, k.t == 16 ? (dear ? 90.0 : 17.0) : 12.0);
+            }
+        };
+        int wide = 0, first = 0;
+        run(true, false, wide, first);
+        check(first >= 0 && first <= 20 && wide > 250, "cold first rounds: the wide size is back within 20 rounds and stays");
+        run(false, false, wide, first);
+        check(wide == 0, "(without the retry it stays out for the whole copy)");
+        run(true, true, wide, first);
+        check(wide >= 1 && wide <= 5, "a size that really is dear: retried at doubling intervals only");
+        // a settled price and a size the MTP itself uses keep the 300 rounds: the early retry changes nothing for them
+        auto quiet = [](bool retry, bool mtp_size) {
+            DraftPolicy p(16);
+            p.set_lookup_retry(retry);
+            p.set_sizes((1u << 1) | (1u << 2) | (1u << 3) | (1u << 4) | (1u << 16));
+            for (int i = 0; i < 60; ++i) p.observe(false, 4, 2, 0, 12.0);
+            if (mtp_size) p.observe(false, 16, 15, 0, 90.0);
+            for (int i = 0; i < (mtp_size ? 3 : 40); ++i) p.observe(true, 16, 15, 40, 90.0);
+            int wide_n = 0;
+            for (int i = 0; i < 280; ++i) {
+                const DraftPolicy::Pick k = p.choose(4, 15, 40);
+                wide_n += k.t == 16;
+                p.observe(k.lookup, k.t, k.t - 1, 40, k.t == 16 ? 90.0 : 12.0);
+            }
+            return wide_n;
+        };
+        check(quiet(true, false) == quiet(false, false), "a settled price: no early retry");
+        check(quiet(true, true) == quiet(false, true), "a size the MTP uses: no early retry");
+    }
+    {
         // --lookup-chain: rows cheap (UMA-like) and the chain always accepted -> chained; rows dear or the chain
         // always rejected -> not
         auto cheap = [](int t) { return 40.0 + 2.0 * (t - 1); };
@@ -119,6 +164,51 @@ int main() {
         check(probes > 0 && probes <= 3 && spaced,
               "chain: stale full size is re-probed despite a profitable shorter chain");
         check(probes > 0 && confident, "chain: stale re-probes retain the MTP confidence gate");
+    }
+    {
+        // Regression: when a shorter allowed lookup size (e.g. T=5) already beats the MTP baseline, an
+        // unmeasured wider size (e.g. T=16) whose pessimistic kShape prior loses to T=5 (e.g. q ~ 0.88,
+        // where expected accepted tokens at T=16 grows slower than kShape[16]/kShape[5] = 2.78x) must
+        // still be probed instead of returning best_t=5 forever.
+        DraftPolicy p(16);
+        p.set_sizes((1u << 1) | (1u << 2) | (1u << 3) | (1u << 4) | (1u << 5) | (1u << 16));
+        for (int i = 0; i < 40; ++i) p.observe(false, 5, 2, 0, 18.0);            // MTP T=5: ~3 tok / 18 ms
+        // Build lookup long-match acceptance q ~ 0.89 (above the 0.85 probe threshold, below where T=16 beats 2.78x prior).
+        for (int i = 0; i < 16; ++i) p.observe(true, 5, (i % 3 == 0) ? 2 : 4, 40, 18.0);
+        const DraftPolicy::Pick pick = p.choose(5, 15, 40);
+        check(pick.lookup && pick.t == 16,
+              "probe: unmeasured wider lookup size is probed even when a shorter lookup size beats MTP");
+        for (int i = 0; i < 3; ++i) p.observe(true, 16, 15, 40, 26.0);           // measured T=16 is fast (16 tok / 26 ms)
+        check(p.choose(5, 15, 40).lookup && p.choose(5, 15, 40).t == 16,
+              "probe: after probing, measured fast wider size is selected on merit");
+    }
+    {
+        // Batch slots share a window, not a per-slot time. Replay the canonical row sizes.
+        DraftPolicy p(32);
+        p.set_robust(true);
+        int wide = 0, short_lookup = 0;
+        for (int i = 0; i < 100; ++i) {
+            p.set_context(100 + 9 * i);
+            const auto pick = p.choose(4, 15, 40);
+            const int t = !pick.lookup ? 4 : pick.t >= 16 ? 16 : pick.t >= 8 ? 8 : 4;
+            wide += t == 16;
+            short_lookup += pick.lookup && t < 16;
+            p.observe(pick.lookup, t, t > 8 ? 8 : t - 1, pick.lookup ? 40 : 0, 0.0);
+        }
+        check(wide >= 3 && short_lookup >= 80, "batch: untimed wide probes yield to a better short lookup");
+    }
+    {
+        DraftPolicy p(6);
+        for (int i = 0; i < 50; ++i) p.observe(false, 4, 3, 0, cost(4));
+        p.observe(true, 6, 5, 40, 3.0 * cost(6));
+        p.observe(true, 6, 5, 40, 0.0);
+        check(p.choose(4, 5, 40).lookup, "batch: one timed and one untimed lookup leave one probe");
+        p.observe_committed(true, 6, 5, 40);
+        check(!p.choose(4, 5, 40).lookup, "batch: committed lookup completes the probe budget");
+        for (int i = 0; i < 310; ++i) p.observe(false, 4, 3, 0, cost(4));
+        check(p.choose(4, 5, 40).lookup, "batch: stale lookup still gets a retry");
+        p.observe(true, 6, 5, 40, 0.0);
+        check(!p.choose(4, 5, 40).lookup, "batch: untimed retry does not repeat immediately");
     }
     {
         // Gated proposals: within one generation the policy copy learns from committed outcomes only. A size
@@ -279,6 +369,26 @@ int main() {
         p.apply_costs(100);
         check(p.learner().rounds() == 3 && p.learner().samples(0, 4) == 2 && p.learner().samples(0, 2) == 1,
               "learning on: observe, observe_chain and held times are collected");
+    }
+    {
+        // reset_lookup_ema clears per-request lookup/chain acceptance EMAs without disturbing measured costs or MTP stats.
+        DraftPolicy p(8);
+        const double q_prior = p.lookup_rate(20);
+        const double c_prior = p.chain_rate(20);
+        for (int i = 0; i < 40; ++i) {
+            p.observe(true, 8, 0, 20, 7.0);
+            p.observe_chain(4, 4, 3, 20, 9.0);
+            p.observe(false, 4, 2, 0, 5.0);
+        }
+        const double cost8_before = p.cost_ms(8);
+        const double cost4_before = p.cost_ms(4);
+        check(p.lookup_rate(20) < q_prior * 0.5, "reset_lookup_ema: poisoned lookup rate drops sharply");
+        check(p.chain_rate(20) < c_prior * 0.5, "reset_lookup_ema: poisoned chain rate drops sharply");
+        p.reset_lookup_ema();
+        check(std::fabs(p.lookup_rate(20) - q_prior) < 1e-12, "reset_lookup_ema: lookup rate restores prior");
+        check(std::fabs(p.chain_rate(20) - c_prior) < 1e-12, "reset_lookup_ema: chain rate restores prior");
+        check(std::fabs(p.cost_ms(8) - cost8_before) < 1e-12 && std::fabs(p.cost_ms(4) - cost4_before) < 1e-12,
+              "reset_lookup_ema: measured round costs preserved");
     }
     {
         // The fixture of the Mac lane's fresh learning run (M5 Max, Q2_0, 30 requests of 256 tokens): sample counts and mean round ms per window size.
@@ -551,7 +661,7 @@ int main() {
         using strata::spec::CostLearner;
         using Cal = std::array<std::array<CalAcc, CostLearner::kMaxT + 1>, CostLearner::kCtxBuckets>;
         using Rc = std::array<std::array<double, CostLearner::kMaxT + 1>, CostLearner::kCtxBuckets>;
-        using Real = std::array<unsigned, CostLearner::kCtxBuckets>;
+        using Real = std::array<uint64_t, CostLearner::kCtxBuckets>;
         const double tab[5] = {12.68, 14.30, 16.41, 18.57, 20.90};
         const Cal cal0{};
         const Rc rc0{};
@@ -671,7 +781,7 @@ int main() {
         using strata::spec::write_cost_file;
         using Cal = std::array<std::array<CalAcc, CostLearner::kMaxT + 1>, CostLearner::kCtxBuckets>;
         using Rc = std::array<std::array<double, CostLearner::kMaxT + 1>, CostLearner::kCtxBuckets>;
-        using Real = std::array<unsigned, CostLearner::kCtxBuckets>;
+        using Real = std::array<uint64_t, CostLearner::kCtxBuckets>;
         const double tab[5] = {12.68, 14.30, 16.41, 18.57, 20.90};
         const Cal cal0{};
         const Rc rc0{};
@@ -952,6 +1062,15 @@ int main() {
         std::error_code ec;
         fs::remove_all(dir, ec);
     }
+#ifdef STRATA_Q4_LITE
+    {   // STRATA_Q4_TIER_RESET: a value decides; unset, the reset follows STRATA_SPEC_FIXED
+        using strata::core::tier_reset_wanted;
+        check(!tier_reset_wanted(nullptr, nullptr) && !tier_reset_wanted("", ""), "tier reset: off when nothing is set");
+        check(tier_reset_wanted(nullptr, "1") && tier_reset_wanted("", "1"), "tier reset: on with fixed windows");
+        check(!tier_reset_wanted(nullptr, "0"), "tier reset: off when fixed windows are turned off");
+        check(tier_reset_wanted("1", nullptr) && !tier_reset_wanted("0", "1"), "tier reset: its own value wins");
+    }
+#endif
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;
 }

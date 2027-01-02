@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <climits>
 #include <cstdlib>
 #include <cstring>
@@ -469,6 +470,15 @@ has_capability_or_fail(const sycl::device &dev,
 }
 
 /// dpct device extension
+/// Runtime override for SYCL queue profiling (-1 = default DPCT_PROFILING_ENABLED, 0 = off, 1 = on).
+inline std::atomic<int> &queue_profiling_override() {
+  static std::atomic<int> v{-1};
+  return v;
+}
+inline void set_queue_profiling(bool on) {
+  queue_profiling_override().store(on ? 1 : 0, std::memory_order_relaxed);
+}
+
 class device_ext : public sycl::device {
   typedef std::mutex mutex_type;
 
@@ -687,9 +697,22 @@ private:
     if (enable_exception_handler) {
       eh = exception_handler;
     }
-    // STRATA_KPROF=1 (include/strata/kprof.hpp): every queue profiles, whatever this translation unit defined
-    static const bool kprof_on = [] { const char* v = std::getenv("STRATA_KPROF"); return v != nullptr && v[0] != '0'; }();
-    if (kprof_on) {
+    // Respect explicit STRATA_QUEUE_PROFILING, known GPU-event profiling env vars, and runtime
+    // dpct::set_queue_profiling() (used by strata main() to avoid a ~7.3x per-launch tax on oneAPI
+    // 2026.2 + L0 V2 while keeping standalone benches/tests and --stage-timing/--gpu-stages intact).
+    const bool prof_on = [] {
+      if (const char* qp = std::getenv("STRATA_QUEUE_PROFILING"); qp != nullptr && qp[0] != '\0')
+        return qp[0] != '0';
+      if (const char* kp = std::getenv("STRATA_KPROF"); kp != nullptr && kp[0] != '\0' && kp[0] != '0')
+        return true;
+      if (std::getenv("STRATA_PREFILL_TIMING") != nullptr) return true;
+      if (const char* q6t = std::getenv("STRATA_Q6P_SELFTEST"); q6t != nullptr && (q6t[0] == '1' || q6t[0] == '2'))
+        return true;
+      const int ov = queue_profiling_override().load(std::memory_order_relaxed);
+      if (ov >= 0) return ov != 0;
+      return true;  // preserve DPCT default for standalone benches/tests
+    }();
+    if (prof_on) {
       _queues.push_back(std::make_shared<sycl::queue>(
           _ctx, *this, eh,
           sycl::property_list(sycl::property::queue::enable_profiling(), properties...)));
@@ -697,11 +720,7 @@ private:
     }
     _queues.push_back(std::make_shared<sycl::queue>(
         _ctx, *this, eh,
-        sycl::property_list(
-#ifdef DPCT_PROFILING_ENABLED
-            sycl::property::queue::enable_profiling(),
-#endif
-            properties...)));
+        sycl::property_list(properties...)));
 
     return _queues.back().get();
   }
@@ -860,18 +879,59 @@ public:
 
 private:
   mutable std::recursive_mutex m_mutex;
+  static void init_level_zero_env() {
+    auto set_default = [](const char *k, const char *v) {
+      if (std::getenv(k) != nullptr)
+        return;
+#if defined(_WIN32)
+      _putenv_s(k, v);
+#else
+      setenv(k, v, 0);
+#endif
+    };
+    set_default("SYCL_UR_USE_LEVEL_ZERO_V2", "1");
+    set_default("UR_LOADER_USE_LEVEL_ZERO_V2", "1");
+    set_default("UR_L0_ENABLE_RELAXED_ALLOCATION_LIMITS", "1");
+    set_default("ZE_FLAT_DEVICE_HIERARCHY", "FLAT");
+    set_default("SYCL_CACHE_PERSISTENT", "0");
+    set_default("ZES_ENABLE_SYSMAN", "1");
+  }
   dev_mgr() {
-    sycl::device default_device =
-        sycl::device(sycl::default_selector_v);
-    _devs.push_back(std::make_shared<device_ext>(default_device));
-
+    init_level_zero_env();
     std::vector<sycl::device> sycl_all_devs =
         sycl::device::get_devices(sycl::info::device_type::all);
-    // Collect other devices except for the default device.
+    bool has_l0_gpu = false;
+    for (const auto &dev : sycl_all_devs) {
+      if (dev.is_gpu() &&
+          dev.get_backend() == sycl::backend::ext_oneapi_level_zero) {
+        has_l0_gpu = true;
+        break;
+      }
+    }
+    sycl::device default_device =
+        sycl::device(sycl::default_selector_v);
+    if (has_l0_gpu && default_device.is_gpu() &&
+        default_device.get_backend() == sycl::backend::opencl) {
+      for (const auto &dev : sycl_all_devs) {
+        if (dev.is_gpu() &&
+            dev.get_backend() == sycl::backend::ext_oneapi_level_zero) {
+          default_device = dev;
+          break;
+        }
+      }
+    }
+    _devs.push_back(std::make_shared<device_ext>(default_device));
+
+    // Collect other devices except for the default device (and skip duplicate
+    // OpenCL GPU entries when Level Zero already exposes GPUs on Windows/Linux).
     if (default_device.is_cpu())
       _cpu_device = 0;
     for (auto &dev : sycl_all_devs) {
       if (dev == default_device) {
+        continue;
+      }
+      if (has_l0_gpu && dev.is_gpu() &&
+          dev.get_backend() == sycl::backend::opencl) {
         continue;
       }
       _devs.push_back(std::make_shared<device_ext>(dev));

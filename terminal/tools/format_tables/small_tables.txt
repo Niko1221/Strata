@@ -1,0 +1,8 @@
+# kvalues_iq4nl (16, signed): the value a 4-bit index stands for (IQ4_NL, IQ4_XS)
+kvalues_iq4nl: -127 -104 -83 -65 -49 -35 -22 -10 1 13 25 38 53 69 89 113
+# kvalues_fp4 (16, signed): E2M1 values times two (MXFP4, NVFP4)
+kvalues_fp4: 0 1 2 3 4 6 8 12 0 -1 -2 -3 -4 -6 -8 -12
+# kmask_iq2xs (8): bit masks 1 << j
+kmask_iq2xs: 1 2 4 8 16 32 64 128
+# ksigns_iq2xs (128): the sign byte of a 7-bit sign index v is v with bit 7 set when v has an odd number of one bits (checked below)
+ksigns_iq2xs: 0 129 130 3 132 5 6 135 136 9 10 139 12 141 142 15 144 17 18 147 20 149 150 23 24 153 154 27 156 29 30 159 160 33 34 163 36 165 166 39 40 169 170 43 172 45 46 175 48 177 178 51 180 53 54 183 184 57 58 187 60 189 190 63 192 65 66 195 68 197 198 71 72 201 202 75 204 77 78 207 80 209 210 83 212 85 86 215 216 89 90 219 92 221 222 95 96 225 226 99 228 101 102 231 232 105 106 235 108 237 238 111 240 113 114 243 116 245 246 119 120 249 250 123 252 125 126 255

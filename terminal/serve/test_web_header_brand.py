@@ -45,11 +45,12 @@ class HeaderBrand(unittest.TestCase):
             self.assertTrue(text and "GitHub" in text, f"{lang}: {text!r}")
 
     def test_it_keeps_the_look_of_the_name(self) -> None:
-        css = (WEB / "app.css").read_text(encoding="utf-8")
-        rule = re.search(r"a\.st-header__brand\s*\{([^}]*)\}", css)
+        css = (WEB / "components.css").read_text(encoding="utf-8") + "\n" + (WEB / "app.css").read_text(encoding="utf-8")
+        rule = re.search(r"(?:a)?\.st-header__brand\s*\{([^}]*)\}", css)
         self.assertIsNotNone(rule)
         self.assertRegex(rule.group(1), r"color:\s*inherit")
-        self.assertRegex(rule.group(1), r"text-decoration:\s*none")
+        self.assertRegex(css, r"(?:a\s*\{[^}]*text-decoration:\s*none|\.st-header__brand(?::hover)?\s*\{[^}]*text-decoration:\s*none)")
+        self.assertRegex(css, r"\.st-header__brand:hover\s*\{[^}]*text-decoration:\s*none")
 
 
 if __name__ == "__main__":

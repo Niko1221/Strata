@@ -7,6 +7,7 @@
   {"id": "amd_win", "label": "AMD on Windows"},
   {"id": "amd_linux", "label": "AMD on Linux"},
   {"id": "intel_linux", "label": "Intel Arc on Linux"},
+  {"id": "intel_win", "label": "Intel Arc on Windows"},
   {"id": "mac", "label": "Apple silicon"}
  ],
  "families": [
@@ -22,7 +23,8 @@
     "amd_win": {"supported": "yes", "hardware": "RX 6000, 7000 and 9000, Ryzen AI Max", "limits": "", "measured": "[STRIX_HALO_WINDOWS.md](STRIX_HALO_WINDOWS.md); [AMD_HIP.md](AMD_HIP.md)"},
     "amd_linux": {"supported": "yes", "hardware": "RX 6000, 7000 and 9000, Radeon AI PRO R9700, Ryzen AI Max", "limits": "RX 6000 is validated differently from the newer cards ([AMD_HIP.md](AMD_HIP.md)).", "measured": "[AMD_HIP.md](AMD_HIP.md); [STRIX_HALO.md](STRIX_HALO.md)"},
     "intel_linux": {"supported": "yes", "hardware": "Arc A-series and B-series", "limits": "Linux only (Ubuntu 24.04 or newer); the model is prepared for the card first, with per-card limits ([INTEL_ARC.md](INTEL_ARC.md)).", "measured": "[INTEL_ARC.md](INTEL_ARC.md)"},
-    "mac": {"supported": "yes", "hardware": "M1 or newer, macOS 15 or newer", "limits": "", "measured": "[MAC.md](MAC.md#measured-m5-max-128-gb) (M5 Max, 128 GB)"}
+    "intel_win": {"supported": "untested", "hardware": "", "limits": "A Windows Intel package ships, but no run of this engine on Windows is documented; only `strata-inkling` is documented there ([INTEL_ARC.md](INTEL_ARC.md#windows)).", "measured": ""},
+    "mac": {"supported": "yes", "hardware": "M1 or newer, macOS 15 or newer", "limits": "On macOS 15 the Qwen engine reads prompts more slowly (about 10x on our measurement) because a macOS 26 feature is off ([MAC.md](MAC.md#limits-this-version)).", "measured": "[MAC.md](MAC.md#measured-m5-max-128-gb) (M5 Max, 128 GB)"}
    }
   },
   {
@@ -38,7 +40,24 @@
     "amd_win": {"supported": "yes", "hardware": "", "limits": "", "measured": "[QWEN36.md](QWEN36.md)"},
     "amd_linux": {"supported": "yes", "hardware": "", "limits": "", "measured": "[QWEN36.md](QWEN36.md)"},
     "intel_linux": {"supported": "no", "hardware": "", "limits": "The Intel Arc engine does not run this family ([QWEN36.md](QWEN36.md)).", "measured": ""},
+    "intel_win": {"supported": "no", "hardware": "", "limits": "The Intel Arc engine does not run this family ([QWEN36.md](QWEN36.md)).", "measured": ""},
     "mac": {"supported": "no", "hardware": "", "limits": "The Mac engine does not run this family ([QWEN36.md](QWEN36.md)).", "measured": ""}
+   }
+  },
+  {
+   "id": "qwen4",
+   "name": "Qwen4-35B-A3B",
+   "asset_prefix": "strata-q4-lite-",
+   "guide": "QWEN4_35B.md",
+   "cells": {
+    "nvidia_win": {"supported": "yes", "hardware": "RTX 20, 30, 40 and 50 series", "limits": "MTP draft layer on by default (adaptive backoff on tight cards); dynamic elastic vision across all VRAM sizes.", "measured": "[QWEN4_35B.md](QWEN4_35B.md)"},
+    "nvidia_linux": {"supported": "yes", "hardware": "RTX 20, 30, 40 and 50 series, Hopper/Blackwell", "limits": "MTP draft layer on by default; multi-GPU `--layer-split` supported.", "measured": "[QWEN4_35B.md](QWEN4_35B.md)"},
+    "nvidia_spark": {"supported": "yes", "hardware": "GB10", "limits": "Unified memory; MTP draft layer and auto prefill supported.", "measured": "[QWEN4_35B.md](QWEN4_35B.md)"},
+    "amd_win": {"supported": "yes", "hardware": "RX 6000, 7000 and 9000, Radeon AI PRO R9700, Ryzen AI Max", "limits": "MTP draft layer on by default; dynamic elastic vision on discrete and UMA GPUs.", "measured": "[QWEN4_35B.md](QWEN4_35B.md); [AMD_HIP.md](AMD_HIP.md)"},
+    "amd_linux": {"supported": "yes", "hardware": "RX 6000, 7000 and 9000, Radeon AI PRO R9700, Ryzen AI Max", "limits": "ROCm 7.14.1; MTP draft layer on by default; dynamic elastic vision.", "measured": "[QWEN4_35B.md](QWEN4_35B.md); [AMD_HIP.md](AMD_HIP.md)"},
+    "intel_linux": {"supported": "yes", "hardware": "Arc A-series and B-series (B580, B60, Pro B70)", "limits": "Battlemage auto-enables DFlash2; Alchemist uses MTP/plain ([INTEL_ARC.md](INTEL_ARC.md)).", "measured": "[INTEL_ARC.md](INTEL_ARC.md)"},
+    "intel_win": {"supported": "yes", "hardware": "Arc B-series (Pro B70, B65, B580, B570, B60)", "limits": "Windows SYCL package targets Battlemage (`bmg-g31`, `bmg-g21`); A-series uses Linux or SPIR-V builds ([INTEL_ARC.md](INTEL_ARC.md)).", "measured": "[INTEL_ARC.md](INTEL_ARC.md)"},
+    "mac": {"supported": "yes", "hardware": "Apple Silicon (M1 or newer, macOS 15 or newer)", "limits": "Metal engine supports `.strata` tiers and GGUF builds with MTP drafting and vision ([MAC.md](MAC.md)).", "measured": "[QWEN4_35B.md](QWEN4_35B.md); [MAC.md](MAC.md)"}
    }
   }
  ]

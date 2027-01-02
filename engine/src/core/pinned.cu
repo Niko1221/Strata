@@ -1,5 +1,8 @@
 // src/core/pinned.cu - P2.S1: the pinned host arena and the parallel expert load.
 #include "strata/core/pinned.hpp"
+#include "strata/core/hip_ttm_budget.hpp"
+#include "strata/core/pin_by_need_cap.hpp"
+#include "strata/core/halo_q4.hpp"
 #include "strata/platform/memory.hpp"
 #include "strata/core/pin_budget.hpp"
 #include "strata/core/arch_defaults.hpp"   // arena_skip_thp_request
@@ -287,23 +290,102 @@ void* reserve(uint64_t bytes, PageBacking& got, std::string& note, const std::st
     // [gate | up | down] role is ~512-614 KiB), so per-slice placement needs 4 KB pages - the same reason the
     // Linux twin asks for MADV_NOHUGEPAGE.  A host or pack the placement cannot serve keeps its large pages.
     const bool numa_arena = numa_placeable && numa_arena_usable(bytes);
+#if defined(STRATA_Q4_LITE)
+    if (large > 0 && std::getenv("STRATA_NO_LARGEPAGES") == nullptr && !numa_arena &&
+        bytes > 0 && bytes <= (uint64_t) SIZE_MAX - 2 * (uint64_t) large) {
+        // MEM_LARGE_PAGES requires the allocation size to be an exact multiple of the large page size -
+        // anything else is ERROR_INVALID_PARAMETER (87), which reads like a privilege problem but is not.
+        // Round up: the slack is under 2 MB and the tail stays unused.
+        const SIZE_T lbytes = (SIZE_T) (((SIZE_T) bytes + large - 1) / large * large);
+        void* rsv = VirtualAlloc(nullptr, lbytes + large, MEM_RESERVE, PAGE_READWRITE);
+        if (rsv) {
+            // MEM_LARGE_PAGES commits must be large-page-aligned; MEM_RESERVE only guarantees 64 KB granular.
+            // Store `rsv` in `mapping_base` so release() frees the original reservation instead of `lbase`
+            // (VirtualFree(lbase, 0, MEM_RELEASE) fails with ERROR_INVALID_ADDRESS = 487 when rsv % large != 0).
+            uint8_t* lbase = (uint8_t*) (((uintptr_t) rsv + (uintptr_t) large - 1) & ~((uintptr_t) large - 1));
+            const SIZE_T kChunk = (std::max)(large, (((SIZE_T) 1 << 29) / large) * large);   // 512 MiB a piece
+            SIZE_T done = 0;
+            SIZE_T pieces = 0;
+            for (; done < lbytes; ) {
+                const SIZE_T part = (std::min)(kChunk, lbytes - done);
+                if (VirtualAlloc(lbase + done, part, MEM_COMMIT | MEM_LARGE_PAGES, PAGE_READWRITE) == nullptr) break;
+                done += part;
+                ++pieces;
+            }
+            if (done >= lbytes) {
+                mapping_base = rsv;
+                mapping_bytes = lbytes + large;
+                got = PageBacking::LargePages;
+                note = "large pages (" + std::to_string((unsigned long long) large) + " B, " +
+                       std::to_string((unsigned long long) pieces) + " pieces)";
+                return lbase;
+            }
+            const DWORD piece_err = GetLastError();
+            const SIZE_T got_bytes = done;
+            VirtualFree(rsv, 0, MEM_RELEASE);
+            note = "large pages refused for " + std::to_string((unsigned long long) lbytes) + " B in " +
+                   std::to_string((unsigned long long) kChunk) + " B pieces (GetLargePageMinimum=" +
+                   std::to_string((unsigned long long) large) + ", VirtualAlloc error " +
+                   std::to_string((unsigned long long) piece_err) + " at " +
+                   std::to_string((unsigned long long) got_bytes) + " B); using 4 KB pages";
+        } else {
+            note = "large pages refused: no VA for the reserve (VirtualAlloc error " +
+                   std::to_string((unsigned long long) GetLastError()) + "); using 4 KB pages";
+        }
+    } else if (numa_arena) {
+        note = "large pages skipped (STRATA_NUMA_ARENA=1); using 4 KB pages";
+    } else if (std::getenv("STRATA_NO_LARGEPAGES") != nullptr) {
+        note = "large pages skipped (STRATA_NO_LARGEPAGES); using 4 KB pages";
+    } else if (bytes == 0 || (large > 0 && bytes > (uint64_t) SIZE_MAX - 2 * (uint64_t) large)) {
+        note = "large pages skipped (allocation size out of range for alignment); using 4 KB pages";
+    } else {
+        note = "this system has no large-page minimum; using 4 KB pages";
+    }
+#else
     if (large > 0 && std::getenv("STRATA_NO_LARGEPAGES") == nullptr && !numa_arena) {
         // MEM_LARGE_PAGES requires the allocation size to be an exact multiple of the large page size -
         // anything else is ERROR_INVALID_PARAMETER (87), which reads like a privilege problem but is not.
         // Round up: the slack is under 2 MB and the tail stays unused.
         const SIZE_T lbytes = (SIZE_T) (((SIZE_T) bytes + large - 1) / large * large);
-        void* p = VirtualAlloc(nullptr, lbytes, MEM_RESERVE | MEM_COMMIT | MEM_LARGE_PAGES,
-                               PAGE_READWRITE);
-        if (p) {
-            got = PageBacking::LargePages;
-            note = "large pages (" + std::to_string((unsigned long long) large) + " B)";
-            return p;
+        // Chunked commit: a single MEM_LARGE_PAGES call for the whole arena asks the large-page pool for the
+        // full 19-20 GB in ONE contiguous run and is refused with 1450 (ERROR_NO_SYSTEM_RESOURCES) on a
+        // desktop whose free physical memory cannot cover it contiguously - measured on a 32 GB RTX 2070
+        // machine with SeLockMemoryPrivilege held (SYSTEM token): the 20,153,630,720 B arena was refused
+        // outright, while smaller pieces succeed.  Reserve the VA range plain and commit it with large pages
+        // in pieces: each piece only needs its own contiguity, the VA stays one block, and the arena's
+        // single-pointer users see no difference.  All-or-nothing: a refused piece releases the whole
+        // reservation and the 4 KB fallback below runs, so no mixed backing ever reaches the PageBacking
+        // consumers (each of them treats LargePages and NormalPages differently).
+        void* rsv = VirtualAlloc(nullptr, lbytes + large, MEM_RESERVE, PAGE_READWRITE);
+        if (rsv) {
+            // MEM_LARGE_PAGES commits must be large-page-aligned; MEM_RESERVE only guarantees 64 KB granular.
+            uint8_t* lbase = (uint8_t*) (((uintptr_t) rsv + (uintptr_t) large - 1) & ~((uintptr_t) large - 1));
+            const SIZE_T kChunk = (SIZE_T) 1 << 29;   // 512 MiB a piece: 1/40th of the arena per commit
+            SIZE_T done = 0;
+            for (; done < lbytes; done += kChunk) {
+                const SIZE_T part = (std::min)(kChunk, lbytes - done);
+                if (VirtualAlloc(lbase + done, part, MEM_COMMIT | MEM_LARGE_PAGES, PAGE_READWRITE) == nullptr) break;
+            }
+            if (done >= lbytes) {
+                got = PageBacking::LargePages;
+                note = "large pages (" + std::to_string((unsigned long long) large) + " B, " +
+                       std::to_string((unsigned long long) (lbytes / kChunk)) + " pieces)";
+                return lbase;
+            }
+            // 1450 (ERROR_NO_SYSTEM_RESOURCES) is the large-page pool saying no, 87 is a size that is not a
+            // multiple of the minimum, 1314 is the privilege: without the byte count the three read as one bug.
+            const DWORD piece_err = GetLastError();
+            const SIZE_T got_bytes = done;
+            VirtualFree(rsv, 0, MEM_RELEASE);
+            note = "large pages refused for " + std::to_string((unsigned long long) lbytes) + " B in " +
+                   std::to_string((unsigned long long) kChunk) + " B pieces (GetLargePageMinimum=" +
+                   std::to_string((unsigned long long) large) + ", VirtualAlloc error " +
+                   std::to_string((unsigned long long) piece_err) + " at " +
+                   std::to_string((unsigned long long) got_bytes) + " B); using 4 KB pages";
+        } else {
+            note = "large pages refused: no VA for the reserve (VirtualAlloc error " +
+                   std::to_string((unsigned long long) GetLastError()) + "); using 4 KB pages";
         }
-        // 1450 (ERROR_NO_SYSTEM_RESOURCES) is the large-page pool saying no, 87 is a size that is not a
-        // multiple of the minimum, 1314 is the privilege: without the byte count the three read as one bug.
-        note = "large pages refused for " + std::to_string((unsigned long long) lbytes) + " B (GetLargePageMinimum=" +
-               std::to_string((unsigned long long) large) + ", VirtualAlloc error " +
-               std::to_string((unsigned long long) GetLastError()) + "); using 4 KB pages";
     } else if (numa_arena) {
         note = "large pages skipped (STRATA_NUMA_ARENA=1); using 4 KB pages";
     } else if (std::getenv("STRATA_NO_LARGEPAGES") != nullptr) {
@@ -311,6 +393,7 @@ void* reserve(uint64_t bytes, PageBacking& got, std::string& note, const std::st
     } else {
         note = "this system has no large-page minimum; using 4 KB pages";
     }
+#endif
     void* p = VirtualAlloc(nullptr, (SIZE_T) bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     got = PageBacking::NormalPages;
     return p;
@@ -643,21 +726,39 @@ bool sliced_pin_limit(uint64_t& limit, std::string& why) {
     cudaDeviceProp p{};
     uint64_t budget = 0, usage = 0;
     std::string err = "no CUDA device properties";
+    bool ok = false;
     if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&p, dev) == cudaSuccess &&
         strata::platform::gpu_shared_memory_budget(p.luid, budget, usage, err)) {
         limit = budget > usage + 4 * GiB ? budget - usage - 4 * GiB : 0;
         std::snprintf(buf, sizeof buf, "the GPU's shared-memory budget %.1f GiB - %.1f GiB in use - 4 GiB",
                       (double) budget / GiB, (double) usage / GiB);
         why = buf;
-        return true;
+        ok = true;
+    } else {
+        (void) cudaGetLastError();
+        const uint64_t ram = strata::platform::total_physical_memory();
+        if (ram == 0) {
+            why = err + "; total_physical_memory unavailable";
+            return false;
+        }
+        limit = ram / 2 > 8 * GiB ? ram / 2 - 8 * GiB : 0;
+        std::snprintf(buf, sizeof buf, "%s: RAM/2 - 8 GiB of %.1f GiB", err.c_str(), (double) ram / GiB);
+        why = buf;
+        ok = true;
     }
-    (void) cudaGetLastError();
-    const uint64_t ram = strata::platform::total_physical_memory();
-    if (ram == 0) return false;
-    limit = ram / 2 > 8 * GiB ? ram / 2 - 8 * GiB : 0;
-    std::snprintf(buf, sizeof buf, "%s: RAM/2 - 8 GiB of %.1f GiB", err.c_str(), (double) ram / GiB);
-    why = buf;
-    return true;
+    // Q4-06 / #7016: also respect Windows commit ceiling (ullAvailPageFile - 4 GiB headroom)
+    MEMORYSTATUSEX ms{};
+    ms.dwLength = sizeof ms;
+    if (ok && GlobalMemoryStatusEx(&ms)) {
+        const uint64_t commit_cap = ms.ullAvailPageFile > 4 * GiB ? ms.ullAvailPageFile - 4 * GiB : 0;
+        if (commit_cap < limit) {
+            limit = commit_cap;
+            std::snprintf(buf, sizeof buf, "Windows commit limit %.1f GiB - 4 GiB",
+                          (double) ms.ullAvailPageFile / GiB);
+            why = buf;
+        }
+    }
+    return ok;
 }
 #endif
 }  // namespace
@@ -839,7 +940,11 @@ void place_arena_numa_slices_win(void* base, uint64_t bytes, std::string& note) 
     const char* env = std::getenv("STRATA_NUMA_ARENA");
     if (env == nullptr || env[0] != '1' || base == nullptr || bytes == 0) return;
     const auto& lay = strata::kernels::cpu::expert_layout();
+#if defined(STRATA_HAVE_Q4S)
+    if (!lay.native || lay.sk || lay.n_layers <= 0 || lay.n_expert <= 0 || lay.fmt.size() != (size_t) lay.n_layers ||
+#else
     if (!lay.native || lay.n_layers <= 0 || lay.n_expert <= 0 || lay.fmt.size() != (size_t) lay.n_layers ||
+#endif
         lay.total > bytes) {
         note += "; STRATA_NUMA_ARENA=1: the pack layout is not one this placement can serve (native expert blobs "
                 "required), the switch was ignored";
@@ -916,7 +1021,11 @@ void place_arena_numa_slices(void* base, uint64_t bytes, std::string& note) {
     const char* env = std::getenv("STRATA_NUMA_ARENA");
     if (env == nullptr || env[0] != '1' || base == nullptr || bytes == 0) return;
     const auto& lay = strata::kernels::cpu::expert_layout();
+#if defined(STRATA_HAVE_Q4S)
+    if (!lay.native || lay.sk || lay.n_layers <= 0 || lay.n_expert <= 0 || lay.fmt.size() != (size_t) lay.n_layers ||
+#else
     if (!lay.native || lay.n_layers <= 0 || lay.n_expert <= 0 || lay.fmt.size() != (size_t) lay.n_layers ||
+#endif
         lay.total > bytes)
         return;
     cpu_set_t allowed;
@@ -985,7 +1094,9 @@ std::mutex g_reg_mu;
 std::vector<void*> g_reg_starts;
 #endif
 
-cudaError_t register_range(PinnedArena& arena, void* p, uint64_t n) {
+// `alias_rejected` (optional): set when the #3431 alias check, not the driver, rejected the range.  `keep_rejected`: such a
+// range stays registered (and unused), for the caller to unregister; see pin by need.  Only the first rejection is logged.
+cudaError_t register_range(PinnedArena& arena, void* p, uint64_t n, bool* alias_rejected = nullptr, bool keep_rejected = false) {
     const cudaError_t e = pin_register(p, (size_t) n, cudaHostRegisterPortable | cudaHostRegisterMapped);
 #if defined(__linux__)
     if (e == cudaSuccess) {
@@ -996,14 +1107,19 @@ cudaError_t register_range(PinnedArena& arena, void* p, uint64_t n) {
 #if defined(_WIN32) && defined(STRATA_USE_HIP)
     std::string why;
     if (e == cudaSuccess && !claim_alias(p, n, arena.alias_claims, why)) {
-        (void) pin_unregister(p);
+        if (!keep_rejected) (void) pin_unregister(p);
         (void) cudaGetLastError();
-        std::fprintf(stderr, "strata pin: %s; that range stays unregistered (#3431)\n", why.c_str());
-        arena.note = "left unregistered: " + why + " (#3431); " + arena.note;
+        if (arena.note.find("(#3431)") == std::string::npos) {
+            std::fprintf(stderr, "strata pin: %s; that range stays unregistered (#3431)\n", why.c_str());
+            arena.note = "left unregistered: " + why + " (#3431); " + arena.note;
+        }
+        if (alias_rejected) *alias_rejected = true;
         return cudaErrorMemoryAllocation;
     }
 #else
     (void) arena;
+    (void) alias_rejected;
+    (void) keep_rejected;
 #endif
     return e;
 }
@@ -1031,6 +1147,53 @@ PinnedArena::PinnedArena(uint64_t bytes, const std::vector<uint64_t>& bounds,
                          uint64_t max_pinned_bytes, const std::string& shared_file,
                          uint64_t shared_pack_hash) : capacity(bytes) {
     if (bytes == 0) return;
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+    if (shared_file.empty() && strata::core::halo_q4_active()) {
+        const char* pin_env = std::getenv("STRATA_ARENA_PIN_GIB");
+        const bool explicit_none = pin_env != nullptr && std::string(pin_env) == "none";
+        bool fit = !explicit_none;
+        uint64_t safe_cap = max_pinned_bytes;
+        const int env_gib = arena_pin_cap_gib();
+        if (safe_cap == 0 && env_gib > 0) safe_cap = (uint64_t) env_gib << 30;
+        if (safe_cap > 0 && bytes > safe_cap) fit = false;
+#ifdef _WIN32
+        uint64_t win_lim = 0;
+        std::string win_why;
+        if (fit && sliced_pin_limit(win_lim, win_why) && bytes > win_lim) fit = false;
+#else
+        const uint64_t room = free_ram_room();
+        if (fit && room != ~uint64_t{0} && bytes + (8ull << 30) > room) fit = false;
+#endif
+        if (fit) {
+            void* hp = nullptr;
+            unsigned int hflags = hipHostMallocMapped;
+#ifdef hipHostMallocCoherent
+            hflags |= hipHostMallocCoherent;
+#endif
+            hipError_t he = hipHostMalloc(&hp, (size_t) bytes, hflags);
+            if (he != hipSuccess) {
+                (void) hipGetLastError();
+                he = hipHostMalloc(&hp, (size_t) bytes, hipHostMallocMapped);
+            }
+            if (he == hipSuccess && hp != nullptr) {
+                void* dp = nullptr;
+                if (hipHostGetDevicePointer(&dp, hp, 0) == hipSuccess && dp != nullptr) {
+                    base = hp;
+                    mapping_base = hp;
+                    mapping_bytes = bytes;
+                    backing = PageBacking::PinnedByCuda;
+                    registered_bytes = bytes;
+                    note = "Strix Halo zero-copy coherent GTT (hipHostMallocMapped|Coherent, STRATA_HALO_Q4=1)";
+                    return;
+                }
+                (void) hipGetLastError();
+                (void) hipHostFree(hp);
+            } else {
+                (void) hipGetLastError();
+            }
+        }
+    }
+#endif
     base = reserve(bytes, backing, note, shared_file, shared_pack_hash, mapping_base, mapping_bytes,
                       /*numa_placeable=*/true);
     if (!shared_file.empty() && base != nullptr && mapping_base != nullptr)
@@ -1093,10 +1256,51 @@ PinnedArena::PinnedArena(uint64_t bytes, const std::vector<uint64_t>& bounds,
             cap = (uint64_t) env_gib << 30;
             cap_why = "by STRATA_ARENA_PIN_GIB";
         }
-        const bool capped = cap > 0 && cap < bytes && bounds.size() >= 2;
-        const cudaError_t e = capped ? cudaSuccess :
+        bool skip_ttm_register = false;
+#if defined(__linux__) && (defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906))
+        // Linux AMDGPU/TTM limits total pinned GTT pages via /sys/module/ttm/parameters/pages_limit (4 KiB pages).
+        // Deduct host KV bytes already pinned for long contexts (#11266) so arena registration never exceeds 85%
+        // of ttm.pages_limit and pushes the host into swap thrashing / KFD eviction stalls.
+        // #11607: When ample free RAM is available (>= bytes + 8 GiB headroom) and no host KV is pinned (unless
+        // STRATA_HIP_TTM_CAP=1 forces the cap), try whole-arena registration first and fall back to the 85% TTM
+        // slice ceiling only if the driver refuses.
+        const bool force_ttm_cap = [] {
+            const char* v = std::getenv("STRATA_HIP_TTM_CAP");
+            return v != nullptr && v[0] == '1';
+        }();
+        uint64_t ttm_fallback_cap = 0;
+        std::string ttm_fallback_why;
+        if (env_gib != 0) {
+            const uint64_t ttm_pages = strata::core::hip_linux_read_ttm_pages_limit();
+            if (ttm_pages > 0) {
+                const uint64_t kv_pinned = strata::core::hip_ttm_kv_pinned_bytes().load(std::memory_order_relaxed);
+                const uint64_t ttm_cap = strata::core::hip_ttm_remaining_pin_bytes(ttm_pages, kv_pinned);
+                const uint64_t avail_ram = strata::core::hip_linux_read_mem_available_bytes();
+                constexpr uint64_t kRamHeadroom = 8ull << 30;
+                const bool ample_ram = !force_ttm_cap && kv_pinned == 0 && avail_ram > 0 &&
+                                       bytes <= avail_ram && (avail_ram - bytes) >= kRamHeadroom;
+                if (ttm_cap == 0) {
+                    skip_ttm_register = true;
+                    cap = 0;
+                    cap_why = "by Linux AMDGPU ttm.pages_limit (already filled by pinned host KV; using pageable RAM; set STRATA_ARENA_PIN_GIB=0 to override)";
+                } else if (ample_ram && ttm_cap < bytes) {
+                    ttm_fallback_cap = ttm_cap;
+                    ttm_fallback_why = "Linux AMDGPU ttm.pages_limit (85% safe cap; set STRATA_ARENA_PIN_GIB=0 to override)";
+                } else if (cap == 0 || ttm_cap < cap) {
+                    cap = ttm_cap;
+                    cap_why = kv_pinned > 0
+                        ? "by Linux AMDGPU ttm.pages_limit net of pinned host KV (85% safe cap; overflow uses pageable RAM; set STRATA_ARENA_PIN_GIB=0 to override)"
+                        : "by Linux AMDGPU ttm.pages_limit (85% safe cap; overflow uses pageable RAM; set STRATA_ARENA_PIN_GIB=0 to override)";
+                }
+            }
+        }
+#endif
+        const bool capped = !skip_ttm_register && cap > 0 && cap < bytes && bounds.size() >= 2;
+        const cudaError_t e = (skip_ttm_register || capped) ? cudaSuccess :
             register_range(*this, base, bytes);
-        if (!capped && e == cudaSuccess) {
+        if (skip_ttm_register) {
+            note = "cudaHostRegister skipped (" + cap_why + "); " + note;
+        } else if (!capped && e == cudaSuccess) {
             note = "cudaHostRegister PORTABLE ok; " + note;
             registered_bytes = bytes;
         } else if (bounds.size() >= 2 && (capped || clear_error())) {
@@ -1107,21 +1311,54 @@ PinnedArena::PinnedArena(uint64_t bytes, const std::vector<uint64_t>& bounds,
             uint64_t limit = cap;
             std::string limit_why;
 #ifdef _WIN32
-            // #243 (opt-in, STRATA_ARENA_PIN_GIB=auto): not up to the driver's refusal but below the shared-memory
-            // budget, for a PC where the full sliced pin leaves WDDM refusing later allocations.  Not the default: a
-            // 64 GB PC pins 30 GiB past that budget without trouble, and capping it at 26 cost ~20% prompt speed.
-            if (!capped && env_gib == -2) limited = sliced_pin_limit(limit, limit_why);
+            // #243 (opt-in, STRATA_ARENA_PIN_GIB=auto) & #11321 (tight-RAM <=36 GiB Windows PCs after whole-arena
+            // registration already failed): cap fallback slices to WDDM's shared-memory budget so low-VRAM/16-32 GB
+            // PCs (e.g. RTX 2060 6 GB) do not stall for minutes thrashing WDDM commit and pagefile during load.
+            // 64 GB PCs keep full sliced pinning unchanged.
+            if (sliced_fallback_needs_wddm_cap(true, capped, env_gib, strata::platform::total_physical_memory(), bytes))
+                limited = sliced_pin_limit(limit, limit_why);
+#elif defined(__linux__) && (defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906))
+            if (!capped && ttm_fallback_cap > 0) {
+                limited = true;
+                limit = ttm_fallback_cap;
+                limit_why = ttm_fallback_why;
+            }
 #endif
+            bool slice_refused = false;
+            std::vector<uint64_t> slice_lens;
             for (size_t i = 0; i + 1 < bounds.size(); ++i) {
                 const uint64_t off = bounds[i], n = bounds[i + 1] - bounds[i];
                 if (limited && (off > limit || n > limit - off)) break;
                 if (register_range(*this, (uint8_t*) base + off, n) != cudaSuccess) {
                     (void) cudaGetLastError();
+                    slice_refused = true;
                     break;
                 }
                 slice_starts.push_back(off);
+                slice_lens.push_back(n);
                 registered_bytes = off + n;
                 ++registered_slices;
+            }
+            // Q4-06 / #7016: on driver refusal, release the last 2 GiB of pinned slices so later streams/buffers have headroom
+            if (slice_refused && !slice_starts.empty()) {
+                const uint64_t peak_locked = registered_bytes;
+                uint64_t released = 0;
+                while (!slice_starts.empty() && released < kPinRefusalReleaseBytes) {
+                    const uint64_t off = slice_starts.back();
+                    const uint64_t len = slice_lens.back();
+                    (void) pin_unregister((uint8_t*) base + off);
+                    (void) cudaGetLastError();
+                    slice_starts.pop_back();
+                    slice_lens.pop_back();
+                    released += len;
+                    --registered_slices;
+                    registered_bytes = slice_starts.empty() ? 0 : (slice_starts.back() + slice_lens.back());
+                }
+                std::fprintf(stderr, "strata pin: driver refused further arena slice pinning at %.2f GiB locked "
+                                     "(released %.2f GiB headroom -> %.2f GiB kept; if startup fails later, "
+                                     "try STRATA_ARENA_PIN_GIB=8)\n",
+                             (double) peak_locked / 1073741824.0, (double) released / 1073741824.0,
+                             (double) registered_bytes / 1073741824.0);
             }
             char gib[32];
             std::snprintf(gib, sizeof gib, "%.1f", (double) limit / (double) (1ull << 30));
@@ -1191,28 +1428,62 @@ PinnedArena::PinnedArena(uint64_t bytes, ByNeed, const std::vector<std::pair<uin
     if (base == nullptr) return;
     // (No slice placement here: the ByNeed arena may be padded per blob - see place_arena_numa_slices_win.)
     // Register BEFORE any page is touched (see the first constructor).  Same caps as there: the engine's
-    // `max_pinned_bytes`, else STRATA_ARENA_PIN_GIB=N (> 0); "auto" (-2) is the sliced pin's and does not apply.
+    // `max_pinned_bytes`, else STRATA_ARENA_PIN_GIB=N (> 0).  On Windows, unset defaults to 29 GiB, "auto" (-2)
+    // queries sliced_pin_limit() (falling back to 29 GiB if unavailable or 0), and 0 removes the cap.
     const int env_gib = arena_pin_cap_gib();
-    uint64_t cap = max_pinned_bytes;
-    if (cap == 0 && env_gib > 0) cap = (uint64_t) env_gib << 30;
+    const bool none = arena_no_register();   // 153-igpu UMA mode: register no range at all; every byte is a locked "hole" below
 #ifdef _WIN32
-    // WDDM: the pin must leave margin (the budget is ~RAM/2 and later cudaMallocs need room).  Unset: 29 GiB;
-    // "auto" (-2): the sliced pin's shared-memory-budget limit (29 GiB when it cannot be worked out);
-    // STRATA_ARENA_PIN_GIB=0 ("the whole arena"): no cap, up to the driver's refusal.
-    if (cap == 0 && env_gib != 0) {
-        uint64_t lim = 0;
-        std::string why;
-        cap = env_gib == -2 && sliced_pin_limit(lim, why) && lim > 0 ? lim : (29ull << 30);
+    constexpr bool kWinHost = true;
+#else
+    constexpr bool kWinHost = false;
+#endif
+    bool auto_lim_ok = false;
+    uint64_t auto_lim_bytes = 0;
+    std::string auto_lim_why;
+    uint64_t phys_ram = 0;
+#ifdef _WIN32
+    phys_ram = strata::platform::total_physical_memory();
+    if (by_need_needs_auto_limit(kWinHost, none, env_gib, max_pinned_bytes))
+        auto_lim_ok = sliced_pin_limit(auto_lim_bytes, auto_lim_why);
+#endif
+    const ByNeedCapDecision cap_decision = resolve_by_need_cap(
+        kWinHost, none, env_gib, max_pinned_bytes, auto_lim_ok, auto_lim_bytes, auto_lim_why, phys_ram);
+    uint64_t cap = cap_decision.cap_bytes;
+#if defined(__linux__) && defined(STRATA_USE_HIP)
+    if (!none && env_gib != 0) {
+        if (std::FILE* tf = std::fopen("/sys/module/ttm/parameters/pages_limit", "r")) {
+            unsigned long long pages = 0;
+            if (std::fscanf(tf, "%llu", &pages) == 1 && pages > 0 && pages < (1ull << 48)) {
+                const uint64_t ttm_cap = static_cast<uint64_t>(0.85 * static_cast<double>(pages) * 4096.0);
+                if (ttm_cap > 0 && (cap == 0 || ttm_cap < cap)) cap = ttm_cap;
+            }
+            std::fclose(tf);
+        }
     }
 #endif
     constexpr uint64_t kPage = 4096;
     std::map<uint64_t, uint64_t> done;   // registered [start, end), by start: ranges never overlap
+    std::vector<std::pair<uint64_t, uint64_t>> reg_order;  // (start, len) in priority order for Q4-06 2 GiB backoff
     uint64_t total = 0;
     int refused = 0;
+    int alias_skipped = 0;
+    std::vector<void*> alias_held;   // #3431: rejected ranges, still registered until the next range registers (below)
+    const auto release_held = [&alias_held] {
+        for (void* h : alias_held) (void) pin_unregister(h);
+        alias_held.clear();
+        (void) cudaGetLastError();
+    };
     bool capped = false;
-    const bool none = arena_no_register();   // 153-igpu UMA mode: register no range at all; every byte is a locked "hole" below
-    for (const auto& rg : ranges) {
-        if (none) break;
+    // #11321: bound synchronous cudaHostRegister calls on Windows WDDM so fragmented ByNeed sets on 6-8 GB GPUs
+    // cannot stall startup with thousands of per-expert registration syscalls (unregistered tail stays resident).
+#ifdef _WIN32
+    const auto bounded_ranges = coalesce_by_need_ranges(ranges);
+    const auto& reg_ranges = bounded_ranges;
+#else
+    const auto& reg_ranges = ranges;
+#endif
+    for (const auto& rg : reg_ranges) {
+        if (none || cap_decision.skip_pin) break;
         if (rg.second == 0 || rg.first >= bytes) continue;
         // INWARD: a registered page holds no byte of an unpinned neighbour blob (a copy that STARTS in a registered page
         // and runs past the registration is rejected by CUDA); the boundary pages stay unregistered
@@ -1228,13 +1499,43 @@ PinnedArena::PinnedArena(uint64_t bytes, ByNeed, const std::vector<std::pair<uin
         if (it != done.end() && it->first < b) b = it->first;
         if (a >= b) continue;
         if (cap > 0 && total + (b - a) > cap) { capped = true; break; }
-        if (register_range(*this, (uint8_t*) base + a, b - a) != cudaSuccess) {
+        bool alias = false;
+        void* const p = (uint8_t*) base + a;
+        if (register_range(*this, p, b - a, &alias, true) != cudaSuccess) {
             (void) cudaGetLastError();
+            if (alias) {
+                alias_held.push_back(p);
+                ++alias_skipped;
+                continue;
+            }
             refused = 1;
             break;
         }
+        release_held();
         done[a] = b;
+        reg_order.emplace_back(a, b - a);
         total += b - a;
+    }
+    release_held();
+    // Q4-06 / #7016: when the driver refuses a range, release the last 2 GiB (lowest-priority ranges) for runtime headroom
+    if (refused && !reg_order.empty()) {
+        const uint64_t peak_locked = total;
+        const size_t n_drop = count_ranges_to_release_on_refusal(reg_order, kPinRefusalReleaseBytes);
+        uint64_t released = 0;
+        for (size_t k = 0; k < n_drop && !reg_order.empty(); ++k) {
+            const auto [off, len] = reg_order.back();
+            reg_order.pop_back();
+            (void) pin_unregister((uint8_t*) base + off);
+            (void) cudaGetLastError();
+            done.erase(off);
+            total -= len;
+            released += len;
+        }
+        std::fprintf(stderr, "strata pin: driver refused further pin-by-need registration at %.2f GiB locked "
+                             "(released %.2f GiB headroom -> %.2f GiB kept; if startup fails later, "
+                             "try STRATA_ARENA_PIN_GIB=8)\n",
+                     (double) peak_locked / 1073741824.0, (double) released / 1073741824.0,
+                     (double) total / 1073741824.0);
     }
     for (const auto& d : done) pin_ranges.emplace_back(d.first, d.second - d.first);
     registered_bytes = total;
@@ -1248,7 +1549,9 @@ PinnedArena::PinnedArena(uint64_t bytes, ByNeed, const std::vector<std::pair<uin
     }
     if (cur < bytes) { locked_ranges.emplace_back(cur, bytes - cur); hole_bytes += bytes - cur; }
     note = "pin by need: " + std::to_string(pin_ranges.size()) + " ranges registered (" + std::to_string(total >> 20) +
-           " MiB)" + (refused ? ", the driver refused the next one" : capped ? ", the cap was reached" : "") +
+           " MiB; " + cap_decision.note + ")" +
+           (refused ? ", the driver refused the next one" : capped ? ", the cap was reached" : "") +
+           (alias_skipped ? ", " + std::to_string(alias_skipped) + " left out by the #3431 alias check" : std::string()) +
            "; " + note;
     const char* env = std::getenv("STRATA_ARENA_LOCK");
     if (backing == PageBacking::LargePages) {   // #779: large pages cannot be paged out: nothing to lock
@@ -1323,6 +1626,13 @@ void PinnedArena::register_slices(std::atomic<int>& ready) {
 }
 
 PinnedArena::~PinnedArena() {
+    if (base && backing == PageBacking::PinnedByCuda) {
+        (void) cudaFreeHost(base);
+        base = nullptr;
+        mapping_base = nullptr;
+        mapping_bytes = 0;
+        return;
+    }
     if (base && by_need) {
         for (const auto& r : locked_ranges) strata::platform::unlock_resident((uint8_t*) base + r.first, r.second);
         for (const auto& r : pin_ranges) pin_unregister((uint8_t*) base + r.first);

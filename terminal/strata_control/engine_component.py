@@ -38,6 +38,7 @@ Nothing here imports anything outside the standard library and `strata_control`.
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import os
@@ -202,6 +203,12 @@ def newest_installed_version(root: Path | None = None) -> str | None:
     return max((item.version for item in found), key=_version_key, default=None)
 
 
+def _shape_label(shape: str) -> str:
+    """The plain name of a model shape's engine for a line a person reads (shape_engine.label: the model's own name off AMD, never `q4_lite`)."""
+    from strata_control import shape_engine
+    return shape_engine.label(shape)
+
+
 def cached_notice(root: Path | None = None) -> str | None:
     """"update available (x.y.z): run `strata update`" from the last explicit check, or None. Reads one small local file; it never
     touches the network, so showing it at a start does not break the rule that only an update step downloads.
@@ -209,7 +216,9 @@ def cached_notice(root: Path | None = None) -> str | None:
     The notice belongs to the versions the check was made for: it is dropped when Control or the installed engine is not the one
     recorded then (an app install, an update, a rollback), and an engine that is not newer than the installed one is never offered."""
     offers = cached_offers(root)
-    parts = ([f"engine {offers['engine']}"] if offers.get("engine") else []) + ([f"app {offers['app']}"] if offers.get("app") else [])
+    parts = ([f"engine {offers['engine']}"] if offers.get("engine") else []) + \
+            [f"engine {row['version']} for {row.get('title') or _shape_label(shape)}" for shape, row in (offers.get("shapes") or {}).items()] + \
+            ([f"app {offers['app']}"] if offers.get("app") else [])
     return f"update available ({', '.join(parts)}): run `strata update`" if parts else None
 
 
@@ -218,7 +227,7 @@ def cached_offers(root: Path | None = None) -> dict:
     check, the installed packages), never the network.  The same rules as `cached_notice`: it belongs to the Control and the packages it was made for,
     and a package that is not newer than the installed one is never offered."""
     base = root or components_dir()
-    none = {"engine": None, "app": None}
+    none = {"engine": None, "app": None, "shapes": {}}
     try:
         last = (json.loads((base / UPDATE_STATE).read_text(encoding="utf-8-sig")).get("last_check") or {})
     except (OSError, ValueError, AttributeError):
@@ -234,7 +243,44 @@ def cached_offers(root: Path | None = None) -> dict:
         engine = None
     if engine and installed and _version_key(str(engine)) <= _version_key(installed):
         engine = None
-    return {"engine": engine or None, "app": app or None}
+    return {"engine": engine or None, "app": app or None, "shapes": _cached_shape_offers(last, base)}
+
+
+def app_offers(root: Path | None = None) -> dict:
+    """`cached_offers` as the app reads it (`update_available` of `strata components engine`). The app has one place for "a newer engine is waiting" (its card, and the
+    forced engine step of its one-click update), and it reads only `engine`. A model shape's engine (q4-lite's) is its own component and its newer version sat only under `shapes`,
+    so an app-only person was never told of it and its Update never brought it (0.2.28: Control moved to 0.1.75.1, q4-lite stayed 0.1.74). `engine` is therefore also the newest
+    version offered for an installed shape when the Strata engine has no offer of its own; `shapes` stays as it is. The Terminal's notices use `cached_offers` and are unchanged."""
+    offers = cached_offers(root)
+    shapes = offers.get("shapes") or {}
+    if not offers.get("engine") and shapes:
+        offers = {**offers, "engine": max((row["version"] for row in shapes.values()), key=_version_key)}
+    return offers
+
+
+def _cached_shape_offers(last: dict, base: Path) -> dict:
+    """The engines of model shapes (Inkling-2-Mini's) the last check found newer: {shape: {"version", "title", "installed"}}.  Same rules as the Strata engine's: a shape
+    engine that is installed now at another version than the one the check was made for, or that is not older than the offer, is not offered."""
+    out: dict = {}
+    shapes = last.get("shapes")
+    if not isinstance(shapes, dict):
+        return out
+    try:
+        from strata_control import shape_engine
+    except Exception:                                   # noqa: BLE001 - informational only
+        return out
+    for shape, row in shapes.items():
+        if not isinstance(row, dict) or not shape_engine.valid(shape) or not row.get("version"):
+            continue
+        backend = row.get("backend")
+        any_have = shape_engine.newest_version(shape, base)
+        if not any_have:
+            continue
+        have = shape_engine.newest_version(shape, base, backend=backend) if backend else any_have
+        if have != row.get("installed") or (have is not None and _version_key(str(row["version"])) <= _version_key(have)):
+            continue
+        out[shape] = {"version": str(row["version"]), "title": str(row.get("title") or shape), "installed": have, "bytes": int(row.get("bytes") or 0)}
+    return out
 
 
 def previous_folder(root: Path | None = None) -> str | None:
@@ -247,6 +293,48 @@ def previous_folder(root: Path | None = None) -> str | None:
     if isinstance(value, str) and value and "/" not in value and "\\" not in value and (engine_dir(base) / value / MANIFEST).is_file():
         return value
     return None
+
+
+def _cached_withdrawn_entries(root: Path | None = None) -> tuple[dict, ...]:
+    """N8: read the signed withdrawn-versions list from the cached verified feed on disk (no network)."""
+    try:
+        from strata_control import feed_models
+        f = feed_models.cached_feed(root)
+        return tuple(getattr(f, "withdrawn", ()) or ()) if f is not None else ()
+    except Exception:  # noqa: BLE001
+        return ()
+
+
+def _update_state_engine(root: Path | None = None) -> dict:
+    try:
+        data = json.loads(((root or components_dir()) / UPDATE_STATE).read_text(encoding="utf-8-sig"))
+        eng = data.get("engine") if isinstance(data, dict) else None
+        return eng if isinstance(eng, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def older_engine_warning(picked: EngineComponent, found: list[EngineComponent], base: Path,
+                         reasons: list[str]) -> str | None:
+    """N8 (#11075): return a clear warning string when `picked` is older than the newest package on disk, stating why."""
+    if not found:
+        return None
+    newest = max(found, key=lambda item: _version_key(item.version))
+    if _version_key(picked.version) >= _version_key(newest.version):
+        return None
+    eng_state = _update_state_engine(base)
+    pin = pinned_folder(base)
+    if pin and picked.root.name == pin:
+        if eng_state.get("auto_rollback"):
+            why = eng_state.get("auto_rollback_reason") or "previous candidate failed before completing a >2-chunk prompt"
+            reason = f"auto-rolled back to {pin} ({why})"
+        else:
+            reason = f"pinned to {pin} (run `strata components use newest` to unpin)"
+    else:
+        matching = [r for r in reasons if newest.version in r]
+        reason = "; ".join(matching[:2]) if matching else f"newer package {newest.version} ({newest.root.name}) did not qualify"
+    return (f"warning: running older engine {picked.version} ({picked.root.name}) while {newest.version} "
+            f"({newest.root.name}) is installed on disk: {reason}")
 
 
 def pinned_folder(root: Path | None = None) -> str | None:
@@ -444,13 +532,18 @@ def _hash_settled(path: Path, digest: str) -> str | None:
 _HASHED_OK: set = set()
 
 
-def verify(component: EngineComponent, *, full: bool = False) -> None:
+def verify(component: EngineComponent, *, full: bool = False, structure_only: bool = False, on_progress=None) -> None:
     """Raise IntegrityProblem unless the files are what the manifest says. `full` hashes every file; without it only
-    the entrypoint is hashed (sizes are always checked), once per file as it is on disk (see _HASHED_OK)."""
+    the entrypoint is hashed (sizes are always checked), once per file as it is on disk (see _HASHED_OK).
+    `structure_only` hashes nothing (every file is there, a regular file inside the folder, of the manifest's size; the entrypoint can run):
+    the first look `resolve(full=True)` takes at the copies before it hashes the one it picks (#7622).
+    Optional `on_progress(done_bytes, total_bytes, rel_path)` reports per-file verification progress (#12397)."""
     # extended-length paths: under a long user name an AMD engine's files pass 259 characters, which Windows (long paths off)
     # reports as "missing" for an ordinary path
     folder = longpath.long_path(component.root)
     root = folder.resolve()
+    total_bytes = sum(max(0, int(sz)) for _r, _d, sz in component.files) if on_progress is not None else 0
+    done_bytes = 0
     for rel, digest, size in component.files:
         target = folder / rel
         try:
@@ -463,9 +556,12 @@ def verify(component: EngineComponent, *, full: bool = False) -> None:
             raise IntegrityProblem(f"{rel} resolves outside the component folder")
         if info.st_size != size:
             raise IntegrityProblem(f"{rel} is {info.st_size} bytes, the manifest says {size}")
-        if full or rel == component.entrypoint:
+        if (full or rel == component.entrypoint) and not structure_only:
             seen = (str(target), info.st_size, info.st_mtime_ns, digest)
             if not full and seen in _HASHED_OK:
+                done_bytes += max(0, int(size))
+                if on_progress is not None:
+                    on_progress(done_bytes, total_bytes or 1, rel)
                 continue                           # the quick check a listing makes: this very file was read and matched a moment ago (#6278)
             actual = _hash_settled(target, digest)
             if actual != digest:
@@ -474,6 +570,9 @@ def verify(component: EngineComponent, *, full: bool = False) -> None:
             if len(_HASHED_OK) >= 64:
                 _HASHED_OK.clear()
             _HASHED_OK.add(seen)
+        done_bytes += max(0, int(size))
+        if on_progress is not None:
+            on_progress(done_bytes, total_bytes or 1, rel)
     if os.name != "nt" and not os.access(component.exe, os.X_OK):
         raise IntegrityProblem(f"{component.entrypoint} is not executable")
 
@@ -539,9 +638,41 @@ def save_backend(value, environ=None) -> Path | None:
     return path
 
 
+_BACKEND_CACHE: dict = {}            # (env override, saved choice, platform, os, cache path) -> (backend, how): the probes run
+                                     # tools that cost ~17 ms each when warm and up to 8 s each when cold, and a launch
+                                     # asks for the backend hundreds of times (once per model row). The cards do not
+                                     # change inside one command, so the answer is kept for the process.
+_BACKEND_DISK_TTL_S = 86400          # the cards do not change between commands; a cold driver costs up to 8 s per probe
+
+
+def _backend_disk_file(environ) -> Path:
+    return components_dir(environ) / ".backend-cache.json"
+
+
+def _backend_disk_read(key, environ):
+    try:
+        data = json.loads(_backend_disk_file(environ).read_text(encoding="utf-8"))
+        if tuple(data.get("key") or ()) == key and time.time() - float(data.get("ts") or 0) < _BACKEND_DISK_TTL_S:
+            backend, how = data["result"]
+            return (backend, how) if isinstance(backend, (str, type(None))) and isinstance(how, str) else None
+    except Exception:                                    # noqa: BLE001 - no cache, no answer: probe as before
+        pass
+    return None
+
+
+def _backend_disk_write(key, result, environ) -> None:
+    try:
+        path = _backend_disk_file(environ)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"key": list(key), "result": list(result), "ts": time.time()}), encoding="utf-8")
+    except Exception:                                    # noqa: BLE001 - the cache is an optimisation, never a failure
+        pass
+
+
 def detect_backend(environ=None) -> tuple[str | None, str]:
     """(backend, how) for this machine: the engine family its GPU needs. Bounded, read-only probes of tools that are
     already installed; ``STRATA_ENGINE_BACKEND`` overrides (the tests and the support desk use it)."""
+    use_cache = (environ is None or any(k in environ for k in (ENV_DIR, "LOCALAPPDATA", "XDG_DATA_HOME", "HOME", "USERPROFILE")))
     environ = os.environ if environ is None else environ
     forced = split_backend(environ.get(ENV_BACKEND, ""))[0]      # "hip-rdna2" starts the hip family (the package choice reads the variant)
     if forced:
@@ -553,6 +684,21 @@ def detect_backend(environ=None) -> tuple[str | None, str]:
         return chosen, "saved choice"
     if host_platform().startswith("macos"):
         return "metal", "platform"
+    if not use_cache:
+        return _detect_backend_probes()
+    disk_key = (environ.get(ENV_BACKEND, ""), chosen, host_platform(), os.name)
+    mem_key = (*disk_key, str(_backend_disk_file(environ)))
+    if mem_key in _BACKEND_CACHE:
+        return _BACKEND_CACHE[mem_key]
+    result = _backend_disk_read(disk_key, environ)
+    if result is None:                                   # only a real probe writes the disk entry: a hit must not
+        result = _detect_backend_probes()                # slide the timestamp forward and keep the answer (even a
+        _backend_disk_write(disk_key, result, environ)   # transient "no GPU tool answered") alive indefinitely
+    _BACKEND_CACHE[mem_key] = result
+    return result
+
+
+def _detect_backend_probes() -> tuple[str | None, str]:
     # Windows: the display adapters are the machine's own statement about which cards it has, so they decide first. A leftover
     # nvidia-smi from a card that was taken out, or a toolkit installed for another card, must never outvote them: that is how an
     # AMD PC was given a CUDA engine (#3688). A tool is only asked about a make that has an adapter here.
@@ -681,7 +827,12 @@ def _drm_vendor_backend(root: str = "/sys/class/drm") -> str | None:
                 vendor = (card / "device" / "vendor").read_text().strip().lower()
             except OSError:
                 continue
-            cards.setdefault(vendor, []).append(_own_vram(card))
+            drv_link = card / "device" / "driver"
+            drv = os.path.basename(os.path.realpath(drv_link)) if drv_link.exists() else ""
+            # #7264: CUDA cannot run on Linux's nouveau display driver; treat a nouveau-bound NVIDIA card as non-decisive so an
+            # Intel Arc or AMD GPU beside it wins, while a PC whose only card is on nouveau still falls back to cuda below.
+            own = False if (vendor == "0x10de" and drv == "nouveau") else _own_vram(card)
+            cards.setdefault(vendor, []).append(own)
     except OSError:
         return None
     order = (("0x10de", "cuda"), ("0x1002", "hip"), ("0x8086", "sycl"))
@@ -729,7 +880,7 @@ def gfx_from_name(name: str) -> str:
         return "gfx1103"
     if re.search(r"\b(?:880M|890M)\b", text):
         return "gfx1150"
-    if re.search(r"\b860M\b", text):
+    if re.search(r"\b8[46]0M\b", text):
         return "gfx1152"
     found = re.search(r"\bRX (6\d{3})\b", text)
     if found:
@@ -747,10 +898,76 @@ def gfx_from_name(name: str) -> str:
 
 _CIM_CACHE: dict = {}
 CIM_CACHE_SECONDS = 120.0        # one answer (a failed or timed-out one too) serves every caller of this process for this long
+_WIN_DISPLAY_GUID = "{4d36e968-e325-11ce-bfc1-08002be10318}"
+_CM_GETIDLIST_FILTER_PRESENT = 0x00000100
+_CM_GETIDLIST_FILTER_CLASS = 0x00000200
+_CR_SUCCESS = 0
+_CR_BUFFER_SMALL = 0x0000001A
+
+
+def _windows_present_adapters_cfgmgr32() -> list[dict]:
+    """Direct Win32 cfgmgr32 query for currently present display-class PCI adapters (~0.3 ms, zero subprocesses).
+    Replaces spawning Windows PowerShell 5.1 `Get-CimInstance` (12-15 s on dual-vendor laptops, #10418 / #8780).
+    Returns [{"vendor", "device", "name": "", "vram_gb": 0.0}, ...] or [] off Windows / on error."""
+    if os.name != "nt":
+        return []
+    try:
+        import ctypes
+        cm = ctypes.WinDLL("cfgmgr32")
+        flags = _CM_GETIDLIST_FILTER_CLASS | _CM_GETIDLIST_FILTER_PRESENT
+        get_size = cm.CM_Get_Device_ID_List_SizeW
+        get_size.argtypes = [ctypes.POINTER(ctypes.c_ulong), ctypes.c_wchar_p, ctypes.c_ulong]
+        get_size.restype = ctypes.c_ulong
+        get_list = cm.CM_Get_Device_ID_ListW
+        get_list.argtypes = [ctypes.c_wchar_p, ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong]
+        get_list.restype = ctypes.c_ulong
+        raw = ""
+        for _ in range(2):
+            size = ctypes.c_ulong(0)
+            if get_size(ctypes.byref(size), _WIN_DISPLAY_GUID, flags) != _CR_SUCCESS or size.value == 0:
+                return []
+            buf = ctypes.create_unicode_buffer(size.value)
+            rc = get_list(_WIN_DISPLAY_GUID, buf, size.value, flags)
+            if rc == _CR_SUCCESS:
+                raw = ctypes.wstring_at(buf, size.value)
+                break
+            if rc != _CR_BUFFER_SMALL:
+                return []
+        else:
+            return []
+    except (OSError, AttributeError, ValueError):
+        return []
+    found: list[dict] = []
+    seen: set[tuple[str, int]] = set()
+    for entry in raw.split("\0"):
+        if not entry:
+            continue
+        match = re.search(r"VEN_([0-9A-F]{4})&DEV_([0-9A-F]{4})", entry, re.I)
+        if not match:
+            continue
+        pair = (match.group(1).lower(), int(match.group(2), 16))
+        if pair in seen:
+            continue
+        seen.add(pair)
+        found.append({"vendor": pair[0], "device": pair[1], "name": "", "vram_gb": 0.0})
+    return found
+
+
+def _windows_present_adapters_native() -> list[dict]:
+    """Cached per-process wrapper around `_windows_present_adapters_cfgmgr32`."""
+    if os.name != "nt":
+        return []
+    now = time.monotonic()
+    hit = _CIM_CACHE.get("present")
+    if hit is not None and now - hit[0] < CIM_CACHE_SECONDS:
+        return [dict(a) for a in hit[1]]
+    found = _windows_present_adapters_cfgmgr32()
+    _CIM_CACHE["present"] = (now, found)
+    return [dict(a) for a in found]
 
 
 def _windows_adapters_cim() -> list[dict]:
-    """The CIM query below, asked once per process and 2 minutes: one `strata launch --plan` asked it 18 times (17 s on a healthy PC) and, with the WMI
+    """The PowerShell/WMI query below, asked once per process and 2 minutes: one `strata launch --plan` asked it 18 times (17 s on a healthy PC) and, with the WMI
     service stuck, 18 times its 15 s timeout, far beyond the 60 s the app waits for Control (#4975). The adapters do not change inside a command."""
     if os.name != "nt":
         return []
@@ -764,16 +981,25 @@ def _windows_adapters_cim() -> list[dict]:
 
 
 def _windows_adapters_cim_query() -> list[dict]:
-    """Second source when the registry key lists nothing: PowerShell's Win32_VideoController (PNPDeviceID has VEN_/DEV_). It can fail for
-    a limited account, so every failure is an empty answer."""
+    """Fallback source when native cfgmgr32 or the registry key lists nothing: PowerShell's Win32_VideoController
+    (PNPDeviceID has VEN_/DEV_). Prefers PowerShell 7 (`pwsh`, ~0.13 s) over Windows PowerShell 5.1, and uses
+    `Get-WmiObject` (~0.09 s) before `Get-CimInstance` (12-15 s on affected laptops, #10418) under PowerShell 5.1.
+    Every failure is an empty answer."""
     if os.name != "nt":
         return []
-    shell = shutil.which("powershell") or shutil.which("pwsh")
+    pwsh = shutil.which("pwsh")
+    ps5 = None if pwsh else shutil.which("powershell")
+    shell = pwsh or ps5
     if not shell:
         return []
+    if pwsh:
+        script = "Get-CimInstance Win32_VideoController | ForEach-Object { $_.PNPDeviceID + '|' + $_.Name + '|' + $_.AdapterRAM }"
+    else:
+        script = ("$r = @(Get-WmiObject Win32_VideoController -ErrorAction SilentlyContinue); "
+                  "if (-not $r) { $r = @(Get-CimInstance Win32_VideoController) }; "
+                  "$r | ForEach-Object { $_.PNPDeviceID + '|' + $_.Name + '|' + $_.AdapterRAM }")
     try:
-        done = subprocess.run([shell, "-NoProfile", "-NonInteractive", "-Command",
-                               "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Get-CimInstance Win32_VideoController | ForEach-Object { $_.PNPDeviceID + '|' + $_.Name + '|' + $_.AdapterRAM }"],
+        done = subprocess.run([shell, "-NoProfile", "-NonInteractive", "-Command", script],
                               capture_output=True, text=True, errors="replace", timeout=15, stdin=subprocess.DEVNULL,
                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except (OSError, subprocess.SubprocessError):
@@ -793,16 +1019,22 @@ def _windows_adapters_cim_query() -> list[dict]:
 
 def windows_display_adapters() -> list[dict]:
     """The display adapters Windows has a driver for: the display-class registry key (readable without admin and without running
-    anything), then Win32_VideoController when the key lists nothing: {"vendor": "10de"|"1002"|"8086"|..., "device": int, "name",
+    anything), filtered by currently present devices when more than one vendor is listed (#3892, #8780, #10418), then
+    Win32_VideoController when the key lists nothing: {"vendor": "10de"|"1002"|"8086"|..., "device": int, "name",
     "vram_gb"}. Empty off Windows or when neither can be read."""
     found = _windows_display_adapters_registry()
-    if len({a.get("vendor") for a in found} & {"10de", "1002"}) > 1:
-        # The registry keeps the driver entry of a card that was taken out (an NVIDIA card swapped for a Radeon, #3892): when two makes are
-        # listed, only the adapters Windows reports as present now count.
-        present = {(a["vendor"], a["device"]) for a in _windows_adapters_cim()}
-        now = [a for a in found if (a["vendor"], a["device"]) in present]
-        if now:
-            return now
+    if found:
+        # The registry keeps the driver entry of a card that was taken out (#3892, #8780, #12563).
+        # Ask native Win32 cfgmgr32 (~0.3 ms, 0 subprocesses) whenever registry adapters exist; fall back to
+        # the cached CIM query only when multiple vendors are listed and native returns nothing.
+        live = _windows_present_adapters_native()
+        if not live and len({a.get("vendor") for a in found} & {"10de", "1002", "8086"}) > 1:
+            live = _windows_adapters_cim()
+        if live:
+            present = {(a["vendor"], a["device"]) for a in live}
+            now = [a for a in found if (a["vendor"], a["device"]) in present]
+            if now:
+                return now
     return found or _windows_adapters_cim()
 
 
@@ -864,10 +1096,8 @@ def windows_amd_cards(adapters: list[dict] | None = None) -> list[dict]:
             continue
         if device not in WIN_AMD_IGPU_IDS:
             guess = gfx_from_name(adapter.get("name", ""))              # a card whose id is not in the table: its name says
-            if guess in ("gfx1151", "gfx1150", "gfx1103"):
+            if guess in ("gfx1151", "gfx1150", "gfx1103", "gfx1152"):
                 uma.append({"arch": guess, "name": adapter.get("name", ""), "device": device})
-                continue
-            if guess == "gfx1152":                                      # Krackan Point: still unvalidated
                 continue
             if guess or float(adapter.get("vram_gb") or 0) >= 3.0:
                 discrete.append({"arch": guess, "name": adapter.get("name", ""), "device": device})
@@ -893,6 +1123,69 @@ def cuda_archs_present(environ=None) -> list[str]:
         if match:
             found.append(f"sm_{match.group(1)}{match.group(2)}")
     return found
+
+
+def cuda_cards_present() -> list[dict]:
+    """[{"arch": "sm_86", "mib": 24576, "name": "NVIDIA GeForce RTX 3090"}, ...] for each NVIDIA card nvidia-smi reports, in its order (the compute capability, the total memory in MiB and the name; mib 0 when the
+    memory field is not a number, e.g. a chip that shares the system memory).  Empty when nvidia-smi cannot say or its three answers do not line up.  Windows and Linux (the same nvidia-smi)."""
+    caps, mems, names = _smi_query("compute_cap"), _smi_query("memory.total"), _smi_query("name")
+    if not caps or not (len(caps) == len(mems) == len(names)):
+        return []
+    out = []
+    for cap, mem, name in zip(caps, mems, names):
+        match = re.fullmatch(r"(\d+)\.(\d+)", cap.strip())
+        size = re.match(r"\s*(\d+)\s*(MiB)?\s*$", mem)
+        out.append({"arch": f"sm_{match.group(1)}{match.group(2)}" if match else "", "mib": int(size.group(1)) if size else 0, "name": name.strip()})
+    return out
+
+
+def narrow_archs(archs: list[str], devices) -> list[str]:
+    """The architectures of the cards a model runs on: `archs` is every NVIDIA card in nvidia-smi order (cuda_archs_present), `devices` their numbers as nvidia-smi gives them.
+    No devices named, or none of them is a card of this PC: every card (nothing is judged from a list that cannot be read)."""
+    picked = [archs[i] for i in (devices or []) if isinstance(i, int) and 0 <= i < len(archs)]
+    return picked or list(archs)
+
+
+def cuda_archs_of(devices) -> list[str] | None:
+    """``sm_XX`` of the named NVIDIA cards (numbers as nvidia-smi gives them), read with each card's own index (#9718): cuda_archs_present() leaves out
+    a card whose capability nvidia-smi gives as ``[N/A]``, so a position in its list is not a card number once one row is missing.
+    None when it cannot say: nvidia-smi does not answer, none of the numbers is a card of this PC, or a named card's capability is not given
+    (the caller then keeps every card, as before; nothing is judged from a row that cannot be read)."""
+    table: dict[int, str | None] = {}
+    for line in _smi_query("index,compute_cap"):
+        index, _, cap = line.partition(",")
+        if not index.strip().isdigit():
+            continue
+        match = re.fullmatch(r"(\d+)\.(\d+)", cap.strip())
+        table[int(index.strip())] = f"sm_{match.group(1)}{match.group(2)}" if match else None
+    named = [i for i in (devices or []) if isinstance(i, int) and not isinstance(i, bool) and i in table]
+    if not named or any(table[i] is None for i in named):
+        return None
+    return [table[i] for i in named]
+
+
+def cuda_devices_of_config(cfg) -> list[int] | None:
+    """The NVIDIA cards (numbers as nvidia-smi gives them) a run config runs its model on: its "gpu" (one card or a layer split), else its saved card roles (Main / Helper; Off cards left out).
+    None when it names none: the engine then takes its own default card, which is not known here (#8520)."""
+    if not isinstance(cfg, dict):
+        return None
+    try:
+        from strata_control import gpu_roles
+        roles, _ = gpu_roles.saved_roles(cfg)
+        raw = cfg.get("gpu")
+        items = raw if isinstance(raw, (list, tuple)) else ([] if raw is None or raw == "" else str(raw).split(","))
+        named = [int(str(x).strip()) for x in items if str(x).strip() != ""]
+        if roles is not None and not named:
+            named = gpu_roles.engine_order(roles)
+        return named or None
+    except (ValueError, TypeError, ImportError):
+        return None
+
+
+def arch_covers_every(archs, present: list[str]) -> bool:
+    """Whether a build with `archs` holds code for EVERY card of `present` (a card it has no code for cannot start the model: "no kernel image is available").  True when the cards are not known."""
+    cards = [item for item in present if item.startswith("sm_") and item[3:].isdigit()]
+    return not cards or all(arch_covers(archs, [card]) for card in cards)
 
 
 def hip_archs_present(kfd_root: str | None = None) -> list[str]:
@@ -1081,7 +1374,8 @@ def driver_notice(have: str | None, need: str) -> str:
 
 #: The AMD card families a person knows by the box they bought, for the one plain line when a build is for another family.
 HIP_FAMILIES = (("RX 9000", ("gfx1200", "gfx1201")), ("RX 7000", ("gfx1100", "gfx1101", "gfx1102")), ("RX 6000", ("gfx1030", "gfx1031", "gfx1032")),
-                ("Ryzen AI Max", ("gfx1151",)), ("Ryzen AI 300", ("gfx1150",)), ("Radeon 780M", ("gfx1103",)))
+                ("Ryzen AI Max", ("gfx1151",)), ("Ryzen AI 300", ("gfx1150",)), ("Radeon 780M", ("gfx1103",)),
+                ("Radeon 860M / 840M", ("gfx1152",)))   # Krackan Point: supported since this version, unvalidated
 
 
 def hip_family(arch: str) -> str:
@@ -1136,7 +1430,7 @@ def hip_covers_main(archs, main: str) -> int:
 
 
 def hip_cards_present(kfd_root: str | None = None) -> list[dict]:
-    """Linux: ``[{"index", "arch", "vram_gb"}]`` for each AMD GPU of the kernel driver's topology, numbered as the HIP runtime numbers them
+    """Linux: ``[{"index", "arch", "vram_gb", "cus"}]`` for each AMD GPU of the kernel driver's topology, numbered as the HIP runtime numbers them
     (GPU nodes in node order). ``vram_gb`` is 0.0 when the memory banks cannot be read. Empty when there is no topology."""
     root = Path(kfd_root or "/sys/class/kfd/kfd/topology/nodes")
     try:
@@ -1148,6 +1442,7 @@ def hip_cards_present(kfd_root: str | None = None) -> list[dict]:
         try:
             props = dict(line.split(None, 1) for line in (node / "properties").read_text(encoding="utf-8").splitlines() if len(line.split(None, 1)) == 2)
             version, simd = int(props.get("gfx_target_version", "0")), int(props.get("simd_count", "0"))
+            simd_per_cu = int(props.get("simd_per_cu", "0"))
         except (OSError, ValueError):
             continue
         if version <= 0 or simd <= 0:
@@ -1160,7 +1455,8 @@ def hip_cards_present(kfd_root: str | None = None) -> list[dict]:
                     vram += int(str(text.get("size_in_bytes", "0")).strip() or 0)
         except (OSError, ValueError):
             pass
-        cards.append({"index": len(cards), "arch": f"gfx{version // 10000}{version // 100 % 100:x}{version % 100:x}", "vram_gb": vram / 2 ** 30})
+        cards.append({"index": len(cards), "arch": f"gfx{version // 10000}{version // 100 % 100:x}{version % 100:x}", "vram_gb": vram / 2 ** 30,
+                      "cus": simd // simd_per_cu if simd_per_cu > 0 else 0})   # 0 when the topology does not say
     return cards
 
 
@@ -1180,6 +1476,20 @@ def hip_main_arch(cards: list[dict], environ=None) -> str:
                 return _gfx_base(picked[0]["arch"])
     best = min(cards, key=lambda c: (_gfx_base(c["arch"]) in HIP_IGPU_ARCHS, -round(float(c.get("vram_gb") or 0)), int(c.get("index", 0))))
     return _gfx_base(best["arch"])
+
+
+def hip_environ(devices, environ=None):
+    """The environment `hip_main_arch` reads for a start whose run config names its cards (`devices`, the config's "gpu"): the first named card as
+    HIP_VISIBLE_DEVICES, the same way the install's and the launch's package step tell the package choice which card (QA34-AMD-d).  A person's own
+    HIP_VISIBLE_DEVICES / ROCR_VISIBLE_DEVICES still wins; None (= os.environ) when the config names no card (RC34-X5-03: with the RX 6000 and
+    the RX 7000 build of one version installed, a start on the 6700 XT ran the 7900 XT's build)."""
+    env = os.environ if environ is None else environ
+    if any(str(env.get(name) or "").strip() for name in ("HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES")):
+        return None if environ is None else environ
+    first = next(iter(devices or ()), None)
+    if first is None or not str(first).strip().isdigit():
+        return None if environ is None else environ
+    return {**env, "HIP_VISIBLE_DEVICES": str(int(str(first).strip()))}
 
 
 def arch_notice(built: tuple[str, ...], here: list[str]) -> str:
@@ -1206,15 +1516,129 @@ def wrong_make_notice(built: str, archs: tuple[str, ...], here: str) -> str:
     return f"This Strata is for {built_for} cards. Your PC has an {make} card: download the {make} version from {RELEASES_URL}"
 
 
+def _folder_world(folder: Path, *, stat_entrypoints: bool = False) -> tuple:
+    """Cheap fingerprint of one `engine/` folder: each entry's name, manifest SHA-256, and (when `stat_entrypoints`)
+    its entrypoint lstat `(size, mtime_ns)`. Never walks the package's full file list."""
+    packages = []
+    try:
+        items = sorted(folder.iterdir(), key=lambda p: p.name)
+    except OSError:
+        return ()
+    for item in items:
+        try:
+            raw = (item / MANIFEST).read_bytes()
+            digest = hashlib.sha256(raw).hexdigest()
+            if stat_entrypoints:
+                ep_stat = None
+                try:
+                    ep = json.loads(raw.decode("utf-8-sig")).get("entrypoint")
+                    if isinstance(ep, str) and ep:
+                        st = (longpath.long_path(item) / ep).lstat()
+                        ep_stat = (st.st_size, st.st_mtime_ns)
+                except (OSError, ValueError, AttributeError):
+                    ep_stat = False
+                packages.append((item.name, digest, ep_stat))
+            else:
+                packages.append((item.name, digest))
+        except OSError:
+            packages.append((item.name, None, None) if stat_entrypoints else (item.name, None))
+    return tuple(packages)
+
+
+def _feed_cache_stat(base: Path, component_id: str = COMPONENT_ID) -> tuple | None:
+    """Stat of the cached signed feed file (for withdrawn-version checks in `resolve`), or None."""
+    try:
+        from strata_control import feed_models
+        feed_root = base.parents[1] if component_id != COMPONENT_ID and len(base.parents) >= 2 else base
+        info = feed_models.cache_file(feed_root).stat()
+        return (info.st_mtime_ns, info.st_size)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def engine_world(root: Path | None = None, *, include_shapes: bool = False, stat_entrypoints: bool = False) -> tuple:
+    """A cheap fingerprint of everything `resolve()` and `status()` read on disk (#9631, #11807): each package
+    folder's name and manifest SHA-256 (plus entrypoint lstat when `stat_entrypoints=True`), and `update-state.json`'s
+    stat. With `include_shapes=True`, also includes every `shapes/<shape>/engine` folder so `Catalog.engine_world()`
+    and `status()` share one implementation. Small reads only — never walks a package's 1,000+ manifest entries."""
+    base = Path(root) if root is not None else components_dir()
+    folders: list[tuple[str, Path]] = [("", engine_dir(base))]
+    if include_shapes:
+        try:
+            from strata_control import shape_engine
+            folders += [(shape.name, engine_dir(shape_engine.root(shape.name, base)))
+                        for shape in sorted((p for p in shape_engine.shapes_dir(base).iterdir()
+                                             if shape_engine.valid(p.name) and p.is_dir()),
+                                            key=lambda p: p.name)]
+        except Exception:                                    # noqa: BLE001 - no model shapes here, or nothing that reads as one
+            pass
+    world: list = [(where, _folder_world(folder, stat_entrypoints=stat_entrypoints)) for where, folder in folders]
+    try:
+        info = (base / UPDATE_STATE).stat()
+        world.append((info.st_mtime_ns, info.st_size))
+    except OSError:
+        world.append(None)
+    return tuple(world)
+
+
+#: Per-process memo of `resolve(full=False)` (#11807): `models list --installed` inspects every run config and used to
+#: re-walk every file of every installed engine package for every config (77 s on AMD with many packages). Keyed by
+#: (components_dir, component_id, target, backend, cards, driver, runtime, program, signing/feed state, engine_world)
+#: so any manifest, entrypoint, pin, feed, backend, card, or program change invalidates automatically. `full=True`
+#: never uses this cache.
+_RESOLVE_CACHE: dict = {}
+_RESOLVE_CACHE_MAX = 64
+
+
+def clear_resolve_cache() -> None:
+    """Drop all cached `resolve(full=False)` results."""
+    _RESOLVE_CACHE.clear()
+
+
+def _clone_missing(exc: EngineMissing) -> EngineMissing:
+    if isinstance(exc, EngineIntegrityError):
+        return EngineIntegrityError(exc.reason, exc.root, problems=[dict(p) for p in exc.problems])
+    dup = EngineMissing(exc.reason, exc.root, problems=[dict(p) for p in exc.problems],
+                        notice=getattr(exc, "plain_notice", None))
+    if hasattr(exc, "missing_program"):
+        dup.missing_program = exc.missing_program
+    if hasattr(exc, "driver_notice"):
+        dup.driver_notice = exc.driver_notice
+    return dup
+
+
+def _store_resolve_cache(key: tuple, entry: tuple) -> None:
+    if len(_RESOLVE_CACHE) >= _RESOLVE_CACHE_MAX:
+        _RESOLVE_CACHE.clear()
+    _RESOLVE_CACHE[key] = entry
+
+
 def resolve(root: Path | None = None, *, backend: str | None = None, target: str | None = None,
-            full: bool = False, runtime: str | None = None, component_id: str = COMPONENT_ID) -> EngineComponent:
+            full: bool = False, runtime: str | None = None, component_id: str = COMPONENT_ID, cuda_devices=None, program: str | None = None) -> EngineComponent:
     """The engine to start on this machine, or `EngineMissing` / `EngineIntegrityError`. Never downloads, never creates
-    the folder. `full=True` hashes every file (a start does); the default is the quick check the listings use."""
+    the folder. `full=True` hashes every file of the engine it returns (a start does; the copies it does not pick are only looked at, #7622); the default is the quick check the listings use.
+    `cuda_devices`: the NVIDIA cards (nvidia-smi numbers) the model will run on, when the run config names them: the build must hold code for them, and of two builds that do the
+    one for the newer driver wins; without them every card of the PC counts and a build with code for all of them goes first (#8520). `program`: the sibling program a run config names
+    (`component:strata-q4-lite/strata-q4-lite`); only a package that holds it is usable, and the pin is applied among those."""
     base = root or components_dir()
     target = target or host_platform()
-    found, problems = scan(base, component_id)
-    if not found and not problems:
-        raise EngineMissing("the component folder holds no engine package", base)
+    world = engine_world(base, stat_entrypoints=True) if not full else None
+    has_entries = bool(world[0][1]) if world is not None else True
+    found: list[EngineComponent] | None = None
+    problems: list[dict] | None = None
+    if full or not has_entries:
+        found, problems = scan(base, component_id)
+        if not found and not problems:
+            msg = "the component folder holds no engine package"
+            if component_id == COMPONENT_ID and (base / "shapes").is_dir():
+                # #10788: shapes/* engines exist (e.g. Qwen4 q4_lite) but generic components/engine/ is absent.
+                try:
+                    has_shapes = any((p / "engine").is_dir() and any((p / "engine").iterdir()) for p in (base / "shapes").iterdir() if p.is_dir())
+                except OSError:
+                    has_shapes = False
+                if has_shapes:
+                    msg += " (only model-specific shape engines were found under shapes/; run `strata update --want-engine` to install the generic engine)"
+            raise EngineMissing(msg, base)
     wanted = split_backend(backend)[0] or None if backend else backend     # "amd" / "hip-rx6000" name the hip family
     how = "requested"
     if wanted is None:
@@ -1222,16 +1646,43 @@ def resolve(root: Path | None = None, *, backend: str | None = None, target: str
     if wanted is None:
         # no GPU tool answered: only a CPU engine can be started
         wanted = "cpu"
-    usable, reasons, broken = [], [], []
-    compatible, driver_blocked, arch_blocked = 0, [], []
-    archs_here = cuda_archs_present() if wanted == "cuda" else []
+    archs_here = narrow_archs(cuda_archs_present(), cuda_devices) if wanted == "cuda" else []
     driver_here = nvidia_driver_version() if wanted == "cuda" else None
     hip_here = hip_archs_present() if wanted == "hip" else []
     if wanted == "hip" and not hip_here and os.name != "nt":
         hip_here = hip_archs_from_pci()
     hip_here_base = set(hip_counted(hip_here))            # the discrete cards; the iGPU only when it is the only one (#6650)
-    hip_main = hip_main_arch(hip_cards_present()) if (wanted == "hip" and len(hip_here_base) > 1) else ""
+    hip_main = hip_main_arch(hip_cards_present(), hip_environ(cuda_devices)) if (wanted == "hip" and len(hip_here_base) > 1) else ""
     have_runtime = runtime if runtime is not None else runtime_version()
+    cache_prefix = None
+    if not full:
+        require_signed = os.environ.get(ENV_REQUIRE_SIGNED, "").strip().lower() in ("1", "true", "yes", "on")
+        feed_stat = _feed_cache_stat(base, component_id)
+        cache_prefix = (str(base), component_id, target, wanted, how, have_runtime,
+                        tuple(archs_here), driver_here, tuple(hip_here), hip_main,
+                        program or "", require_signed, feed_stat, world)
+        hit = _RESOLVE_CACHE.get(cache_prefix + (id(_verifier),))
+        if hit is not None:
+            if hit[0] == "ok":
+                return copy.copy(hit[1])
+            raise _clone_missing(hit[1])
+    if found is None:
+        found, problems = scan(base, component_id)
+        if not found and not problems:
+            msg = "the component folder holds no engine package"
+            if component_id == COMPONENT_ID and (base / "shapes").is_dir():
+                try:
+                    has_shapes = any((p / "engine").is_dir() and any((p / "engine").iterdir()) for p in (base / "shapes").iterdir() if p.is_dir())
+                except OSError:
+                    has_shapes = False
+                if has_shapes:
+                    msg += " (only model-specific shape engines were found under shapes/; run `strata update --want-engine` to install the generic engine)"
+            exc = EngineMissing(msg, base)
+            if cache_prefix is not None:
+                _store_resolve_cache(cache_prefix + (id(_verifier),), ("err", _clone_missing(exc)))
+            raise exc
+    usable, reasons, broken = [], [], []
+    compatible, driver_blocked, arch_blocked, program_blocked = 0, [], [], []
     for item in found:
         label = f"{item.version} {item.platform}-{item.backend}"
         if item.platform != target:
@@ -1264,46 +1715,93 @@ def resolve(root: Path | None = None, *, backend: str | None = None, target: str
             continue
         try:
             verify_signature(item)
-            verify(item, full=full)
+            verify(item, full=full, structure_only=full)       # a start hashes the engine it picks, not every copy that fits (#7622)
         except ComponentProblem as exc:
             reasons.append(f"{label}: {exc}")
             broken.append(f"{label}: {exc}")
             continue
+        # N8: never start an engine version listed in the signed feed's withdrawn list.
+        try:
+            from strata_control import feed as _feedmod
+            _w_entries = _cached_withdrawn_entries(base.parents[1] if item.shape and len(base.parents) >= 2 else base)
+            _w_why = _feedmod.withdrawn_reason(_w_entries, version=item.version, component=item.id, shape=item.shape)
+            if _w_why:
+                reasons.append(f"{label}: withdrawn in the signed feed ({_w_why})")
+                continue
+        except Exception:  # noqa: BLE001
+            pass
+        if program and not program_path(item.exe, program).is_file():       # a run config that names a sibling program: only a package that holds it can start that config.
+            reasons.append(f"{label} has no {program} program")            # After the checks: a package the manifest says holds it and no longer does is damage, not a missing program.
+            program_blocked.append(item)
+            continue
         usable.append(item)
-    if not usable:
-        everything = reasons + [p["folder"] + ": " + p["problem"] for p in problems]
-        if broken and len(broken) == len(reasons):       # every package that fits this PC failed its integrity check
-            raise EngineIntegrityError("; ".join(broken), base, problems=problems)
-        plain = None
-        if arch_blocked and len(arch_blocked) == compatible and not broken:      # every engine that fits this PC is built for other cards
-            plain = arch_notice(tuple(sorted({a for item in arch_blocked for a in item.hip_archs})), hip_here)
-        if plain is None and not compatible and not broken and wanted in MAKE_NAMES:       # every engine here is for another make of card
-            here_target = [item for item in found if item.platform == target]
-            other = [item for item in here_target if item.backend in MAKE_NAMES and item.backend != wanted]
-            if other and len(other) == len(here_target):
-                top = max(other, key=lambda item: _version_key(item.version))
-                plain = wrong_make_notice(top.backend, top.archs, wanted)
-        missing = EngineMissing("; ".join(everything) or "nothing matched", base, problems=problems, notice=plain)
-        if driver_blocked and len(driver_blocked) == compatible and not broken:
-            # the only thing in the way is the NVIDIA driver: one plain line that names the version to install
-            missing.driver_notice = driver_notice(driver_here, min(driver_blocked, key=_version_key))
-        raise missing
-    pin = pinned_folder(base)
-    if pin:                                   # a manual rollback: the pinned package wins while it is usable
-        for item in usable:
-            if item.root.name == pin:
-                return item
-    # (#5114) a local build is only ever the chosen engine (the pin above), never picked by itself
-    chosen_only = [item for item in usable if item.local]
-    usable = [item for item in usable if not item.local]
-    if not usable:
-        names = ", ".join(item.root.name for item in chosen_only)
-        raise EngineMissing(f"the only engine for this PC is a local build you haven't chosen ({names}): `strata components use {chosen_only[0].root.name}` uses it",
-                            base, problems=problems)
-    # newest version first; with equal versions the build for the newer driver (the CUDA 13 build beside the CUDA 12 one)
-    return max(usable, key=lambda item: (_version_key(item.version), _version_key(item.min_driver.get("nvidia", "0")),
-                                         hip_covers_main(item.hip_archs, hip_main), hip_preference(item.hip_archs),
-                                         arch_native(item.cuda_archs, archs_here)))
+    while True:
+        if not usable:
+            everything = reasons + [p["folder"] + ": " + p["problem"] for p in problems]
+            if broken and len(broken) == len(reasons):       # every package that fits this PC failed its integrity check
+                err = EngineIntegrityError("; ".join(broken), base, problems=problems)
+                if cache_prefix is not None:
+                    _store_resolve_cache(cache_prefix + (id(_verifier),), ("err", _clone_missing(err)))
+                raise err
+            plain = None
+            if arch_blocked and len(arch_blocked) == compatible and not broken:      # every engine that fits this PC is built for other cards
+                plain = arch_notice(tuple(sorted({a for item in arch_blocked for a in item.hip_archs})), hip_here)
+            if plain is None and not compatible and not broken and wanted in MAKE_NAMES:       # every engine here is for another make of card
+                here_target = [item for item in found if item.platform == target]
+                other = [item for item in here_target if item.backend in MAKE_NAMES and item.backend != wanted]
+                if other and len(other) == len(here_target):
+                    top = max(other, key=lambda item: _version_key(item.version))
+                    plain = wrong_make_notice(top.backend, top.archs, wanted)
+            missing = EngineMissing("; ".join(everything) or "nothing matched", base, problems=problems, notice=plain)
+            if program and program_blocked and len(program_blocked) == compatible and not broken:
+                missing.missing_program = program          # every usable package of this PC lacks the program the run config asks for
+            if driver_blocked and len(driver_blocked) == compatible and not broken:
+                # the only thing in the way is the NVIDIA driver: one plain line that names the version to install
+                missing.driver_notice = driver_notice(driver_here, min(driver_blocked, key=_version_key))
+            if cache_prefix is not None:
+                _store_resolve_cache(cache_prefix + (id(_verifier),), ("err", _clone_missing(missing)))
+            raise missing
+        picked = None
+        pin = pinned_folder(base)
+        if pin:                                   # a manual rollback: the pinned package wins while it is usable
+            picked = next((item for item in usable if item.root.name == pin), None)
+        if picked is None:
+            # (#5114) a local build is only ever the chosen engine (the pin above), never picked by itself
+            chosen_only = [item for item in usable if item.local]
+            candidates = [item for item in usable if not item.local]
+            if not candidates:
+                names = ", ".join(item.root.name for item in chosen_only)
+                local_err = EngineMissing(f"the only engine for this PC is a local build you haven't chosen ({names}): `strata components use {chosen_only[0].root.name}` uses it",
+                                          base, problems=problems)
+                if cache_prefix is not None:
+                    _store_resolve_cache(cache_prefix + (id(_verifier),), ("err", _clone_missing(local_err)))
+                raise local_err
+            # newest version first; with equal versions the build for the newer driver (the CUDA 13 build beside the CUDA 12 one)
+            picked = max(candidates, key=lambda item: (_version_key(item.version), arch_covers_every(item.cuda_archs, archs_here) if item.cuda_archs else True,
+                                                       _version_key(item.min_driver.get("nvidia", "0")),
+                                                       hip_covers_main(item.hip_archs, hip_main), hip_preference(item.hip_archs),
+                                                       arch_native(item.cuda_archs, archs_here)))
+        if not full:
+            warn_line = older_engine_warning(picked, found, base, reasons)
+            if warn_line:
+                picked.older_engine_notice = warn_line
+            if cache_prefix is not None:
+                _store_resolve_cache(cache_prefix + (id(_verifier),), ("ok", copy.copy(picked)))
+            return picked
+        try:                                      # every file of the engine that will run is hashed, once; the copies that were not picked are not (#7622: 13 copies took 13 s per start)
+            verify(picked, full=True)
+        except ComponentProblem as exc:
+            label = f"{picked.version} {picked.platform}-{picked.backend}"
+            reasons.append(f"{label}: {exc}")
+            broken.append(f"{label}: {exc}")
+            usable.remove(picked)                 # the next best copy is picked and checked the same way
+            continue
+        warn_line = older_engine_warning(picked, found, base, reasons)
+        if warn_line:
+            picked.older_engine_notice = warn_line
+            import sys as _sys
+            print(warn_line, file=_sys.stderr, flush=True)
+        return picked
 
 
 #: A run config can name its engine as "component:strata-engine" instead of a path: the server then asks the
@@ -1316,25 +1814,97 @@ def is_reference(value: object) -> bool:
     return isinstance(value, str) and value.startswith(REFERENCE_PREFIX)
 
 
+#: A shape's component can hold more than one program (strata-q4-lite: `strata` for the GGUF build, `strata-q4-lite` for the .strata builds). A run config names the one it wants after the
+#: component: "component:strata-q4-lite/strata-q4-lite". Without the suffix the reference is the component's own program (the manifest's exe), exactly as before.
+PROGRAM_SEP = "/"
+PROGRAM_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}")
+
+
+def split_reference(value: object) -> tuple[str, str]:
+    """("strata-q4-lite", "strata-q4-lite") for "component:strata-q4-lite/strata-q4-lite"; ("strata-q4-lite", "") for the plain reference; ("", "") for a value that is not a reference.
+    A program name has no .exe (a trailing one is dropped) and no path."""
+    if not is_reference(value):
+        return "", ""
+    name, _, program = value[len(REFERENCE_PREFIX):].partition(PROGRAM_SEP)
+    name, program = name.strip(), program.strip()
+    if program.lower().endswith(".exe"):
+        program = program[:-4]
+    return name, program
+
+
+def reference_component(value: object) -> str:
+    """The component a reference names, whatever program it asks for ("" when it is not a reference)."""
+    return split_reference(value)[0]
+
+
+def reference_program(value: object) -> str:
+    """The program a reference asks for inside the component ("" = the component's own)."""
+    return split_reference(value)[1]
+
+
+def program_reference(component: str, program: str = "") -> str:
+    """"component:<component>" for no program, "component:<component>/<program>" for one; byte-identical to the plain reference when `program` is empty."""
+    return REFERENCE_PREFIX + component + (PROGRAM_SEP + program if program else "")
+
+
+def program_path(exe: Path, program: str) -> Path:
+    """The sibling program of the component's own program, in the same folder, with the platform's suffix (.exe beside a .exe)."""
+    suffix = ".exe" if (os.name == "nt" or str(exe).lower().endswith(".exe")) else ""
+    return Path(exe).parent / (program + suffix)
+
+
+_VISION_PROGRAMS = frozenset({"strata-vision", "strata-vision-hip", "strata-vision-sycl"})
+
+
 def expand(value: str, cfg: dict | None = None, *, root: Path | None = None, full: bool = True) -> str:
     """The engine path for `value`: unchanged when it is a path, resolved when it is a component reference. This is the
-    start path, so every file's SHA-256 is checked (`full`): a changed file refuses the start instead of running."""
+    start path, so every file's SHA-256 is checked (`full`): a changed file refuses the start instead of running.
+    "component:<id>/<program>" resolves the component the same way (hashes, signature) and returns that program from the same folder."""
+    exe, _ = expand_with_backend(value, cfg, root=root, full=full)
+    return exe
+
+
+def expand_with_backend(value: str, cfg: dict | None = None, *, root: Path | None = None, full: bool = True) -> tuple[str, str | None]:
+    """The executable path and the selected component's backend, if a component was resolved."""
     if not is_reference(value):
-        return value
-    name = value[len(REFERENCE_PREFIX):]
+        return value, None
+    name, program = split_reference(value)
     backend = (cfg or {}).get("backend")
+    if program and not PROGRAM_RE.fullmatch(program):
+        raise EngineMissing(f"the run config names an unknown program {program!r} of the component {name!r}", root or components_dir())
     if name not in ("", COMPONENT_ID):
         from strata_control import shape_engine
         shape = shape_engine.shape_of_component(name)
         if shape is None:
             raise EngineMissing(f"the run config names an unknown component {name!r}", root or components_dir())
         try:                                              # the engine of a model shape: its own folder, never the Strata engine's
-            return str(resolve(shape_engine.root(shape, root), backend=backend if backend in BACKEND_MATRIX else None, full=full, component_id=name).exe)
+            found = resolve(shape_engine.root(shape, root), backend=backend if backend in BACKEND_MATRIX else None, full=full, component_id=name,
+                            cuda_devices=cuda_devices_of_config(cfg), program=program or None)
         except EngineIntegrityError:
             raise
         except EngineMissing as exc:
-            raise shape_engine.ShapeEngineMissing(shape, exc.reason, shape_engine.root(shape, root), problems=exc.problems, title=(cfg or {}).get("shape_title")) from None
-    return str(resolve(root, backend=backend if backend in BACKEND_MATRIX else None, full=full).exe)
+            plain = None
+            if getattr(exc, "missing_program", None):
+                plain = shape_engine.missing_program_words(shape, (cfg or {}).get("shape_title"), program)
+            raise shape_engine.ShapeEngineMissing(shape, exc.reason, shape_engine.root(shape, root), problems=exc.problems, title=(cfg or {}).get("shape_title"),
+                                                  plain=plain) from None
+        if not program:
+            return str(found.exe), found.backend
+        wanted = program_path(found.exe, program)
+        if wanted.is_file():
+            return str(wanted), found.backend
+        raise shape_engine.ShapeEngineMissing(shape, f"the installed engine {found.version} has no {program}", shape_engine.root(shape, root),
+                                              title=(cfg or {}).get("shape_title"), plain=shape_engine.missing_program_words(shape, (cfg or {}).get("shape_title"), program))
+    if program:
+        if program in _VISION_PROGRAMS:
+            found = resolve(root, backend=backend if backend in BACKEND_MATRIX else None, full=full, cuda_devices=cuda_devices_of_config(cfg))
+            wanted = program_path(found.exe, program)
+            if wanted.is_file():
+                return str(wanted), getattr(found, "backend", None)
+            raise EngineMissing(f"the installed engine {found.version} has no {program}", root or components_dir())
+        raise EngineMissing(f"the run config names a program {program!r} of the component {name or COMPONENT_ID!r}, which has only its own", root or components_dir())
+    found = resolve(root, backend=backend if backend in BACKEND_MATRIX else None, full=full, cuda_devices=cuda_devices_of_config(cfg))
+    return str(found.exe), found.backend
 
 
 def status(root: Path | None = None, *, backend: str | None = None, full: bool = False) -> dict:
@@ -1351,7 +1921,7 @@ def status(root: Path | None = None, *, backend: str | None = None, full: bool =
               "installed": [item.to_dict() for item in found], "problems": problems,
               "engine": None, "usable": False, "notice": None, "acquires": False,
               "pinned": pinned_folder(base), "previous": previous_folder(base), "update_notice": cached_notice(base),
-              "update_available": cached_offers(base)}
+              "update_available": app_offers(base)}
     try:
         chosen = resolve(base, backend=backend, full=full)
         report["engine"] = chosen.to_dict()

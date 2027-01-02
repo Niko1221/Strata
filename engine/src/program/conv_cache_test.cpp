@@ -17,9 +17,11 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <limits>
 #include <vector>
 
 using strata::program::conv_cache::eviction_victim;
+using strata::program::conv_cache::park_gain_skip;
 using strata::program::conv_cache::restore_fits;
 using strata::program::conv_cache::rewind_keep;
 using strata::program::conv_cache::spread_victim;
@@ -119,6 +121,22 @@ int main() {
         check(eviction_victim(st.data(), st.size(), 6, t4) == 1, "the root is never the victim, tail flag or not");
         check(eviction_victim(st.data(), st.size(), 6, nullptr) == 1, "no tail flags: the plain policy");
     }
+    {   // a template's header (root) + the client's system prompt, kept like a pin while a chat's turns rotate
+        std::vector<int64_t> lens = {5000, 9000};
+        std::vector<uint64_t> stamps = {1, 2};
+        for (int turn = 1; turn <= 12; ++turn) {
+            lens.push_back(9000 + 500 * turn);
+            stamps.push_back(uint64_t(2 + turn));
+            if (lens.size() <= 6) continue;
+            bool keep[7];
+            for (size_t i = 0; i < lens.size(); ++i) keep[i] = lens[i] == 9000;
+            const size_t v = eviction_victim(stamps.data(), stamps.size(), 6, nullptr, keep);
+            lens.erase(lens.begin() + (std::ptrdiff_t) v);
+            stamps.erase(stamps.begin() + (std::ptrdiff_t) v);
+        }
+        check(lens.size() == 6 && lens[0] == 5000 && lens[1] == 9000 && lens.back() == 15000,
+              "header root and system prompt stay, the newest turns rotate");
+    }
     {   // pin=N: a pinned shared prefix is never the victim, however stale its stamp
         const std::vector<uint64_t> st = {1, 2, 30, 4, 5, 6, 7};
         const bool pin1[7] = {false, true, false, false, false, false, false};
@@ -183,6 +201,21 @@ int main() {
         check(!rewind_keep(slot_live.data(), 5000, slot_prompt.data(), 4500, 4096), "the slot's tokens differ below the resume: parks");
         check(!rewind_keep(live.data(), 200, prompt.data(), 200, 4096), "resume at the end: parked (strict bound)");
         check(!rewind_keep(live.data(), 0, prompt.data(), 0, 4096), "empty live session: never skips");
+    }
+    {   // --conversation-cache-park-gain N in park_slot: skip redundant slot re-parks below gain, keep BYIELD partials
+        check(!park_gain_skip(68350, 68000, 0), "park_gain 0: never skips");
+        check(!park_gain_skip(68350, 68000, -1), "negative park_gain: never skips");
+        check(!park_gain_skip(68350, 0, 2048), "no parked prefix (park_held 0): parks");
+        check(park_gain_skip(68350, 68000, 2048), "350 tokens past parked prefix (< 2048): skips redundant park");
+        check(park_gain_skip(70047, 68000, 2048), "2047 tokens past parked prefix (gain - 1): skips");
+        check(!park_gain_skip(70048, 68000, 2048), "2048 tokens past parked prefix (exact gain): parks");
+        check(!park_gain_skip(72000, 68000, 2048), "4000 tokens past parked prefix (> gain): parks");
+        check(park_gain_skip(68000, 68000, 2048), "equal length to parked prefix: skips");
+        check(park_gain_skip(67000, 68000, 2048), "shorter than parked prefix: skips");
+        check(!park_gain_skip(68350, 68000, 2048, /*partial=*/true), "BYIELD partial prompt: never skips");
+        check(park_gain_skip(68350, 68000, std::numeric_limits<int64_t>::max()), "huge park_gain: overflow-safe skip");
+        check(!park_gain_skip(68350, 68000, std::numeric_limits<int64_t>::max(), /*partial=*/true),
+              "huge park_gain with partial: still parks");
     }
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;

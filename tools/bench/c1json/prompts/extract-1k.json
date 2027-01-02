@@ -1,0 +1,87 @@
+{
+ "messages": [
+  {
+   "role": "user",
+   "content": "Extract every order from the document below into JSON that follows the schema. Output only the JSON.\n\nSchema:\n{\"type\": \"object\", \"properties\": {\"orders\": {\"type\": \"array\", \"items\": {\"type\": \"object\", \"properties\": {\"order_id\": {\"type\": \"string\"}, \"customer\": {\"type\": \"string\"}, \"email\": {\"type\": \"string\"}, \"city\": {\"type\": \"string\"}, \"status\": {\"type\": \"string\", \"enum\": [\"shipped\", \"pending\", \"delivered\", \"cancelled\", \"returned\"]}, \"total\": {\"type\": \"number\"}, \"items\": {\"type\": \"array\", \"items\": {\"type\": \"object\", \"properties\": {\"sku\": {\"type\": \"string\"}, \"qty\": {\"type\": \"integer\"}, \"price\": {\"type\": \"number\"}}, \"required\": [\"sku\", \"qty\", \"price\"]}}}, \"required\": [\"order_id\", \"customer\", \"email\", \"city\", \"status\", \"total\", \"items\"]}}}, \"required\": [\"orders\"]}\n\nDocument:\nOrder ORD-100002 was placed by Tael Mernaini (tael.mernaini@example.com) from Denver. Status: returned. Lines: SKU-5399 x9 at 153.11; SKU-2193 x4 at 202.57; SKU-8994 x5 at 24.12. Total charged: 2308.87.\n\nOrder ORD-100007 was placed by Daton Xilinini (daton.xilinini@example.com) from Basel. Status: returned. Lines: SKU-7347 x6 at 181.98. Total charged: 1091.88.\n\nOrder ORD-100015 was placed by Ilma Bervaer (ilma.bervaer@corp.example) from Porto. Status: cancelled. Lines: SKU-7277 x6 at 212.56; SKU-6912 x9 at 228.29; SKU-8792 x4 at 155.10. Total charged: 3950.37.\n\nOrder ORD-100023 was placed by Mermer Ellinson (mermer.ellinson@example.com) from Gdansk. Status: delivered. Lines: SKU-5711 x5 at 168.12. Total charged: 840.60.\n\nOrder ORD-100029 was placed by Berar Xienson (berar.xienson@corp.example) from Porto. Status: returned. Lines: SKU-9785 x9 at 78.97; SKU-2856 x8 at 69.18. Total charged: 1264.17.\n\nOrder ORD-100035 was placed by Berar Orenini (berar.orenini@inbox.test) from Leeds. Status: shipped. Lines: SKU-7114 x6 at 179.88; SKU-1690 x3 at 96.28. Total charged: 1368.12.\n\nOrder ORD-100048 was placed by Jojo Lalinini (jojo.lalinini@inbox.test) from Basel. Status: shipped. Lines: SKU-6368 x6 at 193.65. Total charged: 1161.90.\n\nOrder ORD-100052 was placed by Cava Fatason (cava.fatason@corp.example) from Austin. Status: delivered. Lines: SKU-4329 x3 at 146.88; SKU-9021 x7 at 174.68. Total charged: 1663.40.\n\nOrder ORD-100056 was placed by Zaal Catonini (zaal.catonini@inbox.test) from Bergen. Status: delivered. Lines: SKU-2889 x2 at 8.13; SKU-0690 x5 at 207.80; SKU-7474 x8 at 33.37. Total charged: 1322.22."
+  }
+ ],
+ "schema": {
+  "type": "object",
+  "properties": {
+   "orders": {
+    "type": "array",
+    "items": {
+     "type": "object",
+     "properties": {
+      "order_id": {
+       "type": "string"
+      },
+      "customer": {
+       "type": "string"
+      },
+      "email": {
+       "type": "string"
+      },
+      "city": {
+       "type": "string"
+      },
+      "status": {
+       "type": "string",
+       "enum": [
+        "shipped",
+        "pending",
+        "delivered",
+        "cancelled",
+        "returned"
+       ]
+      },
+      "total": {
+       "type": "number"
+      },
+      "items": {
+       "type": "array",
+       "items": {
+        "type": "object",
+        "properties": {
+         "sku": {
+          "type": "string"
+         },
+         "qty": {
+          "type": "integer"
+         },
+         "price": {
+          "type": "number"
+         }
+        },
+        "required": [
+         "sku",
+         "qty",
+         "price"
+        ]
+       }
+      }
+     },
+     "required": [
+      "order_id",
+      "customer",
+      "email",
+      "city",
+      "status",
+      "total",
+      "items"
+     ]
+    }
+   }
+  },
+  "required": [
+   "orders"
+  ]
+ },
+ "max_new": 2048,
+ "note": "9 orders in the document",
+ "id": "extract-1k",
+ "kind": "extract",
+ "size": "1k",
+ "target_tokens": 1024,
+ "approx_prompt_tokens": 1015
+}

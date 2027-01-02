@@ -334,7 +334,7 @@ class IntegratedIntelGpu(unittest.TestCase):
         return telemetry._Intel(0, sysfs=str(root), stat=str(root / "none.json"), proc=str(root / "proc"), zes=zes)
 
     def free(self, reader):
-        with mock.patch.object(telemetry, "gpu_reader", lambda index=0, amd=False: reader):
+        with mock.patch.object(telemetry, "gpu_reader", lambda index=0, amd=False, intel=False: reader):
             return telemetry.free_vram_mib(0)
 
     def test_the_size_is_the_ram_and_the_use_the_clients_gtt_and_system_memory(self):
@@ -398,12 +398,12 @@ class IntegratedIntelGpu(unittest.TestCase):
             meminfo(root, 62, 20, reclaim_gib=8)
             fdinfo(root, 111, 5, IGPU_CLIENT)
             igpu = self.reader(root, IgpuZes())
-            with mock.patch.object(telemetry, "gpu_reader", lambda index=0, amd=False: igpu):
+            with mock.patch.object(telemetry, "gpu_reader", lambda index=0, amd=False, intel=False: igpu):
                 self.assertEqual((svc.free_vram_mib(), card_free_mib(0)), (28 << 10, 28 << 10), "MemAvailable + GPUReclaim")
             root = Path(d) / "card"
             b70_tree(root)
             card = self.reader(root, FakeZes())
-            with mock.patch.object(telemetry, "gpu_reader", lambda index=0, amd=False: card):
+            with mock.patch.object(telemetry, "gpu_reader", lambda index=0, amd=False, intel=False: card):
                 self.assertEqual((svc.free_vram_mib(), card_free_mib(0)), (30 << 10, 30 << 10), "a card: the size less the use, as before")
 
 
@@ -426,6 +426,117 @@ class GpuReaderFallback(unittest.TestCase):
         with mock.patch.object(telemetry._Nvml, "ok", return_value=False), \
                 mock.patch.object(telemetry, "_Intel", return_value=mock.Mock(ok=mock.Mock(return_value=False))):
             self.assertIsInstance(telemetry.gpu_reader(0), telemetry._Nvml)
+
+    def test_the_sycl_reader_takes_the_arc_beside_a_geforce(self):
+        """#9823 on the Terminal's own route: an RTX 5060 Ti beside two Arc Pro B60, started with `--backend sycl`.
+        gpu_reader asked NVML first (it loads as soon as the NVIDIA driver is there) so the Monitor read the GeForce as
+        GPU 0, fell through to the SECOND Arc for GPU 1, showed one card the engine never uses, never sampled the other
+        Arc, and summed those two into the VRAM, power and PCIe totals (measured on 2x Arc Pro B60 + RTX 5060 Ti: the
+        tiles said "NVIDIA GeForce RTX 5060 Ti + Intel Arc Pro B60", 26.5 / 39.8 GiB and 48.8 W of a 400 W limit).
+        With the SYCL backend the Intel list is the engine's list, in the order setup_intel.intel_devices numbers it."""
+        arc = mock.Mock(ok=mock.Mock(return_value=True))
+        with mock.patch.object(telemetry._Nvml, "ok", return_value=True), mock.patch.object(telemetry, "_Intel", return_value=arc) as intel:
+            self.assertIs(telemetry.gpu_reader(0, amd=False, intel=True), arc)
+            self.assertIs(telemetry.monitor_reader(1, amd=False, intel=True), arc)
+            self.assertEqual([c.args[0] for c in intel.call_args_list], [0, 1], "the engine's card 1 is the SECOND Intel card")
+            intel.reset_mock()
+            self.assertIsInstance(telemetry.gpu_reader(0), telemetry._Nvml)        # the default path stays as it was
+            intel.assert_not_called()
+
+    def test_a_sycl_run_watches_both_arc_cards_and_nothing_else(self):
+        class Arc:
+            def __init__(self, i): self.i = i
+            def ok(self): return True
+            def name(self): return f"Intel Arc Pro B60 #{self.i}"
+            def read(self):
+                return {"util": 40 + self.i, "mem_used": (12 + self.i) << 30, "mem_total": 24 << 30,
+                        "temp": 60 + self.i, "power": 20.0 + self.i, "power_limit": 220.0}
+        cards = [Arc(0), Arc(1)]
+        with mock.patch.object(telemetry._Nvml, "ok", return_value=True), \
+                mock.patch.object(telemetry, "_Intel", side_effect=lambda index=0, *a: cards[index]):
+            tel = telemetry.Telemetry(gpu_index=0, gpu_indices=[0, 1], amd=False, intel=True)
+            try:
+                self.assertEqual(tel.static["gpu_name"], "Intel Arc Pro B60 #0 + Intel Arc Pro B60 #1",
+                                 "the two cards the SYCL engine runs on, not the GeForce beside them")
+                self.assertEqual([i for i, _ in tel.gpus], [0, 1])
+                s = tel.sample()
+                self.assertEqual(s["gpu_mem_used"], (12 << 30) + (13 << 30))
+                self.assertEqual(s["gpu_mem_total"], 48 << 30)
+                self.assertEqual(s["gpu_power_limit"], 440.0)
+                self.assertAlmostEqual(s["gpu_util"], 40.5)
+                self.assertEqual(s["gpu_temp"], 61)
+            finally:
+                tel.close()
+
+    def test_a_sycl_reader_with_nothing_to_read_keeps_the_other_readers(self):
+        """A container with no /sys/class/drm, or a driver the reader cannot read: no readings of its own, and the reader of
+        the other backends as before (the rule sycl/serve/server_intel.py's install_xe_reader already follows)."""
+        with mock.patch.object(telemetry._Nvml, "ok", return_value=True), \
+                mock.patch.object(telemetry, "_Intel", return_value=mock.Mock(ok=mock.Mock(return_value=False))):
+            self.assertIsInstance(telemetry.gpu_reader(0, amd=False, intel=True), telemetry._Nvml)
+
+
+class MultiCardStatAndWindowsUmaTests(unittest.TestCase):
+    """Cross-platform checks for #3117 (per-PCI gpustat cards entry) and #4712 (Windows UMA SharedSystemMemory)."""
+
+    def test_intel_stat_indexes_per_pci_cards_entry(self):
+        with tempfile.TemporaryDirectory() as d:
+            stat = Path(d) / "gpustat.json"
+            doc = {
+                "ts": time.time(),
+                "pci": "0000:0d:00.0",
+                "vram_total_mb": 32768,
+                "vram_used_mb": 100,
+                "cards": {
+                    "0000:0d:00.0": {"pci": "0000:0d:00.0", "vram_total_mb": 32768, "vram_used_mb": 100},
+                    "0000:11:00.0": {"pci": "0000:11:00.0", "vram_total_mb": 16384, "vram_used_mb": 200},
+                },
+            }
+            stat.write_text(json.dumps(doc), encoding="utf-8")
+            r0 = telemetry._Intel.__new__(telemetry._Intel)
+            r0._stat_path = str(stat)
+            r0.pci = "0000:0d:00.0"
+            r1 = telemetry._Intel.__new__(telemetry._Intel)
+            r1._stat_path = str(stat)
+            r1.pci = "0000:11:00.0"
+            r2 = telemetry._Intel.__new__(telemetry._Intel)
+            r2._stat_path = str(stat)
+            r2.pci = "0000:99:00.0"
+            self.assertEqual(r0._stat()["vram_total_mb"], 32768)
+            self.assertEqual(r1._stat()["vram_total_mb"], 16384)
+            self.assertIsNone(r2._stat())
+
+    def test_intel_win_classifies_discrete_and_uma_shared_system_memory(self):
+        # Discrete Arc Pro B70: DedicatedVideoMemory >= 4 GiB, unified == False
+        self.assertEqual(
+            telemetry._IntelWin._classify_adapter(0x8086, 0xE223, 0, "Intel(R) Arc(TM) Pro B70", 32 << 30, 16 << 30),
+            (32 << 30, False),
+        )
+        # Integrated Arc B390 / Lunar Lake 140V: DedicatedVideoMemory == 0, SharedSystemMemory >= 2 GiB, unified == True
+        self.assertEqual(
+            telemetry._IntelWin._classify_adapter(0x8086, 0xB082, 0, "Intel(R) Arc(TM) B390 GPU", 0, 28 << 30),
+            (28 << 30, True),
+        )
+        self.assertEqual(
+            telemetry._IntelWin._classify_adapter(0x8086, 0x64A0, 0, "Intel(R) Arc(TM) 140V GPU", 128 << 20, 16 << 30),
+            (16 << 30, True),
+        )
+        # Software / non-Arc UHD adapter is rejected
+        self.assertIsNone(telemetry._IntelWin._classify_adapter(0x8086, 0x3E92, 0, "Intel(R) UHD Graphics 630", 0, 16 << 30))
+        self.assertIsNone(telemetry._IntelWin._classify_adapter(0x8086, 0xB082, 2, "Software Adapter", 0, 16 << 30))
+
+    def test_intel_win_read_reports_shared_system_memory_and_unified_flag(self):
+        fake_cards = [("Intel(R) Arc(TM) B390 GPU", 28 << 30, (101, 0), 6 << 30, True)]
+        with mock.patch.object(telemetry.os, "name", "nt"), \
+             mock.patch.object(telemetry.sys, "platform", "win32"), \
+             mock.patch.object(telemetry._IntelWin, "_query_cards", return_value=fake_cards):
+            r = telemetry._IntelWin(0)
+            self.assertTrue(r.ok())
+            self.assertTrue(r.unified)
+            out = r.read()
+        self.assertEqual(out["mem_total"], 28 << 30)
+        self.assertEqual(out["mem_used"], 6 << 30)
+        self.assertTrue(out["unified"])
 
 
 if __name__ == "__main__":

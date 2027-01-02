@@ -94,6 +94,11 @@ estimated 2 GB of its own buffers.
 
 ## How the split works
 
+**Automatic 2-GPU Tensor Parallelism (`TP=2`, v0.2.48+):** On matched dual NVIDIA GPU systems (Windows & Linux),
+**Qwen4-35B-A3B** (`q4_lite`) and **Mistral 5 NemoChonk-Nano-95B** (`nemochonk`) automatically enable 2-GPU Tensor Parallelism
+(`E13` `TP=2`), keeping both cards near 100% load simultaneously (falling back cleanly on single-GPU or asymmetric rigs).
+Other model families and asymmetric multi-GPU setups use the pipeline layer split described below.
+
 The layers are cut into contiguous ranges, one per card. The first card runs layers 0 to K-1, the next runs K onward, and the
 last card also runs the output head and the draft (MTP) layer. Each card keeps an expert cache for its own layers only, so two
 cards hold about twice the experts one card holds.
@@ -237,6 +242,7 @@ memory), and the last line shown is the engine's own reason.
 
 ## Limits
 
+- There is no fixed cap on the number of cards in a layer split: every card the runtime reports can be a stage. `auto` searches every placement only for two, three or four cards; with more it places the layers in proportion to each card's speed. Stage telemetry reports up to 16 stages.
 - Every card needs compute capability 7.5 (RTX 20 or newer), unless you opt into the CUDA 12 engine for older cards.
 - Works across cards: images (`--vision`), control vectors, KV streaming (`--kv-resident`) and mid-prompt checkpoints
   (`--prompt-cache-every`). Each card keeps its own part.

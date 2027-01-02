@@ -8,8 +8,10 @@
 //   2. the residency map is consistent after every call (slot_block and page_table invert each other);
 //   3. no call overflowed, and the hit/miss counters add up;
 //   4. a ring (the MTP drafter's layout) restored from the host copy reads the same values as the resident pool.
+//   5. a host copy registered in pieces (STRATA_KV_HOST_LAZY=1) stages and ring-restores across a piece's end.
 // INT8, FP16, Q4_0 (PR #21) and hybrid K8V4 pools; K8V4's appends are the engine's folded calls (layer.cpp), its host
 // copy written through kv_hybrid_k_half / kv_hybrid_v_half.
+#include "strata/core/host_ranges.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/kv_stream.hpp"
@@ -25,6 +27,11 @@
 #include <random>
 #include <set>
 #include <vector>
+
+#if defined(__linux__)
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace k = strata::kernels;
 
@@ -48,27 +55,84 @@ template <typename T> T* halloc(size_t n) {   // pinned, mapped; returns the dev
     return (T*) d;
 }
 
+#if defined(__linux__)
+struct LazyMapping {
+    uint8_t* ptr = nullptr;
+    size_t bytes = 0;
+    std::vector<uint8_t*> pieces;
+};
+
+template <typename T> T* lalloc(size_t n, std::vector<LazyMapping>& owned) {
+    const long ps = sysconf(_SC_PAGESIZE);
+    const size_t pg = ps > 0 ? static_cast<size_t>(ps) : 4096u;
+    const size_t bytes = (n * sizeof(T) + 64 + pg - 1) & ~(pg - 1);
+    const size_t piece = ((bytes / 8) + pg - 1) & ~(pg - 1);
+    void* m = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (m == MAP_FAILED) { std::fprintf(stderr, "lazy copy: mmap failed\n"); std::exit(2); }
+    uint8_t* h = static_cast<uint8_t*>(m);
+    for (size_t i = 0; i < bytes; ++i) h[i] = static_cast<uint8_t>(i * 131 + i / 4096);
+    LazyMapping lm{h, bytes, {}};
+    for (size_t at = 0; at < bytes; at += piece) {
+        const size_t len = std::min(piece, bytes - at);
+        ck(cudaHostRegister(h + at, len, cudaHostRegisterPortable | cudaHostRegisterMapped), "register");
+        strata::core::note_registered_range(h + at, len);
+        lm.pieces.push_back(h + at);
+    }
+    void* d = nullptr;
+    ck(cudaHostGetDevicePointer(&d, h, 0), "devptr");
+    if (d != static_cast<void*>(h)) {
+        std::fprintf(stderr, "lazy copy: the mapped copy is not at its host address\n");
+        std::exit(2);
+    }
+    owned.push_back(std::move(lm));
+    return reinterpret_cast<T*>(h);
+}
+#endif
+
 struct Pools {   // one K/V pool set of `pages` pages
     k::KvHostPools p;   // reused as a plain pointer bundle
+    bool lazy = false;
+    std::vector<std::pair<const uint8_t*, size_t>> arrays;
+#if defined(__linux__)
+    std::vector<LazyMapping> lazy_owned;
+    ~Pools() {
+        for (const auto& lm : lazy_owned) {
+            for (uint8_t* pc : lm.pieces) {
+                (void) cudaHostUnregister(pc);
+                strata::core::forget_registered_range(pc);
+            }
+            (void) munmap(lm.ptr, lm.bytes);
+        }
+    }
+#endif
+    template <typename T> T* take(size_t n, bool host) {
+#if defined(__linux__)
+        T* q = !host ? dalloc<T>(n) : lazy ? lalloc<T>(n, lazy_owned) : halloc<T>(n);
+#else
+        T* q = host ? halloc<T>(n) : dalloc<T>(n);
+#endif
+        arrays.push_back({reinterpret_cast<const uint8_t*>(q), n * sizeof(T)});
+        return q;
+    }
     void alloc(int64_t pages, const k::QsaShapes& s, int fmt, bool host) {
         const size_t rows = (size_t) pages * s.n_head_kv * s.page_size;
         if (fmt == k::kKvHybrid) {
             const size_t b = rows * k::kv_q4_bytes_per_head((int) s.head_dim);
-            p.k_q = host ? halloc<int8_t>(rows * s.head_dim) : dalloc<int8_t>(rows * s.head_dim);
-            p.k_scale = host ? halloc<uint16_t>(rows * 4) : dalloc<uint16_t>(rows * 4);
-            p.v_q4 = host ? halloc<uint8_t>(b) : dalloc<uint8_t>(b);
+            p.k_q = take<int8_t>(rows * s.head_dim, host);
+            p.k_scale = take<uint16_t>(rows * 4, host);
+            p.v_q4 = take<uint8_t>(b, host);
         } else if (fmt == k::kKvQ4) {
             const size_t b = rows * k::kv_q4_bytes_per_head((int) s.head_dim);
-            p.k_q4 = host ? halloc<uint8_t>(b) : dalloc<uint8_t>(b);
-            p.v_q4 = host ? halloc<uint8_t>(b) : dalloc<uint8_t>(b);
+            p.k_q4 = take<uint8_t>(b, host);
+            p.v_q4 = take<uint8_t>(b, host);
         } else if (fmt == k::kKvInt8) {
-            p.k_q = host ? halloc<int8_t>(rows * s.head_dim) : dalloc<int8_t>(rows * s.head_dim);
-            p.v_q = host ? halloc<int8_t>(rows * s.head_dim) : dalloc<int8_t>(rows * s.head_dim);
-            p.k_scale = host ? halloc<uint16_t>(rows * 4) : dalloc<uint16_t>(rows * 4);
-            p.v_scale = host ? halloc<uint16_t>(rows * 4) : dalloc<uint16_t>(rows * 4);
+            p.k_q = take<int8_t>(rows * s.head_dim, host);
+            p.v_q = take<int8_t>(rows * s.head_dim, host);
+            p.k_scale = take<uint16_t>(rows * 4, host);
+            p.v_scale = take<uint16_t>(rows * 4, host);
         } else {
-            p.k_pool = host ? halloc<uint16_t>(rows * s.head_dim) : dalloc<uint16_t>(rows * s.head_dim);
-            p.v_pool = host ? halloc<uint16_t>(rows * s.head_dim) : dalloc<uint16_t>(rows * s.head_dim);
+            p.k_pool = take<uint16_t>(rows * s.head_dim, host);
+            p.v_pool = take<uint16_t>(rows * s.head_dim, host);
         }
     }
     k::QsaAttnPools attn(const int32_t* table) const {
@@ -155,6 +219,7 @@ bool run(int fmt) {
     std::vector<int32_t> pt(n_blocks), sb(n_slots);
 
     int batches = 0, bad = 0;
+    uint64_t expected_lookups = 0;
     for (int64_t pos = 0; pos < N; ++pos) {
         for (auto& x : hk) x = nd(rng) * ((pos % 17 == 0) ? 30.f : 1.f);
         for (auto& x : hv) x = nd(rng);
@@ -174,6 +239,8 @@ bool run(int fmt) {
             const std::vector<int32_t> sel = selection(n_kv, width, rng);
             if ((int64_t) sel.size() != width) { std::fprintf(stderr, "selection size %zu != %lld\n", sel.size(), (long long) width); return false; }
             std::copy(sel.begin(), sel.end(), hids.begin() + (size_t) t * cap);
+            for (int64_t i = 0; i < width; ++i)
+                if (i == 0 || (sel[(size_t) i] / s.page_size) != (sel[(size_t) (i - 1)] / s.page_size)) ++expected_lookups;
             hst[t * 4 + 0] = (int32_t) p; hst[t * 4 + 1] = (int32_t) n_kv; hst[t * 4 + 2] = (int32_t) (n_kv / 4);
             hst[t * 4 + 3] = (int32_t) width;
         }
@@ -206,10 +273,12 @@ bool run(int fmt) {
         ++batches;
     }
     const k::KvStreamCounters c = k::kv_stream_counters(m);
-    std::printf("  %s: %d batches, %llu block lookups, %llu misses (%.1f%% hit), overflow %d, %d failures\n",
-                name, batches, (unsigned long long) c.lookups, (unsigned long long) c.misses,
+    std::printf("  %s: %d batches, %llu block lookups (expected %llu), %llu misses (%.1f%% hit), overflow %d, %d failures\n",
+                name, batches, (unsigned long long) c.lookups, (unsigned long long) expected_lookups,
+                (unsigned long long) c.misses,
                 c.lookups ? 100.0 * (double) (c.lookups - c.misses) / (double) c.lookups : 0.0, (int) c.overflow, bad);
-    if (c.overflow || c.overflow_count != 0 || c.calls != (uint64_t) batches || c.misses == 0 || c.misses >= c.lookups) ++bad;
+    if (c.overflow || c.overflow_count != 0 || c.calls != (uint64_t) batches || c.lookups != expected_lookups ||
+        c.misses == 0 || c.misses >= c.lookups) ++bad;
 
     // 4. a ring over the same host copy: blocks [b1 - R, b1) restored, read through `b % R`
     {
@@ -233,14 +302,227 @@ bool run(int fmt) {
         std::printf("  %s ring restore: %s\n", name, ok ? "identical" : "DIFFERS");
         if (!ok) ++bad;
     }
+#if defined(__linux__)
+    // 5. STRATA_KV_HOST_LAZY's layout: a host copy registered in 8 ranges stages whole and ring-restores blocks
+    //    spanning a registration boundary byte for byte (HIP refuses one copy across two ranges).
+    {
+        const int64_t R = 1500, b1 = n_blocks, b0 = b1 - R;
+        Pools lazy, stage, ring;
+        lazy.lazy = true;
+        lazy.alloc(n_blocks, s, fmt, true);
+        stage.alloc(n_blocks, s, fmt, false);
+        ring.alloc(R, s, fmt, false);
+        int32_t* rt = dalloc<int32_t>(n_blocks);
+        k::kv_ring_table(rt, n_blocks, R, nullptr);
+        k::kv_stage_from_host(stage.attn(ident), lazy.p, fmt, n_blocks, s, nullptr);
+        k::kv_ring_restore(ring.attn(rt), lazy.p, fmt, b0, b1, R, s, nullptr);
+        ck(cudaDeviceSynchronize(), "lazy");
+        int wrong = 0;
+        // Also exercise the D2H write direction across the 8 registered host ranges via kv_unstage_to_host.
+        // Sentinel-fill lazy_dst before unstage so the memcmp cannot pass vacuously on pre-populated bytes.
+        Pools lazy_dst;
+        lazy_dst.lazy = true;
+        lazy_dst.alloc(n_blocks, s, fmt, true);
+        for (const auto& lm : lazy_dst.lazy_owned)
+            std::memset(lm.ptr, 0xA5, lm.bytes);
+        k::kv_unstage_to_host(stage.attn(ident), lazy_dst.p, fmt, 0, n_blocks, s, nullptr);
+        ck(cudaDeviceSynchronize(), "lazy_unstage");
+        for (size_t i = 0; i < lazy.arrays.size(); ++i) {
+            const size_t bytes = lazy.arrays[i].second, len = bytes / static_cast<size_t>(n_blocks);
+            const uint8_t* h = lazy.arrays[i].first;
+            std::vector<uint8_t> st(bytes), rg(ring.arrays[i].second);
+            ck(cudaMemcpy(st.data(), stage.arrays[i].first, bytes, cudaMemcpyDeviceToHost), "stage");
+            ck(cudaMemcpy(rg.data(), ring.arrays[i].first, rg.size(), cudaMemcpyDeviceToHost), "ring");
+            wrong += std::memcmp(st.data(), h, bytes) != 0;
+            wrong += std::memcmp(lazy_dst.arrays[i].first, h, bytes) != 0;
+            for (int64_t b = b0; b < b1; ++b)
+                if (std::memcmp(rg.data() + static_cast<size_t>(b % R) * len, h + static_cast<size_t>(b) * len, len) != 0) {
+                    ++wrong;
+                    break;
+                }
+        }
+        std::printf("  %s lazy host copy in 8 registered ranges: stage + unstage + ring restore %s\n", name,
+                    wrong ? "DIFFER" : "identical");
+        if (wrong) ++bad;
+    }
+#endif
     return bad == 0;
+}
+
+// 6. Multi-slot grouped resolve (`kv_stream_resolve_groups`), edge widths ({0, 1, 5, 2045} and {2048, 2051}),
+//    unaligned row strides (cap = 2051 -> (cap & 3) == 3), mixed formats, and the need == 0 early-exit path.
+bool run_groups_and_edges() {
+    k::QsaShapes s = k::qsa_real_shapes();
+    const int64_t N = 12000, n_blocks = (N + 3) / 4, n_slots = 4 * 516 + 200;
+    const int64_t cap = k::qsa_selection_width(k::kTopkMaxCells, s);   // 2051: exercises per-row 16B alignment peeling
+    const int64_t H = s.n_head_kv, D = s.head_dim, NH = s.n_head;
+    constexpr int NG = 4;
+    const int fmts_mixed[NG] = {k::kKvInt8, k::kKvF16, k::kKvQ4, k::kKvHybrid};
+    const int fmts_homog[NG] = {k::kKvInt8, k::kKvInt8, k::kKvInt8, k::kKvInt8};
+
+    std::mt19937 rng(4242);
+    std::normal_distribution<float> nd(0.f, 1.f);
+    int32_t* ident = dalloc<int32_t>(n_blocks);
+    {
+        std::vector<int32_t> t((size_t) n_blocks);
+        for (int64_t i = 0; i < n_blocks; ++i) t[(size_t) i] = (int32_t) i;
+        ck(cudaMemcpy(ident, t.data(), (size_t) n_blocks * 4, cudaMemcpyHostToDevice), "g_ident");
+    }
+
+    auto count_lookups = [&](const std::vector<int32_t>& hids, int first, int ntok, const std::vector<int32_t>& hst) {
+        uint64_t total = 0;
+        for (int t = 0; t < ntok; ++t) {
+            const int64_t w = hst[(size_t) (first + t) * 4 + 3];
+            const int32_t* qi = hids.data() + (size_t) (first + t) * (size_t) cap;
+            for (int64_t i = 0; i < w; ++i)
+                if (i == 0 || (qi[i] / s.page_size) != (qi[i - 1] / s.page_size)) ++total;
+        }
+        return total;
+    };
+
+    auto run_case = [&](const char* label, const int fmts[NG]) -> bool {
+        Pools ref[NG], slots[NG], host[NG];
+        k::KvStreamMap m[NG]{};
+        for (int g = 0; g < NG; ++g) {
+            ref[g].alloc(n_blocks, s, fmts[g], false);
+            slots[g].alloc(n_slots, s, fmts[g], false);
+            host[g].alloc(n_blocks, s, fmts[g], true);
+            m[g].page_table = dalloc<int32_t>(n_blocks);
+            m[g].slot_block = dalloc<int32_t>(n_slots);
+            m[g].slot_stamp = dalloc<int32_t>(n_slots);
+            m[g].slot_ref = dalloc<int32_t>(n_slots);
+            m[g].miss_block = dalloc<int32_t>(n_slots);
+            m[g].miss_slot = dalloc<int32_t>(n_slots);
+            m[g].ctl = dalloc<int32_t>(k::kKvCtlInts);
+            m[g].n_blocks = n_blocks;
+            m[g].n_slots = n_slots;
+            k::kv_stream_reset(m[g], nullptr);
+        }
+        float* kc = dalloc<float>(H * D);
+        float* vc = dalloc<float>(H * D);
+        int32_t* step = dalloc<int32_t>(k::kStepCount);
+        std::vector<float> hk((size_t) (H * D)), hv((size_t) (H * D));
+        // Populate host + ref for every group (different data per group).
+        for (int64_t pos = 0; pos < N; ++pos) {
+            const int32_t st[4] = {(int32_t) pos, (int32_t) (pos + 1), (int32_t) ((pos + 1) / 4), 0};
+            ck(cudaMemcpy(step, st, sizeof(st), cudaMemcpyHostToDevice), "g_step");
+            for (int g = 0; g < NG; ++g) {
+                for (auto& x : hk) x = nd(rng) * ((pos % 19 == 0) ? 20.f : 1.f);
+                for (auto& x : hv) x = nd(rng);
+                ck(cudaMemcpy(kc, hk.data(), hk.size() * 4, cudaMemcpyHostToDevice), "g_k");
+                ck(cudaMemcpy(vc, hv.data(), hv.size() * 4, cudaMemcpyHostToDevice), "g_v");
+                append(ref[g], ident, step, kc, vc, s, fmts[g], nullptr);
+                append(slots[g], m[g].page_table, step, kc, vc, s, fmts[g], &host[g].p);
+            }
+        }
+        constexpr int TOTAL_Q = 10;   // groups have ntok = {4, 2, 2, 2}
+        const int firsts[NG] = {0, 4, 6, 8};
+        const int ntoks[NG] = {4, 2, 2, 2};
+        // Mix edge widths (0, 1, 5, 2045) in group 0, equal full widths (2051, 2051) in group 1,
+        // equal aligned widths (2048, 2048) in group 2, and unaligned unequal widths (2, 7) in group 3.
+        const int64_t widths[TOTAL_Q] = {0, 1, 5, 2045, cap, cap, 2048, 2048, 2, 7};
+        std::vector<int32_t> hids((size_t) TOTAL_Q * (size_t) cap, 0), hst((size_t) TOTAL_Q * 4, 0);
+        for (int t = 0; t < TOTAL_Q; ++t) {
+            const int64_t w = widths[t];
+            if (w > 0) {
+                const std::vector<int32_t> sel = selection(N, w, rng);
+                std::copy(sel.begin(), sel.end(), hids.begin() + (size_t) t * (size_t) cap);
+            }
+            hst[(size_t) t * 4 + 0] = (int32_t) (N - 1);
+            hst[(size_t) t * 4 + 1] = (int32_t) N;
+            hst[(size_t) t * 4 + 2] = (int32_t) (N / 4);
+            hst[(size_t) t * 4 + 3] = (int32_t) w;
+        }
+        int32_t* ids = dalloc<int32_t>(TOTAL_Q * cap);
+        int32_t* steps = dalloc<int32_t>(TOTAL_Q * k::kStepCount);
+        float* q = dalloc<float>(TOTAL_Q * NH * D);
+        const uint64_t scr = k::qsa_decode_attn_scratch_floats(cap, s);
+        float* scratch = dalloc<float>(TOTAL_Q * scr);
+        float* out_ref = dalloc<float>(TOTAL_Q * NH * D);
+        float* out_str = dalloc<float>(TOTAL_Q * NH * D);
+        std::vector<float> hq((size_t) TOTAL_Q * NH * D), a((size_t) TOTAL_Q * NH * D), b2((size_t) TOTAL_Q * NH * D);
+        for (auto& x : hq) x = nd(rng);
+        ck(cudaMemcpy(ids, hids.data(), hids.size() * 4, cudaMemcpyHostToDevice), "g_ids");
+        ck(cudaMemcpy(steps, hst.data(), hst.size() * 4, cudaMemcpyHostToDevice), "g_steps");
+        ck(cudaMemcpy(q, hq.data(), hq.size() * 4, cudaMemcpyHostToDevice), "g_q");
+
+        k::KvResolveGroups rg{};
+        rg.ng = NG;
+        for (int g = 0; g < NG; ++g) {
+            rg.map[g] = m[g];
+            rg.slots[g] = slots[g].attn(m[g].page_table);
+            rg.host[g] = host[g].p;
+            rg.fmt[g] = fmts[g];
+            rg.first[g] = firsts[g];
+            rg.ntok[g] = ntoks[g];
+        }
+
+        int bad = 0;
+        // Pass 1: cold misses; Pass 2: identical selections -> strictly need == 0 (all hits).
+        uint64_t prev_misses[NG] = {};
+        for (int pass = 0; pass < 2; ++pass) {
+            k::kv_stream_resolve_groups(rg, ids, steps, cap, s, nullptr);
+            for (int g = 0; g < NG; ++g) {
+                const int f = firsts[g], nt = ntoks[g];
+                // Skip attention on width=0 query (row 0) by comparing non-zero-width rows.
+                for (int t = 0; t < nt; ++t) {
+                    if (widths[f + t] == 0) continue;
+                    const size_t q_off = (size_t) (f + t) * (size_t) (NH * D);
+                    k::qsa_decode_attn_batch(q + q_off, ref[g].attn(ident), ids + (size_t) (f + t) * (size_t) cap,
+                                             steps + (size_t) (f + t) * k::kStepCount, cap, s, scratch, out_ref + q_off, 1,
+                                             nullptr);
+                    k::qsa_decode_attn_batch(q + q_off, slots[g].attn(m[g].page_table),
+                                             ids + (size_t) (f + t) * (size_t) cap,
+                                             steps + (size_t) (f + t) * k::kStepCount, cap, s, scratch, out_str + q_off, 1,
+                                             nullptr);
+                }
+            }
+            ck(cudaDeviceSynchronize(), "g_pass");
+            ck(cudaMemcpy(a.data(), out_ref, a.size() * 4, cudaMemcpyDeviceToHost), "g_a");
+            ck(cudaMemcpy(b2.data(), out_str, b2.size() * 4, cudaMemcpyDeviceToHost), "g_b");
+            for (int t = 0; t < TOTAL_Q; ++t) {
+                if (widths[t] == 0) continue;
+                const size_t off = (size_t) t * (size_t) (NH * D);
+                if (std::memcmp(a.data() + off, b2.data() + off, (size_t) (NH * D) * 4) != 0) {
+                    std::fprintf(stderr, "  groups(%s) pass %d query %d (width=%lld): attention differs\n",
+                                 label, pass, t, (long long) widths[t]);
+                    ++bad;
+                }
+            }
+            for (int g = 0; g < NG; ++g) {
+                const k::KvStreamCounters c = k::kv_stream_counters(m[g]);
+                const uint64_t exp_l = count_lookups(hids, firsts[g], ntoks[g], hst) * (uint64_t) (pass + 1);
+                if (c.overflow || c.overflow_count != 0 || c.calls != (uint64_t) (pass + 1) || c.lookups != exp_l) {
+                    std::fprintf(stderr, "  groups(%s) pass %d g=%d counters mismatch: calls=%llu lookups=%llu (exp %llu) ovf=%u\n",
+                                 label, pass, g, (unsigned long long) c.calls, (unsigned long long) c.lookups,
+                                 (unsigned long long) exp_l, c.overflow_count);
+                    ++bad;
+                }
+                if (pass == 0) {
+                    if (c.misses == 0) { std::fprintf(stderr, "  groups(%s) pass 0 g=%d had 0 misses\n", label, g); ++bad; }
+                    prev_misses[g] = c.misses;
+                } else if (c.misses != prev_misses[g]) {
+                    std::fprintf(stderr, "  groups(%s) pass 1 g=%d expected 0 new misses, got +%llu\n",
+                                 label, g, (unsigned long long) (c.misses - prev_misses[g]));
+                    ++bad;
+                }
+            }
+        }
+        std::printf("  groups(%s, cap=%lld, edge widths + need==0): %s\n", label, (long long) cap, bad ? "FAIL" : "identical");
+        return bad == 0;
+    };
+
+    const bool ok1 = run_case("mixed-4fmt", fmts_mixed);
+    const bool ok2 = run_case("homog-int8", fmts_homog);
+    return ok1 && ok2;
 }
 }  // namespace
 
 int main() {
     std::printf("kv_stream_parity: streamed vs resident KV, bitwise\n");
     const bool a = run(k::kKvInt8), b = run(k::kKvF16), c = run(k::kKvQ4), d = run(k::kKvHybrid);
-    if (!a || !b || !c || !d) ++g_fail;
+    const bool e = run_groups_and_edges();
+    if (!a || !b || !c || !d || !e) ++g_fail;
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;
 }

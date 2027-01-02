@@ -1,9 +1,10 @@
 /** Pass 2 GUI regression tests: #6680 Hy4-Flash reasoning_effort clamp, #6668 QuestionCard usability, #6661 shutdown chat-save drain. */
 import test from 'node:test';
+import { readCommittedChat } from '../server/chat-library.mjs';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { readFileSync } from 'node:fs';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import net from 'node:net';
@@ -101,6 +102,11 @@ test('#6668 QuestionCard data layer supports >4 questions, string/numeric multiS
   assert.match(cardSrc, /Select all that apply/, 'multi-select helper text present');
   assert.match(cardSrc, /askq__indicator--radio/, 'radio affordance present');
   assert.match(cardSrc, /askq__indicator--check/, 'checkbox affordance present');
+  assert.match(cardSrc, /data-minimized=\{minimized \|\| undefined\}/, 'QuestionCard can be minimized to reveal the conversation (#7654)');
+  assert.match(cardSrc, /askq__toggle/, 'QuestionCard has a minimize toggle button (#7654)');
+  assert.match(cardSrc, /askq__bar/, 'QuestionCard renders a compact bar when minimized (#7654)');
+  const cssSrc = readFileSync(new URL('../src/styles/app.css', import.meta.url), 'utf8');
+  assert.match(cssSrc, /\.askq\[data-minimized\]/, 'minimized QuestionCard style is defined');
   const chatSrc = readFileSync(new URL('../src/screens/Chat.tsx', import.meta.url), 'utf8');
   assert.match(chatSrc, /data-awaiting-answer=\{awaitingQuestion \|\| undefined\}/, 'main composer dims/disables while a QuestionCard is active');
 });
@@ -200,7 +206,7 @@ test('#6661 real host shutdown drains an in-flight chat save before exiting', { 
         method: 'PUT',
         headers: {
           'x-strata-client': 'ui',
-          'x-strata-window': 'w1',
+          'x-strata-window': 'w1', 'x-strata-library': '2',
           'content-type': 'application/json',
           'content-length': Buffer.byteLength(payload),
         },
@@ -225,7 +231,7 @@ test('#6661 real host shutdown drains an in-flight chat save before exiting', { 
     const exitInfo = await exited;
     assert.equal(exitInfo.code, 0, 'host exited cleanly');
 
-    const disk = JSON.parse(await readFile(join(home, 'data', 'chats', 's_drain.json'), 'utf8'));
+    const disk = await readCommittedChat(join(home, 'data'), 's_drain');
     assert.equal(disk.rev, 1);
     assert.equal(disk.session.id, 's_drain');
     assert.equal(disk.session.messages[0].content.length, 4_000_000);

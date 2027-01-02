@@ -264,31 +264,29 @@ class OfflineStart(unittest.TestCase):
 
     def test_preparing_a_model_never_fetches_llama_cpp(self):
         """OWN-1B/2B: the preparation tools have their own GGUF code (tools/strata_gguf.py), so neither starting a prepared model nor running a
-        preparation tool reaches github.com, and the tools are not told to use gguf-py unless the user set STRATA_GGUF_PY."""
+        preparation tool reaches github.com, and the tools are never told to use gguf-py."""
         fetched = []
         env = {k: v for k, v in os.environ.items() if k not in ("STRATA_GGUF_PY", "STRATA_GGML_DIR")}
         with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(setup, "get_llama_cpp", lambda: fetched.append(1)):
             self.assertIsNone(setup.llama_cpp_if_here(), "no override tree by default")
             self.assertEqual(setup.gguf_py_dir(), setup.ROOT.parent / "engine" / "third_party" / "strata-gguf-py")
             self.assertTrue((setup.gguf_py_dir() / "gguf").is_dir())
-            self.assertEqual(setup.gguf_py_env(), {}, "the tools use their own GGUF code by default")
             with mock.patch.object(setup.subprocess, "run", lambda *a, **k: mock.Mock(returncode=0)), \
                     mock.patch.object(setup.acquisition, "require", lambda *a, **k: None), mock.patch.object(setup, "CONTROL", False):
-                setup.run([sys.executable, "tools/x.py"], env=dict(os.environ, **setup.gguf_py_env()))
+                setup.run([sys.executable, "tools/x.py"], env=dict(os.environ))
             self.assertEqual(fetched, [], "nothing is downloaded")
 
-    def test_the_overrides_are_kept(self):
-        """STRATA_GGUF_PY and STRATA_GGML_DIR still name another copy (kept for two releases)."""
+    def test_the_overrides_are_gone(self):
+        """STRATA_GGUF_PY and STRATA_GGML_DIR no longer name another copy (the two-release overrides were removed)."""
         with tempfile.TemporaryDirectory() as tmp:
             (Path(tmp) / "gguf").mkdir()
             (Path(tmp) / "ggml").mkdir()
             (Path(tmp) / "ggml" / "CMakeLists.txt").write_text("", encoding="utf-8")
             with mock.patch.dict(os.environ, {"STRATA_GGUF_PY": tmp, "STRATA_GGML_DIR": tmp}):
-                self.assertEqual(setup.gguf_py_dir(), Path(tmp))
-                self.assertEqual(setup.gguf_py_env(), {"STRATA_GGUF_PY": tmp}, "the override is passed on to the tools")
-                self.assertEqual(setup.llama_override(), Path(tmp))
-                self.assertEqual(setup.ggml_defs(setup.llama_override()), [f"-DSTRATA_GGML_DIR={tmp}"])
-            self.assertEqual(setup.ggml_defs(None), [], "nothing is passed by default")
+                self.assertEqual(setup.gguf_py_dir(), setup.ROOT.parent / "engine" / "third_party" / "strata-gguf-py")
+                self.assertIsNone(setup.llama_override())
+                self.assertFalse(hasattr(setup, "gguf_py_env"))
+                self.assertFalse(hasattr(setup, "ggml_defs"))
 
     def test_a_pinned_file_copied_in_by_hand_is_checked_here_without_the_network(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -784,26 +782,36 @@ class CalibrateWithModel(unittest.TestCase):
     """#2036: --calibrate --model X tunes model X (it used to fall through to a plain re-setup); a model that is not
     installed is an error that says so; --calibrate with --setup or --check says it does nothing."""
 
-    def run_main(self, *argv, installed=("iq3_xxs", "q2_0")):
+    def run_main_with_output(self, *argv, configs=None):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         cfgs = []
-        for tag in installed:
-            p = Path(tmp.name) / f"strata-{tag}.json"
-            p.write_text(json.dumps({"exe": "x", "args": ["--max-context", "8192"], "model_name": tag}))
+        for name, data in (configs or [("strata-iq3_xxs.json", {"exe": "x", "args": ["--max-context", "8192"], "model_name": "iq3_xxs"}),
+                                       ("strata-q2_0.json", {"exe": "x", "args": ["--max-context", "8192"], "model_name": "q2_0"})]):
+            p = Path(tmp.name) / name
+            p.write_text(json.dumps(data))
             cfgs.append(p)
         tuned = []
+        buf = io.StringIO()
         with mock.patch.object(sys, "argv", ["setup.py", *argv]), \
                 mock.patch.object(setup, "installed_configs", lambda: cfgs), \
                 mock.patch.object(setup, "update_installed_engine", lambda *a, **k: None), \
                 mock.patch.object(setup, "calibrate_config", lambda c: tuned.append(c.name) or True), \
                 mock.patch.object(setup, "start", lambda *a, **k: 0), \
                 mock.patch.object(setup, "data_folder", lambda d, *a, **k: (Path(tmp.name), [])), \
-                mock.patch.object(setup, "step", side_effect=SystemExit("reached the plain setup")):
+                mock.patch.object(setup, "data_folder_in_place", lambda: (Path(tmp.name), [])), \
+                mock.patch.object(setup, "step", side_effect=SystemExit("reached the plain setup")), \
+                contextlib.redirect_stdout(buf):
             try:
-                code, out = quiet(setup.main)
+                code = setup.main()
             except SystemExit as e:
-                code, out = e.code, ""
+                code = e.code
+        return code, tuned, buf.getvalue()
+
+    def run_main(self, *argv, installed=("iq3_xxs", "q2_0")):
+        configs = [(f"strata-{tag}.json", {"exe": "x", "args": ["--max-context", "8192"], "model_name": tag})
+                   for tag in installed]
+        code, tuned, _ = self.run_main_with_output(*argv, configs=configs)
         return code, tuned
 
     def test_model_is_the_target(self):
@@ -811,8 +819,24 @@ class CalibrateWithModel(unittest.TestCase):
         self.assertEqual((code, tuned), (0, ["strata-iq3_xxs.json"]))
 
     def test_a_model_not_installed_is_an_error(self):
-        code, tuned = self.run_main("--calibrate", "--model", "IQ3_S", "--yes", "--no-start")
+        code, tuned, out = self.run_main_with_output("--calibrate", "--model", "IQ3_S", "--yes", "--no-start")
         self.assertEqual((code, tuned), (1, []))
+        self.assertIn("IQ3_S is not installed", out)
+
+    def test_non_flash_next_family_explains_instead_of_claiming_not_installed(self):
+        qwen4 = [("strata-qwen4-35b-a3b-compact.json",
+                  {"exe": "component:strata-q4-lite", "arch": "qwen4exp_q4_lite",
+                   "model_name": "qwen4-35b-a3b-compact", "args": ["--native", "m.strata", "--ctx", "131072"]})]
+        code, tuned, out = self.run_main_with_output("--calibrate", configs=qwen4)
+        self.assertEqual((code, tuned), (1, []))
+        self.assertIn("only tunes Flash-Next models", out)
+        self.assertNotIn("None is not installed", out)
+
+        code, tuned, out = self.run_main_with_output(
+            "--family", "qwen4-35b-a3b", "--model", "Compact", "--backend", "cuda", "--calibrate", configs=qwen4)
+        self.assertEqual((code, tuned), (1, []))
+        self.assertIn("does not use Flash-Next calibration", out)
+        self.assertNotIn("Compact is not installed", out)
 
     def test_targets(self):
         with tempfile.TemporaryDirectory() as d:

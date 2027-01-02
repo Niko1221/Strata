@@ -49,11 +49,14 @@ class TheTerminalMenu(unittest.TestCase):
     def test_the_v100_screenshot(self):
         rows = self.rows(HW_V100_31)
         for (family, model), r in rows.items():
-            if family == "hy4-flash":
+            if family in ("hy4-flash", "nemochonk"):          # NemoChonk too: its own placement rule (nemochonk_fit.py): Ultra on a 32 GB card is "may run slower"
                 # Hy4-Flash uses its own rank-cut placement rule (strata_control/hy4_fit.py, pinned by test_hy4_fit.py), which reserves OS/Engram/KV room.
                 self.assertIn((r.verdict, r.words), ((FITS, "fits"), (SLOWER, "may run slower")), (family, model))
                 continue
-            want = FITS if r.fit_gb <= 63.0 else SLOWER
+            if family == "glimmer":                           # its own placement rule too (glimmer_fit.py): a file bigger than the 32 GB card spills to the CPU
+                want = FITS if r.fit_gb <= 32.0 else SLOWER
+            else:
+                want = FITS if r.fit_gb <= 63.0 else SLOWER
             self.assertEqual((r.verdict, r.words), (want, "fits" if want == FITS else "may run slower"), (family, model, r.fit_gb))
         if ("hy4-flash", "SQ-64") in rows:
             self.assertEqual(rows[("hy4-flash", "SQ-64")].words, "fits")            # elastic 16K KV keeps SQ-64 near-resident (<= 5 GB cold tail on SSD)

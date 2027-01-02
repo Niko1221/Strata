@@ -13,6 +13,7 @@ from pathlib import Path
 from unittest import mock
 
 from strata_cli.cli import main
+from strata_control import gguf_preflight
 
 
 def gguf_fixture(*, architecture="qwen4exp", tokenizer=True, expert_type=42,
@@ -86,6 +87,16 @@ class ModelInventoryTests(unittest.TestCase):
         after = {path.name: (path.read_bytes(), path.stat().st_mtime_ns)
                  for path in self.root.iterdir() if path.is_file()}
         self.assertEqual(after, before)
+
+    def test_launch_readiness_names_the_engine_policy_directory(self):
+        for arch, expected in (("qwen4exp_q4_lite", "q4_lite"), ("inkling2_loop", "inkling2"), ("hy4", "hy4")):
+            cfg = dict(json.loads(self.config.read_text()), arch=arch)
+            self.config.write_text(json.dumps(cfg), encoding="utf-8")
+            code, listed = self.command("list", "--installed")
+            self.assertEqual(code, 0)
+            proof = listed["models"][0]["readiness"]
+            self.assertEqual(proof["engineShape"], expected)
+            self.assertEqual(proof["configHash"], listed["models"][0]["source_sha256"])
 
     def test_missing_and_malformed_components_are_distinguished(self):
         (self.root / "tokenizer" / "vocab.json").unlink()
@@ -273,7 +284,7 @@ class ModelInventoryTests(unittest.TestCase):
         key = b"tokenizer.ggml.tokens"
         candidate.write_bytes(b"GGUF" + struct.pack("<IQQ", 3, 1, 1) +
                               struct.pack("<Q", len(key)) + key +
-                              struct.pack("<IIQ", 9, 8, 500_001))
+                              struct.pack("<IIQ", 9, 8, gguf_preflight.MAX_ARRAY_ITEMS + 1))
         output = io.StringIO()
         with redirect_stdout(output):
             code = main(["models", "import", str(candidate), "--plan", "--output", "json"])

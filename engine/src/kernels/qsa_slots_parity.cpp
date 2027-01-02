@@ -48,8 +48,6 @@ uint16_t rnd_half(std::mt19937& r) {
     return (uint16_t) (((x & 1u) << 15) | ((10u + (x >> 1) % 7u) << 10) | ((x >> 4) & 0x3ffu));
 }
 
-constexpr int64_t kMaxCells = 32768;
-
 struct Slot {
     float *pooled = nullptr, *dead = nullptr;
     int32_t* page_table = nullptr;
@@ -57,7 +55,7 @@ struct Slot {
     k::QsaAttnPools pools;
 };
 
-Slot make_slot(int fmt, const k::QsaShapes& s, int64_t max_blocks, std::mt19937& r) {
+Slot make_slot(int fmt, const k::QsaShapes& s, int64_t max_blocks, int64_t max_cells, std::mt19937& r) {
     Slot sl;
     std::normal_distribution<float> nd(0.f, 1.f);
     std::vector<float> pooled((size_t) (max_blocks * s.idx_dim)), dead((size_t) s.idx_dim);
@@ -65,7 +63,7 @@ Slot make_slot(int fmt, const k::QsaShapes& s, int64_t max_blocks, std::mt19937&
     for (auto& v : dead) v = nd(r);
     sl.pooled = up(pooled);
     sl.dead = up(dead);
-    const int64_t pages = kMaxCells / s.page_size;
+    const int64_t pages = (max_cells + s.page_size - 1) / s.page_size;
     std::vector<int32_t> pt((size_t) pages);
     std::iota(pt.begin(), pt.end(), 0);
     std::shuffle(pt.begin(), pt.end(), r);
@@ -114,13 +112,19 @@ enum Result { kPass, kFail, kSkip };
 Result check(int fmt, int m, const int64_t* ctx, uint32_t seed) {
     const k::QsaShapes s = k::qsa_real_shapes();
     const int64_t cap = k::qsa_selection_width(k::kTopkMaxCells, s);
-    const int64_t max_blocks = kMaxCells / s.idx_block + 2;
+    const int64_t max_cells = *std::max_element(ctx, ctx + m);
+    const int64_t max_blocks = max_cells / s.idx_block + 2;
     const int64_t NH = s.n_head, HD = s.head_dim, QI = s.idx_n_head * s.idx_dim;
     const int64_t sf = (int64_t) k::qsa_decode_attn_scratch_floats(cap, s);
     std::mt19937 r(seed);
     std::normal_distribution<float> nd(0.f, 1.f);
     std::vector<Slot> slots;
-    for (int i = 0; i < m; ++i) slots.push_back(make_slot(fmt, s, max_blocks, r));
+    for (int i = 0; i < m; ++i) {
+        slots.push_back(make_slot(fmt == 4 ? 1 : fmt, s, max_blocks, max_cells, r));
+#if defined(STRATA_KV_FP8)
+        if (fmt == 4) slots.back().pools.fp8 = true;
+#endif
+    }
     std::vector<float> qidx((size_t) (m * QI)), qcur((size_t) (m * NH * HD));
     for (auto& v : qidx) v = nd(r);
     for (auto& v : qcur) v = nd(r);
@@ -157,10 +161,14 @@ Result check(int fmt, int m, const int64_t* ctx, uint32_t seed) {
     // a declined launch is no failure: the engine runs the per-row calls there (STRATA_SCORES_MULTI=0, the pre-sm_75
     // attention, the gfx906 query swizzle)
     Result res = kPass;
-    if (!k::qsa_block_scores_slots(pooled, dead, d_qidx, d_steps, m, max_blocks, s, sc[1], nullptr)) {
-        std::puts("SKIP: qsa_block_scores_slots declined (STRATA_SCORES_MULTI=0); the engine keeps the per-row calls");
-        res = kSkip;
-    } else {
+    for (int base = 0; base < m; base += 8) {
+        const int count = std::min(8, m - base);
+        if (!k::qsa_block_scores_slots(pooled + base, dead + base, d_qidx + base * QI,
+                                       d_steps + base * k::kStepCount, count, max_blocks, s, sc[1] + base * max_blocks, nullptr)) {
+            std::puts("SKIP: qsa_block_scores_slots declined"); res = kSkip; break;
+        }
+    }
+    if (res == kPass) {
         k::qsa_block_topk(sc[1], d_steps, m, max_blocks, cap, s, sel[1], nullptr);
         if (!k::qsa_decode_attn_slots(d_qcur, px, sel[1], d_steps, cap, s, scratch[1], attn[1], m, nullptr)) {
             std::puts("SKIP: qsa_decode_attn_slots declined (the pre-sm_75 or gfx906 query-swizzle attention); the "
@@ -170,6 +178,16 @@ Result check(int fmt, int m, const int64_t* ctx, uint32_t seed) {
     }
     ck(cudaDeviceSynchronize());
     bool ok = res == kPass;
+    if (ok && m > 8 && fmt == 1) {
+        const char* flag = std::getenv("STRATA_QSA_ATTN_BATCH64");
+        if (flag && std::strcmp(flag, "1") == 0) {
+            auto mixed = px;
+            mixed.p[1].k_q4 = reinterpret_cast<const uint8_t*>(mixed.p[1].k_q);
+            if (k::qsa_decode_attn_slots(d_qcur, mixed, sel[1], d_steps, cap, s, scratch[1], attn[1], m, nullptr)) {
+                std::fprintf(stderr, "FAIL: mixed KV modes were not declined\n"); ok = false;
+            }
+        }
+    }
     const auto s0 = down(sc[0], (size_t) (m * max_blocks)), s1 = down(sc[1], (size_t) (m * max_blocks));
     const auto i0 = down(sel[0], (size_t) (m * cap)), i1 = down(sel[1], (size_t) (m * cap));
     const auto a0 = down(attn[0], (size_t) (m * NH * HD)), a1 = down(attn[1], (size_t) (m * NH * HD));
@@ -186,6 +204,27 @@ Result check(int fmt, int m, const int64_t* ctx, uint32_t seed) {
             ok = false;
         }
     }
+    if (ok && m > 8) {
+        cudaStream_t stream; cudaGraph_t graph; cudaGraphExec_t exec;
+        ck(cudaStreamCreate(&stream)); ck(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
+        if (!k::qsa_decode_attn_slots(d_qcur, px, sel[1], d_steps, cap, s, scratch[1], attn[1], m, stream)) {
+            std::fprintf(stderr, "FAIL: attention declined during graph capture\n"); std::exit(1);
+        }
+        ck(cudaStreamEndCapture(stream, &graph));
+        const char* flag = std::getenv("STRATA_QSA_ATTN_BATCH64");
+        const bool wide = flag && std::strcmp(flag, "1") == 0;
+        size_t nodes = 0; ck(cudaGraphGetNodes(graph, nullptr, &nodes));
+        const size_t expected = wide && fmt != 4 ? 2 : (size_t) (2 * ((m + 7) / 8));
+        if (nodes != expected) { std::fprintf(stderr, "FAIL: expected %zu nodes, got %zu\n", expected, nodes); ok = false; }
+        ck(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+        for (int i = 0; i < 10; ++i) ck(cudaGraphLaunch(exec, stream));
+        ck(cudaStreamSynchronize(stream));
+        const auto replay = down(attn[1], (size_t) (m * NH * HD));
+        if (std::memcmp(a0.data(), replay.data(), replay.size() * sizeof(float))) {
+            std::fprintf(stderr, "FAIL: captured attention replay differs\n"); ok = false;
+        }
+        cudaGraphExecDestroy(exec); cudaGraphDestroy(graph); cudaStreamDestroy(stream);
+    }
     double mag = 0;   // the attention output is not trivially zero
     for (float v : a0) mag += std::fabs(v);
     if (ok && !(mag > 0)) { std::fprintf(stderr, "FAIL fmt=%d rows=%d: attention output is zero\n", fmt, m); ok = false; }
@@ -198,7 +237,15 @@ Result check(int fmt, int m, const int64_t* ctx, uint32_t seed) {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    const bool wide = argc == 2 && std::strcmp(argv[1], "--wide64") == 0;
+    const bool wide_default = argc == 2 && std::strcmp(argv[1], "--wide-default") == 0;
+    if (argc > 1 && !wide && !wide_default) { std::fprintf(stderr, "usage: qsa_slots_parity [--wide64|--wide-default]\n"); return 2; }
+#ifdef _WIN32
+    _putenv_s("STRATA_QSA_ATTN_BATCH64", wide ? "1" : "0");
+#else
+    setenv("STRATA_QSA_ATTN_BATCH64", wide ? "1" : "0", 1);
+#endif
     int devices = 0;
     if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) {
         std::puts("SKIP: no CUDA device");
@@ -207,6 +254,25 @@ int main() {
     if (const char* v = std::getenv("STRATA_SCORES_MULTI"); v && std::atoi(v) == 0) {
         std::puts("SKIP: STRATA_SCORES_MULTI=0 (the slots launch is off; the engine keeps the per-row calls)");
         return 77;
+    }
+    if (wide || wide_default) {
+        std::vector<int64_t> contexts(64, 320);
+        for (int m : {8, 24, 64}) {
+            const Result res = check(1, m, contexts.data(), 4242u + (uint32_t)m);
+            if (res != kPass) return res == kSkip ? 77 : 1;
+        }
+        if (wide) for (int fmt : {0, 2, 3}) {
+            const Result res = check(fmt, 25, contexts.data(), 9000u + (uint32_t)fmt);
+            if (res != kPass) return res == kSkip ? 77 : 1;
+        }
+#if defined(STRATA_KV_FP8)
+        if (wide) {
+            const Result res = check(4, 25, contexts.data(), 9044u);
+            if (res != kPass) return res == kSkip ? 77 : 1;
+        }
+#endif
+        std::puts("PASS: wide QSA attention matches per-row and captured replay");
+        return 0;
     }
     // contexts per row: under and over the selection width (2048 cells), partial and complete indexer blocks
     const int64_t ctx[8] = {1500, 37, 9000, 2049, 32768, 300, 20001, 4096};

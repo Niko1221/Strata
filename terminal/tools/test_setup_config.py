@@ -112,7 +112,7 @@ class CarryOver(unittest.TestCase):
             p = Path(d) / "strata-x.json"
             p.write_text("{cut off", encoding="utf-8")
             quiet(setup.write_setup_config, p, {"exe": "e", "args": []})
-            self.assertEqual(json.loads(p.read_text(encoding="utf-8")), {"exe": "e", "args": [], "args_written": []})
+            self.assertEqual(json.loads(p.read_text(encoding="utf-8")), {"exe": "e", "args": [], "args_written": [], "state_epoch": setup.state_epoch.CURRENT})
             self.assertEqual((Path(d) / "strata-x.json.bak").read_text(encoding="utf-8"), "{cut off")
 
     def test_display_tip_and_typed_ahead_flush(self):
@@ -178,8 +178,30 @@ class CarryOver(unittest.TestCase):
             p = Path(d) / "strata-x.json"
             quiet(setup.write_setup_config, p, {"exe": "new"}, src)
             self.assertEqual(json.loads(p.read_text(encoding="utf-8")),
-                             {"exe": "new", "mcp_servers": {"a": {"command": "x"}}})
+                             {"exe": "new", "mcp_servers": {"a": {"command": "x"}}, "state_epoch": setup.state_epoch.CURRENT})
             self.assertFalse((Path(d) / "strata-x.json.bak").exists())   # nothing here was replaced
+
+
+@unittest.skipUnless(sys.platform.startswith("linux"), "an arm64 Linux machine")
+class OneMemory(unittest.TestCase):
+    """#4559: on a Jetson AGX Thor the experts are mapped, not copied into the memory the GPU's cache needs."""
+
+    def run_setup(self, name, arch):
+        gpu = {"index": 0, "name": name, "vram_gb": 116.8, "arch": arch, "driver": "580.00", "uma": True,
+               "dedicated_gb": 0.0, "shared_gb": 116.8}
+        code, out, cfg, _ = install(122.8, [gpu], ["--family", "qwen", "--model", "IQ3_S", "--no-start"],
+                                    extra=[unittest.mock.patch.object(setup, "is_arm64", lambda: True)])
+        self.assertEqual(code, 0, out)
+        return cfg["args"]
+
+    def test_a_thor_maps_the_experts_without_the_sparks_measured_settings(self):
+        thor, spark = self.run_setup("NVIDIA Thor", "110"), self.run_setup("NVIDIA GB10", "121")
+        self.assertEqual(thor.count("--mmap-experts"), 1)
+        self.assertEqual(spark.count("--mmap-experts"), 1)
+        self.assertEqual(thor[thor.index("--prefill") + 1], "auto")
+        self.assertEqual(spark[spark.index("--prefill") + 1], "auto:32768")
+        self.assertNotIn("--mtp-q4", thor)
+        self.assertIn("--mtp-q4", spark)
 
 
 class NoBrowser(unittest.TestCase):
@@ -288,6 +310,62 @@ class VisionTokens(unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertNotIn("vision", cfg)
         self.assertIn("images are off", out)
+
+
+class MissingInstallFolder(unittest.TestCase):
+    """#7012: the Terminal's install folder (~/.local/share/strata/install) did not exist on a fresh Linux install, and the first
+    run config written into it stopped setup with FileNotFoundError on the .tmp file.  Everything setup writes there makes it first."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.folder = Path(self._tmp.name) / "share" / "strata" / "install"      # none of these exist
+        self.assertFalse(self.folder.parent.exists())
+
+    def test_write_config_makes_the_folder(self):
+        cfg_path = self.folder / "strata-inkling-2-mini-sq-15.json"
+        before = list(setup._RUN_CONFIGS)
+        try:
+            setup.write_config(cfg_path, {"exe": "component:strata-engine", "args": []})
+        finally:
+            setup._RUN_CONFIGS[:] = before
+        self.assertEqual(json.loads(cfg_path.read_text(encoding="utf-8"))["exe"], "component:strata-engine")
+        self.assertEqual([p.name for p in self.folder.iterdir()], [cfg_path.name], "no .tmp left behind")
+
+    def test_write_config_takes_a_string_path(self):
+        cfg_path = self.folder / "strata-a.json"
+        before = list(setup._RUN_CONFIGS)
+        try:
+            setup.write_config(str(cfg_path), {"args": []})
+        finally:
+            setup._RUN_CONFIGS[:] = before
+        self.assertTrue(cfg_path.is_file())
+
+    def test_write_setup_config_first_install(self):
+        cfg_path = self.folder / "strata-inkling-2-mini-sq-15.json"
+        before = list(setup._RUN_CONFIGS)
+        try:
+            _, out = quiet(setup.write_setup_config, cfg_path, {"exe": "component:strata-engine", "args": ["--port", "8080"]})
+        finally:
+            setup._RUN_CONFIGS[:] = before
+        self.assertEqual(json.loads(cfg_path.read_text(encoding="utf-8"))["args"], ["--port", "8080"])
+        self.assertFalse(cfg_path.with_name(cfg_path.name + ".bak").exists(), out)
+
+    def test_write_setup_config_over_an_earlier_one_keeps_the_bak(self):
+        cfg_path = self.folder / "strata-x.json"
+        before = list(setup._RUN_CONFIGS)
+        try:
+            quiet(setup.write_setup_config, cfg_path, {"exe": "e", "args": ["--a"]})
+            quiet(setup.write_setup_config, cfg_path, {"exe": "e", "args": ["--b"]})
+        finally:
+            setup._RUN_CONFIGS[:] = before
+        self.assertTrue(cfg_path.with_name(cfg_path.name + ".bak").is_file())
+
+    def test_write_run_script_makes_the_folder(self):
+        with unittest.mock.patch.object(setup, "_CONTROL_HOME", self.folder):
+            script = setup.write_run_script("inkling-2-mini-sq-15", self.folder / "strata-x.json", 8080)
+        self.assertTrue(script.is_file())
+        self.assertEqual(script.parent, self.folder)
 
 
 if __name__ == "__main__":

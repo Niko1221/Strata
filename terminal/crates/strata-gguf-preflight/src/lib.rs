@@ -12,8 +12,13 @@ use std::path::{Path, PathBuf};
 pub const MAX_HEADER_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_METADATA_KEYS: u64 = 4096;
 pub const MAX_STRING_BYTES: u64 = 1024 * 1024;
-pub const MAX_ARRAY_ITEMS: u64 = 500_000;
+// The real bound is MAX_HEADER_BYTES: every byte the reader consumes counts against it, so a hostile file cannot make this read more than
+// 64 MiB or hold more than a few bytes in memory. MAX_ARRAY_ITEMS only caps the work (one loop step per string), and is set well above the
+// biggest real arrays: NemoChonk's `tokenizer.ggml.merges` has 532,391 entries and Gemma 4's has 514,906 (#10225, #10226); 500,000 refused both.
+pub const MAX_ARRAY_ITEMS: u64 = 2_000_000;
 pub const MAX_TENSORS: u64 = 100_000;
+/// The least a string array element takes: its u64 length.
+const STRING_HEADER_BYTES: u64 = 8;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreflightError {
@@ -276,6 +281,8 @@ impl<R: Read + Seek> BoundedReader<R> {
                     ));
                 }
                 if elem_type == 8 {
+                    // a string array needs at least 8 bytes per element: one that cannot fit in what is left is refused before any loop step
+                    self.check_avail(count * STRING_HEADER_BYTES)?;
                     for _ in 0..count {
                         self.string(false)?;
                     }
@@ -642,5 +649,151 @@ mod tests {
             err.message,
             "single-tensor GGUF shard has unexplained trailing bytes"
         );
+    }
+
+    // #10225, #10226: NemoChonk has 532,391 `tokenizer.ggml.merges` and Gemma 4 has 514,906 (and 262,144 tokens); the old cap was 500,000.
+    const NEMOCHONK_MERGES: u64 = 532_391;
+    const GEMMA4_MERGES: u64 = 514_906;
+    const GEMMA4_TOKENS: u64 = 262_144;
+
+    fn string_array(count: u64, element: &str) -> Vec<u8> {
+        let mut v = Vec::new();
+        v.extend_from_slice(&8u32.to_le_bytes());
+        v.extend_from_slice(&count.to_le_bytes());
+        for _ in 0..count {
+            push_str(&mut v, element);
+        }
+        v
+    }
+
+    /// A GGUF v3 shard with the given (key, array bytes) metadata, a general.architecture, and one Q2_0-sized expert tensor (64 elements, 18 bytes).
+    fn gguf_with_arrays(arrays: &[(&str, Vec<u8>)]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"GGUF");
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        buf.extend_from_slice(&1u64.to_le_bytes());
+        buf.extend_from_slice(&((arrays.len() + 1) as u64).to_le_bytes());
+        push_str(&mut buf, "general.architecture");
+        buf.extend_from_slice(&8u32.to_le_bytes());
+        push_str(&mut buf, "nemochonk");
+        for (key, value) in arrays {
+            push_str(&mut buf, key);
+            buf.extend_from_slice(&9u32.to_le_bytes());
+            buf.extend_from_slice(value);
+        }
+        push_str(&mut buf, "blk.0.ffn_gate_exps.weight");
+        buf.extend_from_slice(&1u32.to_le_bytes());
+        buf.extend_from_slice(&64u64.to_le_bytes());
+        buf.extend_from_slice(&2u32.to_le_bytes()); // Q4_0: 32 elements per 18-byte block, so 64 elements are 36 bytes
+        buf.extend_from_slice(&0u64.to_le_bytes());
+        let aligned = buf.len().div_ceil(32) * 32;
+        buf.resize(aligned + 36, 0);
+        buf
+    }
+
+    fn inspect_bytes(name: &str, data: &[u8]) -> Result<PreflightReport, PreflightError> {
+        let p = temp_path(name);
+        File::create(&p).unwrap().write_all(data).unwrap();
+        let out = inspect_metadata(&p);
+        let _ = fs::remove_file(&p);
+        out
+    }
+
+    #[test]
+    fn nemochonk_merges_pass() {
+        let data = gguf_with_arrays(&[
+            ("tokenizer.ggml.tokens", string_array(131_072, "t")),
+            ("tokenizer.ggml.merges", string_array(NEMOCHONK_MERGES, "a b")),
+        ]);
+        let rep = inspect_bytes("nemochonk_merges", &data).unwrap();
+        assert!(rep.tokenizer_merges_present);
+        assert!(rep.tokenizer_tokens_present);
+        assert_eq!(rep.tensor_count_scanned, 1);
+        assert!(rep.payload_extent_valid);
+    }
+
+    #[test]
+    fn gemma4_merges_and_262144_tokens_pass() {
+        let data = gguf_with_arrays(&[
+            ("tokenizer.ggml.tokens", string_array(GEMMA4_TOKENS, "t")),
+            ("tokenizer.ggml.merges", string_array(GEMMA4_MERGES, "a b")),
+        ]);
+        let rep = inspect_bytes("gemma4_merges", &data).unwrap();
+        assert!(rep.tokenizer_merges_present);
+        assert_eq!(rep.architecture.as_deref(), Some("nemochonk"));
+    }
+
+    #[test]
+    fn array_at_the_cap_passes_and_one_over_is_refused() {
+        assert!(MAX_ARRAY_ITEMS > NEMOCHONK_MERGES && MAX_ARRAY_ITEMS > GEMMA4_MERGES);
+        let at = gguf_with_arrays(&[("tokenizer.ggml.merges", string_array(MAX_ARRAY_ITEMS, "a b"))]);
+        assert!(inspect_bytes("cap_at", &at).unwrap().tokenizer_merges_present);
+        let over = gguf_with_arrays(&[("tokenizer.ggml.merges", string_array(MAX_ARRAY_ITEMS + 1, "a b"))]);
+        let err = inspect_bytes("cap_over", &over).unwrap_err();
+        assert_eq!(err.message, "GGUF metadata array exceeds the inspection limit");
+    }
+
+    #[test]
+    fn hostile_counts_are_refused_without_reading_on() {
+        for count in [u64::MAX, 1u64 << 40, MAX_ARRAY_ITEMS + 1] {
+            for elem_type in [8u32, 4, 7] {
+                let mut value = Vec::new();
+                value.extend_from_slice(&elem_type.to_le_bytes());
+                value.extend_from_slice(&count.to_le_bytes());
+                let data = gguf_with_arrays(&[("tokenizer.ggml.merges", value)]);
+                let err = inspect_bytes("hostile_count", &data).unwrap_err();
+                assert_eq!(err.message, "GGUF metadata array exceeds the inspection limit");
+            }
+        }
+    }
+
+    #[test]
+    fn a_count_the_file_cannot_hold_is_refused_before_the_loop() {
+        // 1,900,000 string entries are under the count cap but need 15 MB at least; the file has three of them
+        let mut value = Vec::new();
+        value.extend_from_slice(&8u32.to_le_bytes());
+        value.extend_from_slice(&1_900_000u64.to_le_bytes());
+        for _ in 0..3 {
+            push_str(&mut value, "a b");
+        }
+        let data = gguf_with_arrays(&[("tokenizer.ggml.merges", value)]);
+        let err = inspect_bytes("count_too_big_for_file", &data).unwrap_err();
+        assert_eq!(err.message, "GGUF metadata exceeds the bounded inspection limit");
+    }
+
+    #[test]
+    fn a_scalar_array_past_the_file_is_refused() {
+        // 1,900,000 u64 values are 15 MB; the file does not hold them
+        let mut value = Vec::new();
+        value.extend_from_slice(&10u32.to_le_bytes());
+        value.extend_from_slice(&1_900_000u64.to_le_bytes());
+        let data = gguf_with_arrays(&[("tokenizer.ggml.merges", value)]);
+        let err = inspect_bytes("scalar_past_file", &data).unwrap_err();
+        assert_eq!(err.message, "GGUF metadata exceeds the bounded inspection limit");
+    }
+
+    #[test]
+    fn strings_past_the_header_byte_budget_are_refused() {
+        // 65 strings of 1 MiB each pass the count cap but not the 64 MiB header budget, and the file is read only up to that budget
+        let mut value = Vec::new();
+        value.extend_from_slice(&8u32.to_le_bytes());
+        value.extend_from_slice(&65u64.to_le_bytes());
+        for _ in 0..65 {
+            value.extend_from_slice(&MAX_STRING_BYTES.to_le_bytes());
+            value.resize(value.len() + MAX_STRING_BYTES as usize, b'x');
+        }
+        let data = gguf_with_arrays(&[("tokenizer.ggml.merges", value)]);
+        let err = inspect_bytes("strings_past_budget", &data).unwrap_err();
+        assert_eq!(err.message, "GGUF metadata exceeds the bounded inspection limit");
+    }
+
+    #[test]
+    fn a_nested_array_type_is_still_unsupported() {
+        let mut value = Vec::new();
+        value.extend_from_slice(&9u32.to_le_bytes());
+        value.extend_from_slice(&1u64.to_le_bytes());
+        let data = gguf_with_arrays(&[("tokenizer.ggml.merges", value)]);
+        let err = inspect_bytes("nested", &data).unwrap_err();
+        assert_eq!(err.message, "GGUF metadata has an unsupported array type");
     }
 }
