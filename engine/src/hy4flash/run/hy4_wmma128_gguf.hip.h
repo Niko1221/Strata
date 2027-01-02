@@ -48,6 +48,8 @@ struct HipV2Stats {
     std::atomic<uint64_t> hip_graph_replays{0};
     std::atomic<uint64_t> async_promo_swaps{0};
     std::atomic<uint64_t> vc_reclaims{0};
+    std::atomic<uint64_t> hyb_doorbell_steps{0};
+    std::atomic<uint64_t> hyb_doorbell_rings{0};
 };
 
 inline HipV2Stats& hip_v2_stats() {
