@@ -332,6 +332,29 @@ bool Engine::load_dmtp(const std::string& path) {
     if (!d_amax_id) { d_amax_id = dalloc<int32_t>(64); d_amax_val = dalloc<float>(64); }
     m.dcut = acfg.dcut;
     m.loaded = true;
+    if (m.mtp_graphs_on) {
+        // Pre-capture all 4 fixed-pointer MTP step graphs at load time (eliminates prompt-1 capture stalls).
+        m.h_ring_meta->pos = 0;
+        m.h_ring_meta->pos_lo = 0;
+        m.h_ring_meta->n_tiles = m.proxy_tiles;
+        m.h_ring_meta->pad = 0;
+        CK(cudaMemcpyAsync(m.d_ring_meta, m.h_ring_meta, sizeof(ncx::MtpRingMeta), cudaMemcpyHostToDevice, st));
+        CK(cudaStreamSynchronize(st));
+        const bf16* ins[4]  = {m.h_prev, nullptr, m.out,   m.out_b};
+        bf16*       outs[4] = {m.out,    m.out,   m.out_b, m.out};
+        const bool  reus[4] = {false,    true,    false,   false};
+        cudaGraphExec_t* ges[4] = {&m.g_step0, &m.g_reuse, &m.g_chain_ab, &m.g_chain_ba};
+        for (int s = 0; s < 4; ++s) {
+            if (!*ges[s]) {
+                cudaGraph_t g = nullptr;
+                CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+                mtp_step_graph_body(ins[s], outs[s], reus[s]);
+                CK(cudaStreamEndCapture(st, &g));
+                CK(cudaGraphInstantiate(ges[s], g, 0));
+                CK(cudaGraphDestroy(g));
+            }
+        }
+    }
     size_t fb_after = 0, tb_after = 0;
     ncx_mem_info(&fb_after, &tb_after);
     const double mtp_delta_mib = ((double)(tb_after - fb_after) - (double)used_before) / 1048576.0;
