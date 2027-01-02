@@ -1314,6 +1314,25 @@ def prefill_yield_limit(value: str | None) -> int:
     return limit if limit >= 0 else 2
 
 
+_MUSE_CONTEXT_FLAGS = ("--ctx", "--max-context", "--capacity")
+
+
+def _muse_initial_max_context(args: list[str]) -> int:
+    """Parse Glimmer's context flag before READY arrives; matches glimmer_main.cpp last-flag-wins order (#13170)."""
+    found: int | None = None
+    i = 0
+    while i < len(args):
+        if str(args[i]) in _MUSE_CONTEXT_FLAGS and i + 1 < len(args):
+            try:
+                found = int(args[i + 1])
+            except (TypeError, ValueError):
+                pass
+            i += 2
+            continue
+        i += 1
+    return found if found is not None else 4096
+
+
 class StrataEngine:
     """The resident engine: `strata --serve` reads `GEN <max_new> <ids>` lines and streams `T <id>` lines, then
     `DONE ...`.  Requests are serialized by the service's FIFO, so one pipe is enough.
@@ -1391,7 +1410,10 @@ class StrataEngine:
         self.proc, self.pump, self.log = None, None, None
         self.ended, self.unloaded = True, True
         ctx_flag = "--max-context" if "--max-context" in args else "--max-ctx" if "--max-ctx" in args else "--context"
-        self.max_context = int(args[args.index(ctx_flag) + 1]) if ctx_flag in args else 4096
+        if self.muse_engine:
+            self.max_context = _muse_initial_max_context(args)
+        else:
+            self.max_context = int(args[args.index(ctx_flag) + 1]) if ctx_flag in args else 4096
         self.tail_role_token = inkling_dialect.tail_role_token_of(args)   # the engine's --tail-role-token (-1: none): where its prompt checkpoint sits (_slot_prefix)
         self.can_stop = False           # the engine honours a STOP line mid-request (READY <ctx> stop)
         self.can_hold = False            # the engine takes GEN hold=N:ID (READY <ctx> ... hold)
