@@ -928,8 +928,79 @@ void set_bw_experts(bool on) {
     g_bw_x2 = std::getenv("NCX_BW_X2") ? std::atoi(std::getenv("NCX_BW_X2")) : 1;
 #endif
 }
+#if !defined(STRATA_USE_HIP)
+// Cleanroom GPU inverse of repack_mxfp4_w2_colmajor: [6x128x2176 B] -> row-major MXFP4 [768x2048 B | 768x128 B].
+// 8 groups/CTA (17 KiB SMEM) gives coalesced reads + 128 B nibble / 8 B scale writes, batched up to 4 experts.
+struct W2PtrBatch4 { uint8_t* p[4]; };
+
+__global__ void __launch_bounds__(256) k_unrepack_w2_col2row_batch(W2PtrBatch4 ptrs, uint8_t* __restrict__ tmp_base) {
+    constexpr size_t W2_BYTES = 6u * 128u * 2176u;
+    const int rs = blockIdx.x >> 4, b0 = (blockIdx.x & 15) * 8, tid = threadIdx.x;
+    const uint8_t* __restrict__ src_col = ptrs.p[blockIdx.y];
+    uint8_t* __restrict__ dst_row = tmp_base + (size_t)blockIdx.y * W2_BYTES;
+    __shared__ __align__(16) uint8_t sm_nib[8 * 2048];
+    __shared__ __align__(16) uint8_t sm_sc[8 * 128];
+
+    const int g_idx = tid >> 5, lane = tid & 31;
+    const uint8_t* grp = src_col + ((size_t)rs * 128u + (size_t)(b0 + g_idx)) * 2176u;
+    #pragma unroll
+    for (int c = 0; c < 4; ++c) {
+        const int bo = (c * 32 + lane) * 16;
+        *reinterpret_cast<uint4*>(sm_nib + g_idx * 2048 + bo) = *reinterpret_cast<const uint4*>(grp + bo);
+    }
+    *reinterpret_cast<uint32_t*>(sm_sc + g_idx * 128 + lane * 4) = *reinterpret_cast<const uint32_t*>(grp + 2048u + lane * 4);
+    __syncthreads();
+
+    const int gb = tid & 7, r_in_pass = tid >> 3;
+    const uint8_t* sm_g = sm_nib + gb * 2048;
+    #pragma unroll
+    for (int pass = 0; pass < 4; ++pass) {
+        const int r_loc = pass * 32 + r_in_pass, off = ((r_loc & 64) >> 1) | (r_loc & 31), sh = (r_loc & 32) ? 4 : 0;
+        uint32_t w[4];
+        #pragma unroll
+        for (int wi = 0; wi < 4; ++wi) {
+            uint32_t pack = 0;
+            #pragma unroll
+            for (int bj = 0; bj < 4; ++bj) {
+                const int k2 = wi * 4 + bj;
+                pack |= ((((uint32_t)sm_g[(2 * k2) * 64 + off] >> sh) & 0x0Fu) |
+                         ((((uint32_t)sm_g[(2 * k2 + 1) * 64 + off] >> sh) & 0x0Fu) << 4)) << (8 * bj);
+            }
+            w[wi] = pack;
+        }
+        *reinterpret_cast<uint4*>(dst_row + (size_t)(rs * 128 + r_loc) * 2048u + (size_t)(b0 + gb) * 16u) = make_uint4(w[0], w[1], w[2], w[3]);
+    }
+    if (tid < 128) {
+        uint32_t s0 = (uint32_t)sm_sc[tid] | ((uint32_t)sm_sc[128 + tid] << 8) | ((uint32_t)sm_sc[256 + tid] << 16) | ((uint32_t)sm_sc[384 + tid] << 24);
+        uint32_t s1 = (uint32_t)sm_sc[512 + tid] | ((uint32_t)sm_sc[640 + tid] << 8) | ((uint32_t)sm_sc[768 + tid] << 16) | ((uint32_t)sm_sc[896 + tid] << 24);
+        *reinterpret_cast<uint2*>(dst_row + (size_t)768u * 2048u + (size_t)(rs * 128 + tid) * 128u + (size_t)b0) = make_uint2(s0, s1);
+    }
+}
+
+__global__ void k_copy_w2_u4_batch(const uint8_t* __restrict__ tmp_base, W2PtrBatch4 ptrs) {
+    constexpr size_t W2_BYTES = 6u * 128u * 2176u;
+    constexpr int n = (int)(W2_BYTES / 16u);
+    const uint4* s = reinterpret_cast<const uint4*>(tmp_base + (size_t)blockIdx.y * W2_BYTES);
+    uint4* d = reinterpret_cast<uint4*>(ptrs.p[blockIdx.y]);
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) d[i] = s[i];
+}
+#endif
+
 void set_expert_rows(int t) { g_cur_T = t; }
 void set_expert_shapes(int w1r, int w2p, int int8) { g_w1r = w1r; g_w2p = w2p; g_expert_int8 = int8; }
+void launch_unrepack_w2_col2row_batch(uint8_t* const* w2_devs, int count, uint8_t* w2_tmp, cudaStream_t st) {
+#if !defined(STRATA_USE_HIP)
+    for (int off = 0; off < count; off += 4) {
+        const int n = (count - off < 4) ? (count - off) : 4;
+        W2PtrBatch4 b{};
+        for (int i = 0; i < n; ++i) b.p[i] = w2_devs[off + i];
+        k_unrepack_w2_col2row_batch<<<dim3(96, n), 256, 0, st>>>(b, w2_tmp);
+        k_copy_w2_u4_batch<<<dim3(128, n), 256, 0, st>>>(w2_tmp, b);
+    }
+#else
+    (void)w2_devs; (void)count; (void)w2_tmp; (void)st;
+#endif
+}
 void launch_expert_prep(const __nv_bfloat16* z, int T, ExpertScratch& sc, cudaStream_t st) {
     sc.z = z;  // the latent transform now happens inside the w1 kernel (no separate launch)
 }

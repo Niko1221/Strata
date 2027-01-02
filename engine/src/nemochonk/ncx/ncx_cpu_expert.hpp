@@ -14,17 +14,24 @@
 namespace ncx {
 
 static constexpr uint16_t NCX_CPUX_FLAG_IMMUTABLE_W1 = 4;  // caller guarantees slab W1 storage stays immutable until pool teardown (eligible for R4 cache)
+static constexpr uint16_t NCX_CPUX_FLAG_W2_COL = 8;        // w2 is MXFP4 col-major blocked via repack_mxfp4_w2_colmajor
 
 struct NcxCpuExpertJob {
     const uint8_t* slab;  // w1 at +0, w2 at +w2off (or w2_ptr when non-null)
     uint32_t w2off;
     uint8_t c1, c2;
-    uint16_t flags;       // EFFECTIVE flags: bit0 w1 FWHT128-rotated, bit1 w2 rotated, bit2 NCX_CPUX_FLAG_IMMUTABLE_W1
+    uint16_t flags;       // EFFECTIVE flags: bit0 w1 FWHT128-rotated, bit1 w2 rotated, bit2 IMMUTABLE_W1, bit3 W2_COL
     const float* z;       // [768] plain latent
     const float* zh;      // [768] H-transformed copy, may be null (then computed here)
     float* y;             // [768] out (not scaled by the router weight)
     const uint8_t* w2_ptr = nullptr;
 };
+
+// In-place cleanroom repack of an unrotated [768, 4096] MXFP4 w2 matrix (1,671,168 bytes) into
+// cache-line-aligned column-major blocked layout (6 strips of 128 rows x 128 groups of 32 cols,
+// each group = 32 x 64B columns + 128B E8M0 scales = 2,176 bytes; identical total byte count).
+// Enables zero-copy, lossless ~85% ReLU^2 zero-column skipping on CPU AVX2.
+void repack_mxfp4_w2_colmajor(uint8_t* w2);
 
 class NcxCpuExpertPool {
 public:

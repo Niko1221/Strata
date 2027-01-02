@@ -57,6 +57,22 @@ using RowsDotFn = void (*)(const Tables& T, int code, const uint8_t* base, int r
 void rows_dot_scalar(const Tables& T, int code, const uint8_t* base, int rows, int K, int r0, int nrows, const float* x,
                      float* out);
 
+// Column-major blocked MXFP4 w2 ([768, 4096], 6 strips of 128 rows x 128 groups of 32 cols) with exact zero-column skip.
+// Computes rows [strip*128, strip*128+128) over scale-groups [b0, b1).
+using W2ColFn = void (*)(const Tables& T, const uint8_t* w2_col, int strip, int b0, int b1, const float* x, float* out128);
+using W2ColMFn = void (*)(const Tables& T, const uint8_t* w2_col, int strip, int b0, int b1, const float* const* xs, int M,
+                          float* const* outs128);
+void w2_col_scalar(const Tables& T, const uint8_t* w2_col, int strip, int b0, int b1, const float* x, float* out128);
+inline void w2_col_m_scalar(const Tables& T, const uint8_t* w2_col, int strip, int b0, int b1, const float* const* xs, int M,
+                            float* const* outs128) {
+    for (int m = 0; m < M; ++m) w2_col_scalar(T, w2_col, strip, b0, b1, xs[m], outs128[m]);
+}
+#if defined(NCX_CPUX_HAVE_X86)
+void w2_col_avx2(const Tables& T, const uint8_t* w2_col, int strip, int b0, int b1, const float* x, float* out128);
+void w2_col_m_avx2(const Tables& T, const uint8_t* w2_col, int strip, int b0, int b1, const float* const* xs, int M,
+                   float* const* outs128);
+#endif
+
 // 128-element post-processing: mode bit0 = clamped relu^2 (relu(16 tanh(h/16))^2), bit1 = normalised FWHT128 after it
 using Post128Fn = void (*)(float* h, int mode);
 void post128_scalar(float* h, int mode);
