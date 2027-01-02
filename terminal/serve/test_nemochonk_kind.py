@@ -6,6 +6,7 @@ import subprocess
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 TERMINAL = Path(__file__).resolve().parents[1]
 if str(TERMINAL) not in sys.path:
@@ -27,6 +28,9 @@ class KindTest(unittest.TestCase):
         self._ram_now = K._ram_now
         K._ram_now = lambda: (0.0, 0.0)
         self.addCleanup(lambda: setattr(K, "_ram_now", self._ram_now))
+        card = mock.patch.object(K, "_card_gib", return_value=None)      # nor is --vram-gib, made from this PC's card and desktop session
+        card.start()
+        self.addCleanup(card.stop)
 
     def test_detection(self):
         self.assertTrue(K.is_nemochonk({"arch": "nemochonk"}) and K.is_nemochonk({"exe": "component:strata-nemochonk"}) and K.is_nemochonk({"exe": "C:\\x\\strata-nemochonk.exe"}))
