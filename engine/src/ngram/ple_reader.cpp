@@ -634,6 +634,14 @@ bool PleReader::collect(Ticket t, std::string& err) {
     return true;
 }
 
+bool PleReader::done(Ticket t) const {
+    Impl& m = *impl_;
+    if (!m.threaded) return true;
+    std::lock_guard<std::mutex> lk(m.mu);
+    const auto it = m.tickets.find(t.id);
+    return it == m.tickets.end() || it->second.pending == 0 || !m.error.empty();
+}
+
 void PleReader::set_keepalive(double period_ms, double window_s) {
     Impl& m = *impl_;
     {

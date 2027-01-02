@@ -48,6 +48,7 @@
 #include <chrono>
 #include <functional>
 #include <map>
+#include <mutex>
 #include <cstdint>
 #include <string>
 #include <utility>
@@ -836,6 +837,9 @@ private:
     std::vector<uint32_t> pl_ple_rows_;   ///< the window's PLE rows (T x PLE_N_HEADS), gathered when layer 0 is served
     std::vector<uint32_t> batch_ple_rows_;  ///< deferred single-stage batch gather, owned until its graph reaches layer 1
     bool batch_ple_pending_ = false;
+    std::mutex batch_ple_mu_;       ///< the next two, and every raise of the n-gram flag: two threads may serve one window
+    bool batch_ple_wait_ = false;   ///< a layer split's window runs already, its rows are still to come (batch_serve)
+    std::string batch_ple_err_;
     bool capture_commit_batch(const int* rows, int S, int hbase, std::string& err);
     bool stage_batch(const int* rows, int S, int hbase, const int32_t* tokens, const int64_t* pos, std::string& err,
                      bool allow_ple_overlap = false);

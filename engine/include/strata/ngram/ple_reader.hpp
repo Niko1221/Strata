@@ -71,6 +71,8 @@ public:
 
     /// Block until every row of the ticket is in `out_raw`. Returns false on an I/O error (message in `err`).
     bool collect(Ticket t, std::string& err);
+    /// True when `collect` would not wait for the SSD (without the I/O thread always: `collect` does the reading then).
+    bool done(Ticket t) const;
 
     /// Keep the SSD awake while the table is in use (io_thread mode only; call after `open`): when no read has
     /// gone out for `period_ms`, the worker reads one page of the table, until `window_s` after the last `issue`.
