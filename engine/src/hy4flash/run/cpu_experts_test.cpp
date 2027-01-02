@@ -4,6 +4,9 @@
 //          bench   T = 1,4,8,64 timing, 16 experts/token, nlayers fully resident; DRAM read ceiling
 //          stress  ~10% random residency over all layers, unresident / invalid pairs must be skipped
 #ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
 #include <psapi.h>
 #include "hy4_io.h"
@@ -755,7 +758,16 @@ static int test_rawio(const std::string& path, double block_mb, int qd, bool rnd
                 bytes.load() / dt / 1e9, ops.load() / dt, dt);
     return 0;
 #else
-    const int fd = ::open(path.c_str(), O_RDONLY | (direct ? O_DIRECT : 0));
+    int flags = O_RDONLY;
+    if (direct) {
+#ifdef O_DIRECT
+        flags |= O_DIRECT;
+#else
+        std::fprintf(stderr, "coldio direct requires O_DIRECT on this platform. Use buffered instead.\n");
+        return 1;
+#endif
+    }
+    const int fd = ::open(path.c_str(), flags);
     if (fd < 0) { std::printf("open failed (%s)\n", direct ? "O_DIRECT" : "buffered"); return 1; }
     const off_t fsize = lseek(fd, 0, SEEK_END);
     const size_t blk = ((size_t)(block_mb * 1048576.0) + 4095) & ~(size_t)4095;
