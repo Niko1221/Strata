@@ -33,6 +33,7 @@ import threading
 import time
 import uuid
 
+from serve import tool_turns
 from serve.frontend import Event, WRITTEN_CALLS, _late_system_to_user, _name_tool_results, _parts_of, cut_arguments, declared_parameters, effort_kwargs, safe_json_dumps
 
 ENCRYPTED_PREFIX = "strata.r1:"                   # our own reasoning replay strings; others' are ignored
@@ -362,6 +363,7 @@ def _order_tool_results(messages):
         order = [c.get("_call_id") for c in prev.get("tool_calls") or []]
         rank = {cid: k for k, cid in enumerate(order) if cid}
         messages[i:j] = sorted(messages[i:j], key=lambda m: rank.get(m.get("_call_id"), len(order)))
+        tool_turns.mark_paired(prev, messages[i:j])
         i = j
     for m in messages:
         m.pop("_call_id", None)

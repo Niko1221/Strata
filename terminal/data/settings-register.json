@@ -119271,6 +119271,17 @@
    "where": {
     "terminal/serve/server.py": "STRATA_Q4_TAIL_EFFORT"
    }
+  },
+  {
+   "name": "STRATA_TOOL_TURN_RESTORE",
+   "kind": "env",
+   "family": "all",
+   "status": "opt-in",
+   "default": "0",
+   "note": "1 renders a history's merged assistant turn (several tool calls in one message) as the separate steps this server wrote, when its record of its own replies proves them, so the conversation cache is hit; anything unproven is rendered as sent",
+   "where": {
+    "terminal/serve/tool_turns.py": "STRATA_TOOL_TURN_RESTORE"
+   }
   }
  ]
 }
