@@ -28,6 +28,7 @@ PLAIN = {
     "--spec": "How many words the draft layer guesses ahead to speed up answers.",
     "--spec-min-p": "How sure the draft layer must be before a guess is used.",
     "--mtp": "The draft layer that makes answers faster.",
+    "--draft-model": "Path to the draft model or pack file used with --draft.",
     "--pack": "The folder with the model's prepared data.",
     "--native": "The model file.",
     "--ple-gguf": "The model file that holds the word-embedding table.",
@@ -111,8 +112,8 @@ def parse_help(text: str) -> list[Param]:
             current.description += " " + line.strip()
         elif not line.strip():
             current = None
-    # #11256 / #12784: shipped main `strata` / `q4_lite` engines parse these flags even when `--help`
-    # omits them (or only mentions them inline under `--vram-elastic` / `--conversation-cache-mib`).
+    # #11256 / #12784 / #13338: shipped main `strata` / `q4_lite` engines parse these flags even when `--help`
+    # omits them (or only mentions them inline under `--vram-elastic` / `--conversation-cache-mib` / `--draft`).
     if "--vram-elastic" in params:
         for flag, meta in (("--vram-reserve-mib", "MIB"), ("--vram-reserve-later-mib", "MIB"), ("--vram-segment-mib", "MIB")):
             params.setdefault(flag, Param(name=flag, kind="flag", metavar=meta, description=PLAIN[flag]))
@@ -125,6 +126,8 @@ def parse_help(text: str) -> list[Param]:
             ("--conversation-spill-idle-s", "S"),
         ):
             params.setdefault(flag, Param(name=flag, kind="flag", metavar=meta, description=PLAIN[flag]))
+    if "--draft" in params:
+        params.setdefault("--draft-model", Param(name="--draft-model", kind="flag", metavar="PACK", description=PLAIN["--draft-model"]))
     for p in params.values():
         p.description = re.sub(r"\s+", " ", p.description).strip()
         p.experimental = bool(_EXPERIMENTAL.search(p.description))

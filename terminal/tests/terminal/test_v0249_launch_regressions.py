@@ -1,7 +1,8 @@
-"""Regression tests for v0.2.48 -> v0.2.49 TUI `strata launch` regressions (#12789, #12784, #12792)."""
+"""Regression tests for v0.2.48 -> v0.2.49 TUI `strata launch` regressions (#12789, #12784, #12792, #13338)."""
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import sys
 import tempfile
@@ -176,6 +177,95 @@ class TestSetFlags12784(unittest.TestCase):
         final_args = qwen4_kind.conversation_spill_args(cfg, argv, takes_flag=lambda _f: True)
         self.assertNotIn("--conversation-spill-dir", final_args)
         self.assertNotIn("--conversation-spill-persist", final_args)
+
+
+class TestDraftModelFlag13338(unittest.TestCase):
+    """#13338: carried-forward Flash-Next engines list `--draft-model` only inline under `--draft`."""
+
+    FAKE_HELP = (
+        "Usage: strata [options]\n"
+        "  --draft mtp|dflash2  the draft source (default mtp); dflash2 needs --draft-model PACK (tools/dflash2_pack.py)\n"
+        "  --max-context N      maximum context length\n"
+    )
+
+    def test_parse_help_and_known_flags_include_draft_model(self):
+        parsed = {p.name: p for p in params.parse_help(self.FAKE_HELP)}
+        self.assertIn("--draft-model", parsed)
+        self.assertEqual(parsed["--draft-model"].metavar, "PACK")
+        self.assertIn("--draft-model", params.known_flags())
+
+    def test_engine_flag_inventory_probes_inline_draft_model(self):
+        for accepted, expect_kept in ((True, True), (False, False)):
+            with self.subTest(accepted=accepted):
+                def fake_run(cmd, **_kw):
+                    m = mock.Mock()
+                    if "--help" in cmd:
+                        m.stdout = ""
+                        m.stderr = self.FAKE_HELP
+                    else:
+                        flag = cmd[-1]
+                        m.stdout = ""
+                        m.stderr = (
+                            f"{flag} needs a value"
+                            if (accepted and flag == "--draft-model")
+                            else f"unknown argument: {flag}"
+                        )
+                    return m
+
+                with mock.patch("subprocess.run", side_effect=fake_run), \
+                     mock.patch.object(tuning, "engine_command", side_effect=lambda p: [str(p)]), \
+                     mock.patch.object(tuning, "engine_env", return_value={}):
+                    inv = tuning.engine_flag_inventory(Path("/fake/strata"))
+                self.assertIsNotNone(inv)
+                self.assertEqual("--draft-model" in inv, expect_kept)
+                kept, notes = S.split_set_flags(
+                    {"--draft-model": "/packs/custom.pack"},
+                    ("--draft-model",),
+                    inv,
+                )
+                if expect_kept:
+                    self.assertEqual(notes, [])
+                    self.assertEqual(kept, {"--draft-model": "/packs/custom.pack"})
+                else:
+                    self.assertEqual(len(notes), 1)
+                    self.assertIn("--draft-model", notes[0])
+                    self.assertEqual(kept, {})
+
+    def test_build_config_keeps_set_draft_model_when_engine_accepts_it(self):
+        from tests.terminal.launch_support import HW_12, Home, catalog
+
+        def fake_run(cmd, **_kw):
+            m = mock.Mock()
+            if "--help" in cmd:
+                m.stdout = ""
+                m.stderr = self.FAKE_HELP
+            else:
+                flag = cmd[-1]
+                m.stdout = ""
+                m.stderr = f"{flag} needs a value" if flag == "--draft-model" else f"unknown argument: {flag}"
+            return m
+
+        events: list = []
+        with Home() as home:
+            base_path = home.base / "installed.json"
+            base_path.write_text(
+                '{"exe": "component:strata-engine", "arch": "qwen3.5", "args": ["--native", "q.gguf"]}',
+                encoding="utf-8",
+            )
+            extra = S.settings_from_pairs(["draft-model=/packs/custom.pack"])
+            s = S.LaunchSettings(name="draft-model-13338", extra=extra, set_keys=tuple(extra))
+            r = runner.Runner(s, catalog=catalog(HW_12), emit=lambda e: events.append(e))
+            with mock.patch("strata_control.engine_component.expand", return_value="/fake/strata"), \
+                 mock.patch("subprocess.run", side_effect=fake_run), \
+                 mock.patch.object(tuning, "engine_command", side_effect=lambda p: [str(p)]), \
+                 mock.patch.object(tuning, "engine_env", return_value={}):
+                r.build_config(base_path)
+            written = json.loads(Path(r.config_path).read_text(encoding="utf-8")) if r.config_path else {}
+        warns = [e.text for e in events if e.level == "warn"]
+        self.assertEqual(warns, [])
+        args = [str(a) for a in written.get("args") or []]
+        self.assertIn("--draft-model", args)
+        self.assertEqual(args[args.index("--draft-model") + 1], "/packs/custom.pack")
 
 
 class TestPreparedShaDiskCache12792(unittest.TestCase):
