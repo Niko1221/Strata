@@ -1026,13 +1026,15 @@ bool conversation_snapshot_sources_split(SavedConversation& meta, std::vector<Se
         conversation_checkpoint_join(part.gdn.data());
         captured.stage_images[k - 1].live = std::move(part);
     }
-    // The K/V sources are lazy: their reads happen during the file write and ride each pool's own device
-    // (conversation_kv_source's `device`).  Nothing was enqueued on any stage since its sync above.
+    // The K/V sources are lazy: their reads happen during the file write and ride each pool's own device.
+    // (0248 view adaptation: upstream #11316's conversation_kv_source dropped the fork-era trailing `device`
+    // parameter - the state captured from a carve already carries that carve's residency, and every stage was
+    // synchronized above before its source was built.  Nothing is enqueued on any stage since its sync.)
     for (size_t k = 0; k < sessions.size(); ++k) {
         const size_t layers = owned_qsa(*sessions[k]);
         for (size_t j = 0; j < layers; ++j)
-            if (!conversation_kv_source(out[at + j], owned(*sessions[k], j), g, upto, true, error, devices[k])) return false;
-        if (draft_of[k] && !conversation_kv_source(out[at + layers], *draft, g, upto, false, error, devices[k])) return false;
+            if (!conversation_kv_source(out[at + j], owned(*sessions[k], j), g, upto, true, error)) return false;
+        if (draft_of[k] && !conversation_kv_source(out[at + layers], *draft, g, upto, false, error)) return false;
         at += layers + (draft_of[k] ? 1 : 0);
     }
     meta = std::move(captured);

@@ -20,12 +20,16 @@
 using namespace strata::core;
 
 // ---- the link stubs (see the header comment): shared_kv_pool.o's CUDA entry points -------------
+// (0248 view ruling, WATERMARK family: in the device flavors this test links strata_engine, which supplies
+// every entry point for real and injects the hip_compat shim - local stubs would collide with that shim, so
+// they exist only for a CPU registration, where the link set has no engine library.  Never reached either way.)
 namespace {
 [[noreturn]] void stub_hit(const char* what) {
     std::fprintf(stderr, "FATAL: the CPU abort test reached a CUDA entry point (%s)\n", what);
     std::abort();
 }
 }  // namespace
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_USE_CUDA)
 extern "C" {
 cudaError_t cudaGetDevice(int* d) { stub_hit("cudaGetDevice"); }
 cudaError_t cudaSetDevice(int) { stub_hit("cudaSetDevice"); }
@@ -41,6 +45,7 @@ cudaError_t cudaMemcpyAsync(void*, const void*, size_t, cudaMemcpyKind, cudaStre
 }
 cudaError_t cudaMemset(void*, int, size_t) { stub_hit("cudaMemset"); }
 }
+#endif
 
 namespace {
 int checks = 0;

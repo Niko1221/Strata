@@ -297,34 +297,23 @@ if(STRATA_BUILD_CONVERSATION_TESTS)
   # the incremental-save watermark: pure host bookkeeping on SessionState, no device
   # (0248 view ruling, WATERMARK): the test includes session.hpp for the doorbell fields (kv_first_dirty,
   # session_gate_watermark), and session.hpp unconditionally includes <cuda_runtime.h> - the test therefore
-  # cannot compile in a CPU-only build, and session.hpp is upstream-owned.  The registration is confined to
-  # the device flavors, where the hip_compat shim resolves the include: the HIP-side gate runs the test with
-  # its fork-era coverage.  The test itself is untouched.
-  if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
-    add_executable(session_watermark_test src/core/session_watermark_test.cpp)
-    target_include_directories(session_watermark_test PRIVATE include)
-    add_test(NAME session_watermark_test COMMAND session_watermark_test)
-  endif()
+  # cannot compile in a CPU-only build, and session.hpp is upstream-owned.  The registration moved to the
+  # GPU-side conversation-tests block in cmake/strata_gpu_engine.cmake, where linking strata_engine provides
+  # the hip_compat wiring this include needs; the CPU block cannot supply it.  The test itself is untouched.
   # the session streaming staging: the pinned ring + the knob (injected allocator and join
   # hooks; a fake OS counts the calls, the segment-pool test's pattern)
   add_executable(session_stream_test src/core/session_stream_test.cpp src/core/session_stream.cpp)
   target_include_directories(session_stream_test PRIVATE include)
   add_test(NAME session_stream_test COMMAND session_stream_test)
   # The streaming restore's abort-to-watermark primitives (spec 2026-12-18-session-streaming §2):
-  # the mark capture/abort + the restore lifecycle, CPU-only.  The link set is session_restore_mark.cpp
+  # the mark capture/abort + the restore lifecycle.  The link set is session_restore_mark.cpp
   # (device-free by charter) + shared_kv_pool.cpp (the abort's shared_kv_truncate); the arena's
   # CUDA entry points are stubbed in the test itself — with a null binding they are never reached.
   # (0248 view ruling, WATERMARK family: the test and both link-set TUs include session.hpp, which
-  # unconditionally includes <cuda_runtime.h> - same wall as session_watermark_test, so the registration is
-  # confined to the device flavors where hip_compat resolves the include; the HIP-side gate keeps the fork-era
-  # coverage.  The test and its TUs are untouched; session_stream_admit_test - the device-free ladder TU -
-  # stays in the CPU block.)
-  if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
-    add_executable(session_stream_abort_test src/core/session_stream_abort_test.cpp
-                                                  src/core/session_restore_mark.cpp src/core/shared_kv_pool.cpp)
-    target_include_directories(session_stream_abort_test PRIVATE include)
-    add_test(NAME session_stream_abort_test COMMAND session_stream_abort_test)
-  endif()
+  # unconditionally includes <cuda_runtime.h> - same wall as session_watermark_test, so the registration
+  # moved to the GPU-side conversation-tests block in cmake/strata_gpu_engine.cmake, where linking
+  # strata_engine wires hip_compat and already compiles both link-set TUs.  The test and its TUs are
+  # untouched; session_stream_admit_test - the device-free ladder TU - stays in the CPU block.)
   # The streaming restore's RAM ladder (spec §3 / task 4): the admit boundary with the streaming
   # composition, the reclaim cascade running at most once per restore, and the refusal's wording.
   # The ladder's own TU keeps the abort test's link set (shared_kv_pool + the CUDA stubs) out.

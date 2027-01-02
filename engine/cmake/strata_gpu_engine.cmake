@@ -541,6 +541,19 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     set_tests_properties(expert_cache_slot_guard_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
   endif()
   if(STRATA_BUILD_CONVERSATION_TESTS)
+    # (0248 view ruling, WATERMARK family, moved from the CPU conversation-tests block in
+    # CMakeLists.txt: session.hpp unconditionally includes <cuda_runtime.h>; linking strata_engine
+    # brings the hip_compat wiring that wiring-less CPU registration lacked, and strata_engine
+    # already compiles session_restore_mark.cpp + shared_kv_pool.cpp - the abort test's whole link
+    # set - so both tests need only their own TU here.)
+    add_executable(session_watermark_test src/core/session_watermark_test.cpp)
+    target_link_libraries(session_watermark_test PRIVATE strata_engine)
+    add_test(NAME session_watermark_test COMMAND session_watermark_test)
+    set_tests_properties(session_watermark_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+    add_executable(session_stream_abort_test src/core/session_stream_abort_test.cpp)
+    target_link_libraries(session_stream_abort_test PRIVATE strata_engine)
+    add_test(NAME session_stream_abort_test COMMAND session_stream_abort_test)
+    set_tests_properties(session_stream_abort_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
     add_executable(conversation_snapshot_test src/core/conversation_snapshot_test.cpp)
     target_link_libraries(conversation_snapshot_test PRIVATE strata_engine)
     add_test(NAME conversation_snapshot_test COMMAND conversation_snapshot_test)

@@ -44,10 +44,12 @@ bool conversation_kv_verify(const ConversationKv& image, const QsaState& state, 
                             int64_t upto, bool include_index, uint64_t& fingerprint, std::string& error);
 // Disk save without a host copy: the layer's authoritative K/V as a streamed source (same bytes and metadata as
 // conversation_kv_save).  Caller synchronizes the device first and keeps the state untouched while it is read.
-// `device`: the device owning the pools - the streamed reads run on that device's private stream, the park
-// capture's discipline under a layer split (each stage passes its own card; the single-session callers stay on 0).
+// (0248 view ruling: upstream #11316's conversation_kv_source carries no `device` parameter - a state read
+// rides the residency of the state it was captured from, which the staged capture already respects.  The
+// fork-era trailing `int device = 0` declaration here had outlived its fork-era definition and bound every
+// call to a symbol the replayed core no longer defines.)
 bool conversation_kv_source(SessionKvSource& source, const QsaState& state, const ModelGeometry& g,
-                            int64_t upto, bool include_index, std::string& error, int device = 0);
+                            int64_t upto, bool include_index, std::string& error);
 // The bytes of each K/V part (k, v, k_scale, v_scale, pooled) a snapshot of `upto` tokens holds: no state read.
 bool conversation_kv_part_sizes(const QsaState& state, const ModelGeometry& g, int64_t upto, bool include_index,
                                 std::array<uint64_t, 5>& sizes, std::string& error);
