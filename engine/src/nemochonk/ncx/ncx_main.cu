@@ -3393,7 +3393,9 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
         ncx::set_expert_shapes(acfg.w1_rows_per_warp, 2, acfg.expert_int8 ? 1 : 0);
     }
     if (split_on()) {
-        if (pack.is_gguf) { std::fprintf(stderr, "--layer-split does not support GGUF files; use a .strata pack\n"); return false; }
+#if !defined(STRATA_USE_HIP)
+        if (pack.is_gguf) { std::fprintf(stderr, "--layer-split does not support GGUF files; use a .strata pack\n"); return false; }  // verified on the HIP build only so far
+#endif
         const int nb = (int)pack.layer_ids.size();
         if (stage_lb >= nb || stage_le >= nb) { std::fprintf(stderr, "--layer-split must be 1..%d for this model\n", nb - 1); return false; }
         std::fprintf(stderr, "[ncx] layer split: GPU %d runs blocks %d..%d of %d\n", dev, stage_lb, (stage_le < 0 ? nb : stage_le) - 1, nb);
@@ -4190,7 +4192,7 @@ void Engine::setup_experts() {
     uint32_t max_slab = 0;
     for (auto& x : pack.experts) max_slab = std::max(max_slab, x.bytes);
     tier.slot_bytes = max_slab;
-    tier.full = !peer && !tp_on() && !force_pool_for_elastic_kv && (n4 + (64ull << 20) <= avail);
+    tier.full = !peer && !tp_on() && !force_pool_for_elastic_kv && !(split_on() && pack.is_gguf) && (n4 + (64ull << 20) <= avail);  // a GGUF stage always uses the slot pool: its experts are not one contiguous range
     // the table of every slab (copied from pre-populated h_tab_meta)
     std::vector<ncx::ExpDesc> tab = h_tab_meta;
     if (tier.full) {
@@ -10913,9 +10915,6 @@ static int ncx_main_impl(int argc, char** argv) {
     if (split_k > 0) {
         const char* no = (cmd != "serve" && cmd != "bench" && cmd != "spec2" && cmd != "run") ? "another command than serve/bench/spec2/run" : peer_dev_arg != -1 ? "--peer-device" : !vision_pack.empty() ? "--vision"
                        : conv_cache_mib_arg > 0 ? "--conversation-cache-mib" : nullptr;
-#if defined(STRATA_USE_HIP)
-        no = "the HIP build";
-#endif
         if (no) { std::fprintf(stderr, "--layer-split does not support %s\n", no); return 2; }
     }
     if (!gpu_ids_arg.empty() || gpus_arg > 0) {
