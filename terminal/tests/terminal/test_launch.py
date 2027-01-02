@@ -1042,6 +1042,26 @@ class AccessRules(unittest.TestCase):
         self.assertNotIn(access.new_key(), access.mask_key(access.new_key()))
         self.assertEqual(access.mask_key(None), "off")
 
+    def test_tailscale_binds_tailnet_ip_and_loopback_not_all_interfaces(self):
+        """#12913: --access tailscale binds the tailnet IP plus 127.0.0.1, never 0.0.0.0."""
+        ts_up = {"installed": True, "running": True, "ip": "100.64.0.1", "name": "pc.tail.ts.net"}
+        ts_down = {"installed": True, "running": False, "ip": None, "name": None}
+        with mock.patch.object(access, "tailscale_status", return_value=ts_up):
+            self.assertEqual(access.host_for("tailscale"), "100.64.0.1")
+            self.assertEqual(access.extra_hosts_for("tailscale"), ["127.0.0.1"])
+            cfg = derive_config({"exe": "x", "args": []}, S.LaunchSettings(access="tailscale", port=8080), bool_flags=frozenset())
+            self.assertEqual(cfg["host"], "100.64.0.1")
+            self.assertEqual(cfg["extra_hosts"], ["127.0.0.1"])
+        with mock.patch.object(access, "tailscale_status", return_value=ts_down):
+            self.assertEqual(access.host_for("tailscale"), "127.0.0.1")
+            self.assertEqual(access.extra_hosts_for("tailscale"), [])
+            cfg = derive_config({"exe": "x", "args": [], "extra_hosts": ["127.0.0.1"]}, S.LaunchSettings(access="tailscale", port=8080), bool_flags=frozenset())
+            self.assertEqual(cfg["host"], "127.0.0.1")
+            self.assertNotIn("extra_hosts", cfg)
+        cfg_lan = derive_config({"exe": "x", "args": [], "extra_hosts": ["127.0.0.1"]}, S.LaunchSettings(access="lan", port=8080), bool_flags=frozenset())
+        self.assertEqual(cfg_lan["host"], "0.0.0.0")
+        self.assertNotIn("extra_hosts", cfg_lan)
+
     def test_private_ranges(self):
         for ip in ("10.1.2.3", "192.168.88.21", "172.16.0.9", "100.101.1.1"):
             self.assertTrue(access._is_private(ip), ip)

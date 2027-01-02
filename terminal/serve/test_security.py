@@ -493,6 +493,45 @@ class BearerAndApiKeyAuth(unittest.TestCase):
             httpd.shutdown()
             httpd.server_close()
 
+    def test_extra_hosts_binds_secondary_address_and_cleans_up(self):
+        """#12913: serve(..., extra_hosts=...) binds secondary addresses on the same port and shuts them down cleanly."""
+        tok = ByteTokenizer()
+        svc = Service(MockEngine(tok, "</think>\n\nok", max_context=4096), tok,
+                      ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        # Try real dual-stack loopback (::1 + 127.0.0.1); skip secondary bind assertion only if IPv6 loopback is unavailable.
+        try:
+            probe = Server(("::1", 0), BaseHTTPRequestHandler)
+            probe.server_close()
+            has_ipv6 = True
+        except OSError:
+            has_ipv6 = False
+        if has_ipv6:
+            httpd = serve(svc, host="127.0.0.1", port=0, extra_hosts=["::1"])
+            port = httpd.server_address[1]
+            try:
+                self.assertEqual(len(httpd.extra_servers), 1)
+                for target in ("127.0.0.1", "::1"):
+                    c = http.client.HTTPConnection(target, port, timeout=10)
+                    try:
+                        c.request("GET", "/v1/models")
+                        r = c.getresponse()
+                        r.read()
+                        self.assertEqual(r.status, 200, target)
+                    finally:
+                        c.close()
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+        # Wildcard host skips extra_hosts so binding 0.0.0.0 + 127.0.0.1 never collides.
+        svc2 = Service(MockEngine(tok, "</think>\n\nok", max_context=4096), tok,
+                       ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        httpd2 = serve(svc2, host="0.0.0.0", port=0, extra_hosts=["127.0.0.1"])
+        try:
+            self.assertEqual(httpd2.extra_servers, [])
+        finally:
+            httpd2.shutdown()
+            httpd2.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

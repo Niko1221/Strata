@@ -1330,7 +1330,13 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
     into engine flags); None: everything the person saved."""
     from strata_control import arg_layers, tune_knobs
     cfg = json.loads(json.dumps(base))
-    cfg["host"] = acc.host_for(s.access, s.listen)
+    host = acc.host_for(s.access, s.listen)
+    cfg["host"] = host
+    extra_hosts = acc.extra_hosts_for(s.access, s.listen, host=host)
+    if extra_hosts:
+        cfg["extra_hosts"] = extra_hosts
+    else:
+        cfg.pop("extra_hosts", None)
     cfg["port"] = int(s.port)
     env_key_var = getattr(s, "api_key_env", None)
     if not env_key_var and s.api_key:

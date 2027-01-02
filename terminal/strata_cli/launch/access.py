@@ -27,12 +27,25 @@ WINDOWS = os.name == "nt"
 
 def host_for(kind: str, listen: str | None = None) -> str:
     """The address the server listens on: loopback for this computer only, the one address chosen for "One address only" (#5917),
-    every address for the rest.
+    the Tailscale IPv4 address for Tailscale (loopback when Tailscale is not connected, so it never falls back to every interface; #12913),
+    every address for the local network.
 
     Cloudflare's tunnel connects from the same computer, so it too can stay on loopback."""
     if kind == "address" and listen:
         return listen
+    if kind == "tailscale":
+        ts = tailscale_status()
+        return ts["ip"] if ts.get("running") and ts.get("ip") else "127.0.0.1"
     return "127.0.0.1" if kind in ("local", "cloudflare") else "0.0.0.0"
+
+
+def extra_hosts_for(kind: str, listen: str | None = None, *, host: str | None = None) -> list[str]:
+    """Additional bind addresses beside `host_for(...)`: loopback for Tailscale so local apps keep reaching 127.0.0.1
+    without binding LAN interfaces (#12913)."""
+    if kind != "tailscale":
+        return []
+    primary = host if host is not None else host_for(kind, listen)
+    return ["127.0.0.1"] if primary and primary not in ("127.0.0.1", "0.0.0.0", "::", "localhost", "::1") else []
 
 
 def local_addresses() -> list[str]:
