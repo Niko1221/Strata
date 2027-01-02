@@ -47,7 +47,7 @@ Logs: `<state>/log/<stage>.log`.
 2. `jammy`: debootstrap of Ubuntu 22.04 (probes the manifest's mirror candidates, accepting one only if its `dists/jammy/InRelease` answers 200 and says `Codename: jammy`, takes the fastest; the host's apt files are never read; `--mirror URL` is probed the same way and used alone; `--base-tarball` skips debootstrap), `/s` -> `bin/bash` link (the wrappers start with `#!/s`).
 3. `chroot-pkgs`: build tools and the webkit2gtk-4.1 / gtk-3 / appindicator / soup-3 / ssl / xdo development packages.
 4. `rust`: rustup-init (sha256 from the same release server) run on the host into `/opt/jammy/opt/rust`; toolchain from `--rust-toolchain` or the manifest.
-5. `node`: node 24.12.0 from nodejs.org, archive sha256 pinned (same value as `app/desktop/scripts/fetch-node.sh`); `bin/node` is both the npm toolchain and the private runtime the app bundles (its sha256 is pinned too).
+5. `node`: node 26.15.1 from nodejs.org, archive sha256 pinned (same value as `app/desktop/scripts/fetch-node.sh`); `bin/node` is both the npm toolchain and the private runtime the app bundles (its sha256 is pinned too).
 6. `inputs`: the Harness stage archive (sha256, then after unpacking file count, bytes and tree digest via `tree_digest.py`) and the AppImage runtime (sha256) from `--inputs` (default `<state>/upload`), verified against `inputs.manifest.json`.
 7. `source`: `git fetch` of the commit from `--git-url` (default the public repo) or `--src-tgz` (embedded commit id checked); `GATE-SRC` (whole-tree hash, `gate_src.py`) before anything is written into the tree; BUILD_ID.
 8. `terminal`: the Terminal linux-x86_64 archive: `--terminal-archive`, or built here with `tools/packaging/package_terminal.py` (pinned CPython and hash-locked wheels, fetched and verified by it).
@@ -65,7 +65,7 @@ Logs: `<state>/log/<stage>.log`.
 
 | input | where it comes from |
 |---|---|
-| node 24.12.0 linux-x64 | nodejs.org, fetched by the builder, sha256 pinned |
+| node 26.15.1 linux-x64 | nodejs.org, fetched by the builder, sha256 pinned |
 | Rust | static.rust-lang.org, fetched by the builder (toolchain pinned in the manifest to the version of the last green build, 1.100.1) |
 | apt packages, jammy base | the Ubuntu mirrors |
 | source | the public repo (or a `git archive` upload) |

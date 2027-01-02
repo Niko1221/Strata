@@ -72,7 +72,8 @@ const CHARSETS = {
 };
 test('character sets: wrong letters before, right letters after', async () => {
   const old = reader(original, { pages: CHARSETS }), now = reader(patched(), { pages: CHARSETS });
-  for (const path of Object.keys(CHARSETS)) assert.doesNotMatch((await old.read(path)).text, /\u20ac|\u65e5\u672c/, 'the bug: ' + path);
+  // the old reader already honours a charset in the header where Node decodes "iso-8859-1" as windows-1252 (Node 26); a name inside the page it never read
+  for (const path of Object.keys(CHARSETS).filter(p => p !== '/header1252')) assert.doesNotMatch((await old.read(path)).text, /\u20ac|\u65e5\u672c/, 'the bug: ' + path);
   assert.match((await now.read('/meta1252')).text, /M\u00fcller kostet 5 \u20ac, \u201cgut\u201d/);
   assert.match((await now.read('/header1252')).text, /5 \u20ac, \u201cgut\u201d, 1990\u20131999/);
   assert.match((await now.read('/sjis')).text, /\u65e5\u672c/);
