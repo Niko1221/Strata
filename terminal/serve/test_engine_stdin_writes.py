@@ -75,6 +75,25 @@ class PipeWrites(unittest.TestCase):
         self.assertEqual(held, [("STOP\nQUIT\n", True)])
         self.assertFalse(e.wlock.locked())
 
+    def test_a_mask_reply_is_written_under_the_lock(self):
+        e = engine()
+        held = []
+        e.proc.stdin.write = lambda text: held.append((text, e.wlock.locked()))
+        e._mask_reply(None)
+        self.assertEqual(held, [("MF\n", True)])
+        self.assertFalse(e.wlock.locked())
+
+    def test_a_mask_reply_on_a_broken_pipe_or_a_taken_process(self):
+        for exc in (BrokenPipeError(32, "Broken pipe"), ValueError("closed")):
+            e = engine()
+            self.broken(e, exc)
+            with self.assertRaises(EngineDied):
+                e._mask_reply(None)
+        e = engine()
+        e.proc = None
+        with self.assertRaises(EngineDied):
+            e._mask_reply(None)
+
     def test_the_line_still_goes_out_as_before(self):
         e = engine()
         e.lines.put("VRAM vram_free_mib=5 expert_slots=2")
