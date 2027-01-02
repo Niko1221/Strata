@@ -24198,6 +24198,7 @@ int main(int argc, char** argv) {
             strata::core::CpuMoeMissPool* impl = nullptr;
             bool on = false;
             double link_gbps = 0.0;
+            bool request_override = false;  // tracks the share installed on the drive, including interleaved windows
             void sync() { on = impl != nullptr && impl->calibrating(); link_gbps = impl ? impl->link_gbs() : 0.0; }
             void mark(double ms_run, int64_t jobs) { if (impl) impl->mark(ms_run, jobs); }
         } pcie_auto{&cpu_moe_pool, false, o.pcie_probe_gbps};
@@ -24224,13 +24225,12 @@ int main(int argc, char** argv) {
             pcie_auto.sync();
         }
         // Universal online self-calibration after each decode or batch window (C1, DFlash2/MTP verify, AND C8/C16/C32 batch!).
-        auto pcie_auto_step = [&](double& req_pcie_frac, int active_rows = 1) {
+        auto pcie_auto_step = [&](int active_rows = 1) {
             if (!pcie_auto.on) return;
             double tc_us = 0.0, rate = 0.0;
             bool dma_won = false;
-            const double nf = req_pcie_frac == o.pcie_frac
-                                  ? cpu_moe_pool.on_window(drive.d.ms_run, drive.d.multi_misses, o.pcie_frac, &tc_us, &rate, &dma_won, active_rows)
-                                  : (cpu_moe_pool.mark(drive.d.ms_run, drive.d.multi_misses), -1.0);
+            const double nf = cpu_moe_pool.on_window(drive.d.ms_run, drive.d.multi_misses, o.pcie_frac,
+                                                     &tc_us, &rate, &dma_won, active_rows, pcie_auto.request_override);
             pcie_auto.sync();
             if (nf < 0.0) return;
             std::fprintf(stderr, "strata serve: CpuMoeMissPool: CPU pool takes %.0f us/expert (%.1f GB/s), "
@@ -24238,7 +24238,6 @@ int main(int argc, char** argv) {
                          tc_us, rate, pcie_auto.link_gbps, active_rows, nf, o.pcie_frac,
                          dma_won ? "; fast PCIe DMA won" : "; --pcie-frac N or STRATA_CPU_EXPERTS=0|N overrides");
             o.pcie_frac = nf;
-            req_pcie_frac = nf;
             std::printf("INFO pcie_frac=%.2f\n", nf);
             const auto num_of = [](double f) { return std::max(0, std::min(256, (int) (f * 256.0 + 0.5))); };
             drive.d.pcie_num = num_of(nf);
@@ -29406,7 +29405,7 @@ int main(int argc, char** argv) {
             if (chats_step && !in_prompt_read && strata::core::Verifier::graphs_made() == batch_caps_before)
                 chats_rule.cost.observe(S, std::chrono::duration<double, std::milli>(w1 - w0).count());
 #endif
-            pcie_auto_step(o.pcie_frac, S);   // Universal CpuMoeMissPool calibration under C8/C16/C32 batched spill
+            pcie_auto_step(S);   // Universal CpuMoeMissPool calibration under C8/C16/C32 batched spill
             // The adaptive VRAM tier, as the solo loop runs it: every --adapt-every windows, on a thread beside the commit and
             // the drafts.  Every stage's window has finished here (run_slot_rows synchronised each stage's stream), and
             // nothing in flight reads the cache slots a swap overwrites; the swapped-in experts are landed (apply_pending)
@@ -37473,13 +37472,18 @@ int main(int argc, char** argv) {
 #else
             constexpr bool req_loop_on = false;
 #endif
+            std::optional<strata::ScopedPcieOverride> request_pcie;
+            if (req_pcie_set)
+                request_pcie.emplace(pcie_auto.request_override, drive.d.pcie_num, split_drive.pcie_num, split_drive_b.pcie_num);
+            else
+                req_pcie_frac = o.pcie_frac;  // another slot may have advanced since parsing
             drive.d.pcie_num = (ver.device_hits_active() || (grow_tier && o.pcie_frac == 0.0)) ? 0
                              : (ver.device_pcie_fill_active(/*batch_rec=*/false, /*tree_rec=*/false, req_loop_on) ||
                                 ver.device_pcie_fill_active(/*batch_rec=*/true, /*tree_rec=*/false, req_loop_on)) ? 256
                              : std::max(0, std::min(256, (int) (req_pcie_frac * 256.0 + 0.5)));
             // a layer split: CUDA0's share as asked; a later GPU keeps its own (its link) unless the request sets one
             for (int st = 0; st < split_drive.n; ++st)
-                split_drive.pcie_num[st] = (st == 0 || split_same || req_pcie_frac != o.pcie_frac)
+                split_drive.pcie_num[st] = (st == 0 || split_same || req_pcie_set)
                                                ? drive.d.pcie_num : pcie_num_of(stages[(size_t) st - 1]->pcie_frac);
             if (pipe) for (int st = 0; st < split_drive.n; ++st) split_drive_b.pcie_num[st] = split_drive.pcie_num[st];
             const int hist_n = std::min(req_sp.penalty_last_n, kPenaltyWindowCap);
@@ -37501,7 +37505,7 @@ int main(int argc, char** argv) {
             //   - FAST mode (STRATA_KQP_PARALLEL=fast or STRATA_KQP_COALESCE_BGEN=fast/2): stack all K prompts into ONE
             //     layer-major Prefill::run_multi pass directly into bslot_ss[0][slot_i] + batched K-row 1st-tok verify.
             const bool kqp_coalesce_stacked = strata::core::kqp_parallel_coalesce_bgen_stacked();
-            if (strata::core::kqp_parallel_coalesce_bgen() && admit_slot >= 0 && !geni && req_imgs.empty() &&
+            if (!req_pcie_set && strata::core::kqp_parallel_coalesce_bgen() && admit_slot >= 0 && !geni && req_imgs.empty() &&
                 req_logprobs < 0 && req_pin == 0 && req_hold_n < 0 && req_bias.empty() && req_sp.greedy &&
                 hist_n == 0 && !piped && stages.empty() && !multi_gpu && !batch_df2 &&
                 !(batch_mtp && strata::core::kqp_strix_active()) && !o.vram_elastic &&
@@ -39262,7 +39266,7 @@ int main(int argc, char** argv) {
                     }
                     x = outp[(size_t) a];
                     p = A.p + a + 1;
-                    pcie_auto_step(req_pcie_frac);   // 0.1.44: the measured share in the pipelined loop too (STRATA_PCIE_AUTO_SPLIT=1 on a split)
+                    pcie_auto_step();   // 0.1.44: the measured share in the pipelined loop too (STRATA_PCIE_AUTO_SPLIT=1 on a split)
                     if (!last && !ajob && !pl_adapt()) return die("an adaptive refill failed");
                     if (on && !last) {
                         ++pl_on;
@@ -41849,7 +41853,7 @@ int main(int argc, char** argv) {
                     dt_run += msd(tw0, tw1); dt_commit += msd(tw1, tw2); dt_draft += msd(tw2, tw3);
                     ++dec_windows; dec_T += merged ? 1 : T;   // a merged window's prompt rows are not decode rows
                 }
-                pcie_auto_step(req_pcie_frac);   // the default share, refined from the CPU pool's speed (PcieAuto); a request's own share is left alone
+                pcie_auto_step();   // the default share, refined from the CPU pool's speed (PcieAuto); a request's own share is left alone
                 if (adapt_thr.joinable()) {
                     const Clock::time_point taj0 = Clock::now();
                     adapt_thr.join();
@@ -42014,6 +42018,8 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata draft: request %lld drafter=%s window<=%d tokens=%lld rounds=%lld decode_ms=%.1f keep_ms=%.1f (%.3f per round)\n",
                              (long long) ++draft_req_count, req_df2 ? "dflash2" : "mtp", S_mtp, (long long) produced_n, (long long) (rounds - rounds_at_start),
                              decode_ms, keep_ms, rounds > rounds_at_start ? keep_ms / (double) (rounds - rounds_at_start) : 0.0);
+            // Restore the previous route before the cost learner can publish a new one.
+            request_pcie.reset();
             // --draft-costs: at a request's end, a learning stretch that is long enough becomes this machine's table (from the next request
             // on); one that looks disturbed (a load beside the engine, a stall) is dropped and learned again
             if (dc_learning && policy.learning()) {

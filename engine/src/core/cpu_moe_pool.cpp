@@ -240,9 +240,14 @@ void CpuMoeMissPool::force_share(double pcie_frac) noexcept {
 
 double CpuMoeMissPool::on_window(double ms_run, int64_t jobs, double cur_frac,
                                  double* out_tc_us, double* out_cpu_gbs,
-                                 bool* out_dma_won, int active_batch_rows) noexcept {
+                                 bool* out_dma_won, int active_batch_rows, bool request_override) noexcept {
     if (out_dma_won != nullptr) *out_dma_won = false;
     if (!calib_on_) return -1.0;
+    // The request may have explicitly chosen the very same share as the automatic one.
+    if (request_override) {
+        mark(ms_run, jobs);
+        return -1.0;
+    }
 
     // A10 (#11311): when settled on pure DMA after 2 slow readings, count down 256..1024 windows
     // and then temporarily restore the previous hybrid share for 12 windows to test whether CPU recovered.
