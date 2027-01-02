@@ -88,8 +88,10 @@ int main(int argc, char** argv) {
         // thread that then ends, so neither is charged to the first private copy stream + event.
         check(cudaMemcpy(d, h.data(), bytes, cudaMemcpyHostToDevice) == cudaSuccess, "warmup copy");
         cudaDeviceSynchronize();
+#if !defined(STRATA_Q4_LITE)   // the Q4-Lite build stages its copies another way and has no such buffer
         std::thread bounce_probe([&] { void* b = nullptr; (void) hip_bounce_buffer(b); });
         bounce_probe.join();
+#endif
 #endif
         size_t free0 = 0, free1 = 0, tot = 0;
         check(cudaMemGetInfo(&free0, &tot) == cudaSuccess, "free memory before the first stream");
