@@ -119,7 +119,7 @@ inline bool thp_defrag_safe() noexcept {
 /// (e.g., ~72 MiB out of 96 MiB 3D V-Cache on AMD Ryzen 7 9800X3D).
 inline size_t warm_l3_expert_budget(uint64_t l3_bytes, size_t expert_bytes, double fill_frac = 0.75) noexcept {
     if (l3_bytes == 0 || expert_bytes == 0) return 0;
-    const double clamped = std::max(0.0, std::min(0.95, fill_frac));
+    const double clamped = (std::max)(0.0, (std::min)(0.95, fill_frac));
     const double usable = (double) l3_bytes * clamped;
     return (size_t) (usable / (double) expert_bytes);
 }
@@ -131,8 +131,8 @@ class WarmL3Tracker {
 public:
     void configure(int n_layers, int n_experts, uint64_t l3_bytes, size_t avg_expert_bytes,
                    double fill_frac = 0.75) {
-        n_layers_ = std::max(0, n_layers);
-        n_experts_ = std::max(0, n_experts);
+        n_layers_ = (std::max)(0, n_layers);
+        n_experts_ = (std::max)(0, n_experts);
         const size_t total = (size_t) n_layers_ * (size_t) n_experts_;
         heat_.assign(total, 0u);
         warm_.assign(total, 0u);
