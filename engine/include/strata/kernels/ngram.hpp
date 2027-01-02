@@ -201,6 +201,12 @@ public:
     /// Non-blocking prefetch of 16 rows for one token into the reader's row cache while the GPU is busy.
     void prefetch_rows(const uint32_t* rows16);
     void wait_prefetches();
+    /// Several chats under way on a layer split (Direct mode): a prefetched token's rows keep a slot of their own until 64 newer
+    /// tokens were asked for, and gather_batch waits for the tokens it was asked for only, not for every prefetch.
+    void keep_prefetched(bool on);
+    bool keeps_prefetched() const;
+    /// gather_batch without the wait: 1 done, 0 not yet (the reads nobody asked for are started; another thread has the table), -1 failed.
+    int try_gather(const uint32_t* rows, size_t n_tokens, float* out, std::string& err);
     /// Plan v0.3 P5: the rows of `n_tokens` tokens (16 each, `rows` token-major) into `out` (2560 floats per token),
     /// as ONE reader request - page dedupe and sort across the whole batch, the reader's full queue depth.  Not
     /// while a single-token `issue` is pending.  The mapped mode gathers row by row.

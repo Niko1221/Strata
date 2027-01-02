@@ -553,6 +553,38 @@ struct PleTable::Impl {
     strata::ngram::PleReader::Ticket prefetch_tickets[kMaxPrefetch] = {};
     uint32_t prefetch_keys[kMaxPrefetch][PLE_N_HEADS] = {};
     uint8_t prefetch_raw[kMaxPrefetch][PLE_N_HEADS * PLE_ROW_BYTES_MAX] = {};
+    // keep_prefetched: one slot a token (state 0 free, 1 being read, 2 read); the one asked for longest ago is taken again
+    struct Kept {
+        static constexpr size_t kSlots = 64, kGather = 16;
+        uint8_t state[kSlots] = {};
+        uint64_t used[kSlots] = {}, clock = 0;
+        uint32_t key[kSlots][PLE_N_HEADS] = {};
+        strata::ngram::PleReader::Ticket ticket[kSlots] = {};
+        uint8_t raw[kSlots][PLE_N_HEADS * PLE_ROW_BYTES_MAX] = {};
+    };
+    std::unique_ptr<Kept> kept;
+    bool keeps() const { return kept != nullptr && mode == PleIo::Direct && reader.is_open(); }
+    size_t kept_slot(const uint32_t* rows16) {   // the token's slot, its read started if nobody did
+        Kept& k = *kept;
+        size_t pick = 0;
+        for (size_t i = 0; i < Kept::kSlots; ++i) {
+            if (k.state[i] != 0 && std::memcmp(k.key[i], rows16, sizeof k.key[i]) == 0) { k.used[i] = ++k.clock; return i; }
+            if (k.used[i] < k.used[pick]) pick = i;
+        }
+        std::string ignored;   // (a failed read stays the reader's error: the next collect reports it)
+        if (k.state[pick] == 1) (void) reader.collect(k.ticket[pick], ignored);
+        std::memcpy(k.key[pick], rows16, sizeof k.key[pick]);
+        k.used[pick] = ++k.clock;
+        k.ticket[pick] = reader.issue(k.key[pick], PLE_N_HEADS, k.raw[pick]);
+        k.state[pick] = 1;
+        return pick;
+    }
+    void kept_drop() {   // no read may still write into the slots
+        std::string ignored;
+        for (size_t i = 0; keeps() && i < Kept::kSlots; ++i)
+            if (kept->state[i] == 1) (void) reader.collect(kept->ticket[i], ignored);
+        kept.reset();
+    }
     float scale = 1.0f;               // the FP8 table's one scale
     uint32_t rb = PLE_ROW_BYTES;      // bytes per row
     void decode(const uint8_t* row, float* out160) const { fmt->dequant(row, scale, out160); }
@@ -868,6 +900,33 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
     return true;
 }
 
+void PleTable::keep_prefetched(bool on) {
+    std::lock_guard<std::recursive_mutex> lk(impl_->mu);
+    if (on == (impl_->kept != nullptr)) return;
+    wait_prefetches();
+    if (on) impl_->kept = std::make_unique<Impl::Kept>();
+    else impl_->kept_drop();
+}
+
+bool PleTable::keeps_prefetched() const {
+    std::lock_guard<std::recursive_mutex> lk(impl_->mu);
+    return impl_->keeps();
+}
+
+int PleTable::try_gather(const uint32_t* rows, size_t n_tokens, float* out, std::string& err) {
+    std::unique_lock<std::recursive_mutex> lk(impl_->mu, std::try_to_lock);
+    if (!lk.owns_lock() || impl_->pending) return 0;
+    if (impl_->keeps() && n_tokens <= Impl::Kept::kGather) {
+        bool ready = true;
+        for (size_t t = 0; t < n_tokens; ++t) {
+            const size_t i = impl_->kept_slot(rows + t * PLE_N_HEADS);
+            if (impl_->kept->state[i] == 1 && !impl_->reader.done(impl_->kept->ticket[i])) ready = false;
+        }
+        if (!ready) return 0;
+    }
+    return gather_batch(rows, n_tokens, out, err) ? 1 : -1;
+}
+
 void PleTable::wait_prefetches() {
     std::lock_guard<std::recursive_mutex> lk(impl_->mu);
     if (impl_->n_prefetch == 0) return;
@@ -879,6 +938,7 @@ void PleTable::wait_prefetches() {
 void PleTable::prefetch_rows(const uint32_t* rows16) {
     std::lock_guard<std::recursive_mutex> lk(impl_->mu);
     if (impl_->mode == PleIo::Direct && impl_->reader.is_open()) {
+        if (impl_->keeps()) { (void) impl_->kept_slot(rows16); return; }
         for (size_t i = 0; i < impl_->n_prefetch; ++i)
             if (std::memcmp(impl_->prefetch_keys[i], rows16, sizeof(uint32_t) * PLE_N_HEADS) == 0) return;
         if (impl_->n_prefetch >= Impl::kMaxPrefetch) wait_prefetches();
@@ -932,6 +992,7 @@ void PleTable::prefetch_rows(const uint32_t* rows16) {
 
 void PleTable::close() {
     wait_prefetches();
+    impl_->kept_drop();
 #if defined(STRATA_Q4_PLE_BATCH_BUILD)   // SpecMoEOff++ (the q4_lite shape only, cmake/strata_geometry.cmake): every other build compiles the text it had
     if (impl_->batch_pending && impl_->mode == PleIo::Direct && impl_->reader.is_open()) {
         std::string ignored;
@@ -1063,6 +1124,26 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
     std::lock_guard<std::recursive_mutex> lk(impl_->mu);
     if (impl_->pending) { err = "PleTable::gather_batch while a token is in flight"; return false; }
     const size_t n = n_tokens * (size_t) PLE_N_HEADS;
+    if (impl_->keeps() && n_tokens <= Impl::Kept::kGather) {
+        Impl::Kept& k = *impl_->kept;
+        size_t at[Impl::Kept::kGather];
+        for (size_t t = 0; t < n_tokens; ++t) at[t] = impl_->kept_slot(rows + t * PLE_N_HEADS);
+        for (size_t t = 0; t < n_tokens; ++t) {
+            if (k.state[at[t]] == 1) {
+                const bool ok = impl_->reader.collect(k.ticket[at[t]], err);
+                k.state[at[t]] = ok ? 2 : 0;
+                if (!ok) return false;
+            }
+            for (int h = 0; h < PLE_N_HEADS; ++h) {
+                const uint8_t* raw = k.raw[at[t]] + (size_t) h * impl_->rb;
+                float* to = out + (t * PLE_N_HEADS + (size_t) h) * PLE_HEAD_DIM;
+                impl_->decode(raw, to);
+                if (Impl::check_on()) impl_->check_row("gather_batch (kept)", rows[t * PLE_N_HEADS + (size_t) h], raw, to);
+            }
+        }
+        impl_->bytes_read += (uint64_t) n * impl_->rb;
+        return true;
+    }
     if (impl_->mode == PleIo::Direct) {
         // Fast path: match each requested token to any in-flight/completed prefetch slot, then collect directly
         // without issuing a second PleReader ticket or copying through RowCache.

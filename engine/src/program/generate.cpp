@@ -30512,9 +30512,19 @@ int main(int argc, char** argv) {
             sl.w_n = nd;
             return 1;
         };
+        // The n-gram rows of a slot's next token depend on emitted tokens only: they are read while the slot drafts
+        if (pmtp && ss.ple.ready() && ss.ple.table != nullptr) ss.ple.table->keep_prefetched(true);
+        auto pm_read_rows = [&](const BSlot& sl) {
+            if (sl.ids.size() < 2 || !ss.ple.ready() || ss.ple.table == nullptr) return;
+            const int32_t prev[2] = {(int32_t) sl.ids[sl.ids.size() - 2], (int32_t) sl.ids[sl.ids.size() - 1]};
+            const int32_t tok = (int32_t) sl.x;
+            uint32_t rows16[strata::kernels::PLE_N_HEADS];
+            strata::kernels::ngram_rows(&tok, prev, 1, ss.ple.consts, rows16);
+            ss.ple.table->prefetch_rows(rows16);
+        };
         // STRATA_PIPED_MTP: the last stage has picked for group gi's window (its slot's token and G.S - 1 proposals).
-        // Judge the proposals, queue every stage's commit of the kept rows (each stage runs it before that group's next
-        // window there: the same stream), emit them, and start drafting the next proposals.
+        // Judge the proposals, emit the kept ones, start drafting the next, and queue every stage's commit of the kept
+        // rows (each stage runs it before that group's next window there: the same stream).
         auto pmtp_verdict = [&](PGroup& G, strata::core::Verifier& vk, const int32_t* outb) -> bool {
             auto is_eos = [&](int32_t y) {
                 return std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();
@@ -30585,12 +30595,6 @@ int main(int argc, char** argv) {
                     return false;
                 }
             }
-            // (STRATA_SLOT_READ_AHEAD: a window of prompt rows was committed by every stage as it launched it)
-            for (int k = 0; k < n_pipe && !G.forced; ++k)
-                if (!stage_verifier(k).batch_commit_rows(G.rows, G.S, G.hbase, keep.data(), G.tok, G.pos, err)) {
-                    std::printf("ERR %s\n", err.c_str());
-                    return false;
-                }
             for (const Blk& blk : blks) bs[(size_t) blk.b].commit_pending = true;
             // #879: a row with non-finite logits: the slot that owns it ends, nothing of it is emitted
             for (int t = 0; t < G.S; ++t)
@@ -30703,6 +30707,7 @@ int main(int argc, char** argv) {
                     sl.p += 1;
                     if (plk) slot_sfx[(size_t) blk.b].append(y);   // the lookup's history: the slot's tokens and its next one
                 }
+                if (sl.active) pm_read_rows(sl);
             }
             // the next proposal: each slot's drafter catches up on ITS OWN rows of this window and drafts from the last
             // kept one, as a chain on its own stream (pmtp_poll_draft collects it before the group's next window, unless
@@ -30741,6 +30746,13 @@ int main(int argc, char** argv) {
                 }
                 pm_drafting[(size_t) blk.b] = 1;
             }
+            // the commits, after the chains they do not touch: they only have to be queued before the group's next window
+            // (STRATA_SLOT_READ_AHEAD: a window of prompt rows was committed by every stage as it launched it)
+            for (int k = 0; k < n_pipe && !G.forced; ++k)
+                if (!stage_verifier(k).batch_commit_rows(G.rows, G.S, G.hbase, keep.data(), G.tok, G.pos, err)) {
+                    std::printf("ERR %s\n", err.c_str());
+                    return false;
+                }
             return true;
         };
         // STRATA_PIPED_MTP: the commits queued after the verdicts have run on every stage, so whatever reads a slot's

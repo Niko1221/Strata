@@ -10461,6 +10461,11 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
         return false;
     }
     batch_ple_pending_ = false;
+    {
+        std::lock_guard<std::mutex> lk(batch_ple_mu_);
+        batch_ple_wait_ = false;
+        batch_ple_err_.clear();
+    }
     if (released_.load()) { err = "verify: an earlier window never finished on the GPU (#267); restart the engine"; return false; }
     const ModelGeometry& g = *g_;
     for (int t = 0; t < S; ++t) {
@@ -10519,6 +10524,15 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
             (peer_ == nullptr || !peer_->valid()) && !peer_autonomous_ && early_ple_flag_mode() == 0) {
             batch_ple_rows_.assign(ple_rows, ple_rows + (size_t) S * PLE_N_HEADS);
             batch_ple_pending_ = true;
+        } else if (ss_->ple.table->keeps_prefetched() && staging_deferred_ && ar_on() && lb_ == 0 && !peer_autonomous_ &&
+                   (peer_ == nullptr || !peer_->valid())) {
+            const int got = ss_->ple.table->try_gather(ple_rows, (size_t) S, h_ple_, err);
+            if (got < 0) return false;
+            if (got == 0) {   // the window starts now: its first layers run while the rows come, batch_serve hands them over
+                std::lock_guard<std::mutex> lk(batch_ple_mu_);   // (before the flag goes down, below: a late raise cannot reach it)
+                batch_ple_rows_.assign(ple_rows, ple_rows + (size_t) S * PLE_N_HEADS);
+                batch_ple_wait_ = true;
+            }
         } else if (!ss_->ple.table->gather_batch(ple_rows, (size_t) S, h_ple_, err)) return false;
     }
     // Each slot owns a contiguous group. The default commit keeps all its rows; speculative
@@ -11226,6 +11240,15 @@ int Verifier::batch_serve(PoolMultiFn pool, void* user) {
     // except the PLE flag, which the graph's first wait reads and only the host can raise (the same raise
     // run_slot_rows makes).  Per-window (ar_on): with a loan in flight the doorbell graph needs the per-layer service.
     if (ar_on() && ss_->ple.ready() && ple_stage()) {
+        std::unique_lock<std::mutex> lk(batch_ple_mu_, std::try_to_lock);
+        if (!lk.owns_lock()) return 0;   // another thread is at it
+        if (batch_ple_wait_) {
+            const int got = ss_->ple.table->try_gather(batch_ple_rows_.data(), batch_ple_rows_.size() / strata::kernels::PLE_N_HEADS,
+                                                       h_ple_, batch_ple_err_);
+            if (got == 0) return 0;
+            if (got < 0 && batch_ple_err_.empty()) batch_ple_err_ = "the PLE rows could not be read";   // (batch_poll ends the window)
+            batch_ple_wait_ = false;
+        }
         std::atomic_thread_fence(std::memory_order_seq_cst);
         strata_store_fence();
         *h_flag_ = 1;
@@ -11319,6 +11342,7 @@ int Verifier::batch_poll(PoolMultiFn pool, void* user, std::string& err) {
     // the layers that have rung so far (batch_serve); with one still to ring: did the graph finish without it, or
     // has it waited too long?
     if (!batch_serve(pool, user)) {
+        if (ar_on()) return 0;   // no layer rings: its n-gram rows are on their way, or another thread hands them over
         const auto now = Clock::now();
         if (now - last_ring() > std::chrono::milliseconds(2)) {
             const cudaError_t q = cudaStreamQuery(cs_);
@@ -11341,6 +11365,10 @@ int Verifier::batch_poll(PoolMultiFn pool, void* user, std::string& err) {
     const cudaError_t q = cudaStreamQuery(cs_);
     if (q == cudaErrorNotReady) return 0;
     if (q != cudaSuccess) { err = std::string("verify batch: ") + cudaGetErrorString(q); b_running_ = false; return -1; }
+    {
+        std::lock_guard<std::mutex> lk(batch_ple_mu_);
+        if (!batch_ple_err_.empty()) { err = "verify batch: " + batch_ple_err_; b_running_ = false; return -1; }
+    }
     const cudaError_t qc = cudaStreamQuery(copy_);   // no host function of this window may raise flag B in the next
     if (qc == cudaErrorNotReady) return 0;
     if ((ar_on() || layer_ar_.active) && h_plan_err_ != nullptr && *(volatile uint32_t*) h_plan_err_ != 0) {

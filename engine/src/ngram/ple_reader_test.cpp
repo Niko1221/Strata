@@ -427,7 +427,9 @@ void table_is_consistent_under_concurrent_use(const std::string& dir) {
         return r;
     };
     for (uint64_t cache : {uint64_t(0), uint64_t(16), uint64_t(4096)})
-    for (uint32_t inflight : {1u, 3u, 64u}) {
+    for (uint32_t inflight : {1u, 3u, 64u})
+    for (bool keep : {false, true}) {   // keep_prefetched: several chats on a layer split
+        if (keep && cache == 16) continue;
         k::PleTable t;
         k::PleIoOptions io;
         io.mode = k::PleIo::Direct;
@@ -438,7 +440,9 @@ void table_is_consistent_under_concurrent_use(const std::string& dir) {
         std::string err;
         if (!t.open(path, err, io)) { CHECK(false, "direct open: %s", err.c_str()); return; }
         std::atomic<int> bad{0};
-        std::printf("  table under concurrent use: cache %llu rows, inflight %u\n", (unsigned long long) cache, inflight);
+        t.keep_prefetched(keep);
+        CHECK(t.keeps_prefetched() == keep, "keep_prefetched(%d) is not reported", (int) keep);
+        std::printf("  table under concurrent use: cache %llu rows, inflight %u%s\n", (unsigned long long) cache, inflight, keep ? ", kept slots" : "");
         auto same = [&](const std::vector<uint32_t>& r, size_t n_tokens, const float* got, const char* what) {
             std::vector<float> ref(n_tokens * tok);
             std::string e;
@@ -479,7 +483,9 @@ void table_is_consistent_under_concurrent_use(const std::string& dir) {
                 }
                 std::vector<float> out(T * tok, -7.0f);
                 std::string e;
-                if (!t.gather_batch(r.data(), T, out.data(), e)) { ++bad; CHECK(false, "window gather_batch: %s", e.c_str()); return; }
+                int got = 0;
+                while (keep && i % 3 != 0 && (got = t.try_gather(r.data(), T, out.data(), e)) == 0) std::this_thread::yield();
+                if (got < 0 || (got == 0 && !t.gather_batch(r.data(), T, out.data(), e))) { ++bad; CHECK(false, "window gather_batch: %s", e.c_str()); return; }
                 same(r, T, out.data(), "window gather_batch");
             }
         } catch (const std::exception& e) { ++bad; CHECK(false, "decode thread: exception %s", e.what()); } });
@@ -500,7 +506,7 @@ void table_is_consistent_under_concurrent_use(const std::string& dir) {
     mapped.close();   // (Windows cannot delete a file that is still mapped, and remove() throws)
     std::error_code rm_ec;
     std::filesystem::remove(path, rm_ec);
-    if (g_fail == 0) std::printf("ple table shared by a prompt thread, a decode window and a single gather, 9 reader configurations, vs the mapped reader: OK\n");
+    if (g_fail == 0) std::printf("ple table shared by a prompt thread, a decode window and a single gather, 15 reader configurations, vs the mapped reader: OK\n");
 }
 
 /// #6026 / #5942 / #6013: which `--ple-gguf` files are a table only (kept out of the native dense shard list) and which
