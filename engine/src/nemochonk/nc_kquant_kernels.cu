@@ -13,8 +13,8 @@ namespace strata::nemochonk {
 
 namespace {
 
-bool nc_use_gfx90a_q6k_r1_wpb2(int M, int N, int K) {
 #if defined(STRATA_USE_HIP)
+const char* nc_gfx90a_device_arch() {
     struct DeviceArchCache {
         int device = -1;
         char arch[256] = {};
@@ -24,26 +24,21 @@ bool nc_use_gfx90a_q6k_r1_wpb2(int M, int N, int K) {
     int device = -1;
     if (cudaGetDevice(&device) != cudaSuccess) {
         (void)cudaGetLastError();
-        return false;
+        return nullptr;
     }
     if (cache.device != device) {
         cudaDeviceProp prop{};
-        cache.device = device;
         cache.arch[0] = '\0';
         if (cudaGetDeviceProperties(&prop, device) != cudaSuccess) {
             (void)cudaGetLastError();
-            return false;
+            return nullptr;
         }
+        cache.device = device;
         std::snprintf(cache.arch, sizeof(cache.arch), "%s", prop.gcnArchName);
     }
-    return nc_gfx90a_q6k_r1_wpb2_policy(cache.arch, M, N, K);
-#else
-    (void)M;
-    (void)N;
-    (void)K;
-    return false;
-#endif
+    return cache.arch;
 }
+#endif
 
 __device__ __forceinline__ float kq_bf16_to_f32(__nv_bfloat16 x) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
@@ -1457,8 +1452,37 @@ void launch_kquant_gemv_t(const uint8_t* W, const uint8_t* act_img, OutT* C,
     const size_t cs  = nc_act_img_col_bytes(K);
     if (M == 1) {
 #if defined(STRATA_USE_HIP)
-        if constexpr (QT == NcQuantType::Q6_K) {
-            if (nc_use_gfx90a_q6k_r1_wpb2(M, N, K)) {
+        const char* arch = nc_gfx90a_device_arch();
+        if constexpr (QT == NcQuantType::Q5_K) {
+            if (nc_gfx90a_q5k_r3_wpb2_policy(arch, M, N, K)) {
+                const int blocks = (N + 5) / 6;
+                k_kquant_gemv<QT, 1, 3, OutT, 2><<<blocks, 64, 0, stream>>>(W, act_img, C, 1, N, K, cs, dsz);
+                return;
+            }
+            if (nc_gfx90a_q5k_r2_wpb2_policy(arch, M, N, K)) {
+                const int blocks = (N + 3) / 4;
+                k_kquant_gemv<QT, 1, 2, OutT, 2><<<blocks, 64, 0, stream>>>(W, act_img, C, 1, N, K, cs, dsz);
+                return;
+            }
+            if (nc_gfx90a_q5k_r1_wpb2_policy(arch, M, N, K)) {
+                const int blocks = (N + 1) / 2;
+                k_kquant_gemv<QT, 1, 1, OutT, 2><<<blocks, 64, 0, stream>>>(W, act_img, C, 1, N, K, cs, dsz);
+                return;
+            }
+        } else if constexpr (QT == NcQuantType::Q4_K) {
+            if (nc_gfx90a_q4k_r3_wpb2_policy(arch, M, N, K)) {
+                const int blocks = (N + 5) / 6;
+                k_kquant_gemv<QT, 1, 3, OutT, 2><<<blocks, 64, 0, stream>>>(W, act_img, C, 1, N, K, cs, dsz);
+                return;
+            }
+        } else if constexpr (QT == NcQuantType::Q8_0) {
+            if (nc_gfx90a_q8_r1_wpb6_policy(arch, M, N, K)) {
+                const int blocks = (N + 5) / 6;
+                k_kquant_gemv<QT, 1, 1, OutT, 6><<<blocks, 192, 0, stream>>>(W, act_img, C, 1, N, K, cs, dsz);
+                return;
+            }
+        } else if constexpr (QT == NcQuantType::Q6_K) {
+            if (nc_gfx90a_q6k_r1_wpb2_policy(arch, M, N, K)) {
                 const int blocks = (N + 1) / 2;
                 k_kquant_gemv<QT, 1, 1, OutT, 2><<<blocks, 64, 0, stream>>>(W, act_img, C, 1, N, K, cs, dsz);
                 return;
@@ -1518,6 +1542,23 @@ void nc_quant_bf16_to_act_img(const __nv_bfloat16* x, uint8_t* act_img,
 }
 
 namespace nc_kquant_test_detail {
+
+void launch_kquant_gemv_baseline(NcQuantType qt, const uint8_t* W, const uint8_t* act_img,
+                                 __nv_bfloat16* C, int N, int K, cudaStream_t stream) {
+    const size_t dsz = nc_act_img_dsz(K);
+    const size_t cs = nc_act_img_col_bytes(K);
+    const int blocks = (N + 7) / 8;
+    if (qt == NcQuantType::Q5_K) {
+        k_kquant_gemv<NcQuantType::Q5_K, 1, 2, __nv_bfloat16, 4>
+            <<<blocks, 128, 0, stream>>>(W, act_img, C, 1, N, K, cs, dsz);
+    } else if (qt == NcQuantType::Q4_K) {
+        k_kquant_gemv<NcQuantType::Q4_K, 1, 2, __nv_bfloat16, 4>
+            <<<blocks, 128, 0, stream>>>(W, act_img, C, 1, N, K, cs, dsz);
+    } else if (qt == NcQuantType::Q8_0) {
+        k_kquant_gemv<NcQuantType::Q8_0, 1, 2, __nv_bfloat16, 4>
+            <<<blocks, 128, 0, stream>>>(W, act_img, C, 1, N, K, cs, dsz);
+    }
+}
 
 void launch_q6k_gemv_baseline(const uint8_t* W, const uint8_t* act_img,
                               __nv_bfloat16* C, int N, int K, cudaStream_t stream) {

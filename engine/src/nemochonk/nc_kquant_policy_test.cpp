@@ -2,7 +2,12 @@
 
 #include <cstdio>
 
+using strata::nemochonk::nc_gfx90a_q4k_r3_wpb2_policy;
+using strata::nemochonk::nc_gfx90a_q5k_r1_wpb2_policy;
+using strata::nemochonk::nc_gfx90a_q5k_r2_wpb2_policy;
+using strata::nemochonk::nc_gfx90a_q5k_r3_wpb2_policy;
 using strata::nemochonk::nc_gfx90a_q6k_r1_wpb2_policy;
+using strata::nemochonk::nc_gfx90a_q8_r1_wpb6_policy;
 using strata::nemochonk::nc_is_gfx90a_arch;
 
 namespace {
@@ -38,6 +43,41 @@ int main() {
     ok &= check(!nc_gfx90a_q6k_r1_wpb2_policy("gfx942", 1, 1536, 3072),
                 "other architectures retain the baseline");
 
-    std::printf("gfx90a Q6_K GEMV policy: %s\n", ok ? "PASS" : "FAIL");
+    ok &= check(nc_gfx90a_q5k_r3_wpb2_policy("gfx90a", 1, 262144, 3072),
+                "Q5_K measured 3072x262144 shape selects R3/WPB2");
+    ok &= check(nc_gfx90a_q5k_r2_wpb2_policy("gfx90a:sramecc+:xnack-", 1, 4608, 3072),
+                "Q5_K measured 3072x4608 shape selects R2/WPB2 with feature suffixes");
+    ok &= check(nc_gfx90a_q5k_r1_wpb2_policy("gfx90a", 1, 3072, 4096),
+                "Q5_K measured 4096x3072 shape selects R1/WPB2");
+    ok &= check(!nc_gfx90a_q5k_r3_wpb2_policy("gfx90a", 2, 262144, 3072),
+                "Q5_K policy is decode M=1 only");
+    ok &= check(!nc_gfx90a_q5k_r3_wpb2_policy("gfx90a", 1, 3072, 3072),
+                "optional Q5_K 3072x3072 shape retains the baseline");
+    ok &= check(!nc_gfx90a_q5k_r2_wpb2_policy("gfx942", 1, 4608, 3072),
+                "Q5_K other architectures retain the baseline");
+    ok &= check(!nc_gfx90a_q5k_r1_wpb2_policy("gfx90a:xnack", 1, 3072, 4096),
+                "Q5_K malformed architecture suffix fails closed");
+
+    ok &= check(nc_gfx90a_q4k_r3_wpb2_policy("gfx90a", 1, 9216, 3072),
+                "Q4_K measured 3072x9216 shape selects R3/WPB2");
+    ok &= check(nc_gfx90a_q4k_r3_wpb2_policy("gfx90a:sramecc+:xnack-", 1, 12288, 3072),
+                "Q4_K measured 3072x12288 shape selects R3/WPB2 with feature suffixes");
+    ok &= check(!nc_gfx90a_q4k_r3_wpb2_policy("gfx90a", 2, 9216, 3072),
+                "Q4_K policy is decode M=1 only");
+    ok &= check(!nc_gfx90a_q4k_r3_wpb2_policy("gfx90a", 1, 262144, 3072),
+                "Q4_K embedding shape retains the baseline");
+    ok &= check(!nc_gfx90a_q4k_r3_wpb2_policy(nullptr, 1, 9216, 3072),
+                "Q4_K null architecture fails closed");
+
+    ok &= check(nc_gfx90a_q8_r1_wpb6_policy("gfx90a:sramecc+:xnack-", 1, 3072, 768),
+                "Q8_0 measured M=1 768x3072 shape selects R1/WPB6");
+    ok &= check(!nc_gfx90a_q8_r1_wpb6_policy("gfx90a", 2, 3072, 768),
+                "Q8_0 unmeasured M=2 retains the baseline");
+    ok &= check(!nc_gfx90a_q8_r1_wpb6_policy("gfx90a", 1, 256, 3072),
+                "optional Q8_0 3072x256 shape retains the baseline");
+    ok &= check(!nc_gfx90a_q8_r1_wpb6_policy("gfx1100", 1, 3072, 768),
+                "Q8_0 other architectures retain the baseline");
+
+    std::printf("gfx90a K-quant GEMV policy: %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }

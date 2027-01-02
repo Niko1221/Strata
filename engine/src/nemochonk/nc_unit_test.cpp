@@ -26,6 +26,8 @@
 using namespace strata::nemochonk;
 
 namespace strata::nemochonk::nc_kquant_test_detail {
+void launch_kquant_gemv_baseline(NcQuantType qt, const uint8_t* W, const uint8_t* act_img,
+                                 __nv_bfloat16* C, int N, int K, cudaStream_t stream);
 void launch_q6k_gemv_baseline(const uint8_t* W, const uint8_t* act_img,
                               __nv_bfloat16* C, int N, int K, cudaStream_t stream);
 }
@@ -970,6 +972,75 @@ static bool test_gfx90a_q6k_decode_dispatch() {
                     run_error == cudaSuccess && exact && guards_ok ? "PASS/CHECK" : "FAIL", K, N,
                     dispatch_ms * 1000.0f / iters, baseline_ms * 1000.0f / iters);
         cudaEventDestroy(start); cudaEventDestroy(stop);
+        cudaFree(d_w); cudaFree(d_a); cudaFree(d_act); cudaFree(d_got_mem); cudaFree(d_ref_mem);
+    }
+    return ok;
+}
+
+static bool test_gfx90a_measured_kquant_decode_dispatch() {
+    constexpr int guard = 8;
+    struct Shape { NcQuantType qt; int K; int N; };
+    const Shape shapes[] = {
+        {NcQuantType::Q5_K, 3072, 262144},
+        {NcQuantType::Q5_K, 3072, 4608},
+        {NcQuantType::Q5_K, 4096, 3072},
+        {NcQuantType::Q4_K, 3072, 9216},
+        {NcQuantType::Q4_K, 3072, 12288},
+        {NcQuantType::Q8_0, 768, 3072},
+    };
+    std::mt19937 rng(59048);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    bool ok = true;
+
+    for (const Shape& shape : shapes) {
+        const size_t weight_bytes = (size_t)shape.N * nc_qtype_row_bytes(shape.qt, shape.K);
+        std::vector<uint8_t> h_w(weight_bytes);
+        std::vector<uint16_t> h_a(shape.K);
+        fill_valid_kquant(shape.qt, h_w.data(), shape.N, shape.K, rng);
+        for (uint16_t& v : h_a) v = f32_to_bf16(dist(rng));
+
+        uint8_t *d_w = nullptr, *d_act = nullptr;
+        __nv_bfloat16 *d_a = nullptr, *d_got_mem = nullptr, *d_ref_mem = nullptr;
+        cudaError_t run_error = cudaMalloc(&d_w, weight_bytes);
+        if (run_error == cudaSuccess) run_error = cudaMalloc(&d_a, (size_t)shape.K * 2);
+        if (run_error == cudaSuccess) run_error = cudaMalloc(&d_act, nc_act_img_col_bytes(shape.K));
+        if (run_error == cudaSuccess) run_error = cudaMalloc(&d_got_mem, (size_t)(shape.N + 2 * guard) * 2);
+        if (run_error == cudaSuccess) run_error = cudaMalloc(&d_ref_mem, (size_t)(shape.N + 2 * guard) * 2);
+        if (run_error == cudaSuccess) run_error = cudaMemcpy(d_w, h_w.data(), weight_bytes, cudaMemcpyHostToDevice);
+        if (run_error == cudaSuccess) run_error = cudaMemcpy(d_a, h_a.data(), (size_t)shape.K * 2, cudaMemcpyHostToDevice);
+
+        if (run_error == cudaSuccess) {
+            nc_quant_bf16_to_act_img(d_a, d_act, 1, shape.K, nullptr);
+            __nv_bfloat16* d_got = d_got_mem + guard;
+            __nv_bfloat16* d_ref = d_ref_mem + guard;
+            NcLinearWeight lw{};
+            lw.qtype = shape.qt; lw.raw = d_w; lw.N = shape.N; lw.K = shape.K;
+            cudaMemset(d_got_mem, 0x5a, (size_t)(shape.N + 2 * guard) * 2);
+            cudaMemset(d_ref_mem, 0x5a, (size_t)(shape.N + 2 * guard) * 2);
+            nc_kquant_linear(nullptr, d_a, d_act, lw, d_got, 1, nullptr, nullptr, nullptr, 0);
+            nc_kquant_test_detail::launch_kquant_gemv_baseline(
+                shape.qt, d_w, d_act, d_ref, shape.N, shape.K, nullptr);
+            run_error = cudaDeviceSynchronize();
+        }
+
+        bool exact = false, guards_ok = false;
+        if (run_error == cudaSuccess) {
+            std::vector<uint16_t> got(shape.N + 2 * guard), ref(shape.N + 2 * guard);
+            run_error = cudaMemcpy(got.data(), d_got_mem, got.size() * 2, cudaMemcpyDeviceToHost);
+            if (run_error == cudaSuccess)
+                run_error = cudaMemcpy(ref.data(), d_ref_mem, ref.size() * 2, cudaMemcpyDeviceToHost);
+            exact = run_error == cudaSuccess && got == ref;
+            guards_ok = run_error == cudaSuccess;
+            for (int i = 0; i < guard && guards_ok; ++i) {
+                guards_ok &= got[i] == 0x5a5a && got[shape.N + guard + i] == 0x5a5a;
+                guards_ok &= ref[i] == 0x5a5a && ref[shape.N + guard + i] == 0x5a5a;
+            }
+        }
+        const bool shape_ok = run_error == cudaSuccess && exact && guards_ok;
+        ok &= shape_ok;
+        std::printf("[%s] gfx90a %s K=%d N=%d selected dispatch bitwise BF16 + guards\n",
+                    shape_ok ? "PASS/CHECK" : "FAIL", nc_qtype_name(shape.qt), shape.K, shape.N);
+
         cudaFree(d_w); cudaFree(d_a); cudaFree(d_act); cudaFree(d_got_mem); cudaFree(d_ref_mem);
     }
     return ok;
@@ -3619,6 +3690,7 @@ int main() {
     ok &= test_parallel_moe_router();
     ok &= test_kquant_cuda_and_cpu_parity();
     ok &= test_gfx90a_q6k_decode_dispatch();
+    ok &= test_gfx90a_measured_kquant_decode_dispatch();
     ok &= test_fused_q8_epilogues();
     ok &= test_mqa16_and_256k_dsa_topk();
     ok &= test_mqa_tiled_tc_parity();

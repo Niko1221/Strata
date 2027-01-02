@@ -37,4 +37,25 @@ inline bool nc_gfx90a_q6k_r1_wpb2_policy(const char* arch, int M, int N, int K) 
     return (K == 3072 && N == 1536) || (K == 1536 && N == 3072);
 }
 
+inline bool nc_gfx90a_q5k_r3_wpb2_policy(const char* arch, int M, int N, int K) {
+    return M == 1 && K == 3072 && N == 262144 && nc_is_gfx90a_arch(arch);
+}
+
+inline bool nc_gfx90a_q5k_r2_wpb2_policy(const char* arch, int M, int N, int K) {
+    return M == 1 && K == 3072 && N == 4608 && nc_is_gfx90a_arch(arch);
+}
+
+inline bool nc_gfx90a_q5k_r1_wpb2_policy(const char* arch, int M, int N, int K) {
+    return M == 1 && K == 4096 && N == 3072 && nc_is_gfx90a_arch(arch);
+}
+
+inline bool nc_gfx90a_q4k_r3_wpb2_policy(const char* arch, int M, int N, int K) {
+    if (M != 1 || K != 3072 || !nc_is_gfx90a_arch(arch)) return false;
+    return N == 9216 || N == 12288;
+}
+
+inline bool nc_gfx90a_q8_r1_wpb6_policy(const char* arch, int M, int N, int K) {
+    return M == 1 && K == 768 && N == 3072 && nc_is_gfx90a_arch(arch);
+}
+
 }  // namespace strata::nemochonk
