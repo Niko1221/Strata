@@ -9543,8 +9543,11 @@ void Engine::attend(Dsa& d, DsaCache& cache, int p0, int T, int row) {
                          T, p0, pp_on ? 1 : 0, need_split_slots, split_slots_cap, (void*)d_split_o, (void*)d_split_ml);
             std::exit(2);
         }
-        nc_mqa_attention(query, eff_kc, eff_vc, eff_sparse, DSA_TOPK, output, d_split_o, d_split_ml, p0, T, ah_l, ATT_HD, st, nullptr,
-                         kv_type, !eff_kv_is_host && nc_device_sm_version(dev) >= 80);
+        if (!(T <= 8 && kv_type == NcKvType::Q8_0 && !eff_kv_is_host && eff_sparse == sparse && mqa_r2 &&
+              ncx::launch_mqa_decode_r2_q8(query, eff_kc, eff_vc, eff_sparse, DSA_TOPK, output, d_split_o, d_split_ml, p0, T, ah_l, st))) {
+            nc_mqa_attention(query, eff_kc, eff_vc, eff_sparse, DSA_TOPK, output, d_split_o, d_split_ml, p0, T, ah_l, ATT_HD, st, nullptr,
+                             kv_type, !eff_kv_is_host && nc_device_sm_version(dev) >= 80);
+        }
     }
     pmark("dsa_mqa");
     if (sub_cb) sub_cb("dsa_o", output, (size_t)T * ah_l * ATT_HD * 2);

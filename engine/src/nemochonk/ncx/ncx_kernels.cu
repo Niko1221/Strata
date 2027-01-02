@@ -1955,6 +1955,18 @@ bool launch_mqa_prefill_r2_q8(const __nv_bfloat16* q, const void* k_cache, const
     return false;
 #endif
 }
+bool launch_mqa_decode_r2_q8(const __nv_bfloat16* q, const void* k_cache, const void* v_cache,
+                             const int32_t* sparse_idx, int topk, __nv_bfloat16* out,
+                             float* split_out, float* split_ml,
+                             int pos_start, int T, int n_heads, cudaStream_t st) {
+#if defined(STRATA_USE_HIP)
+    return mqar2::launch_decode_impl(q, k_cache, v_cache, sparse_idx, topk, out, split_out, split_ml, pos_start, T, n_heads, st);
+#else
+    (void)q; (void)k_cache; (void)v_cache; (void)sparse_idx; (void)topk; (void)out; (void)split_out; (void)split_ml;
+    (void)pos_start; (void)T; (void)n_heads; (void)st;
+    return false;
+#endif
+}
 
 #include "ncx_mtp_kernels.cuh"
 
