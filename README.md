@@ -248,6 +248,8 @@ Follow the prompts to download and start a model. [Terminal guide](docs/TERMINAL
 | **Apple Silicon · M1 or newer** · macOS | [Mac setup](docs/MAC.md) |
 | **NVIDIA DGX Spark** · Linux ARM64 | [DGX Spark setup](docs/DGX_SPARK_LINUX.md) |
 
+For Intel Arc graphics built into the processor, see [the Arc 140V report and setup limits](docs/INTEL_ARC.md#integrated-arc-gpus-lunar-lake-xe2-and-panther-lake-xe3).
+
 <a id="using-it"></a>
 
 ## Tools
