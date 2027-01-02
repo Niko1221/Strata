@@ -84,13 +84,14 @@ public:
             target = round_up(target);
             while (r.mapped < target) {
                 Handle h = nullptr;
+                bool is_borrowed = false;
                 size_t add = target - r.mapped;
                 if (add >= gran_) {
                     Handle borrowed = take_chunk();
                     if (borrowed != nullptr) {
                         h = borrowed;
                         add = gran_;
-                        ++borrowed_chunks_;
+                        is_borrowed = true;
                     }
                 }
                 if (h == nullptr) {
@@ -126,6 +127,7 @@ public:
                 }
                 r.chunks.push_back({h, r.mapped, add});
                 r.mapped += add;
+                if (is_borrowed) ++borrowed_chunks_;
             }
             if (r.mapped > prev_mapped && prev_mapped < r.unmapped_hi) flush_pending_ = true;
         }
@@ -523,7 +525,10 @@ public:
         std::vector<Chunk> chunks;
     };
 
+    ~KvArena() { release_all(); }
+
     bool init(int dev, size_t max_tokens) {
+        release_all();
         dev_ = dev;
         max_tokens_ = max_tokens;
         gran_ = (size_t)strata::nemochonk::nc_vmm_granularity(dev);
@@ -534,6 +539,7 @@ public:
 
     // reserve VA for one tensor of max_tokens x bytes_per_token; returns the device pointer (nothing mapped yet) or null
     void* add(size_t bytes_per_token) {
+        if (gran_ == 0 || bytes_per_token == 0) return nullptr;
         const auto& a = strata::nemochonk::NcVmmApi::get();
         Region r;
         r.bytes_per_token = bytes_per_token;
@@ -558,13 +564,14 @@ public:
             target = round_up(target);
             while (r.mapped < target) {
                 CUmemGenericAllocationHandle h = 0;
+                bool is_borrowed = false;
                 size_t add = target - r.mapped;
                 if (add >= gran_) {
                     CUmemGenericAllocationHandle borrowed = take_chunk();
                     if (borrowed != 0) {
                         h = borrowed;
                         add = gran_;
-                        ++borrowed_chunks_;
+                        is_borrowed = true;
                     }
                 }
                 CUmemAllocationProp prop{};
@@ -585,6 +592,7 @@ public:
                 (void)cudaStreamSynchronize(nullptr);
                 r.chunks.push_back({h, r.mapped, add});
                 r.mapped += add;
+                if (is_borrowed) ++borrowed_chunks_;
             }
         }
         return true;
@@ -673,7 +681,7 @@ public:
     size_t returned_chunks() const { return returned_chunks_; }
 
 private:
-    size_t round_up(size_t n) const { return (n + gran_ - 1) / gran_ * gran_; }
+    size_t round_up(size_t n) const { return gran_ ? ((n + gran_ - 1) / gran_ * gran_) : 0; }
     int dev_ = 0;
     size_t max_tokens_ = 0, gran_ = 0;
     size_t borrowed_chunks_ = 0, returned_chunks_ = 0;
@@ -819,7 +827,7 @@ public:
 
 private:
     struct Chunk { CUmemGenericAllocationHandle h; size_t off, size; };
-    size_t round_up(size_t n) const { return (n + gran_ - 1) / gran_ * gran_; }
+    size_t round_up(size_t n) const { return gran_ ? ((n + gran_ - 1) / gran_ * gran_) : 0; }
     int dev_ = 0;
     CUdeviceptr va_ = 0;
     size_t gran_ = 0, chunk_ = 0, reserved_ = 0, mapped_ = 0, coarse_limit_ = 0;
