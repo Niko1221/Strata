@@ -1,5 +1,8 @@
 // The qwen35 host sampler's penalties (include/strata/qwen35/sampling.hpp), CPU only, no model.
 // #3911: a history token outside a short logit row (--draft-vocab N) must not write past the row.
+#include <cmath>
+#include <random>
+#include <vector>
 #include "strata/qwen35/sampling.hpp"
 
 #include <cstdio>
@@ -36,7 +39,49 @@ bool same_bits(const std::vector<float>& a, const std::vector<float>& b) {
 }
 }  // namespace
 
+// sample_spec against the distribution it must keep: whatever token the draft proposed, the draws follow the sampler's own probabilities
+static bool spec_keeps_the_distribution() {
+    const std::vector<float> row = {2.0f, 1.5f, 1.0f, 0.2f, -0.5f, -3.0f};
+    strata::qwen35::Sampling s;
+    s.temperature = 0.9f; s.top_k = 5; s.top_p = 0.95f; s.min_p = 0.02f;
+    // the expected probabilities by hand: temperature over the top 5, cut after the first token that brings the sum to top_p
+    std::vector<double> want(row.size(), 0.0);
+    double sum = 0;
+    for (int i = 0; i < 5; ++i) sum += want[(size_t) i] = std::exp(row[(size_t) i] / 0.9);
+    double cum = 0, kept = 0;
+    for (int i = 0; i < 5; ++i) {
+        if (cum >= 0.95) { want[(size_t) i] = 0; continue; }
+        cum += want[(size_t) i] / sum;
+        kept += want[(size_t) i];
+    }
+    for (double& w : want) w /= kept;
+    std::mt19937_64 rng(7);
+    const int n = 200000;
+    bool ok = true;
+    for (int draft = 0; draft < (int) row.size(); ++draft) {
+        std::vector<int> got(row.size(), 0);
+        for (int k = 0; k < n; ++k) {
+            std::vector<float> lg = row;
+            ++got[(size_t) strata::qwen35::sample_spec(lg, s, {}, rng, draft)];
+        }
+        for (size_t i = 0; i < row.size(); ++i) {
+            const double p = (double) got[i] / n, sd = std::sqrt(want[i] * (1 - want[i]) / n);
+            if (std::fabs(p - want[i]) > 5 * sd + 1e-12) {
+                std::printf("FAIL draft %d: token %zu drawn %.4f of the time, expected %.4f\n", draft, i, p, want[i]);
+                ok = false;
+            }
+        }
+    }
+    // temperature 0 with a penalty is still the largest penalised logit
+    strata::qwen35::Sampling g;
+    g.repeat = 10.f; g.last_n = -1;
+    std::vector<float> lg = row;
+    if (strata::qwen35::sample_spec(lg, g, {0}, rng, 0) != 1) { std::printf("FAIL: the penalised greedy pick\n"); ok = false; }
+    return ok;
+}
+
 int main() {
+    if (!spec_keeps_the_distribution()) return 1;
     Sampling s;
     s.repeat = 1.2f; s.freq = 0.1f; s.present = 0.05f; s.last_n = -1;
 
