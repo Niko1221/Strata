@@ -10,6 +10,7 @@
 #include <initializer_list>
 #include <string>
 #include <vector>
+#include <unistd.h>
 
 #include "../src/gguf.hpp"
 
@@ -125,6 +126,7 @@ int main() {
     std::FILE* fixture = fdopen(fd, "wb");
     if (!fixture) {
         std::perror("fdopen");
+        ::close(fd);
         std::remove(path.c_str());
         return 2;
     }
