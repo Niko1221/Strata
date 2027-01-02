@@ -5,8 +5,8 @@
 //
 //     build/gemm_f32_parity [--quick | --full] [--bench]
 // default: every 7th T from the route's first to 8192, every T of 7000-7100 and around the powers of two, 8192;
-// --quick: every 251st T; --full: every T.  --bench prints both times for a few T.  Exit 0: every output bitwise
-// equal (or the route is not built here: not the experimental CUDA 12 engine).
+// --quick: every 251st T; --full: every T.  --bench prints both times for a few T.
+// Exit 0 for bitwise equality, 77 if the FP32 route was not built.
 #include "strata/prefill/gemm.hpp"
 
 #include <cuda_fp16.h>
@@ -40,6 +40,11 @@ struct Shape { const char* what; int64_t N, K, t_min; };
 }  // namespace
 
 int main(int argc, char** argv) {
+#if !defined(STRATA_EXPERIMENTAL_SM60)
+    // gemm_set_dense_f32 is a no-op in this build, so both runs would use the same path.
+    std::puts("gemm_f32_parity: skipped (FP32 route requires -DSTRATA_EXPERIMENTAL_SM60=ON)");
+    return 77;
+#endif
     setvbuf(stdout, nullptr, _IONBF, 0);
     bool quick = false, full = false, bench = false;
     for (int i = 1; i < argc; ++i) {
