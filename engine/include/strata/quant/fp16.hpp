@@ -5,17 +5,14 @@
 #pragma once
 
 #include <cmath>
+#include <bit>
 #include <cstdint>
 #include <cstring>
 
 namespace strata::quant {
 
-inline float f32_from_bits(uint32_t w) {
-    float f;
-    std::memcpy(&f, &w, sizeof f);
-    return f;
-}
-inline uint32_t f32_to_bits(float f) {
+constexpr inline float f32_from_bits(uint32_t w) { return std::bit_cast<float>(w); }
+constexpr inline uint32_t f32_to_bits(float f) {
     uint32_t w;
     std::memcpy(&w, &f, sizeof w);
     return w;

@@ -1603,11 +1603,11 @@ namespace d2_ {
 
 struct Mxfp4E8m0Lut {
     float v[256];
-    Mxfp4E8m0Lut() {
+    constexpr Mxfp4E8m0Lut() : v() {
         for (int i = 0; i < 256; ++i) v[i] = e8m0_to_fp32_half((uint8_t)i);
     }
 };
-inline const Mxfp4E8m0Lut k_mxfp4_e8m0_half;
+inline constexpr Mxfp4E8m0Lut k_mxfp4_e8m0_half;
 
 inline void mxfp4_unpack(const uint8_t* qs, __m256i vals256, __m256i m4b256, __m256i& q4b, __m256i& ax) {
     const __m128i raw = _mm_loadu_si128((const __m128i*)qs);
