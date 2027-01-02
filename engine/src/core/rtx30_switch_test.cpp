@@ -36,6 +36,14 @@ int main() {
     CHECK(sc::rtx30_q4_resolve("1", "1").mode == 1);        // =1 + EXACT=1 -> exact
     CHECK(sc::rtx30_q4_resolve(nullptr, "1").mode == 1);    // EXACT=1 alone -> exact
     CHECK(sc::rtx30_q4_resolve(nullptr, "0").mode == 0);
+    {   // _EXACT=auto, the engine's default: exact from 20 GiB, asked per card (a 24 + 12 GiB pair, in both orders)
+        const sc::Rtx30Request a = sc::rtx30_q4_resolve(nullptr, "auto");
+        CHECK(a.mode == 1 && !a.explicit_req && a.min_vram == 20 * GiB);
+        CHECK(24 * GiB >= a.min_vram && !(12 * GiB >= a.min_vram));
+        CHECK(sc::rtx30_q4_resolve(nullptr, "1").min_vram == 0);   // the user's own 1: no floor
+        CHECK(sc::rtx30_q4_resolve("0", "auto").mode == 0);
+        CHECK(sc::rtx30_q4_resolve("1", "auto").min_vram == 0);
+    }
 
     // --- sm_86 card guard: accepted RTX 30 / RTX A-series SKUs
     CHECK(sc::rtx30_card_props_ok(8, 6, 0, 24 * GiB, 84));  // RTX 3090 Ti (84 SMs, 24 GiB)

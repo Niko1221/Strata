@@ -6,11 +6,13 @@
 //
 // Everything gated on STRATA_RTX30_Q4 is OFF by default so all other cards and default runs execute the unchanged
 // stock path with zero overhead:
-//   STRATA_RTX30_Q4 unset / 0       off: stock path (zero behavior change, zero stderr output)
+//   STRATA_RTX30_Q4 unset / 0       off: stock path (zero behavior change, zero stderr output).  Unset and a main
+//                                   card of 20 GiB or more: apply_nv_defaults() sets _EXACT=auto
 //   STRATA_RTX30_Q4=1               fast mode on validated sm_86 CUDA GPUs (opt-in; lossy/fast paths allowed)
 //   STRATA_RTX30_Q4=1 +
 //     STRATA_RTX30_Q4_EXACT=1       exact mode on validated sm_86 CUDA GPUs (greedy temp=0 bit-identical to stock)
 //   STRATA_RTX30_Q4_EXACT=1 alone   exact mode on validated sm_86 CUDA GPUs
+//   STRATA_RTX30_Q4_EXACT=auto      the same, only on the cards of 20 GiB or more: a smaller second card keeps the stock path
 //   STRATA_RTX30_Q4=0 + _EXACT=1    off (STRATA_RTX30_Q4=0 is the master off switch)
 //
 // Multi-GPU safety: every device is checked independently by (major == 8 && minor == 6, discrete, mp_count >= 14,
@@ -46,6 +48,7 @@ namespace strata::core {
 inline constexpr uint64_t kRtx30MiB = 1024ULL * 1024ULL;
 inline constexpr uint64_t kRtx30GiB = 1024ULL * kRtx30MiB;
 inline constexpr uint64_t kRtx30MinVramBytes = 3ULL * kRtx30GiB;
+inline constexpr uint64_t kRtx30AutoMinVramBytes = 20ULL * kRtx30GiB;   // the default's floor, per card
 inline constexpr int kRtx30MinSmCount = 14;
 
 inline bool rtx30_q4_env_truthy(const char* v) {
@@ -70,6 +73,7 @@ inline int rtx30_q4_env_int(const char* name, int dflt) {
 struct Rtx30Request {
     int mode;
     bool explicit_req;
+    uint64_t min_vram = 0;   ///< EXACT=auto: a card below this stays on the stock path
 };
 
 inline Rtx30Request rtx30_q4_resolve(const char* q, const char* ex) {
@@ -79,6 +83,7 @@ inline Rtx30Request rtx30_q4_resolve(const char* q, const char* ex) {
         if (!rtx30_q4_env_truthy(q)) return {0, true};                           // =0: master off
         return {(ex_set && rtx30_q4_env_truthy(ex)) ? 1 : 2, true};              // =1: fast, + EXACT=1: exact
     }
+    if (ex_set && std::strcmp(ex, "auto") == 0) return {1, false, kRtx30AutoMinVramBytes};   // the engine's default
     if (ex_set) return {rtx30_q4_env_truthy(ex) ? 1 : 0, true};                  // EXACT=1 alone: exact
     return {0, false};                                                           // unset: OFF by default
 }
@@ -143,13 +148,14 @@ inline Rtx30CardInfo probe_device(int dev) {
     info.sm_count = got ? p.multiProcessorCount : 0;
     info.vram_bytes = got ? static_cast<uint64_t>(p.totalGlobalMem) : 0ULL;
     info.laptop = got && (icontains(p.name, "Laptop") || icontains(p.name, "Mobile") || icontains(p.name, "Max-Q"));
-    info.ok = got && rtx30_card_props_ok(p.major, p.minor, p.integrated, info.vram_bytes, p.multiProcessorCount);
+    const bool sm86_card = got && rtx30_card_props_ok(p.major, p.minor, p.integrated, info.vram_bytes, p.multiProcessorCount);
+    info.ok = sm86_card && info.vram_bytes >= rtx30_q4_request().min_vram;
 
     int exp = 0;
     if (state[dev].compare_exchange_strong(exp, 1, std::memory_order_acq_rel)) {
         cached[dev] = info;
         state[dev].store(2, std::memory_order_release);
-        if (!info.ok && rtx30_q4_request().mode != 0) {
+        if (!sm86_card && rtx30_q4_request().explicit_req && rtx30_q4_request().mode != 0) {
             std::fprintf(stderr,
                          "strata: STRATA_RTX30_Q4 refused on device %d (%s, sm_%d%d, %d SMs, %.1f GiB, %s): "
                          "requires discrete NVIDIA Ampere sm_86 GPU; running stock path\n",

@@ -448,6 +448,16 @@ int main() {
         CHECK(!find(a16, "STRATA_VERIFY_DEVICE_HITS") && !find(a16, "STRATA_ADAPT_FETCH"));
         CHECK(find(a24, "STRATA_VERIFY_DEVICE_HITS") && *find(a24, "STRATA_VERIFY_DEVICE_HITS") == "1");
         CHECK(find(a24, "STRATA_VHEAD_BITPLANE") && *find(a24, "STRATA_VHEAD_BITPLANE") == "1");
+#if defined(STRATA_RTX30_CUDA) && defined(STRATA_Q4_LITE)
+        // 20 GiB and more: STRATA_RTX30_Q4's exact mode, unless the user sets the switch
+        CHECK(find(a24, "STRATA_RTX30_Q4_EXACT") && *find(a24, "STRATA_RTX30_Q4_EXACT") == "auto");
+        CHECK(!find(a12, "STRATA_RTX30_Q4_EXACT") && !find(a16, "STRATA_RTX30_Q4_EXACT"));
+        for (const char* v : {"0", "1"}) {
+            put("STRATA_RTX30_Q4", v);
+            CHECK(!find(nv_default_env(8, 6, false, 24ull << 30), "STRATA_RTX30_Q4_EXACT"));
+        }
+        unset("STRATA_RTX30_Q4");
+#endif
 #ifdef STRATA_Q4_LITE
         CHECK(find(a24, "STRATA_DF2_TREE16_CAL") && *find(a24, "STRATA_DF2_TREE16_CAL") == "1");
         CHECK(!find(a16, "STRATA_DF2_TREE16_CAL"));
