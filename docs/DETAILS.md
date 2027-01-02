@@ -1562,6 +1562,15 @@ below sm_80 and without a card).
 
 ---
 
+## Server switches (off by default)
+
+These are read by the server process, not by the engine. Set one in the server's environment or in the run configuration's
+`"env"` (which wins). The server says so in one line at start when a switch is on. Unset, nothing changes.
+
+| Switch | What it does |
+|---|---|
+| `STRATA_PREFILL_TYPING=1` (**text is sent before Send is pressed**) | the web page sends the message being typed to `POST /v1/prefill` after a pause or a paste, and the engine reads its stable start, so the send reads only the rest. The page says so above the message box. Drafts are not kept in the request monitor. `STRATA_PREFILL_TYPING_MIN` (512 tokens). Needs `--prompt-cache` 3 or more. Nothing for API clients. |
+
 ## CPU workers and thread placement
 
 ### How many CPU threads (`--pool-workers`)

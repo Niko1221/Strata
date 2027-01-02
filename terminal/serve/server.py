@@ -424,6 +424,7 @@ from serve import owner_guard  # noqa: E402
 from serve import launch_identity  # noqa: E402
 from serve import logit_bias as bias_api  # noqa: E402
 from serve import lifeline  # noqa: E402
+from serve import prefill_warm  # noqa: E402  (STRATA_PREFILL_TYPING)
 from serve.structured import StructuredOutputError, prepare_format, format_schema, validated_json, extract_json  # noqa: E402
 from serve import constrain  # noqa: E402   (constrained decoding: token masks, optional llguidance)
 from serve import responses as responses_api  # noqa: E402
@@ -11528,6 +11529,7 @@ def make_handler(svc: Service):
         protocol_version = "HTTP/1.0"                       # non-SSE stays HTTP/1.0; _sse() upgrades per-response to HTTP/1.1 chunked (#8121)
 
         record = None                                       # #332: this request's monitor record, if kept
+        prefill_draft = False                               # STRATA_PREFILL_TYPING: this request reads a draft (POST /v1/prefill)
         watch_done = None                                   # #430 #431: stops this request's disconnect watcher
         cancel_event = None                                 # active generation owned by this handler
         body_read = False                                   # whether a handler took this request's body
@@ -12147,6 +12149,7 @@ def make_handler(svc: Service):
                 body = {"status": "ok", "max_context": svc.reported_ctx(), "model": svc.model,
                         "family": svc.family,
                         "images": svc.has_vision(), "api_key": bool(svc.api_key),
+                        **({"prefill_typing": True} if prefill_warm.ON else {}),   # STRATA_PREFILL_TYPING: the page says so
                         "image_generation": svc.images is not None,
                         "loaded": svc.loaded(), "service": "strata"}
                 if getattr(svc.template, "hy4_efforts", ()):
@@ -12263,6 +12266,8 @@ def make_handler(svc: Service):
             path = V1_V1_ALIASES.get(path, path)         # an Anthropic client given ".../v1" as its base posts /v1/v1/messages
             if (path.startswith("/v1/") or path == "/completion") and self._foreign_page():
                 return
+            if path == "/v1/prefill" and prefill_warm.ON:    # STRATA_PREFILL_TYPING: else a 404 as before
+                path, self.prefill_draft = "/v1/chat/completions", True
             if path == "/settings":
                 self._settings()
                 return
@@ -12374,7 +12379,10 @@ def make_handler(svc: Service):
                                                                  code="model_not_found")
                                        if path == "/v1/responses" else {"error": model_err})
                             return
-                if path in ("/completion", "/v1/chat/completions", "/v1/completions", "/v1/messages", "/v1/responses"):
+                if path in ("/completion", "/v1/chat/completions", "/v1/completions", "/v1/messages", "/v1/responses") \
+                        and not self.prefill_draft:          # (a draft is not kept in the monitor and changes nothing else)
+                    if prefill_warm.ON:
+                        prefill_warm.GATE.note_real()        # a real request: the draft reads still queued give way
                     self.record = svc.begin_request(path, req)
                     rt = getattr(svc, "request_trace", None)
                     try:
@@ -13015,12 +13023,29 @@ def make_handler(svc: Service):
             # #12326: standalone NemoChonk engines do not implement logit_bias, so keeping tools in the prompt under
             # tool_choice="none" leaves nothing to ban [TOOL_CALLS] while parse_tools=False dumps raw markup as text.
             prompt_tools = None if (no_tools and getattr(svc, "nemochonk", False) and not svc._supports_logit_bias()) else tools
+            draft = None
+            if self.prefill_draft:                           # STRATA_PREFILL_TYPING: read the draft's stable prefix, answer nothing
+                draft = prefill_warm.Plan("the conversation has pictures") if images_of(messages) else \
+                    prefill_warm.plan(messages, prompt_tools, kw, lambda m, t, k: svc.encode_prompt(m, t, k, store=False))
+                if draft.skip:
+                    return self._json(200, draft.body())
+                req, max_req, max_new, use_mcp = prefill_warm.apply(req, draft), 1, 1, False   # (the MCP tools stay in the prompt)
+                prefill_warm.GATE.probe = lambda c: (getattr(c, "_strata_request_id", None) is None or
+                                                     (svc.terminal_requests.get(c._strata_request_id) or {}).get("state") == "queued")
+                prefill_warm.GATE.begin(cancel)
             ids, thinking, max_new = svc.prepare(messages, prompt_tools, kw, max_new, force=force, req=req, cancel=cancel)
             _debug_req("openai", req, messages, tools, max_new, thinking, len(ids))
             run = run_with_mcp(svc, svc.mcp, messages, tools, kw, ids, thinking, max_new, max_req, req, cancel,
                                {t["name"] for t in extra}) if use_mcp else None
             chunks = openai_chunks(svc, req, ids, thinking, None if no_tools else tools, max_new, cancel, run=run,
                                    force=force, parse_tools=not no_tools)
+            if draft is not None:                            # (never streamed: apply() turned it off)
+                try:
+                    out = openai_collect(chunks)
+                finally:
+                    prefill_warm.GATE.end(cancel)
+                out["strata_prefill"] = {"warmed": True, "stable_tokens": draft.tokens, "prompt_tokens": draft.prompt_tokens}
+                return self._json(200, out)
             if validator is not None:
                 chunks = structured_chunks(chunks, validator)
             chunks = self._capture(chunks, "openai")
@@ -15335,6 +15360,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
               f"chat: {', '.join(hub.servers)}", flush=True)
         hub.start()
         atexit.register(hub.close)                      # the servers Strata started end with it
+    switches = {**os.environ, **{str(k): str(v) for k, v in (cfg.get("env") or {}).items()}}   # (the run config's "env" wins)
+    prefill_warm.configure(switches, say=lambda m: print(m, flush=True))   # STRATA_PREFILL_TYPING (off by default)
     httpd = serve(svc, host=a.host, port=a.port)
     bound_port = httpd.server_address[1]               # --port 0: report the port the OS actually assigned
     svc.start_idle_unload()
