@@ -34,6 +34,7 @@
 #include "ds4_path_policy.hpp"
 #include "ds4_pool.hpp"
 #include "ds4_store.hpp"
+#include "ds4_yoco_cone.hpp"
 #include "ds4_vision.cuh"
 #if defined(STRATA_GPU_METAL)
 #include "ds4_vision_metal.h"   // the Metal tower's capability marker
@@ -902,7 +903,8 @@ struct Chunk {
     int spec_k = -1, spec_il = -1, n_spec = 0;   // the likely items queued last: (chunk, layer), how many, from where
     size_t spec_begin = 0;
     std::vector<int> fl_layers, fl_T;        // the device's trunk layers in order; the run's chunk sizes
-    int fl_yoco = -1, fl_cut_k = 0, fl_cut_r = 0;   // Run::yoco / cut_k / cut_r: what a layer's chunk streams for
+    int fl_yoco = -1, fl_cut_k = 0, fl_cut_r = 0, fl_per = 0;   // Run::yoco / cut_k / cut_r / per
+    strata::ds4::cone::YocoCone fl_cone;
     int bc_n = 0, bc_w = 0;                  // a batch's compacted bounds: bc_n regions of bc_w, by batch count
     int *bc_pin = nullptr, *bc_dev = nullptr;
     uint64_t n_batch = 0;
@@ -5471,9 +5473,15 @@ struct Model::Impl {
     }
     // the next (chunk, layer) of the device after (k, il) in the run's order that streams experts (false: none) - a
     // long prompt's skip leaves out its early chunks' layers from Run::yoco on (kv_only there: no experts)
+    static bool fl_runs_experts(const Chunk& c, int k, int il) {
+        if (c.fl_yoco < 0) return true;
+        if (c.fl_cone.active() && il > c.fl_yoco && k >= 0 && (size_t) k < c.fl_T.size())
+            return c.fl_cone.chunk_runs(k * c.fl_per, c.fl_T[(size_t) k], il);
+        return k >= c.fl_cut_k || il < c.fl_yoco;
+    }
     bool flow_next(const Chunk& c, int k, int il, int& k2, int& il2) const {
         while (flow_next1(c, k, il, k2, il2)) {
-            if (c.fl_yoco < 0 || k2 >= c.fl_cut_k || il2 < c.fl_yoco) return true;
+            if (fl_runs_experts(c, k2, il2)) return true;
             k = k2;
             il = il2;
         }
@@ -5482,7 +5490,10 @@ struct Model::Impl {
     // the rows chunk k runs layer il on (a long prompt's skip: the cut chunk's from cut_r on, from the yoco layer on)
     static int fl_rows(const Chunk& c, int k, int il) {
         const int T = c.fl_T[(size_t) k];
-        return c.fl_yoco >= 0 && k == c.fl_cut_k && il >= c.fl_yoco ? T - c.fl_cut_r : T;
+        if (c.fl_yoco < 0 || il < c.fl_yoco) return T;
+        if (c.fl_cone.active() && il > c.fl_yoco)
+            return T - c.fl_cone.chunk_r0(k * c.fl_per, T, il);
+        return k == c.fl_cut_k ? T - c.fl_cut_r : T;
     }
     bool flow_next1(const Chunk& c, int k, int il, int& k2, int& il2) const {
         const auto it = std::find(c.fl_layers.begin(), c.fl_layers.end(), il);
@@ -8078,33 +8089,41 @@ struct Model::Impl {
             for (int e = 0; e < l.n_exp; ++e) tot += p[e];
         }
         if (tot <= 0) return;   // (no profile yet: the first tokens fill it)
+        static const bool skip_copied = strata::ds4::cone::store_skip_copied_from_env(std::getenv("DS4_STORE_SKIP_COPIED"));
         for (const Layer& l : L) {
             if (l.il >= g.nl) continue;
             const uint32_t* p = prof.data() + (size_t) l.il * g.n_exp;
-            for (int e = 0; e < l.n_exp; ++e)
+            for (int e = 0; e < l.n_exp; ++e) {
+                const int rs = !l.ram.empty() ? l.ram[(size_t) e] : -1;
+                if (strata::ds4::cone::should_skip_preload_expert(copy_mode, rs, skip_copied)) continue;
                 if (l.slot[(size_t) e] < 0 && p[e] > 0) cand.push_back({(double) p[e] / (double) l.blob, {l.il, e}});
+            }
         }
         std::stable_sort(cand.begin(), cand.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
         std::vector<std::pair<int, int>> list;
         list.reserve(cand.size());
         for (const auto& c : cand) list.push_back(c.second);
-        // The slots the CPU lane's experts leave over: the experts the VRAM cache holds that the profile counts least (the cache gives
-        // up its coldest to the CPU lane, and a store without them reads each from the SSD while the CPU lane waits - 1.8 misses a
-        // token on the 251 GB R9700 box, 2.9 ms of a 49 ms token), then the lane's experts the profile never saw.  Last in the list: they
-        // take only the slots the likely ones left.  DS4_STORE_SPARE=0: off.
+        // The slots the CPU lane's experts leave over: prioritize lent-tail VRAM experts (slot >= n_main) ahead of
+        // permanent VRAM experts, then unseen CPU experts, then coldest permanent VRAM experts.  DS4_STORE_SPARE=0: off.
         if (strata::ds4::store_feature_default(env_tri("DS4_STORE_SPARE"), defaults_026())) {
-            std::vector<std::pair<double, std::pair<int, int>>> vr, zero;
+            std::vector<std::pair<double, std::pair<int, int>>> tail_vr, perm_vr, zero;
             for (const Layer& l : L) {
                 if (l.il >= g.nl) continue;
                 const uint32_t* p = prof.data() + (size_t) l.il * g.n_exp;
                 for (int e = 0; e < l.n_exp; ++e) {
-                    if (l.slot[(size_t) e] >= 0) vr.push_back({(double) p[e] / (double) l.blob, {l.il, e}});
-                    else if (p[e] == 0) zero.push_back({0.0, {l.il, e}});
+                    const int rs = !l.ram.empty() ? l.ram[(size_t) e] : -1;
+                    if (strata::ds4::cone::should_skip_preload_expert(copy_mode, rs, skip_copied)) continue;
+                    const int tier = strata::ds4::cone::preload_tier(l.slot[(size_t) e], l.n_main, p[e]);
+                    if (tier == 1) tail_vr.push_back({(double) p[e] / (double) l.blob, {l.il, e}});
+                    else if (tier == 2) zero.push_back({0.0, {l.il, e}});
+                    else if (tier == 3) perm_vr.push_back({(double) p[e] / (double) l.blob, {l.il, e}});
                 }
             }
-            std::stable_sort(vr.begin(), vr.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
-            for (const auto& c : vr) list.push_back(c.second);
+            std::stable_sort(tail_vr.begin(), tail_vr.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+            std::stable_sort(perm_vr.begin(), perm_vr.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+            for (const auto& c : tail_vr) list.push_back(c.second);
             for (const auto& c : zero) list.push_back(c.second);
+            for (const auto& c : perm_vr) list.push_back(c.second);
         }
         const double t0 = now_ms();
         // (with the spare experts in the list the reserve is theirs: last in the list, so the oldest ticks, so the first a demand read replaces)
@@ -13759,10 +13778,21 @@ struct Model::Impl {
         // a long prompt's skip (forward_chunks): the cut at row cut_r of chunk cut_k - the chunks before it go through
         // the layers before `yoco`, that layer as layer_chunk's kv_only and none after it; chunk cut_k's rows before
         // cut_r the same, its rows from cut_r on and the chunks after it through every layer (yoco -1: no skip)
-        int yoco = -1, cut_k = 0, cut_r = 0;
-        bool runs(int k, int il) const { return yoco < 0 || k >= cut_k || il <= yoco; }
+        int yoco = -1, cut_k = 0, cut_r = 0, per = 0;
+        strata::ds4::cone::YocoCone cone;
+        bool runs(int k, int il) const {
+            if (yoco < 0) return true;
+            if (cone.active() && il > yoco && k >= 0 && (size_t) k < T.size())
+                return cone.chunk_runs(k * per, T[(size_t) k], il);
+            return k >= cut_k || il <= yoco;
+        }
         bool kv_only(int k, int il) const { return yoco >= 0 && k < cut_k && il == yoco; }
-        int r0(int k, int il) const { return yoco >= 0 && k == cut_k && il >= yoco ? cut_r : 0; }   // the first row
+        int r0(int k, int il) const {
+            if (yoco < 0 || il < yoco) return 0;
+            if (cone.active() && il > yoco && k >= 0 && (size_t) k < T.size())
+                return cone.chunk_r0(k * per, T[(size_t) k], il);
+            return k == cut_k ? cut_r : 0;
+        }   // the first row
     };
     // layer L0 over chunk k per a long prompt's skip (Run): its kv_only, or its rows from Run::r0 on - the chunk's
     // buffers seen from that row (the yoco layer: its kv_only over the rows before it first)
@@ -13935,6 +13965,8 @@ struct Model::Impl {
             c.fl_yoco = run.yoco;
             c.fl_cut_k = run.cut_k;
             c.fl_cut_r = run.cut_r;
+            c.fl_per = run.per;
+            c.fl_cone = run.cone;
             c.spec_k = c.spec_il = -1;
             c.wait_ms = 0;
             c.it_file = c.it_ram = c.it_spec = c.it_spec_unused = c.it_lc = 0;
@@ -15052,6 +15084,11 @@ struct Model::Impl {
         }
         if (std::getenv("DS4_CHUNK_LOG") != nullptr) std::fprintf(stderr, "forward_chunks n %d nc %zu per %d yoco %d keep %d skip_rows %d (after %d, first point at row %d)\n", n, run.T.size(), borrow_C, yl, keep, a,
                                                        after, inner != nullptr && !inner->empty() ? (int) (inner->front().first - pos) : -1);
+        static const bool yoco_cone_on = strata::ds4::cone::yoco_cone_from_env(std::getenv("DS4_YOCO_CONE"));
+        static const bool yoco_cone_short_on = strata::ds4::cone::yoco_cone_short_from_env(std::getenv("DS4_YOCO_CONE_SHORT"));
+        bool uniform_chunks = !run.T.empty();
+        for (size_t k = 0; k + 1 < run.T.size(); ++k)
+            if (run.T[k] != borrow_C) { uniform_chunks = false; break; }
         if (a > 0) {
             run.yoco = yl;
             int acc = 0;
@@ -15063,6 +15100,17 @@ struct Model::Impl {
                 }
                 acc += run.T[k];
             }
+            run.per = borrow_C;
+            if (uniform_chunks && yoco_cone_on && yoco_mode() == 1 && after == 0 && (inner == nullptr || inner->empty())) {
+                run.cone = {yl, g.nl, g.win, n, a, false};
+            }
+        } else if (uniform_chunks && yoco_cone_on && yoco_cone_short_on && yl > 0 && yoco_mode() == 1 && after == 0 &&
+                   (inner == nullptr || inner->empty()) && n > (g.win - 1) + g.win) {
+            run.yoco = yl;
+            run.cut_k = 0;
+            run.cut_r = 0;
+            run.per = borrow_C;
+            run.cone = {yl, g.nl, g.win, n, 0, true};
         }
         logits_all = logits_rows > kWin;
         if (logits_all) chunk_logits.resize((size_t) n * g.vocab);
