@@ -386,6 +386,7 @@ from serve import expert_heat  # noqa: E402
 from serve import commit_limit  # noqa: E402
 from serve import oomd_pacer  # noqa: E402
 from serve import lastrun  # noqa: E402
+from serve import tool_turns  # noqa: E402
 from serve import hy4_kind  # noqa: E402
 from serve import hy4_dialect  # noqa: E402
 from serve import inkling_kind  # noqa: E402
@@ -6785,6 +6786,7 @@ class Service:
         # #11459: exact digest matches scoped by principal/chat/tools/system; conflicting writes become a miss until evicted.
         self.turn_reasoning: collections.OrderedDict[bytes, str | None] = collections.OrderedDict()
         self.reasoning_lock = threading.Lock()
+        self.tool_turns = tool_turns.ToolTurns(self._digest_message, self._answer_key) if tool_turns.enabled() else None   # STRATA_TOOL_TURN_RESTORE=1
         self.cautious_state: dict | None = None       # A15: active cautious fallback state (level, env, no_drafts)
         self._death_times_24h: list[float] = []
         self._pin_reexec_done: bool = False           # A9 (#5708): lower --resident-budget-gib once on pin GPU kill
@@ -8802,6 +8804,8 @@ class Service:
              t.get("tool_calls_unread", 0)),
             ("strata:tool_markup_retries_total", "counter", "Replies that ended in tool-call markup that is no call and were written again once (STRATA_TOOL_MARKUP_RETRY)",
              t.get("tool_markup_retries", 0)),
+            ("strata:tool_turns_restored_total", "counter", "Merged tool turns of a history rendered as the steps this server wrote (STRATA_TOOL_TURN_RESTORE)",
+             t.get("tool_turns_restored", 0)),
             ("strata:tool_args_repaired_total", "counter", "Tool call arguments (a JSON array or object) that were damaged and read as written",
              t.get("tool_args_repaired", 0)),
             ("strata:model_loaded", "gauge", "1 while the model is loaded", int(self.loaded())),
@@ -9196,6 +9200,7 @@ class Service:
             scope = self._reasoning_scope(req or {}, getattr(cancel, "_strata_key", None), tools)
             if cancel is not None:
                 cancel._strata_reasoning_scope = scope
+        self._restore_tool_turns(messages, scope)           # first: the steps then get their own thinking back
         thread = self._restore_reasoning(messages, scope, preserve=keep_hist)
         if cancel is not None:
             cancel._strata_thread = thread
@@ -9630,14 +9635,29 @@ class Service:
         """Bind each answer to the exact prior turns, including system and developer instructions."""
         h, out = hashlib.blake2b(scope, digest_size=16), []
         for m in messages:
-            role, content = m.get("role"), m.get("content")
-            if role == "assistant":
-                content = cls._answer_key(content, m.get("tool_calls"))
-            data = json.dumps([role, content], sort_keys=True, ensure_ascii=False, default=str,
-                              separators=(",", ":")).encode("utf-8", "surrogatepass")
-            h.update(len(data).to_bytes(8, "little") + data)
+            cls._digest_message(h, m)
             out.append(h.digest())
         return out
+
+    @classmethod
+    def _digest_message(cls, h, m) -> None:
+        role, content = m.get("role"), m.get("content")
+        if role == "assistant":
+            content = cls._answer_key(content, m.get("tool_calls"))
+        data = json.dumps([role, content], sort_keys=True, ensure_ascii=False, default=str,
+                          separators=(",", ":")).encode("utf-8", "surrogatepass")
+        h.update(len(data).to_bytes(8, "little") + data)
+
+    def _restore_tool_turns(self, messages, scope: bytes) -> None:
+        """STRATA_TOOL_TURN_RESTORE=1: a merged assistant turn becomes the steps this server wrote (tool_turns)."""
+        if getattr(self, "tool_turns", None) is None:
+            return
+        turns, steps = self.tool_turns.restore(messages, hashlib.blake2b(scope, digest_size=16))
+        if turns:
+            with self.status_lock:
+                self.totals["tool_turns_restored"] = self.totals.get("tool_turns_restored", 0) + turns
+            print(f"[strata] {turns} merged tool turn(s) of the history rendered as the {steps} steps this server wrote "
+                  "(STRATA_TOOL_TURN_RESTORE)", flush=True)
 
     @staticmethod
     def _turn_key(before: bytes, answer: str) -> bytes:
@@ -9761,6 +9781,8 @@ class Service:
                 elif item[0] == "done" and not raw:
                     self._remember_reasoning(ids, thinking, "".join(content), calls, "".join(reasoning).strip(),
                                              thread=getattr(cancel, "_strata_thread", None))
+                    if getattr(self, "tool_turns", None) is not None:
+                        self.tool_turns.remember(getattr(cancel, "_strata_thread", None), "".join(content), calls, "".join(reasoning))
                 yield item
         finally:
             if counted:
@@ -15189,6 +15211,9 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     _cp_env = os.environ.get("STRATA_CALLER_PROC", "").strip().lower()
     svc.caller_proc = (a.caller_proc or cfg.get("caller_proc") is True
                        or (cfg.get("caller_proc") is not False and _cp_env in ("1", "true", "yes", "on")))
+    if svc.tool_turns is not None:
+        print("[strata] tool turn restore on (STRATA_TOOL_TURN_RESTORE=1): a history's merged tool calls are rendered as the "
+              "steps this server wrote, when it can prove them", flush=True)
     if svc.api_monitor:
         print("[strata] API request monitor on (/api-monitor): the last 100 requests' prompts and answers are kept in "
               "memory" + ("" if svc.api_key else "; anyone who can reach this server can read them (no API key)"),

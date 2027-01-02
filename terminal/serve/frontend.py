@@ -33,6 +33,8 @@ import jinja2
 import jinja2.ext
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 
+from serve import tool_turns
+
 LOGGER = logging.getLogger(__name__)
 
 
@@ -1056,6 +1058,7 @@ def _order_chat_tool_results(messages: list[dict]) -> None:
             if len(set(calls)) == len(calls) and len(set(results)) == len(results) and set(calls) == set(results):
                 rank = {cid: n for n, cid in enumerate(calls)}
                 messages[i:j] = sorted(messages[i:j], key=lambda m: rank[m["_call_id"]])
+                tool_turns.mark_paired(prev, messages[i:j])
         i = j
     for message in messages:
         message.pop("_call_id", None)
