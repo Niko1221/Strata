@@ -7,6 +7,7 @@
 #include "ncx_kernels.hpp"
 #include "ncx_pack.hpp"
 #include "ncx_vision_cpu.hpp"
+#include "strata/core/vision_layer_stream.hpp"
 
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
@@ -250,6 +251,18 @@ struct GpuVision {
         float *attn_norm = nullptr, *ffn_norm = nullptr;
         QMat wq, wk, wv, wo, w1, w2, w3;
     };
+    struct LayerOff {
+        size_t an = 0, fn = 0, wq = 0, wk = 0, wv = 0, wo = 0, w1 = 0, w2 = 0, w3 = 0;
+    } loff;
+    strata::core::VisionLayerStream vstream;
+    Layer layer_at(int l, uint8_t* sp) const {
+        Layer L = layers[(size_t)l];
+        L.attn_norm = reinterpret_cast<float*>(sp + loff.an);
+        L.ffn_norm = reinterpret_cast<float*>(sp + loff.fn);
+        L.wq.raw = sp + loff.wq; L.wk.raw = sp + loff.wk; L.wv.raw = sp + loff.wv; L.wo.raw = sp + loff.wo;
+        L.w1.raw = sp + loff.w1; L.w2.raw = sp + loff.w2; L.w3.raw = sp + loff.w3;
+        return L;
+    }
     int dev = 0;
     bool fp32 = false, tf32 = false;
     cublasComputeType_t ctype() const { return (fp32 && tf32) ? CUBLAS_COMPUTE_32F_FAST_TF32 : CUBLAS_COMPUTE_32F; }
@@ -272,6 +285,7 @@ struct GpuVision {
 
     ~GpuVision() {
         cudaSetDevice(dev);
+        vstream.reset();
         for (void* p : allocs) cudaFree(p);
         if (act && !act_from_arena) cudaFree(act);
         if (cb) { (void)cublasSetWorkspace(cb, nullptr, 0); cublasDestroy(cb); }
@@ -334,34 +348,70 @@ struct GpuVision {
             wscr_elems = std::max(wscr_elems, (size_t)m.N * m.K);
             return upload(t, (void**)&m.w);
         };
-        auto qmat = [&](const std::string& name, QMat& m) -> bool {
-            const ncx::Tensor* t = get(name, ncx::C_S8_K);
-            if (!t) return false;
-            m.N = (int)t->shape[0];
-            m.K = (int)t->shape[1];
-            m.fwht = t->fwht;
-            const size_t n = (size_t)m.N * m.K;
-            if (n % 256 || m.K % 128 || t->bytes != n / 256 * 262) {
-                err = "vision pack: " + name + " has an unexpected S8_K size";
-                return false;
-            }
-            wscr_elems = std::max(wscr_elems, n);
-            return upload(t, (void**)&m.raw);
-        };
         bool ok = bmat("vision_encoder.patch_conv.weight", patch) && f32("vision_encoder.ln_pre.weight", &ln_pre);
         layers.resize(30);
+        // Gather layer tensor descriptors first so we can decide resident vs 2-slot streaming cleanly.
+        struct LRef { const ncx::Tensor *an, *fn, *wq, *wk, *wv, *wo, *w1, *w2, *w3; };
+        std::vector<LRef> lrefs(30);
+        auto prep_q = [&](const std::string& name, QMat& m, const ncx::Tensor*& out_t) -> bool {
+            out_t = get(name, ncx::C_S8_K);
+            if (!out_t) return false;
+            m.N = (int)out_t->shape[0]; m.K = (int)out_t->shape[1]; m.fwht = out_t->fwht;
+            const size_t n = (size_t)m.N * m.K;
+            if (n % 256 || m.K % 128 || out_t->bytes != n / 256 * 262) { err = "vision pack: " + name + " has an unexpected S8_K size"; return false; }
+            wscr_elems = std::max(wscr_elems, n);
+            return true;
+        };
         for (int l = 0; ok && l < 30; ++l) {
             const std::string p = "vision_encoder.transformer.layers." + std::to_string(l) + ".";
             Layer& L = layers[(size_t)l];
-            ok = f32(p + "attention_norm.weight", &L.attn_norm) && f32(p + "ffn_norm.weight", &L.ffn_norm) &&
-                 qmat(p + "attention.wq.weight", L.wq) && qmat(p + "attention.wk.weight", L.wk) &&
-                 qmat(p + "attention.wv.weight", L.wv) && qmat(p + "attention.wo.weight", L.wo) &&
-                 qmat(p + "feed_forward.w1.weight", L.w1) && qmat(p + "feed_forward.w2.weight", L.w2) &&
-                 qmat(p + "feed_forward.w3.weight", L.w3);
+            LRef& R = lrefs[(size_t)l];
+            R.an = get(p + "attention_norm.weight", ncx::C_F32);
+            R.fn = get(p + "ffn_norm.weight", ncx::C_F32);
+            ok = R.an && R.fn &&
+                 prep_q(p + "attention.wq.weight", L.wq, R.wq) && prep_q(p + "attention.wk.weight", L.wk, R.wk) &&
+                 prep_q(p + "attention.wv.weight", L.wv, R.wv) && prep_q(p + "attention.wo.weight", L.wo, R.wo) &&
+                 prep_q(p + "feed_forward.w1.weight", L.w1, R.w1) && prep_q(p + "feed_forward.w2.weight", L.w2, R.w2) &&
+                 prep_q(p + "feed_forward.w3.weight", L.w3, R.w3);
         }
         ok = ok && f32("pre_mm_projector_norm.weight", &pre_mm) && bmat("patch_merger.merging_layer.weight", merger) &&
              bmat("vision_language_adapter.w_in.weight", w_in) && bmat("vision_language_adapter.w_out.weight", w_out);
         if (!ok) return false;
+        size_t lbytes = 0;
+        auto bump = [&](size_t b) { const size_t o = lbytes; lbytes += (b + 255u) & ~(size_t)255u; return o; };
+        const LRef& R0 = lrefs[0];
+        loff = {bump(R0.an->bytes), bump(R0.fn->bytes), bump(R0.wq->bytes), bump(R0.wk->bytes), bump(R0.wv->bytes),
+                bump(R0.wo->bytes), bump(R0.w1->bytes), bump(R0.w2->bytes), bump(R0.w3->bytes)};
+        const uint64_t full_lbytes = static_cast<uint64_t>(lbytes) * 30ull;
+        bool want_stream = strata::core::vision_should_stream(full_lbytes, 30);
+        if (!want_stream && arena_base && arena_off + full_lbytes + (256ull << 20) > arena_bytes &&
+            strata::core::vision_stream_env() != strata::core::VisionStreamPolicy::Resident) {
+            want_stream = true;
+        }
+        if (want_stream) {
+            void *s0 = nullptr, *s1 = nullptr;
+            if (!dalloc(&s0, lbytes, err) || !dalloc(&s1, lbytes, err)) return false;
+            if (!vstream.init(30, lbytes, reinterpret_cast<uint8_t*>(s0), reinterpret_cast<uint8_t*>(s1), err)) return false;
+            for (int l = 0; l < 30; ++l) {
+                uint8_t* dst = vstream.host_layer(l);
+                const LRef& R = lrefs[(size_t)l];
+                std::memcpy(dst + loff.an, pk.ptr(*R.an), R.an->bytes); std::memcpy(dst + loff.fn, pk.ptr(*R.fn), R.fn->bytes);
+                std::memcpy(dst + loff.wq, pk.ptr(*R.wq), R.wq->bytes); std::memcpy(dst + loff.wk, pk.ptr(*R.wk), R.wk->bytes);
+                std::memcpy(dst + loff.wv, pk.ptr(*R.wv), R.wv->bytes); std::memcpy(dst + loff.wo, pk.ptr(*R.wo), R.wo->bytes);
+                std::memcpy(dst + loff.w1, pk.ptr(*R.w1), R.w1->bytes); std::memcpy(dst + loff.w2, pk.ptr(*R.w2), R.w2->bytes);
+                std::memcpy(dst + loff.w3, pk.ptr(*R.w3), R.w3->bytes);
+            }
+        } else {
+            for (int l = 0; ok && l < 30; ++l) {
+                Layer& L = layers[(size_t)l];
+                const LRef& R = lrefs[(size_t)l];
+                ok = upload(R.an, (void**)&L.attn_norm) && upload(R.fn, (void**)&L.ffn_norm) &&
+                     upload(R.wq, (void**)&L.wq.raw) && upload(R.wk, (void**)&L.wk.raw) &&
+                     upload(R.wv, (void**)&L.wv.raw) && upload(R.wo, (void**)&L.wo.raw) &&
+                     upload(R.w1, (void**)&L.w1.raw) && upload(R.w2, (void**)&L.w2.raw) && upload(R.w3, (void**)&L.w3.raw);
+            }
+            if (!ok) return false;
+        }
         if (patch.N != 2048 || patch.K != 588 || merger.K != 8192 || w_in.N != 3072 || w_out.N != 3072) {
             err = "vision pack: unexpected projector shapes";
             return false;
@@ -455,7 +505,7 @@ struct GpuVision {
         float *W2 = part, *W3 = W2 + kWBytes / 4, *a = W3 + kWBytes / 4, *b = a + (size_t)kRows * FF, *y = b + (size_t)kRows * FF;   // FFN
         auto decode = [&](const QMat& m, float* to) { ncx::launch_decode_f32(ncx::C_S8_K, m.raw, m.N, m.K, m.fwht, nullptr, to, st); };
         const bool layer_sync = ncxv_need_layer_sync();
-        for (const Layer& L : layers) {
+        auto run_small_layer = [&](const Layer& L) -> bool {
             if (cancel_fn && cancel_fn()) {
                 (void)cudaStreamSynchronize(st);
                 (void)cudaGetLastError();
@@ -493,6 +543,12 @@ struct GpuVision {
                 k_add<float><<<grid_for((size_t)m * D), 256, 0, st>>>(hid + (size_t)r * D, y, (size_t)m * D);
             }
             if (layer_sync) VCK(cudaStreamSynchronize(st));
+            return true;
+        };
+        if (vstream.active()) {
+            if (!vstream.for_each_layer(st, [&](int l, uint8_t* sp, cudaStream_t) { return run_small_layer(layer_at(l, sp)); }, err)) return false;
+        } else {
+            for (const Layer& L : layers) if (!run_small_layer(L)) return false;
         }
         VCK(cudaGetLastError());
         VCK(cudaStreamSynchronize(st));
@@ -698,7 +754,7 @@ struct GpuVision {
         const unsigned g_nd = grid_for((size_t)n * D), g_nf = grid_for((size_t)n * FF);
         const cudaDataType_t dt = DT<T>::v;
         const bool layer_sync = ncxv_need_layer_sync();
-        for (const Layer& L : layers) {
+        auto run_layer = [&](const Layer& L) -> bool {
             if (cancel_fn && cancel_fn()) {
                 (void)cudaStreamSynchronize(st);
                 (void)cudaGetLastError();
@@ -730,6 +786,12 @@ struct GpuVision {
             if (!qlinear<T>(L.w2, a, n, q, err)) return false;
             k_add<T><<<g_nd, 256, 0, st>>>(hid, q, (size_t)n * D);
             if (layer_sync) VCK(cudaStreamSynchronize(st));
+            return true;
+        };
+        if (vstream.active()) {
+            if (!vstream.for_each_layer(st, [&](int l, uint8_t* sp, cudaStream_t) { return run_layer(layer_at(l, sp)); }, err)) return false;
+        } else {
+            for (const Layer& L : layers) if (!run_layer(L)) return false;
         }
         VCK(cudaGetLastError());
         VCK(cudaStreamSynchronize(st));
