@@ -769,7 +769,7 @@ void* ExpertCache::borrow_banked_region(int64_t first_slot, uint64_t need_bytes,
         return nullptr;
     }
     if (banked_borrow_ptr_ != nullptr) {
-        if (banked_borrow_first_ == first_slot && banked_borrow_bytes_ >= need_bytes) {
+        if (!banked_borrow_dirty_ && banked_borrow_first_ == first_slot && banked_borrow_bytes_ >= need_bytes) {
             out_bytes = banked_borrow_bytes_;
             return banked_borrow_ptr_;
         }
@@ -810,6 +810,9 @@ void* ExpertCache::borrow_banked_region(int64_t first_slot, uint64_t need_bytes,
             } else {
                 (void) cudaGetLastError();
                 slabs_[(size_t) k] = nullptr;
+                live_slabs_ = k;
+                live_slots_ = k > 0 ? slab_end_slot_[(size_t) (k - 1)] : 0;
+                break;
             }
         }
         ++layout_epoch_;
@@ -818,6 +821,7 @@ void* ExpertCache::borrow_banked_region(int64_t first_slot, uint64_t need_bytes,
         return nullptr;
     }
     banked_borrow_ptr_ = ptr;
+    banked_borrow_dirty_ = false;
     banked_borrow_bytes_ = alloc_bytes;
     banked_borrow_first_ = first_slot;
     banked_borrow_k0_ = k0;
@@ -829,11 +833,13 @@ void* ExpertCache::borrow_banked_region(int64_t first_slot, uint64_t need_bytes,
 bool ExpertCache::return_banked_region(std::string& err) {
     if (banked_borrow_ptr_ == nullptr) return true;
     if (cudaDeviceSynchronize() != cudaSuccess) {
+        banked_borrow_dirty_ = true;
         err = std::string("ExpertCache::return_banked_region: sync failed: ") + cudaGetErrorString(cudaGetLastError());
         return false;
     }
     (void) cudaFree(banked_borrow_ptr_);
     banked_borrow_ptr_ = nullptr;
+    banked_borrow_dirty_ = false;
     banked_borrow_bytes_ = 0;
     banked_borrow_first_ = -1;
     const int64_t k0 = banked_borrow_k0_;

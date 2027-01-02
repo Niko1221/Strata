@@ -35964,12 +35964,54 @@ int main(int argc, char** argv) {
 #if defined(STRATA_Q4_LITE)
                     if (p.cache->banked()) {
                         const auto t_rl = Clock::now();
+                        const uint64_t epoch_before = p.cache->layout_epoch();
+                        auto rollback_banked_state = [&](bool force = false) {
+                            if (!force && p.cache->layout_epoch() == epoch_before) return;
+                            int64_t evict_from = std::min<int64_t>(first, p.cache->slots());
+                            if (p.first_now >= 0 && p.first_now < evict_from) evict_from = p.first_now;
+                            bool evicted = false;
+                            for (int64_t l = p.lb; l < p.le; ++l)
+                                for (int64_t ex = 0; ex < g.n_expert; ++ex) {
+                                    const size_t i = (size_t) (l * g.n_expert + ex);
+                                    if (host_res[i] >= evict_from) {
+                                        host_res[i] = strata::core::kNotResident;
+                                        evicted = true;
+                                    }
+                                }
+                            if (evicted) res_upload();
+                            if (p.cache == &xcache) {
+                                drive.d.cache_slot_off = xcache.device_slot_offsets();
+                                ver.refresh_slot_offsets(xcache.device_slot_offsets(), xcache.full_slots());
+                            } else {
+                                for (size_t si = 0; si < stages.size(); ++si) {
+                                    if (p.cache == &stages[si]->cache) {
+                                        split_drive.cache_slot_off[si + 1] = stages[si]->cache.device_slot_offsets();
+                                        stages[si]->ver.refresh_slot_offsets(stages[si]->cache.device_slot_offsets(), stages[si]->cache.full_slots());
+                                        if (pipe) stages[si]->ver_b.refresh_slot_offsets(stages[si]->cache.device_slot_offsets(), stages[si]->cache.full_slots());
+                                        break;
+                                    }
+                                }
+                            }
+                            p.first_now = -1;
+                        };
                         uint64_t bbytes = 0;
                         void* bptr = p.cache->borrow_banked_region(first, part_bytes(p, first), bbytes, e);
-                        if (bptr == nullptr) return false;
+                        if (bptr == nullptr) {
+                            rollback_banked_state();
+                            return false;
+                        }
                         if (!p.sp->relayout(want_p, bptr, bbytes, e, tail_p, kv_stage_p)) {
                             std::string rerr;
-                            (void) p.cache->return_banked_region(rerr);
+                            const bool ret_ok = p.cache->return_banked_region(rerr);
+                            if (!ret_ok) {
+                                if (!rerr.empty()) {
+                                    if (!e.empty()) e += "; ";
+                                    e += "return_banked_region failed: " + rerr;
+                                }
+                                std::fprintf(stderr, "strata serve: banked borrow cleanup failed after relayout error: %s\n",
+                                             rerr.empty() ? "unknown error" : rerr.c_str());
+                            }
+                            rollback_banked_state(/*force=*/!ret_ok || p.cache->banked_borrowed());
                             return false;
                         }
                         p.first_now = first;

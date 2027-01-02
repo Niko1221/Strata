@@ -361,6 +361,7 @@ private:
     int64_t banked_borrow_first_ = -1;
     int64_t banked_borrow_k0_ = -1;
     int64_t banked_borrow_prev_live_ = 0;
+    bool banked_borrow_dirty_ = false;
 #endif
 #if defined(STRATA_USE_HIP)
     bool ensure_blocking_staging(std::size_t bytes, std::string& err);
