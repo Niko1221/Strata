@@ -657,9 +657,12 @@ def strip_draft_args(args: list[str], *, exe: str | None = None, backend: str | 
 
     - Main engine (`strata` / `strata-q4-lite`): strips MTP/DFlash2/lookup flags and passes `--spec 2 --suffix-draft 0`
       (NEVER `--spec 1`, which native IQ packs and `--serve` reject with exit 2; NEVER `--lookup-max-t`, which Arc rejects).
-    - Hy4.1-Flash (`strata-hy4` / `--engram` / `hy4_flash=True`): strips `--draft`, `--draft-model`, `--draft-max`,
-      `--draft-window`, `--draft-tokens`, and passes `--draft off` (prevents rediscovery of orphaned DFly model).
-    - Other dedicated engines (`ling32`, `nemochonk`, `muse`, `dsv41`, `inkling`): strips draft flags and appends no unknown flags.
+    - Hy4.1-Flash (`strata-hy4` / `hy4_flash=True`; `--engram` only when the exe/args carry no dsv41 indicator): strips
+      `--draft`, `--draft-model`, `--draft-max`, `--draft-window`, `--draft-tokens`, and passes `--draft off` (prevents
+      rediscovery of orphaned DFly model).
+    - Other dedicated engines (`ling32`, `nemochonk`, `muse`, `dsv41`, `inkling`): strips draft flags and appends no
+      unknown flags. `strata-dsv41` (`strata-dsv41`/`strata-ds4` exe or `--dspark*` argv) always strips `--dspark-gguf`
+      / `--dspark` (both spaced and `=` forms), keeps `--engram`, and never adds `--draft` (dsv41 rejects it with exit 2).
     """
     raw = [str(a) for a in (args or ())]
     # #12623: --prefill-head-alias requires --mtp or --draft dflash2 with --mtp-draft-vocab; strip it whenever A15 drops drafts.
@@ -671,31 +674,42 @@ def strip_draft_args(args: list[str], *, exe: str | None = None, backend: str | 
         "--draft-costs", "--draft-costs-key",
         "--spec", "--spec-min-p", "--spec-long-ctx",
         "--suffix-draft", "--lookup-max-t", "--lookup-chain",
+        "--dspark", "--dspark-gguf",
     }
     out: list[str] = []
     i = 0
     while i < len(raw):
         tok = raw[i]
-        if tok in drop_bool:
+        flag = tok.split("=", 1)[0]
+        if flag in drop_bool:
             i += 1
             continue
-        if tok in drop_val:
-            i += 2 if i + 1 < len(raw) and not raw[i + 1].startswith("--") else 1
+        if flag in drop_val:
+            if "=" in tok:
+                i += 1
+            else:
+                i += 2 if i + 1 < len(raw) and not raw[i + 1].startswith("--") else 1
             continue
         out.append(tok)
         i += 1
+    base = str(exe or "").replace("\\", "/").rsplit("/", 1)[-1].lower()
+    is_dsv41 = bool(
+        (exe and dsv41_kind.is_dsv41_exe(exe))
+        or "dsv41" in base
+        or "ds4" in base
+        or any(tok.startswith("--dspark") for tok in raw)
+    )
     # Hy4 rejects an orphaned DFly model and can rediscover it unless explicitly disabled.
-    is_hy4 = bool(hy4_flash or (exe and hy4_kind.is_hy4_exe(exe)) or "--engram" in raw)
+    is_hy4 = bool(hy4_flash or (exe and hy4_kind.is_hy4_exe(exe)) or "--engram" in raw) and not is_dsv41
     if is_hy4:
         out += ["--draft", "off"]
         return out
-    is_other_engine = bool(exe and (
+    is_other_engine = bool(is_dsv41 or (exe and (
         ling32_kind.is_ling32_exe(exe)
         or nemochonk_kind.is_nemochonk_exe(exe)
         or muse_kind.is_muse_exe(exe)
-        or dsv41_kind.is_dsv41_exe(exe)
         or inkling_kind.is_inkling_exe(exe)
-    ))
+    )))
     if is_other_engine:
         return out
     out += ["--spec", "2", "--suffix-draft", "0"]
