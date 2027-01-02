@@ -10942,7 +10942,13 @@ static int ncx_main_impl(int argc, char** argv) {
             if (req_ids.size() == 2 && req_ids[0] == 0) tp_dev = req_ids[1];
             // An explicit --tp 2 with --vision is a TP=2 request (forward() mirrors the image embeddings to
             // rank 1); otherwise keep the historical peer routing for vision.
+#if defined(STRATA_USE_HIP)
+            // HIP builds skip the CUDA TP=2 selection below, so keep the historical peer routing for
+            // --vision even when --tp 2 is passed; otherwise no second card would be selected.
+            if (tp_arg == 1 || !vision_pack.empty()) {
+#else
             if (tp_arg == 1 || (!vision_pack.empty() && tp_arg != 2)) {
+#endif
                 if (req_ids.size() == 2 && req_ids[0] == 0) peer_dev_arg = req_ids[1];
                 else peer_dev_arg = -2;
             }
