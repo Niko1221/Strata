@@ -1866,8 +1866,7 @@ __device__ __forceinline__ void q81_dot_q2k(const uint8_t* const (&wr)[R], int n
             qs_hi[r] = ok ? pdl::ld_cs_u32(p + 32u + (size_t)(32 * n + 4 * q4)) : 0u;
         }
         if (ok) {
-            #pragma unroll
-            for (int s = 0; s < 4; ++s) {
+            auto step_s = [&](int s) __attribute__((always_inline)) {
                 const int blk = (sb << 3) + 4 * n + s;
                 const uint32_t sh = static_cast<uint32_t>(2 * s);
                 #pragma unroll
@@ -1895,6 +1894,13 @@ __device__ __forceinline__ void q81_dot_q2k(const uint8_t* const (&wr)[R], int n
                         }
                     }
                 }
+            };
+            if constexpr (NC >= 8) {
+                #pragma unroll 1
+                for (int s = 0; s < 4; ++s) step_s(s);
+            } else {
+                #pragma unroll
+                for (int s = 0; s < 4; ++s) step_s(s);
             }
         }
     }
@@ -3909,6 +3915,28 @@ void launch_wide_dp4a(const uint8_t* w, const Q81Block* x, float* y,
                 pdl::launch(k_glimmer_gemv_q8_1<QT, 5, rows, 4, false, true>,
                             grid, dim3(128), 0, stream, w, x, y, 5, n, k);
             return;
+        }
+        // RDNA2 draft-k=7 (T=8) and draft-k=8 (T=9): fold token count at compile time
+        // with FullTile=true and tuned multi-row reuse; leave T=6,7 on the generic path.
+        if constexpr (WIDTH == 9) {
+            constexpr int rows9 =
+                (QT == NcQuantType::RP_Q3 || QT == NcQuantType::IQ3_XXS) ? 3 :
+                (QT == NcQuantType::RP_Q4_IQ3S || QT == NcQuantType::RP_Q4_IQ3XXS ||
+                 QT == NcQuantType::IQ3_S || QT == NcQuantType::IQ2_S ||
+                 QT == NcQuantType::IQ2_XS || QT == NcQuantType::IQ2_XXS ||
+                 QT == NcQuantType::Q4_K || QT == NcQuantType::IQ4_XS) ? 2 : 1;
+            constexpr int br9 = 4 * rows9;
+            const dim3 grid9((n + br9 - 1) / br9);
+            if (t == 8) {
+                pdl::launch(k_glimmer_gemv_q8_1<QT, 8, rows9, 4, false, true>,
+                            grid9, dim3(128), 0, stream, w, x, y, 8, n, k);
+                return;
+            }
+            if (t == 9) {
+                pdl::launch(k_glimmer_gemv_q8_1<QT, 9, rows9, 4, false, true>,
+                            grid9, dim3(128), 0, stream, w, x, y, 9, n, k);
+                return;
+            }
         }
         pdl::launch(k_glimmer_gemv_q8_1<QT, WIDTH, rows, 4, false>,
                     dim3((n + block_rows - 1) / block_rows), dim3(128), 0, stream, w, x, y, t, n, k);
