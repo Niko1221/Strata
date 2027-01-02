@@ -20,6 +20,9 @@ and their limits. Report what you actually measured and label estimates separate
 
 ## Community reports
 
+- [2027-01-02: Apple M1 Max 64 GB (Apple7, Metal), macOS 27.3.1](bench-results/2027-01-02-community-m1-max-64gb-nemochonk-iq3s/README.md):
+  release `v0.2.49` (`strata-nemochonk` `0.1.101-macos-arm64-metal`, runner `3a78c82f`), `NemoChonk-Nano-95B-A7B` `GSQ-RCO-IQ3_S` with DMTP-5 at 524,288-token context, setup defaults (`track: default`);
+  `standard-v1`: `short` decode 32.1 tok/s (TTFT 1.04 s), `prompt-4k` 298.0 tok/s prefill / 30.5 tok/s decode (TTFT 10.13 s), `prompt-16k` 281.6 tok/s prefill / 30.3 tok/s decode (TTFT 42.91 s); 21/21 completed, 0 failed, sanity checks 12/12. Server had answered 69 requests before the run.
 - [2026-12-30: AMD Radeon RX 9070 XT 16 GB (gfx1201), Windows 11, Ryzen 7 9800X3D, 32 GB DDR5-6000](bench-results/2026-12-30-community-rx-9070-xt-win-qwen4-35b-a3b-ud-iq4-xs/README.md):
   Terminal `0.2.46` (engine `0.1.98`), `Qwen4-35B-A3B` `UD-IQ4_XS` at 131,072-token context, `--kv int8`;
   `tools/strata_bench.py --long`: chat decode 104.9 tok/s, 4K / 16K / 32K prefill 2,651.9 / 2,974.9 / 2,961.7 tok/s
