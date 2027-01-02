@@ -1050,7 +1050,7 @@ class UnclosedTagBoundaryTest(unittest.TestCase):
             def decode(self, ids, skip_special_tokens=False):
                 return "".join(chr(i) for i in ids)
 
-        def _run_with_script(scripts):
+        def _run_with_script(scripts, **kw):
             prompts = []
             class _Eng:
                 muse_engine = True
@@ -1076,7 +1076,7 @@ class UnclosedTagBoundaryTest(unittest.TestCase):
             svc.stop_ids = set()
             svc.parser_cls = MuseOutputParser
             tools = [{"name": "submit_answer", "parameters": {"type": "object", "properties": {"answer": {"type": "string"}}}}]
-            evs = list(svc.run([ord("x")], True, tools, 512, {"thinking_budget": 8}, threading.Event()))
+            evs = list(svc.run([ord("x")], True, tools, 512, {"thinking_budget": 8}, threading.Event(), **kw))
             return evs, prompts
 
         # Case 1: after budget wrap, model picks `submit_answer<|message|>...` -> clean tool_call, zero planning in content
@@ -1103,6 +1103,11 @@ class UnclosedTagBoundaryTest(unittest.TestCase):
         self.assertTrue(prompts2[1].endswith("<|eom|><|start|>assistant to="))
         self.assertTrue(prompts2[2].endswith("<|eom|><|start|>assistant to=user<|message|>"))
         self.assertEqual("".join(x.text for k, x in evs2 if k == "event" and x.kind == "content"), "Final answer.")
+
+        # Case 3: tool_choice "none" keeps the tools in the prompt, but no call is read: the answer is opened, as without tools
+        evs3, prompts3 = _run_with_script([" to=self" + MSG + "long reasoning plan", "Final answer.<|eot|>"], parse_tools=False)
+        self.assertTrue(prompts3[1].endswith("<|eom|><|start|>assistant to=user<|message|>"))
+        self.assertEqual("".join(x.text for k, x in evs3 if k == "event" and x.kind == "content"), "Final answer.")
 
 
 class CallEndedAfterItsJsonTest(unittest.TestCase):

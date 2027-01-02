@@ -10628,7 +10628,7 @@ class Service:
                                 thought = 0
                                 if wraps >= 2 and not force:
                                     opener = INKLING_ANSWER_OPENER
-                            elif self.muse and tools and not force and MUSE_REWRAP_BUDGET > 0 and budget and wraps == 1:
+                            elif self.muse and tools and parse_tools and not force and MUSE_REWRAP_BUDGET > 0 and budget and wraps == 1:
                                 # #11349 / #12535 (GL-03): with tools enabled, forcing `to=user<|message|>` blocks tool calls
                                 # (causing empty stops or planning bleed into content). Open `<|eom|><|start|>assistant to=`
                                 # so the model can choose its tool channel; keep a short re-wrap budget armed in case it
