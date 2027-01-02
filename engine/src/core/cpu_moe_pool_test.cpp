@@ -303,6 +303,105 @@ int main() {
         CHECK(pool.calibrating());  // A10 (#11311): periodic 256..1024-window re-probe stays active
     }
 
+    // 14. 3D V-Cache / large L3 detection, warm-L3 budget, WarmL3Tracker (T0 vs NTA), and startup share heuristic
+    {
+        // Budget math: 96 MiB 3D V-Cache (9800X3D) @ 75% = 72 MiB; 2 MiB experts -> 36 warm L3 slots.
+        const uint64_t l3_96m = 96ull << 20;
+        CHECK(warm_l3_expert_budget(l3_96m, 2ull << 20) == 36);
+        CHECK(warm_l3_expert_budget(0, 2ull << 20) == 0);
+        CHECK(warm_l3_expert_budget(l3_96m, 0) == 0);
+        CHECK(warm_l3_expert_budget(32ull << 20, 64ull << 20) == 0);  // single expert > 75% L3 -> 0 warm slots
+
+        // WarmL3Tracker separates hot Zipf experts (T0) from cold streaming experts (NTA).
+        WarmL3Tracker tr;
+        tr.configure(/*n_layers=*/2, /*n_experts=*/64, /*l3_bytes=*/16ull << 20, /*avg_expert_bytes=*/2ull << 20);
+        CHECK(tr.enabled());
+        CHECK(tr.budget() == 6);  // 75% of 16 MiB = 12 MiB -> 6 warm slots across 128 total experts
+        // Skewed traffic: 6 hot experts hit 50x each; 40 cold experts hit 1x each.
+        for (int rep = 0; rep < 50; ++rep) {
+            for (int e = 0; e < 6; ++e) tr.record_hit(0, e);
+        }
+        for (int e = 6; e < 46; ++e) tr.record_hit(0, e);
+        tr.refresh();
+        for (int e = 0; e < 6; ++e) CHECK(tr.is_warm(0, e));
+        for (int e = 6; e < 46; ++e) CHECK(!tr.is_warm(0, e));
+        CHECK(!tr.is_warm(1, 0));
+
+        // When single expert exceeds usable L3, nothing stays warm (all stream NTA).
+        WarmL3Tracker tr_huge;
+        tr_huge.configure(1, 16, 32ull << 20, 64ull << 20);
+        CHECK(!tr_huge.is_warm(0, 0));
+
+        // Unconfigured tracker (e.g. L3 unavailable) must stay no-op (T0) even for cold experts.
+        WarmL3Tracker tr_off;
+        tr_off.configure(1, 8, 0, 2ull << 20);
+        CHECK(!tr_off.enabled());
+        CHECK(!tr_off.classify_nta(0, 0, /*is_cold_nvme=*/true));
+        CHECK(!tr_off.classify_nta(0, 0, /*is_cold_nvme=*/false));
+
+        // Cache size parser and fail-closed THP defrag policy classifier.
+        CHECK(parse_cache_size_bytes("98304K\n") == (96ull << 20));
+        CHECK(parse_cache_size_bytes("32M") == (32ull << 20));
+        CHECK(parse_cache_size_bytes("1G") == (1ull << 30));
+        CHECK(parse_cache_size_bytes("") == 0 && parse_cache_size_bytes(nullptr) == 0);
+        CHECK(thp_defrag_policy_safe("always [defer] defer+madvise madvise never"));
+        CHECK(thp_defrag_policy_safe("always defer defer+madvise madvise [never]"));
+        CHECK(!thp_defrag_policy_safe("always defer [defer+madvise] madvise never"));
+        CHECK(!thp_defrag_policy_safe("always defer defer+madvise [madvise] never"));
+        CHECK(!thp_defrag_policy_safe("[always] defer defer+madvise madvise never"));
+        CHECK(!thp_defrag_policy_safe("") && !thp_defrag_policy_safe(nullptr));
+
+        // When all experts fit in L3, every expert stays warm (T0).
+        WarmL3Tracker tr_fit;
+        tr_fit.configure(1, 8, 96ull << 20, 2ull << 20);
+        CHECK(tr_fit.is_warm(0, 7));
+
+        // Mixed RAM/SSD cold-store case: a hot cold-store slot hit (always NTA) must not steal the warm-L3
+        // budget from a resident RAM expert (24 MiB L3 @ 75% = 18 MiB, 10 MiB avg -> 1 warm slot).
+        WarmL3Tracker tr_mixed;
+        tr_mixed.configure(/*n_layers=*/1, /*n_experts=*/4, /*l3_bytes=*/24ull << 20, /*avg_expert_bytes=*/10ull << 20);
+        CHECK(tr_mixed.budget() == 1);
+        for (int rep = 0; rep < 64; ++rep) {
+            CHECK(tr_mixed.classify_nta(0, 1, /*is_cold_nvme=*/true));
+            CHECK(tr_mixed.classify_nta(0, 1, /*is_cold_nvme=*/true));
+            CHECK(tr_mixed.classify_nta(0, 1, /*is_cold_nvme=*/true));
+            CHECK(!tr_mixed.classify_nta(0, 0, /*is_cold_nvme=*/false));
+        }
+        tr_mixed.refresh();
+        CHECK(!tr_mixed.classify_nta(0, 0, /*is_cold_nvme=*/false));  // resident expert 0 stays warm (T0)
+        CHECK(tr_mixed.classify_nta(0, 1, /*is_cold_nvme=*/true));    // cold-store expert 1 stays NTA
+
+        // Control: when both experts are resident, the 3x hotter expert 1 wins the warm slot after refresh.
+        WarmL3Tracker tr_both_res;
+        tr_both_res.configure(/*n_layers=*/1, /*n_experts=*/4, /*l3_bytes=*/24ull << 20, /*avg_expert_bytes=*/10ull << 20);
+        CHECK(tr_both_res.budget() == 1);
+        for (int rep = 0; rep < 64; ++rep) {
+            (void) tr_both_res.classify_nta(0, 1, /*is_cold_nvme=*/false);
+            (void) tr_both_res.classify_nta(0, 1, /*is_cold_nvme=*/false);
+            (void) tr_both_res.classify_nta(0, 1, /*is_cold_nvme=*/false);
+            (void) tr_both_res.classify_nta(0, 0, /*is_cold_nvme=*/false);
+        }
+        CHECK(!tr_both_res.classify_nta(0, 1, /*is_cold_nvme=*/false));  // resident expert 1 wins warm (T0)
+        CHECK(tr_both_res.classify_nta(0, 0, /*is_cold_nvme=*/false));   // cooler resident expert 0 gets NTA
+
+        // 9800X3D 96 MiB L3 raises initial CPU throughput estimate -> lower initial pcie_frac than 32 MiB CPU.
+        CpuMoeActivationInput base_in;
+        base_in.pool_frac = 0.40;
+        base_in.link_gbs = 52.0;
+        base_in.cpu_workers = 8;
+        base_in.l3_cache_bytes = 32ull << 20;
+        auto p32 = plan_cpu_moe_activation(base_in);
+
+        CpuMoeActivationInput vcache_in = base_in;
+        vcache_in.l3_cache_bytes = 96ull << 20;
+        auto p96 = plan_cpu_moe_activation(vcache_in);
+        CHECK(p96.initial_pcie_frac < p32.initial_pcie_frac);
+
+        // Smoke-check runtime host probes (never crash).
+        (void) detect_l3_cache_bytes();
+        (void) thp_defrag_safe();
+    }
+
     if (fails == 0) std::printf("cpu_moe_pool_test: ok\n");
     return fails == 0 ? 0 : 1;
 }

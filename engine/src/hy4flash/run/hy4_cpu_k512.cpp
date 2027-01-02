@@ -210,13 +210,20 @@ static inline void row_dot(const uint8_t* row, const ActRow* const* X, float* ou
     for (int t = 0; t < M; ++t) out[t] = _mm512_reduce_add_ps(facc[t]);
 }
 
+static thread_local bool tl_prefetch_nta = false;
+
 template <int FMT, int M, bool HI>
 static void rows_m(const uint8_t* W, int nrows, const ActRow* const* X, float* out, int pf) {
     constexpr size_t RBYTES = 6 * (size_t)FmtInfo<FMT>::SB;
+    const bool nta = tl_prefetch_nta;
     for (int r = 0; r < nrows; ++r) {
         if (pf && r + pf < nrows) {
             const char* pp = (const char*)(W + (size_t)(r + pf) * RBYTES);
-            for (size_t o = 0; o < RBYTES; o += 64) _mm_prefetch(pp + o, _MM_HINT_T0);
+            if (nta) {
+                for (size_t o = 0; o < RBYTES; o += 64) _mm_prefetch(pp + o, _MM_HINT_NTA);
+            } else {
+                for (size_t o = 0; o < RBYTES; o += 64) _mm_prefetch(pp + o, _MM_HINT_T0);
+            }
         }
         float o[M];
         row_dot<FMT, M, HI>(W + r * RBYTES, X, o);
@@ -278,7 +285,9 @@ void store_block_hi(ActRow* a, int b, const BlockQ8_1_G64& blk, const BlockQ8_1_
     _mm_store_ps(&a->xs4[sb][L * 4], _mm_set1_ps(0.25f * (blk.s + blk2.s)));
 }
 
-void rows_gemm(int code, const uint8_t* W, int nrows, const ActRow* const* X, int m, float* out, bool hi, int pf_rows) {
+void rows_gemm(int code, const uint8_t* W, int nrows, const ActRow* const* X, int m, float* out, bool hi, int pf_rows, bool prefetch_nta) {
+    const bool prev_nta = tl_prefetch_nta;
+    tl_prefetch_nta = prefetch_nta;
     if (hi) {
         switch (code) {
             case 0: rows_fmt<0, true>(W, nrows, X, m, out, pf_rows); break;
@@ -289,6 +298,7 @@ void rows_gemm(int code, const uint8_t* W, int nrows, const ActRow* const* X, in
             case 8: rows_fmt<8, true>(W, nrows, X, m, out, pf_rows); break;
             default: rows_fmt<6, true>(W, nrows, X, m, out, pf_rows); break;
         }
+        tl_prefetch_nta = prev_nta;
         return;
     }
     switch (code) {
@@ -300,6 +310,7 @@ void rows_gemm(int code, const uint8_t* W, int nrows, const ActRow* const* X, in
         case 8: rows_fmt<8, false>(W, nrows, X, m, out, pf_rows); break;
         default: rows_fmt<6, false>(W, nrows, X, m, out, pf_rows); break;
     }
+    tl_prefetch_nta = prev_nta;
 }
 
 namespace {
@@ -855,10 +866,15 @@ static inline void row_dot_iq4nl_k512(const uint8_t* row, const GgufActRow* cons
 template <int CODE, int M>
 static void rows_m_gguf_k512(const uint8_t* W, int nrows, const GgufActRow* const* X, float* out, int pf) {
     const size_t rb = gguf_cpu_row_bytes(CODE, 1536);
+    const bool nta = tl_prefetch_nta;
     for (int r = 0; r < nrows; ++r) {
         if (pf && r + pf < nrows) {
             const char* pp = (const char*)(W + (size_t)(r + pf) * rb);
-            for (size_t o = 0; o < rb; o += 64) _mm_prefetch(pp + o, _MM_HINT_T0);
+            if (nta) {
+                for (size_t o = 0; o < rb; o += 64) _mm_prefetch(pp + o, _MM_HINT_NTA);
+            } else {
+                for (size_t o = 0; o < rb; o += 64) _mm_prefetch(pp + o, _MM_HINT_T0);
+            }
         }
         float o[M];
         const uint8_t* rp = W + (size_t)r * rb;
@@ -903,7 +919,9 @@ static void rows_fmt_gguf_k512(const uint8_t* W, int nrows, const GgufActRow* co
 
 }  // namespace
 
-void rows_gemm_gguf(int code, const uint8_t* W, int nrows, const GgufActRow* const* X, int m, float* out, int pf_rows) {
+void rows_gemm_gguf(int code, const uint8_t* W, int nrows, const GgufActRow* const* X, int m, float* out, int pf_rows, bool prefetch_nta) {
+    const bool prev_nta = tl_prefetch_nta;
+    tl_prefetch_nta = prefetch_nta;
     switch (code) {
         case GCPU_Q1_0:    rows_fmt_gguf_k512<GCPU_Q1_0>(W, nrows, X, m, out, pf_rows); break;
         case GCPU_Q2_K:    rows_fmt_gguf_k512<GCPU_Q2_K>(W, nrows, X, m, out, pf_rows); break;
@@ -923,6 +941,7 @@ void rows_gemm_gguf(int code, const uint8_t* W, int nrows, const GgufActRow* con
         case GCPU_F16:     rows_fmt_gguf_k512<GCPU_F16>(W, nrows, X, m, out, pf_rows); break;
         default: break;
     }
+    tl_prefetch_nta = prev_nta;
 }
 
 HY4_K512_POP
