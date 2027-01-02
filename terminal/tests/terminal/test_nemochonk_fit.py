@@ -167,6 +167,23 @@ class Profiles(unittest.TestCase):
         small = N.plan("Ultra", [24], 64, ctx=4096)
         self.assertFalse(small["elastic"])
 
+    def test_metal_64gb_512k_accounts_for_engine_lazy_kv(self):
+        # Apple M1/M2/M3/M4 Max 64 GB: nc_engine.mm engages lazy KV (8192 cells = ~88 MiB) at >=128K
+        # instead of pre-allocating full 512K KV (~5.3 GiB), so GSQ-RCO-IQ3_S fits cleanly at 512K.
+        for dmtp in ("off", "on"):
+            p = N.plan("GSQ-RCO-IQ3_S", [], 64.0, ctx=524_288, unified=True, backend="metal", dmtp5=dmtp)
+            self.assertTrue(p["fits"], (dmtp, p["words"]))
+            self.assertEqual(p["tier"], "vram")
+            self.assertEqual(p["ssd_gib"], 0.0)
+            self.assertIn("fits in the shared memory", p["words"])
+        # Explicit --no-kv-grow or --kv-resident 0 disables lazy KV and reverts to full static KV accounting.
+        no_grow = N.plan("GSQ-RCO-IQ3_S", [], 64.0, ctx=524_288, unified=True, backend="metal", dmtp5="on", kv_grow=False)
+        self.assertFalse(no_grow["fits"])
+        no_res = N.plan("GSQ-RCO-IQ3_S", [], 64.0, ctx=524_288, unified=True, backend="metal", dmtp5="on", kv_resident=0)
+        self.assertFalse(no_res["fits"])
+        # Recommendation at 512K on 64 GB Mac keeps GSQ-RCO-IQ3_S instead of downgrading.
+        self.assertEqual(N.recommend_gsqrco([], 64.0, unified=True, mac=True, ctx=524_288), "GSQ-RCO-IQ3_S")
+
     def test_only_the_engines_slot_count(self):
         self.assertEqual(N.plan("Ultra", [24], 64)["slots"], 1)
         self.assertEqual(N.plan("Ultra", [24], 64, slots=8)["slots"], 4)

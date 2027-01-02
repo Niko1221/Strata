@@ -220,6 +220,37 @@ def auto_kv_resident_cells(vram_gib: float | None, ctx: int, *, unified: bool = 
     return min(c, cells) if cells < c else None
 
 
+def metal_lazy_kv_cells(pool_gib: float, ctx: int, *, kv_resident: int | None = None, kv_grow: bool | None = None,
+                        need_full_gib: float = 0.0) -> int | None:
+    """Mirror `nc_engine.mm:plan_kv_mode` bounded lazy KV allocation on Apple Silicon Metal:
+    - Explicit `--kv-resident N` (>0) or `--kv-grow` engages bounded startup KV.
+    - Explicit `--kv-resident 0` (without `--kv-grow`) or `--no-kv-grow` forces full static KV.
+    - Auto OOTB engages lazy KV at >= 128K context or when full static KV exceeds 85% of the UMA pool
+      (8192 cells when pool < 64 GiB, 16384 cells above; 4096 when tight and ctx <= 16384)."""
+    c = int(ctx or F.DEFAULT_CONTEXT)
+    if c <= 4096:
+        return None
+    if kv_resident is not None:
+        kr = max(0, int(kv_resident))
+        if kr == 0:
+            return 4096 if kv_grow is True else None
+        rounded = (kr + 255) & ~255
+        cells = min(c, max(4096, rounded))
+        return cells if cells < c else None
+    if kv_grow is True:
+        return 4096
+    if kv_grow is False:
+        return None
+    tight_full = pool_gib > 0.0 and need_full_gib > 0.85 * pool_gib
+    if c >= 131_072 or tight_full:
+        cells = 8192 if (pool_gib > 0.0 and pool_gib < 64.0) else 16384
+        if tight_full and c <= 16384:
+            cells = 4096
+        cells = min(c, max(4096, cells))
+        return cells if cells < c else None
+    return None
+
+
 def engine_flags(model_path=None, kind: str | None = None) -> dict:
     """The flag set of a start: `pack` for our `.strata` packs and GSQ-RCO `.gguf` builds (unified `ncx` runtime), else `gguf` (the PR engine: community GGUF and the original safetensors folder)."""
     k = kind or ("pack" if (F.is_ncx_model_path(model_path) or str(model_path or "").lower().endswith(".strata")) else "gguf")
@@ -607,7 +638,19 @@ def plan(build: str, cards, ram_gib: float, *, ctx: int = F.DEFAULT_CONTEXT, slo
                    and str(backend or "cuda").lower() == "cuda" and want_ctx > ELASTIC_KV_INIT_CTX
                    and (slots > 1 or kv_grow is True or (card_gib is not None and card_gib <= elastic_limit) or want_ctx > 131_072))   # ncx CUDA elastic KV + VMM shrinkable PoolArena
     kv_total = slots * kv_gib(want_ctx, kv, use_dmtp5)
+    metal_lazy_cells = (
+        metal_lazy_kv_cells(
+            vram,
+            want_ctx,
+            kv_resident=kv_res_explicit,
+            kv_grow=kv_grow,
+            need_full_gib=fixed + experts + embd_ram + kv_total,
+        )
+        if (unified and str(backend or "").strip().lower() == "metal")
+        else None
+    )
     kv_on_card = (slots * kv_gib(min(want_ctx, kv_res_explicit), kv, use_dmtp5) if (kv_res_explicit and kv_res_explicit > 0)
+                  else slots * kv_gib(min(want_ctx, metal_lazy_cells), kv, use_dmtp5) if metal_lazy_cells is not None
                   else slots * kv_gib(min(want_ctx, ELASTIC_KV_INIT_CTX), kv, use_dmtp5) if elastic else kv_total)
     vision_gib = F.gib_of(F.VISION_FILE) if vision else 0.0
     vision_ram = vision_gib if (vision and vdev == "cpu") else 0.0           # on the processor the shard's weights sit in RAM; on discrete GPUs dynamic elastic Vision uses 0.00 GiB idle VRAM
