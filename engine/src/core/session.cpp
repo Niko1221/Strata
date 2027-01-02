@@ -685,6 +685,7 @@ bool session_capture(const WeightTable& tables, const ModelGeometry& g, SessionS
         }
     }
     gr.split_captured = split;
+    gr.capacity = g.n_layers;
     gr.n = 0;
 
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION)
@@ -713,6 +714,7 @@ bool session_capture(const WeightTable& tables, const ModelGeometry& g, SessionS
                 return false;
             }
             if (cudaStreamBeginCapture(cs, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+                cudaStreamDestroy(cs);
                 err = "session_capture: begin failed at layer " + std::to_string(l);
                 return false;
             }
@@ -725,6 +727,10 @@ bool session_capture(const WeightTable& tables, const ModelGeometry& g, SessionS
                                                   s.block, (void*) cs, err, s.db, s.ple.ready() ? &s.ple : nullptr,
                                                   half, stage_prefix);
             if (!ok) {
+                cudaGraph_t aborted_graph = nullptr;
+                (void) cudaStreamEndCapture(cs, &aborted_graph);
+                if (aborted_graph != nullptr) cudaGraphDestroy(aborted_graph);
+                cudaStreamDestroy(cs);
                 err = "session_capture: " + std::string(what) + " layer " + std::to_string(l) + ": " + err;
                 return false;
             }
@@ -732,27 +738,33 @@ bool session_capture(const WeightTable& tables, const ModelGeometry& g, SessionS
             const cudaError_t ce = cudaStreamEndCapture(cs, &graph);
             cudaStreamDestroy(cs);
             if (ce != cudaSuccess) {
+                if (graph != nullptr) cudaGraphDestroy(graph);
                 err = "session_capture: " + std::string(what) + " layer " + std::to_string(l) + ": " +
                       cudaGetErrorString(ce) + " (a synchronous call in the layer?)";
                 return false;
             }
-            if (cudaGraphInstantiate(out, graph, 0) != cudaSuccess) {
+            const cudaError_t ie = cudaGraphInstantiate(out, graph, 0);
+            cudaGraphDestroy(graph);
+            if (ie != cudaSuccess) {
                 err = "session_capture: instantiate failed at layer " + std::to_string(l);
                 return false;
             }
-            cudaGraphDestroy(graph);
             return true;
         };
-        if (!capture(/*post=*/false, &gr.execs[l], "pre")) return false;
-        if (!capture(/*post=*/true, &gr.posts[l], "post")) return false;
+        auto fail_capture = [&]() -> bool {
+            session_graphs_free(gr);
+            return false;
+        };
+        if (!capture(/*post=*/false, &gr.execs[l], "pre")) return fail_capture();
+        if (!capture(/*post=*/true, &gr.posts[l], "post")) return fail_capture();
         if (split) {
-            if (!capture(/*post=*/false, &gr.preA[l], "preA", /*half=*/1)) return false;
-            if (!capture(/*post=*/false, &gr.preB[l], "preB", /*half=*/2)) return false;
+            if (!capture(/*post=*/false, &gr.preA[l], "preA", /*half=*/1)) return fail_capture();
+            if (!capture(/*post=*/false, &gr.preB[l], "preB", /*half=*/2)) return fail_capture();
             // Prefixes 1..5, ALL through the new parameter - including the fifth, so that it and the fourth
             // differ only in the one stage between them and not in how many nodes their graphs carry.
             for (int k = 1; k <= 5; ++k)
                 if (!capture(/*post=*/false, &gr.preP[k - 1][l], "preP", /*half=*/0, /*stage_prefix=*/k))
-                    return false;
+                    return fail_capture();
         }
         ++gr.n;
         if (qsa) ++qsa_index;
@@ -977,28 +989,30 @@ bool session_replay_stage_prefixes(const ModelGeometry& g, int64_t pos, int32_t 
 }
 
 void session_graphs_free(SessionGraphs& gr) {
+    const int64_t count = (gr.capacity > 0) ? gr.capacity : gr.n;
     if (gr.execs) {
-        for (int64_t i = 0; i < gr.n; ++i) cudaGraphExecDestroy(gr.execs[i]);
+        for (int64_t i = 0; i < count; ++i)
+            if (gr.execs[i] != nullptr) cudaGraphExecDestroy(gr.execs[i]);
         delete[] gr.execs;
     }
     if (gr.posts) {
-        for (int64_t i = 0; i < gr.n; ++i)
+        for (int64_t i = 0; i < count; ++i)
             if (gr.posts[i] != nullptr) cudaGraphExecDestroy(gr.posts[i]);
         delete[] gr.posts;
     }
     if (gr.preA) {
-        for (int64_t i = 0; i < gr.n; ++i)
+        for (int64_t i = 0; i < count; ++i)
             if (gr.preA[i] != nullptr) cudaGraphExecDestroy(gr.preA[i]);
         delete[] gr.preA;
     }
     if (gr.preB) {
-        for (int64_t i = 0; i < gr.n; ++i)
+        for (int64_t i = 0; i < count; ++i)
             if (gr.preB[i] != nullptr) cudaGraphExecDestroy(gr.preB[i]);
         delete[] gr.preB;
     }
     for (int k = 0; k < 5; ++k) {
         if (gr.preP[k] == nullptr) continue;
-        for (int64_t i = 0; i < gr.n; ++i)
+        for (int64_t i = 0; i < count; ++i)
             if (gr.preP[k][i] != nullptr) cudaGraphExecDestroy(gr.preP[k][i]);
         delete[] gr.preP[k];
         gr.preP[k] = nullptr;
@@ -1010,6 +1024,7 @@ void session_graphs_free(SessionGraphs& gr) {
     gr.execs = nullptr;
     gr.parts_dev = nullptr;
     gr.n = 0;
+    gr.capacity = 0;
     gr.captured = false;
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION)
     if (gr.e12_scratch_tag != nullptr) {
