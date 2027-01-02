@@ -8995,7 +8995,7 @@ void Engine::run_gdp(Layer& l, int T, bool skip_wo, bool x_prequant, bool* wo_pr
         int8_t* gxq = nullptr; float* gxsc = nullptr;
         bool gpq = false;
 #if defined(STRATA_USE_HIP)
-        if (wo_preq_out != nullptr && T <= 8 && g.wo.is_iq() && g.wo.K <= 3072) { ncx::hip_act_buf_ptrs(&gxq, &gxsc); gpq = (gxq && gxsc); }
+        if (wo_preq_out != nullptr && T <= 8 && g.wo.is_iq() && g.wo.K <= 3072) { ncx::hip_act_buf_ptrs(&gxq, &gxsc, st); gpq = (gxq && gxsc); }
 #endif
         ncx::GdpCommitDesc desc{g.ver_fused, state.q_conv, state.k_conv, state.v_conv, g.conv_w, g.A_log, g.dt_bias, state.ssm};
         ncx::launch_gdp_verify_ro(desc, g.o_norm, d_gdp_o, d_gdp_onorm, T, gh_l, -1e30f, EPS, st, gxq, gxsc);
@@ -9033,7 +9033,7 @@ void Engine::run_gdp(Layer& l, int T, bool skip_wo, bool x_prequant, bool* wo_pr
         (((uintptr_t)d_gdp_fused | (uintptr_t)d_gdp_onorm) & 3u) == 0u) {
         int8_t* gxq = nullptr; float* gxsc = nullptr;
         bool gpq = false;
-        if (wo_preq_out != nullptr && g.wo.is_iq() && g.wo.K <= 3072) { ncx::hip_act_buf_ptrs(&gxq, &gxsc); gpq = (gxq && gxsc); }
+        if (wo_preq_out != nullptr && g.wo.is_iq() && g.wo.K <= 3072) { ncx::hip_act_buf_ptrs(&gxq, &gxsc, st); gpq = (gxq && gxsc); }
         ncx::launch_gdp_fused(d_gdp_fused, T, state.q_conv, g.conv_w, state.k_conv, g.conv_w + (size_t)dq_l * 4, state.v_conv, g.conv_w + (size_t)(dq_l + dk_l) * 4,
                               g.A_log, g.dt_bias, state.ssm, g.o_norm, d_gdp_onorm, gh_l, -1e30f, EPS,
                               rec ? g.q_hist : nullptr, rec ? g.k_hist : nullptr, rec ? g.v_hist : nullptr, rec ? g.ssm_hist : nullptr, st, gxq, gxsc);
@@ -9614,7 +9614,7 @@ void Engine::forward(const int* ids, int T) {
 #if defined(STRATA_USE_HIP)
     static const bool hip_fuse_preq_env = !std::getenv("NCX_HIP_FUSE_PREQ") || std::atoi(std::getenv("NCX_HIP_FUSE_PREQ")) != 0;
     if (hip_fuse_preq_env && T <= 8 && H <= 3072 && pack.is_gguf && !sub_cb && !use_wstep && !acfg.shortcut_overlap) {
-        ncx::hip_act_buf_ptrs(&hip_xq, &hip_xsc);
+        ncx::hip_act_buf_ptrs(&hip_xq, &hip_xsc, st);
     }
 #endif
     auto mixer_body = [&](Layer& l, bool fuse_ffn_read) {

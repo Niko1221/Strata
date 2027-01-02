@@ -461,25 +461,42 @@ struct HipActBuf {
         return true;
     }
 };
-static HipActBuf g_act_bufs[16];
-inline HipActBuf& cur_act_buf() {
+static HipActBuf g_act_bufs[16][2];
+static cudaStream_t g_act_stream1[16] = {};
+inline HipActBuf& cur_act_buf(cudaStream_t st = nullptr) {
     int dev = 0;
     (void)cudaGetDevice(&dev);
-    return g_act_bufs[dev & 15];
+    const int d = dev & 15;
+    const int slot = (st && st == g_act_stream1[d]) ? 1 : 0;
+    return g_act_bufs[d][slot];
 }
 
-inline void get_act_buf_ptrs(int8_t** xq, float** xsc) {
-    auto& ab = cur_act_buf();
+inline void get_act_buf_ptrs(int8_t** xq, float** xsc, cudaStream_t st = nullptr) {
+    auto& ab = cur_act_buf(st);
     if (xq) *xq = ab.xq;
     if (xsc) *xsc = ab.xsc;
 }
 
+inline void init_act_slots(cudaStream_t second_st) {
+    int dev = 0;
+    (void)cudaGetDevice(&dev);
+    const int d = dev & 15;
+    if (second_st) g_act_stream1[d] = second_st;
+    (void)g_act_bufs[d][0].ensure();
+    (void)g_act_bufs[d][1].ensure();
+}
+
 inline void init_act_buf() {
-    auto& ab = cur_act_buf();
+    int dev = 0;
+    (void)cudaGetDevice(&dev);
+    const int d = dev & 15;
+    auto& ab = g_act_bufs[d][0];
     (void)ab.ensure();
+    (void)g_act_bufs[d][1].ensure();
     if (std::getenv("NCX_W2_ZERO_STAT") && std::atoi(std::getenv("NCX_W2_ZERO_STAT")) != 0 && !ab.w2_zstat) {
         if (cudaMalloc(&ab.w2_zstat, 2 * sizeof(uint64_t)) == cudaSuccess) {
             cudaMemset(ab.w2_zstat, 0, 2 * sizeof(uint64_t));
+            g_act_bufs[d][1].w2_zstat = ab.w2_zstat;
         } else {
             (void)cudaGetLastError();
         }
@@ -871,7 +888,7 @@ inline void dispatch_gemv_iq_mt(const uint8_t* raw, const __nv_bfloat16* x, int 
     static const bool preq_on = !std::getenv("NCX_HIP_PREQ") || std::atoi(std::getenv("NCX_HIP_PREQ")) != 0;
     static const bool persist_on = !std::getenv("NCX_HIP_PERSIST") || std::atoi(std::getenv("NCX_HIP_PERSIST")) != 0;
     static const bool l0_on = !std::getenv("NCX_HIP_L0") || std::atoi(std::getenv("NCX_HIP_L0")) != 0;
-    auto& ab = cur_act_buf();
+    auto& ab = cur_act_buf(st);
     if (preq_on && K <= 12288 && M <= 8 && ab.xq && ab.xsc) {
         if (!x_prequant) k_quant_x_hip<ACT><<<M * (K >> 8), 32, 0, st>>>(x, M, K, cs, ab.xq, ab.xsc);
         const dim3 pgrid(static_cast<unsigned>((persist_on && total_blks > 320) ? 320 : total_blks));
@@ -912,7 +929,7 @@ inline void dispatch_gemv_iq_mt(const uint8_t* raw, const __nv_bfloat16* x, int 
 template <int CODE>
 inline void dispatch_gemv_iq_grp(const GdpIqGroup& grp, int M, int K, __nv_bfloat16* y, int ld_y, cudaStream_t st) {
     constexpr int RW = 2;
-    auto& ab = cur_act_buf();
+    auto& ab = cur_act_buf(st);
     static const bool persist_on = !std::getenv("NCX_HIP_PERSIST") || std::atoi(std::getenv("NCX_HIP_PERSIST")) != 0;
     const int total_blks = (grp.total_n + 8 * RW - 1) / (8 * RW);
     const dim3 grid(static_cast<unsigned>((persist_on && total_blks > 320) ? 320 : total_blks));
@@ -1070,7 +1087,7 @@ template <int CODE>
 inline void dispatch_gemv_iq_argmax_mt(const uint8_t* raw, const __nv_bfloat16* x, int M, int N, int K,
                                        float* scratch_f32, int32_t* out_id, float* out_val, cudaStream_t st) {
     constexpr int RW = 2;
-    auto& ab = cur_act_buf();
+    auto& ab = cur_act_buf(st);
     const int n_blk = (N + 8 * RW - 1) / (8 * RW);
     k_quant_x_hip<false><<<M * (K >> 8), 32, 0, st>>>(x, M, K, 0.0f, ab.xq, ab.xsc);
     float* blk_val = scratch_f32;
@@ -1087,7 +1104,7 @@ inline void dispatch_gemv_iq_argmax_mt(const uint8_t* raw, const __nv_bfloat16* 
 
 inline bool launch_gemv_iq_argmax_hip(int code, const uint8_t* raw, const __nv_bfloat16* x, int M, int N, int K,
                                       float* scratch_f32, int32_t* out_id, float* out_val, cudaStream_t st) {
-    auto& ab = cur_act_buf();
+    auto& ab = cur_act_buf(st);
     if (M < 1 || M > 8 || K > 3072 || (K & 255) != 0 || !scratch_f32 || !ab.xq || !ab.xsc) return false;
     switch (code) {
         case DC_IQ1_S:     dispatch_gemv_iq_argmax_mt<DC_IQ1_S>(raw, x, M, N, K, scratch_f32, out_id, out_val, st);     return true;
@@ -1183,7 +1200,7 @@ inline void launch_gdp_in_iq6_hip(
     const __nv_bfloat16* x, int M, int K, __nv_bfloat16* dst, cudaStream_t st, bool x_prequant = false) {
     const int ld_y = ns[0] + ns[1] + ns[2] + ns[3] + n_decay + n_beta;
     static const bool preq_on = !std::getenv("NCX_HIP_PREQ") || std::atoi(std::getenv("NCX_HIP_PREQ")) != 0;
-    auto& ab = cur_act_buf();
+    auto& ab = cur_act_buf(st);
     const bool preq = preq_on && K <= 3072 && M <= 8 && ab.xq && ab.xsc;
     if (preq && !x_prequant) k_quant_x_hip<false><<<M * (K >> 8), 32, 0, st>>>(x, M, K, 0.0f, ab.xq, ab.xsc);
     const int offs[4] = {0, ns[0], ns[0] + ns[1], ns[0] + ns[1] + ns[2]};
@@ -3021,7 +3038,7 @@ inline bool try_launch_expert_pairs_iq_hip(
     // A/B measured: RDNA4 (R9700) wins with pre-quantized zb (-0.095 ms/tok); RDNA3.5 (Strix Halo) wins without (+0.063 ms/tok).
     static const int xpreq_env = std::getenv("NCX_HIP_XPREQ") ? std::atoi(std::getenv("NCX_HIP_XPREQ")) : -1;
     const bool xpreq_on = (xpreq_env >= 0) ? (xpreq_env != 0) : (hip_grouped_arch_gen() >= 12);
-    auto& ab = cur_act_buf();
+    auto& ab = cur_act_buf(st);
     if (mode != 2) {
         if (xpreq_on && cur_T >= 1 && cur_T <= 8 && ab.zbq && ab.zbsc) {
             k_quant_zb_hip<<<cur_T, 96, 0, st>>>(sc.z, cur_T, ab.zbq, ab.zbsc);
