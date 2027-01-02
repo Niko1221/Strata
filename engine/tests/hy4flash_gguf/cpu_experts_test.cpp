@@ -12,6 +12,7 @@
 #include <array>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <string>
@@ -109,6 +110,12 @@ static void fill_row(std::uint8_t* row, int type, std::int64_t k, Rng& r) {
 }
 
 int main() {
+    // The rejection check below requires the opt-in guard, cached on the first compute call.
+#ifdef _WIN32
+    check(_putenv_s("STRATA_HY4_FLASH_CPU_CHECK_FINITE", "1") == 0, "enable finite checks");
+#else
+    check(setenv("STRATA_HY4_FLASH_CPU_CHECK_FINITE", "1", 1) == 0, "enable finite checks");
+#endif
     check(swiglu_rows_match(), "Q8_0 SwiGLU rows match the formula (clamp 0 and 10, both sides of each bound)");
     CpuExperts pool(4);
     std::string err;
@@ -292,7 +299,8 @@ int main() {
         const std::uint8_t* gp[1] = {w.data()};
         int rk[1] = {0};
         std::vector<float> o(16 * dim);
-        check(!pool.compute(f, gp, gp, gp, rk, 1, bad_input.data(), o.data(), err), "non-finite input rejected");
+        check(!pool.compute(f, gp, gp, gp, rk, 1, bad_input.data(), o.data(), err) &&
+              err.find("non-finite input") != std::string::npos, "non-finite input rejected");
     }
     // Plan 3 R6 + J7: verify merged single-batch native pool dispatch is 0-ULP bit-exact vs
     // scalar single-expert composition across IQ2_S/IQ3_S, IQ4_XS/Q5_K, IQ2_XXS/IQ2_XS, IQ3_XXS/IQ3_S.
