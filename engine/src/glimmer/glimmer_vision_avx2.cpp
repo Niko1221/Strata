@@ -277,38 +277,83 @@ void softmax_tile_avx2(float* scores,
     }
 }
 
+namespace {
+
+// In-register 8x8 AVX2 float transpose: writes 8 rows of 8 contiguous floats at stride 16 into dst.
+inline void transpose_8x8_stride16_ps(__m256 r0, __m256 r1, __m256 r2, __m256 r3,
+                                      __m256 r4, __m256 r5, __m256 r6, __m256 r7,
+                                      float* dst) noexcept {
+    const __m256 t0 = _mm256_unpacklo_ps(r0, r1), t1 = _mm256_unpackhi_ps(r0, r1);
+    const __m256 t2 = _mm256_unpacklo_ps(r2, r3), t3 = _mm256_unpackhi_ps(r2, r3);
+    const __m256 t4 = _mm256_unpacklo_ps(r4, r5), t5 = _mm256_unpackhi_ps(r4, r5);
+    const __m256 t6 = _mm256_unpacklo_ps(r6, r7), t7 = _mm256_unpackhi_ps(r6, r7);
+    const __m256 s0 = _mm256_shuffle_ps(t0, t2, 0x44), s1 = _mm256_shuffle_ps(t0, t2, 0xEE);
+    const __m256 s2 = _mm256_shuffle_ps(t1, t3, 0x44), s3 = _mm256_shuffle_ps(t1, t3, 0xEE);
+    const __m256 s4 = _mm256_shuffle_ps(t4, t6, 0x44), s5 = _mm256_shuffle_ps(t4, t6, 0xEE);
+    const __m256 s6 = _mm256_shuffle_ps(t5, t7, 0x44), s7 = _mm256_shuffle_ps(t5, t7, 0xEE);
+    _mm256_storeu_ps(dst + 0 * 16, _mm256_permute2f128_ps(s0, s4, 0x20));
+    _mm256_storeu_ps(dst + 1 * 16, _mm256_permute2f128_ps(s1, s5, 0x20));
+    _mm256_storeu_ps(dst + 2 * 16, _mm256_permute2f128_ps(s2, s6, 0x20));
+    _mm256_storeu_ps(dst + 3 * 16, _mm256_permute2f128_ps(s3, s7, 0x20));
+    _mm256_storeu_ps(dst + 4 * 16, _mm256_permute2f128_ps(s0, s4, 0x31));
+    _mm256_storeu_ps(dst + 5 * 16, _mm256_permute2f128_ps(s1, s5, 0x31));
+    _mm256_storeu_ps(dst + 6 * 16, _mm256_permute2f128_ps(s2, s6, 0x31));
+    _mm256_storeu_ps(dst + 7 * 16, _mm256_permute2f128_ps(s3, s7, 0x31));
+}
+
+inline __m256 load_bf16_8(const uint16_t* p) noexcept {
+    const __m128i b16 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p));
+    return _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(b16), 16));
+}
+
+inline __m256 load_f16_8(const uint16_t* p) noexcept {
+    return _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p)));
+}
+
+} // namespace
+
 void pack_bf16_panel_16_avx2(const uint16_t* w_base,
                              size_t row_stride_u16,
                              int nr_valid,
                              int kb,
                              float* bp_panel) noexcept {
+    const int k8 = kb & ~7;
+    int j = 0;
+    for (; j + 8 <= nr_valid; j += 8) {
+        const uint16_t* r[8];
+        for (int i = 0; i < 8; ++i) r[i] = w_base + static_cast<size_t>(j + i) * row_stride_u16;
+        for (int k = 0; k < k8; k += 8) {
+            transpose_8x8_stride16_ps(load_bf16_8(r[0] + k), load_bf16_8(r[1] + k), load_bf16_8(r[2] + k), load_bf16_8(r[3] + k),
+                                      load_bf16_8(r[4] + k), load_bf16_8(r[5] + k), load_bf16_8(r[6] + k), load_bf16_8(r[7] + k),
+                                      bp_panel + static_cast<size_t>(k) * 16 + j);
+        }
+        for (int k = k8; k < kb; ++k) {
+            for (int i = 0; i < 8; ++i) {
+                const uint32_t bits = static_cast<uint32_t>(r[i][k]) << 16;
+                float f = 0.0f;
+                std::memcpy(&f, &bits, sizeof(float));
+                bp_panel[static_cast<size_t>(k) * 16 + j + i] = f;
+            }
+        }
+    }
     alignas(32) float tmp[8];
-    for (int j = 0; j < nr_valid; ++j) {
+    for (; j < nr_valid; ++j) {
         const uint16_t* row = w_base + static_cast<size_t>(j) * row_stride_u16;
         int k = 0;
         for (; k + 7 < kb; k += 8) {
-            const __m128i b16 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(row + k));
-            const __m256i f32i = _mm256_slli_epi32(_mm256_cvtepu16_epi32(b16), 16);
-            _mm256_store_ps(tmp, _mm256_castsi256_ps(f32i));
-            bp_panel[(k + 0) * 16 + j] = tmp[0];
-            bp_panel[(k + 1) * 16 + j] = tmp[1];
-            bp_panel[(k + 2) * 16 + j] = tmp[2];
-            bp_panel[(k + 3) * 16 + j] = tmp[3];
-            bp_panel[(k + 4) * 16 + j] = tmp[4];
-            bp_panel[(k + 5) * 16 + j] = tmp[5];
-            bp_panel[(k + 6) * 16 + j] = tmp[6];
-            bp_panel[(k + 7) * 16 + j] = tmp[7];
+            _mm256_store_ps(tmp, load_bf16_8(row + k));
+            for (int t = 0; t < 8; ++t) bp_panel[static_cast<size_t>(k + t) * 16 + j] = tmp[t];
         }
         for (; k < kb; ++k) {
             const uint32_t bits = static_cast<uint32_t>(row[k]) << 16;
             float f = 0.0f;
             std::memcpy(&f, &bits, sizeof(float));
-            bp_panel[k * 16 + j] = f;
+            bp_panel[static_cast<size_t>(k) * 16 + j] = f;
         }
     }
     if (nr_valid < 16) {
         for (int k = 0; k < kb; ++k) {
-            for (int j = nr_valid; j < 16; ++j) bp_panel[k * 16 + j] = 0.0f;
+            for (int c = nr_valid; c < 16; ++c) bp_panel[static_cast<size_t>(k) * 16 + c] = 0.0f;
         }
     }
 }
@@ -318,30 +363,39 @@ void pack_f16_panel_16_avx2(const uint16_t* w_base,
                             int nr_valid,
                             int kb,
                             float* bp_panel) noexcept {
+    const int k8 = kb & ~7;
+    int j = 0;
+    for (; j + 8 <= nr_valid; j += 8) {
+        const uint16_t* r[8];
+        for (int i = 0; i < 8; ++i) r[i] = w_base + static_cast<size_t>(j + i) * row_stride_u16;
+        for (int k = 0; k < k8; k += 8) {
+            transpose_8x8_stride16_ps(load_f16_8(r[0] + k), load_f16_8(r[1] + k), load_f16_8(r[2] + k), load_f16_8(r[3] + k),
+                                      load_f16_8(r[4] + k), load_f16_8(r[5] + k), load_f16_8(r[6] + k), load_f16_8(r[7] + k),
+                                      bp_panel + static_cast<size_t>(k) * 16 + j);
+        }
+        for (int k = k8; k < kb; ++k) {
+            for (int i = 0; i < 8; ++i) {
+                const __m128i h1 = _mm_cvtsi32_si128(static_cast<int>(r[i][k]));
+                bp_panel[static_cast<size_t>(k) * 16 + j + i] = _mm_cvtss_f32(_mm_cvtph_ps(h1));
+            }
+        }
+    }
     alignas(32) float tmp[8];
-    for (int j = 0; j < nr_valid; ++j) {
+    for (; j < nr_valid; ++j) {
         const uint16_t* row = w_base + static_cast<size_t>(j) * row_stride_u16;
         int k = 0;
         for (; k + 7 < kb; k += 8) {
-            const __m128i h16 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(row + k));
-            _mm256_store_ps(tmp, _mm256_cvtph_ps(h16));
-            bp_panel[(k + 0) * 16 + j] = tmp[0];
-            bp_panel[(k + 1) * 16 + j] = tmp[1];
-            bp_panel[(k + 2) * 16 + j] = tmp[2];
-            bp_panel[(k + 3) * 16 + j] = tmp[3];
-            bp_panel[(k + 4) * 16 + j] = tmp[4];
-            bp_panel[(k + 5) * 16 + j] = tmp[5];
-            bp_panel[(k + 6) * 16 + j] = tmp[6];
-            bp_panel[(k + 7) * 16 + j] = tmp[7];
+            _mm256_store_ps(tmp, load_f16_8(row + k));
+            for (int t = 0; t < 8; ++t) bp_panel[static_cast<size_t>(k + t) * 16 + j] = tmp[t];
         }
         for (; k < kb; ++k) {
             const __m128i h1 = _mm_cvtsi32_si128(static_cast<int>(row[k]));
-            bp_panel[k * 16 + j] = _mm_cvtss_f32(_mm_cvtph_ps(h1));
+            bp_panel[static_cast<size_t>(k) * 16 + j] = _mm_cvtss_f32(_mm_cvtph_ps(h1));
         }
     }
     if (nr_valid < 16) {
         for (int k = 0; k < kb; ++k) {
-            for (int j = nr_valid; j < 16; ++j) bp_panel[k * 16 + j] = 0.0f;
+            for (int c = nr_valid; c < 16; ++c) bp_panel[static_cast<size_t>(k) * 16 + c] = 0.0f;
         }
     }
 }
