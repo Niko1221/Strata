@@ -684,6 +684,19 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     # C++ runtime sit beside the exe (tools/hip/package_windows.py) and stay normal imports.
     target_link_libraries(strata PRIVATE delayimp)
     target_link_options(strata PRIVATE "LINKER:/DELAYLOAD:hipblas.dll" "LINKER:/DELAYLOAD:libhipblaslt.dll" "LINKER:/DELAYLOAD:rocblas.dll")
+    # System32 precedes PATH. Stage the SDK pair once for parallel builds.
+    # The other DLLs still come from the SDK bin on PATH. Only use the comgr
+    # package alongside HIP, even when another SDK is cached in amd_comgr_DIR.
+    cmake_path(GET hip_DIR PARENT_PATH _hip_packages)
+    find_package(amd_comgr CONFIG QUIET PATHS "${_hip_packages}/amd_comgr" NO_DEFAULT_PATH)
+    if(TARGET hip::amdhip64 AND TARGET amd_comgr AND amd_comgr_DIR PATH_EQUAL "${_hip_packages}/amd_comgr")
+      add_custom_target(strata_hip_windows_runtime
+        COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:strata>"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+          "$<TARGET_FILE:hip::amdhip64>" "$<TARGET_FILE:amd_comgr>" "$<TARGET_FILE_DIR:strata>"
+        VERBATIM)
+      add_dependencies(strata_hip_runtime strata_hip_windows_runtime)
+    endif()
   endif()
   if(STRATA_ENABLE_HIP)
     set(_strata_gfx1201_tuning "${CMAKE_CURRENT_SOURCE_DIR}/../terminal/tools/hip/gfx1201-hipblaslt-100200.txt")
