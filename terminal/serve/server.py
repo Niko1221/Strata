@@ -9341,12 +9341,18 @@ class Service:
                     raise EngineStarting("the engine is starting (a minute or two); try again shortly")
             eff_prompt_len = len(ids) + extra_img_tokens
             room = ctx - CTX_SLACK - eff_prompt_len
+            floor = fit_floor(ctx)
+            req_floor = req.get("strata_min_completion_tokens") if isinstance(req, dict) else None
+            if isinstance(req_floor, int) and not isinstance(req_floor, bool) and req_floor > 0:
+                floor = max(floor, min(req_floor, max(floor, ctx // 4)))
+            # Leave the answer floor intact when reserving space for Hy4 canonicalization.
+            # If the engine needs more positions, run() can retry before the first token.
             hy4_canon_pad = (
-                min(max(64, eff_prompt_len // 20), max(0, room - 1))
+                min(max(64, eff_prompt_len // 20), max(0, room - floor))
                 if (self.fit_max_tokens and (self.family == "hy4-flash" or getattr(self.engine, "hy4_engine", False)))
                 else 0
             )
-            eff_fit_room = max(1, room - hy4_canon_pad) if room >= 1 else room
+            eff_fit_room = room - hy4_canon_pad
             if max_new is None or max_new <= 0 or (self.fit_max_tokens and room < 1):
                 if room < 1:
                     # A prompt refused for the context is not kept (#567): the client cannot resend it unchanged.  The
@@ -9357,10 +9363,6 @@ class Service:
                                           f"({ctx}); requests are never truncated", prompt=eff_prompt_len, context=ctx)
                 max_new = eff_fit_room
             elif max_new > eff_fit_room:
-                floor = fit_floor(ctx)
-                req_floor = req.get("strata_min_completion_tokens") if isinstance(req, dict) else None
-                if isinstance(req_floor, int) and not isinstance(req_floor, bool) and req_floor > 0:
-                    floor = max(floor, min(req_floor, max(floor, ctx // 4)))
                 if self.fit_max_tokens and room < floor:
                     # #5924: a clamp to a few hundred tokens left a thinking model no room to answer (or to write a tool
                     # call); agents resent the turn and wrote the same truncated sentence again and again.  The context is
@@ -10326,6 +10328,9 @@ class Service:
                                 hy4_clamp_retried = True
                                 if m_need:
                                     excess = max(1, int(m_need.group(1)) - int(m_need.group(2)))
+                                    if excess >= pass_max:  # even the canonical prompt alone fills the context
+                                        finish = "error"
+                                        raise
                                     new_max = max(1, pass_max - excess - 64)
                                 else:
                                     trim = max(64, int(len(prompt) * 0.05), pass_max // 8)
