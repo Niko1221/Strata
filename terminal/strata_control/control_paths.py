@@ -13,7 +13,7 @@ import re
 from pathlib import Path
 from typing import Any
 
-_INSIDE = re.compile(r"^(.+?[/\\]control)(?=[/\\]|$)(.*)$", re.IGNORECASE)
+_INSIDE = re.compile(r"^(.+?[/\\]control(?:[/\\]\d+(?:\.\d+)+)?)(?=[/\\]|$)(.*)$", re.IGNORECASE)
 _EPHEMERAL_MOUNT = re.compile(r"^/tmp/\.mount_[^/]+(?:/|$)")
 
 

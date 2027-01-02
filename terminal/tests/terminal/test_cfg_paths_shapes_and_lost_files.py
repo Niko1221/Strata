@@ -118,5 +118,49 @@ class LostFileInAFolderThatStays(unittest.TestCase):
             self.assertEqual((found, lost), ([], []))
 
 
+class EngineFeedStore(unittest.TestCase):
+    def test_removed_engine_feed_control_and_engine_paths_follow_the_engine_feed_store(self):
+        """#13168: source-install configs store paths under `<checkout>/engine-feed/control/<ver>` (and `engine`/`shapes`),
+        even when the per-user `components` folder is empty or has a different version."""
+        with Case() as c:
+            feed = Path(c.tmp.name) / "checkout" / "terminal" / "engine-feed"
+            active = feed / "control" / "0.1.101"
+            (active / "data").mkdir(parents=True)
+            (active / "data" / "expert-profile.bin").write_bytes(b"p")
+            (feed / "control" / "active.json").write_text(json.dumps({"version": "0.1.101", "folder": "0.1.101"}))
+            new_shape = feed / "shapes" / "q4_lite" / "engine" / f"0.1.101-{KIND}"
+            new_shape.mkdir(parents=True)
+            (new_shape / "strata").write_bytes(b"x")
+
+            old_ctrl = feed / "control" / "0.1.98"
+            old_shape = feed / "shapes" / "q4_lite" / "engine" / f"0.1.98-{KIND}"
+            cfg, found, lost = cfg_paths.resolve_config({
+                "cwd": str(old_ctrl),
+                "exe": str(old_shape / "strata"),
+                "args": ["--expert-profile", str(old_ctrl / "data" / "expert-profile.bin")],
+            })
+            self.assertEqual(Path(cfg["cwd"]), active)
+            self.assertEqual(Path(cfg["exe"]), new_shape / "strata")
+            self.assertEqual(Path(cfg["args"][1]), active / "data" / "expert-profile.bin")
+            self.assertEqual(lost, [])
+            self.assertEqual(len(found), 3)
+
+    def test_engine_feed_repair_updates_saved_json_on_disk(self):
+        """#13168: cfg_paths.repair rewrites stale `engine-feed/control/<old>` in base and launch configs."""
+        with Case() as c:
+            feed = Path(c.tmp.name) / "checkout" / "terminal" / "engine-feed"
+            active = feed / "control" / "0.1.101"
+            active.mkdir(parents=True)
+            (feed / "control" / "active.json").write_text(json.dumps({"version": "0.1.101", "folder": "0.1.101"}))
+            cfg_path = Path(c.tmp.name) / "strata-qwen4-35b-a3b-ud-q4_k_xl.json"
+            cfg_path.write_text(json.dumps({"cwd": str(feed / "control" / "0.1.98"), "args": []}), encoding="utf-8")
+
+            notes, problems = cfg_paths.repair([cfg_path])
+            self.assertEqual(problems, [])
+            self.assertEqual(len(notes), 1)
+            repaired = json.loads(cfg_path.read_text(encoding="utf-8"))
+            self.assertEqual(Path(repaired["cwd"]), active)
+
+
 if __name__ == "__main__":
     unittest.main()

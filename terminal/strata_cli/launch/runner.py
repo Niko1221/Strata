@@ -3715,8 +3715,9 @@ class Runner:
         return params.flag_list(exe)
 
     def build_config(self, base_path: Path) -> Path:
-        from strata_control import tune_knobs
-        base = read_config(base_path)
+        from strata_control import cfg_paths, tune_knobs
+        cfg_paths.repair([base_path])
+        base = cfg_paths.resolve_config(read_config(base_path))[0]
         self.repair_hip_card(base_path, base)                # an AMD config that lost its card: the engine package says which one runs it, before anything is saved (f-gpukey's rule, for the launch too)
         if base.get("arch") == "hy4-flash":
             from strata_control import hy4_flash

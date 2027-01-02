@@ -26,9 +26,10 @@ import re
 from pathlib import Path
 
 _SEP = r"[\\/]"
-_COMPONENT = re.compile(rf"^(?P<head>.*?{_SEP}components{_SEP})(?P<kind>control|engine){_SEP}(?P<ver>[^\\/]+)(?P<rest>(?:{_SEP}.*)?)$", re.S)
+_STORE = r"(?:components|engine-feed)"
+_COMPONENT = re.compile(rf"^(?P<head>(?P<store>.*?{_SEP}(?P<store_name>{_STORE})){_SEP})(?P<kind>control|engine){_SEP}(?P<ver>[^\\/]+)(?P<rest>(?:{_SEP}.*)?)$", re.S)
 # an engine package of a model shape: <components>/shapes/<shape>/engine/<version>-<platform>-<backend>[-<variant>] (QA0234 GHV-N-10033: a removed one in `cwd` stopped every start)
-_SHAPE_COMPONENT = re.compile(rf"^(?P<head>.*?{_SEP}components{_SEP}shapes{_SEP}(?P<shape>[^\\/]+){_SEP})engine{_SEP}(?P<ver>[^\\/]+)(?P<rest>(?:{_SEP}.*)?)$", re.S)
+_SHAPE_COMPONENT = re.compile(rf"^(?P<head>(?P<store>.*?{_SEP}(?P<store_name>{_STORE})){_SEP}shapes{_SEP}(?P<shape>[^\\/]+){_SEP})engine{_SEP}(?P<ver>[^\\/]+)(?P<rest>(?:{_SEP}.*)?)$", re.S)
 _VERSION = re.compile(r"^\d+(?:\.\d+)+")
 SKIP_KEYS = ("log", "api_key", "api_keys", "telemetry_read_key")  # paths the engine writes and auth keys (never rewritten, #12528)
 SKIP_FLAGS = ("--expert-profile-save",)
@@ -108,13 +109,27 @@ def resolve_path(value: str) -> tuple[str, bool] | None:
     return (str(new), True) if new.exists() else (value, False)
 
 
-def _current_folder(m, shape: str | None) -> Path | None:
-    """The current folder of the kind the matched path names: the active Control, or the newest engine package of the same kind (platform, backend, variant) of the Strata engine or of the shape."""
-    comps = _components()
+def _current_in(comps: Path, m, shape: str | None) -> Path | None:
     if shape is not None:
         return _newest(comps / "shapes" / shape / "engine", _kind_of(m["ver"]))
     root = comps / m["kind"]
     return _active_control(root) if m["kind"] == "control" else _newest(root, _kind_of(m["ver"]))
+
+
+def _current_folder(m, shape: str | None) -> Path | None:
+    """The current folder of the kind the matched path names: the active Control, or the newest engine package of the same kind (platform, backend, variant) of the Strata engine or of the shape."""
+    comps = _components()
+    store = Path(m["store"])
+    stores = (store, comps) if m["store_name"] == "engine-feed" else (comps, store)
+    seen: set[Path] = set()
+    for base in stores:
+        if base in seen:
+            continue
+        seen.add(base)
+        found = _current_in(base, m, shape)
+        if found is not None:
+            return found
+    return None
 
 
 def _current(m, shape: str | None, rest: str) -> Path | None:

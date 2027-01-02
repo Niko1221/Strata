@@ -88,6 +88,21 @@ class ControlPaths(unittest.TestCase):
         at = src.index('cfg = parse_config_text(config_bytes.decode("utf-8-sig"), a.config)')
         self.assertIn("control_paths.repoint(cfg)", src[at:at + 400])
 
+    def test_a_gone_versioned_control_dir_is_pointed_at_this_control(self):
+        """#13168: stale `engine-feed/control/<old-ver>` or `components/control/<old-ver>` repoints to `here`."""
+        here = self.root / "checkout" / "terminal" / "engine-feed" / "control" / "0.1.101"
+        (here / "data").mkdir(parents=True)
+        (here / "data" / "expert-profile.bin").write_bytes(b"x")
+        gone = str(self.root / "checkout" / "terminal" / "engine-feed" / "control" / "0.1.98")
+        cfg = {
+            "cwd": gone,
+            "args": ["--expert-profile", gone + "/data/expert-profile.bin", "--max-context", "32768"],
+        }
+        out = control_paths.repoint(cfg, here)
+        self.assertEqual(out["cwd"], str(here))
+        self.assertEqual(out["args"][1], str(here / "data" / "expert-profile.bin"))
+        self.assertEqual(out["args"][2:], cfg["args"][2:])
+
 
 if __name__ == "__main__":
     unittest.main()
