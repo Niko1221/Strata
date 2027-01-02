@@ -199,8 +199,9 @@ export function SettingsEngine() {
       return;
     }
     setActivateAfter(null);
-    if (installed.active || !installed.fits || !canUseEngine(installed)) return;
-    void activateInline(targetGroup!, installed, 'follow');
+    if (!installed.active && installed.fits && canUseEngine(installed)) {
+      void activateInline(targetGroup!, installed, 'follow');
+    }
     if (updateAllQueue) {
       const nextIndex = updateAllQueue.index + 1;
       if (nextIndex < updateAllQueue.items.length) {
