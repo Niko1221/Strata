@@ -883,6 +883,7 @@ __global__ void k_f64_to_bf16(const double* __restrict__ src, __nv_bfloat16* __r
 void (*g_probe)(const char*) = nullptr;
 int g_expert_i8 = 0;
 int g_trunk_dp = 0;
+int g_hip_q8h = 0;
 int g_expert_mode = 0;  // kbench only: 1 = w1 kernel only, 2 = w2 kernel only
 static thread_local int g_cur_T = 0;  // sp-moe: token rows of the forward call that launches the experts (set by the callers); the grouped TF32 path is a function of this ONLY, never of the pair count of a launch
 #define NCX_GROUPED_MIN_T 32
@@ -1631,6 +1632,12 @@ bool gemv_dm_supported(int K) { return g_trunk_dp && (K == 768 || K == 1536 || K
 void launch_gemv_dm_bf16(const int8_t* q, const float* sc, const __nv_bfloat16* x, int M, int N, int K, bool fwht, bool act, float cs, __nv_bfloat16* y,
                          cudaStream_t st) {
 #if defined(STRATA_USE_HIP)
+    if (M == 1 && g_hip_q8h > 0 && (K == 1536 || K == 2048 || K == 3072 || K == 4096 || K == 6144)) {
+        const int rw = (g_hip_q8h == 4 && K < 6144) ? 4 : ((g_hip_q8h == 1) ? 1 : 2);
+        if (act) hipq::launch_h<true, __nv_bfloat16>(rw, true, q, sc, x, N, K, fwht, cs, y, st);
+        else hipq::launch_h<false, __nv_bfloat16>(rw, true, q, sc, x, N, K, fwht, cs, y, st);
+        return;
+    }
     if (act ? hipq::try_launch_lds_tb<DC_S8, true, __nv_bfloat16>(q, sc, nullptr, nullptr, x, M, N, K, fwht, cs, y, st)
             : hipq::try_launch_lds_tb<DC_S8, false, __nv_bfloat16>(q, sc, nullptr, nullptr, x, M, N, K, fwht, cs, y, st))
         return;
@@ -1640,6 +1647,12 @@ void launch_gemv_dm_bf16(const int8_t* q, const float* sc, const __nv_bfloat16* 
 }
 void launch_gemv_dm_f32(const int8_t* q, const float* sc, const __nv_bfloat16* x, int M, int N, int K, bool fwht, float* y, cudaStream_t st, bool act, float cs) {
 #if defined(STRATA_USE_HIP)
+    if (M == 1 && g_hip_q8h > 0 && (K == 1536 || K == 2048 || K == 3072 || K == 4096 || K == 6144)) {
+        const int rw = (g_hip_q8h == 4 && K < 6144) ? 4 : ((g_hip_q8h == 1) ? 1 : 2);
+        if (act) hipq::launch_h<true, float>(rw, true, q, sc, x, N, K, fwht, cs, y, st);
+        else hipq::launch_h<false, float>(rw, true, q, sc, x, N, K, fwht, 0.f, y, st);
+        return;
+    }
     if (!act && hipq::try_launch_lds_tb<DC_S8, false, float>(q, sc, nullptr, nullptr, x, M, N, K, fwht, 0.f, y, st)) return;
 #endif
     if (act) sm86q::launch_dm<true, float>(q, sc, x, M, N, K, fwht, cs, y, st);
@@ -2765,6 +2778,15 @@ __global__ void k_gemv_iq(int code, const uint8_t* __restrict__ raw, const __nv_
         for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
         if (lane == 0) y[(size_t)m * N + row] = cvt_out<OutT>(v);
     }
+}
+
+void set_r2_sdot4(int gemm_i8, int grouped_mode) {
+#if defined(STRATA_USE_HIP)
+    hipgemm::g_r2_gemm_i8 = gemm_i8;
+    g_r2_sdot4 = grouped_mode;
+#else
+    (void)gemm_i8; (void)grouped_mode;
+#endif
 }
 
 void hip_act_buf_ptrs(int8_t** xq, float** xsc, cudaStream_t st) {

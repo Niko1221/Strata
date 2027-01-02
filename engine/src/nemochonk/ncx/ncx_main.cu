@@ -1311,7 +1311,7 @@ struct Engine {
     cudaStream_t stc = nullptr;
     cudaEvent_t ev_copy = nullptr, ev_ids = nullptr;
     cudaEvent_t ev_cp[2] = {}, ev_comp[2] = {};  // prefill pipeline: copy of group i+1 overlaps the compute of group i
-    struct PoolPending { std::vector<std::vector<int>> by_e; std::vector<int> touched, grp, cpair, res_list, tmp_scratch; std::vector<ncx::NcxCpuExpertJob> cjobs; int base_g = 0; bool active = false; bool early = false; bool redo = false; } pp;
+    struct PoolPending { std::vector<std::vector<int>> by_e; std::vector<int> touched, grp, cpair, res_list, tmp_scratch, resident, missing, cpu_list, non_pinned, pinned_miss, ram_miss; std::vector<ncx::NcxCpuExpertJob> cjobs; int base_g = 0; bool active = false; bool early = false; bool redo = false; } pp;
     std::unique_ptr<ncx::NcxCpuExpertPool> cpool;
     // two-GPU expert parallelism (ncx_peer): peer_dev >= 0 splits the routed experts over device 0 and peer_dev
     std::unique_ptr<ncx::PeerExperts> peer;
@@ -3210,9 +3210,10 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
         size_t fb0 = 0, tb0 = 0;
         ncx_mem_info(&fb0, &tb0);
         if (split_on()) used_base = tb0 - fb0;
-        if (!arch_ready) { ncx::detect_arch(dev, arch); acfg = ncx::arch_table(arch.cls); ncx::arch_vram_rules(acfg, arch, vram_cap_gib); ncx::arch_apply_env(acfg); if (g_vram_reserve_mib >= 0 && vram_cap_gib <= 0) acfg.reserve_gib = g_vram_reserve_mib / 1024.0;  /* with --vram-gib the host has already taken the person's reserve out of the cap (card less reserve): counting it again cut the pool 61% on a 5070 (0 slots with vision + 128K) */ ncx::set_expert_shapes(acfg.w1_rows_per_warp, acfg.w2_passes, acfg.expert_int8 ? 1 : 0); ncx::g_expert_i8 = acfg.expert_i8; ncx::g_trunk_dp = acfg.trunk_dp ? 1 : 0;
+        if (!arch_ready) { ncx::detect_arch(dev, arch); acfg = ncx::arch_table(arch.cls); ncx::arch_vram_rules(acfg, arch, vram_cap_gib); ncx::arch_apply_env(acfg); if (g_vram_reserve_mib >= 0 && vram_cap_gib <= 0) acfg.reserve_gib = g_vram_reserve_mib / 1024.0;  /* with --vram-gib the host has already taken the person's reserve out of the cap (card less reserve): counting it again cut the pool 61% on a 5070 (0 slots with vision + 128K) */ ncx::set_expert_shapes(acfg.w1_rows_per_warp, acfg.w2_passes, acfg.expert_int8 ? 1 : 0); ncx::g_expert_i8 = acfg.expert_i8; ncx::g_trunk_dp = acfg.trunk_dp ? 1 : 0; ncx::g_hip_q8h = acfg.hip_q8h_rw; early_on = acfg.early_launch;
 #if defined(STRATA_USE_HIP)
             ncx::set_gemm_wmma(acfg.wmma_gemm);
+            ncx::set_r2_sdot4(acfg.r2_gemm_i8, acfg.r2_sdot4);
             ncx::set_hip_lds_tb(acfg.hip_lds_tb ? 1 : 0);
             const bool hip_pp_ok = (arch.cls == ncx::ArchClass::RDNA4 || arch.cls == ncx::ArchClass::RDNA3 || arch.cls == ncx::ArchClass::RDNA2)
                                    && (double)arch.vram_bytes >= 7.5 * 1073741824.0;
@@ -3350,9 +3351,9 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
     CK(cudaEventCreateWithFlags(&ev_pf, cudaEventDisableTiming));
     CK(cudaEventCreateWithFlags(&ev_pfj, cudaEventDisableTiming));
     CK(cudaMalloc(&d_pf_sink, 64));
-    use_pf = std::getenv("NCX_PF") ? std::atoi(std::getenv("NCX_PF")) != 0 : (arch.cls == ncx::ArchClass::BW_BIG);
-    if (use_pf && !std::getenv("NCX_PF_MODE")) pf_mode = 3;  // 1 = this layer's shared experts, 2 = the next GDP layer's w_in (PRO 6000, 400-token decode: PF off 198.2, mode 2 214.2, mode 3 217.6-221.9)
-    if (use_pf && !std::getenv("NCX_PF_BLOCKS")) pf_blocks = std::max(8, arch.sm_count * 11 / 50);  // 0.22 blocks per SM: 188 SMs -> 41 (PRO 6000 sweep: b16 143, b24 175, b32 210, b40 221.9, b44 221.8, b48 217.6, b56 212.3, b64 204.5)
+    use_pf = acfg.l2_prefetch;
+    if (use_pf) pf_mode = acfg.pf_mode;
+    if (use_pf) pf_blocks = (acfg.pf_blocks > 0) ? acfg.pf_blocks : std::max(8, arch.sm_count * 11 / 50);
     if (const char* v = std::getenv("NCX_PF_BLOCKS")) { pf_blocks = std::max(1, std::atoi(v)); pf_env_blocks = true; }
     if (const char* v = std::getenv("NCX_PF_MIN_MB")) pf_min = (size_t)std::atoi(v) << 20;
     if (const char* v = std::getenv("NCX_PF_MODE")) { pf_mode = std::atoi(v); pf_env_mode = true; }
@@ -5975,6 +5976,7 @@ void Engine::shrink_hot_pool_for_kv(size_t want_free, const char* reason, int mi
     CK(cudaStreamSynchronize(st));
     if (st2) CK(cudaStreamSynchronize(st2));
     if (st3) CK(cudaStreamSynchronize(st3));
+    if (stp) CK(cudaStreamSynchronize(stp));
     if (nxt) nxt_w->run([this] { nxt->reset(); });
     if (stc) CK(cudaStreamSynchronize(stc));
     std::fill(promo_pending.begin(), promo_pending.end(), 0);
@@ -8385,13 +8387,18 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
         }
         for (int e : pp.touched) tier.heat[(size_t)(base_g + e)] += 1.0f;
     }
-    std::vector<int> resident, missing, cpu_list;
+    auto& resident = pp.resident;
+    auto& missing = pp.missing;
+    auto& cpu_list = pp.cpu_list;
+    resident.clear(); missing.clear(); cpu_list.clear();
+    std::sort(pp.touched.begin(), pp.touched.end());
     // MXFP4 blocks of a .gguf are converted when they are read: an expert that is only in the file goes to the card, not to the CPU
     auto cpu_can_read = [&](int g) { return !(pack.mx_blocks && source_home(g) == HOME_PACK); };
     if (use_cpu && async_promo) {
-        std::vector<int> non_pinned, pinned_miss;
-        for (int e = 0; e < NEXP; ++e) {
-            if (by_e[(size_t)e].empty()) continue;
+        auto& non_pinned = pp.non_pinned;
+        auto& pinned_miss = pp.pinned_miss;
+        non_pinned.clear(); pinned_miss.clear();
+        for (int e : pp.touched) {
             const int g = base_g + e;
             if (tier.res[(size_t)g] >= 0) { resident.push_back(e); continue; }
             if (source_home(g) == HOME_PINNED) pinned_miss.push_back(e);
@@ -8419,8 +8426,8 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
         // #12645: Short-prefill (T = 9..128) self-balancing parallel CPU+GPU hybrid dispatch.
         // Assign lowest-fanout RAM-backed missing experts to CPU while reducing max(est_cpu, est_gpu),
         // keeping high-fanout experts on GPU where 1 PCIe slab upload serves multiple tokens.
-        std::vector<int> ram_miss;
-        ram_miss.reserve(pp.touched.size());
+        auto& ram_miss = pp.ram_miss;
+        ram_miss.clear();
         double est_gpu = 0.0;
         const double inv_link_bps = 1.0 / (link_gbs * 1e9);
         for (int e : pp.touched) {
@@ -8473,8 +8480,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
             tier.cpu_short_pairs += cpu_pairs;
         }
     } else {
-        for (int e = 0; e < NEXP; ++e) {
-            if (by_e[(size_t)e].empty()) continue;
+        for (int e : pp.touched) {
             if (tier.res[(size_t)(base_g + e)] >= 0) { resident.push_back(e); continue; }
             // a miss: computed in place on the CPU from the RAM slab; an expert that keeps missing is promoted into VRAM
             if (use_cpu && cpu_can_read(base_g + e) && ++tier.miss_heat[(size_t)(base_g + e)] < cpu_admit) cpu_list.push_back(e);
@@ -9644,7 +9650,7 @@ void Engine::forward(const int* ids, int T) {
     // sp-mega: the shared expert depends on the mixer only (it reads the POST-mixer stream); the routed output joins it in the final write.
     // With the mixer on the second stream, the shared expert chain runs there right behind it and beside the routed branch; the write
     // (routed + shared, the same nc_wide_write call the unfused qlin_write makes) follows the join. NCX_SH_EARLY=0 turns it off.
-    static const bool sh_early_on = std::getenv("NCX_SH_EARLY") ? std::atoi(std::getenv("NCX_SH_EARLY")) != 0 : NCX_MEGA_DEFAULT;
+    const bool sh_early_on = acfg.sh_early;
     bool sh_early_done = false;
     static const bool down_par_on = std::getenv("NCX_DOWN_PAR") ? std::atoi(std::getenv("NCX_DOWN_PAR")) != 0 : NCX_MEGA_DEFAULT;
     auto shared_early = [&](Layer& l) {
