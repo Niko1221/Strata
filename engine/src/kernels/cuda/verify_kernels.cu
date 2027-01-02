@@ -4002,7 +4002,8 @@ __global__ void __launch_bounds__(32) resident_plan_warp_kernel(const int32_t* _
 // - Per-group device counter `ctr_` is zero-initialized once and reset to 0 by the last CTA before Phase 2.
 // - Last CTA reads logits with __ldcg (coherent L2 bypass of SM L1) for 100% CUDA-graph replay safety.
 // - PLAN=true matches verify_kernels.cu's IEEE expf / div (0-ULP vs route_and_plan_256x8).
-// - PLAN=false matches native_router.cu's --use_fast_math __expf / div.full.f32 (0-ULP vs route_topk_logits).
+// - PLAN=false matches native_router.cu's route_topk_logits: --use_fast_math __expf / div.full.f32 on CUDA,
+//   and IEEE expf / div on HIP (where native_router.cu compiles without --use_fast_math).
 __device__ __forceinline__ float rf_f32_from_bf16(uint16_t h) {
     return __uint_as_float((uint32_t) h << 16);
 }
@@ -4256,7 +4257,7 @@ __global__ void __launch_bounds__(256) router_gemv_and_plan_256x8_kernel(
             }
             return;
         } else {
-            // NT in 5..8: 100% deterministic O(1)-rank SMEM bucket plan using atomicOr 64-bit bitmask
+            // NT in 2..8: 100% deterministic O(1)-rank SMEM bucket plan using atomicOr 64-bit bitmask
             smem.plan.s_first[t] = 64;
             if (t < 64) {
                 smem.plan.s_mask[t][0] = 0u;
@@ -5344,7 +5345,13 @@ bool router_gemv_and_plan_256x8(const float* x, int64_t ldx, const uint16_t* w, 
             dispatch_t(std::true_type{}, std::false_type{});
         }
     } else {
+#if defined(__HIPCC__)
+        // On HIP, native_router.cu compiles without --use_fast_math (IEEE expf),
+        // so PLAN=false must use FAST_MATH=false to match native_router_topk_logits bit-for-bit.
+        dispatch_t(std::false_type{}, std::false_type{});
+#else
         dispatch_t(std::false_type{}, std::true_type{});
+#endif
     }
     check("router_gemv_and_plan_256x8");
     return true;
