@@ -978,6 +978,11 @@ INKLING_FAMILIES = {
     }
 }
 
+def size_names_family(name: str | None, d: dict) -> bool:
+    """Whether a bare `--model NAME` (no --family) means family `d`: one of its sizes, and not a Qwen3.8-Flash-Next size of the same name (IQ3_XXS, IQ3_S, the UD quants)."""
+    return bool(name) and name in sizes_of_family(d) and name not in MODELS
+
+
 def sizes_of_family(d: dict) -> dict:
     """Every size name a family table knows: the offered ones, then (Inkling-2-Mini) the quants that are no longer offered but still run when an install has them."""
     return {**d["models"], **d.get("legacy_models", {})}
@@ -19605,8 +19610,8 @@ def main() -> int:
                                               and (not _peek("--family") or retired.is_name(_peek("--family")))):
         say("  " + retired.NOT_OFFERED)                # DeepSeek: no longer offered (strata_control/retired.py)
         return 2
-    _hy4_ask = _peek("--family") in HY4_FAMILIES or bool(_peek("--model") and model_alias(_peek("--model")) in sizes_of_family(HY4_FAMILIES["hy4-flash"]))
-    _ink_ask = _peek("--family") in INKLING_FAMILIES or bool(_peek("--model") and model_alias(_peek("--model")) in sizes_of_family(INKLING_FAMILIES["inkling-2-mini"]))
+    _hy4_ask = _peek("--family") in HY4_FAMILIES or bool(_peek("--model") and size_names_family(model_alias(_peek("--model")), HY4_FAMILIES["hy4-flash"]))
+    _ink_ask = _peek("--family") in INKLING_FAMILIES or bool(_peek("--model") and size_names_family(model_alias(_peek("--model")), INKLING_FAMILIES["inkling-2-mini"]))
     _ling_ask = _peek("--family") in LING32_FAMILIES or bool(_peek("--model") and model_alias(_peek("--model")) in sizes_of_family(LING32_FAMILIES[ling32_family.FAMILY]))
     _nemo_ask = _peek("--family") in NEMOCHONK_FAMILIES                # (Ultra / Compact are Qwen4-35B-A3B sizes too: NemoChonk is asked for by --family only)
     _q4_ask = _peek("--family") in QWEN4_FAMILIES or bool(_peek("--model") and model_alias(_peek("--model")) in qwen4_family.BUILDS)      # (UD-Q4_K_XL alone is Unsloth's Flash-Next size: the fourth Qwen4 build needs --family)
@@ -19904,9 +19909,9 @@ def main() -> int:
     if a.inspect:                                      # headers only: nothing is installed
         sys.exit(subprocess.run([sys.executable, str(ROOT / "tools" / "strata_inspect.py"), *a.inspect[:2]]).returncode)
     if sys.platform == "darwin":
-        if a.family in HY4_FAMILIES or (not a.family and a.model in sizes_of_family(HY4_FAMILIES["hy4-flash"])):
+        if a.family in HY4_FAMILIES or (not a.family and size_names_family(a.model, HY4_FAMILIES["hy4-flash"])):
             return mac_hy4_setup(a)
-        if a.family in INKLING_FAMILIES or (not a.family and a.model in sizes_of_family(INKLING_FAMILIES["inkling-2-mini"])):
+        if a.family in INKLING_FAMILIES or (not a.family and size_names_family(a.model, INKLING_FAMILIES["inkling-2-mini"])):
             return mac_inkling_setup(a)
         if a.family in LING32_FAMILIES or (not a.family and a.model in sizes_of_family(LING32_FAMILIES[ling32_family.FAMILY])):
             return mac_ling32_setup(a)
