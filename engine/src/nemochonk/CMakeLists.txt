@@ -97,6 +97,7 @@ endif()
 
 set(_nc_core_srcs
   nc_cpu_mxfp4.cpp
+  nc_iq_host.cpp
   nc_kernels.cu
   nc_kquant_kernels.cu
   nc_engine.cu
@@ -191,8 +192,12 @@ if(COMMAND strata_utf8_manifest)
   strata_utf8_manifest(strata-nemochonk)
 endif()
 
+add_executable(nc_kquant_policy_test nc_kquant_policy_test.cpp)
+target_compile_features(nc_kquant_policy_test PRIVATE cxx_std_17)
 add_executable(nc_unit_test nc_unit_test.cpp)
 target_link_libraries(nc_unit_test PRIVATE nemochonk_core)
+add_executable(nc_iq_legacy_host_test nc_iq_legacy_host_test.cpp)
+target_link_libraries(nc_iq_legacy_host_test PRIVATE nemochonk_core)
 if(_nc_target_cuda_archs)
   set_target_properties(nc_unit_test PROPERTIES CUDA_ARCHITECTURES "${_nc_target_cuda_archs}")
 endif()
@@ -203,7 +208,9 @@ if(_nc_standalone)
   enable_testing()
 endif()
 if(_nc_standalone OR STRATA_BUILD_TESTS)
+  add_test(NAME nc_kquant_policy_test COMMAND nc_kquant_policy_test)
   add_test(NAME nc_unit_test COMMAND nc_unit_test)
+  add_test(NAME nc_iq_legacy_host_test COMMAND nc_iq_legacy_host_test)
 endif()
 
 # ---- ncx: .strata v3.1 pack runtime (nc-cuda lane): PR kernels + codec-aware routed experts ----

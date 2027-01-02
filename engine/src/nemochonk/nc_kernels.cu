@@ -2,6 +2,7 @@
 #include "nc_kernels.cuh"
 #include "strata/kernels/dp4a.hpp"
 #include "nc_pdl.cuh"
+#include "nc_kquant_policy.hpp"
 
 #if !defined(STRATA_USE_HIP)
 #include <mma.h>
@@ -225,7 +226,8 @@ void nc_embed_to_wide_streams(const __nv_bfloat16* emb_rows, float* streams,
 
 // Fast single-pass float4 WideResidual read+RMSNorm for H%4==0 && H<=6144 && R==3 (Nano H=3072, Flash H=5632)
 // Reads the 3 FP32 streams ONCE (2x less memory traffic!), caches up to 6 float4s in registers (0 spills!).
-__global__ void k_wide_read_rmsnorm_v4(const float* __restrict__ streams,
+template<int BS>
+__global__ __launch_bounds__(BS) void k_wide_read_rmsnorm_v4(const float* __restrict__ streams,
                                        const float* __restrict__ read_param,
                                        const __nv_bfloat16* __restrict__ norm_w,
                                        __nv_bfloat16* __restrict__ out,
@@ -235,9 +237,11 @@ __global__ void k_wide_read_rmsnorm_v4(const float* __restrict__ streams,
                                        int8_t* __restrict__ out_xq,
                                        float* __restrict__ out_xsc) {
     const int t = blockIdx.x;
-    const int tid = threadIdx.x; // 0..255
+    const int tid = threadIdx.x;
     const int H4 = H >> 2;       // 768 for Nano, 1408 for Flash
-    __shared__ float s_warp[8];
+    constexpr int NW = BS / 32;
+    constexpr int MAXK = (6144 / 4 + BS - 1) / BS;
+    __shared__ float s_warp[NW];
 
     const float f0 = prebaked ? read_param[0] : d_sigmoid(read_param[0]);
     const float f1 = prebaked ? read_param[1] : d_sigmoid(read_param[1]);
@@ -245,10 +249,10 @@ __global__ void k_wide_read_rmsnorm_v4(const float* __restrict__ streams,
     // sp-micro: the norm weight does not depend on an earlier kernel, so it is requested before the PDL wait (it used to be a third
     // dependent global round trip after the block reduction)
     const uint2* nw4 = reinterpret_cast<const uint2*>(norm_w);
-    uint2 wreg[6];
+    uint2 wreg[MAXK];
     #pragma unroll
-    for (int k = 0; k < 6; ++k) {
-        const int i = tid + k * 256;
+    for (int k = 0; k < MAXK; ++k) {
+        const int i = tid + k * BS;
         wreg[k] = (i < H4) ? nw4[i] : make_uint2(0u, 0u);
     }
     ncpdl::trigger();
@@ -258,11 +262,11 @@ __global__ void k_wide_read_rmsnorm_v4(const float* __restrict__ streams,
     const float4* st1 = st0 + H4;
     const float4* st2 = st1 + H4;
 
-    float4 xr[6];
+    float4 xr[MAXK];
     float sumsq = 0.0f;
     #pragma unroll
-    for (int k = 0; k < 6; ++k) {
-        int i = tid + k * 256;
+    for (int k = 0; k < MAXK; ++k) {
+        int i = tid + k * BS;
         if (i < H4) {
             float4 a = st0[i];
             float4 b = st1[i];
@@ -282,7 +286,7 @@ __global__ void k_wide_read_rmsnorm_v4(const float* __restrict__ streams,
     int wid  = tid >> 5;
     if (lane == 0) s_warp[wid] = sumsq;
     __syncthreads();
-    float total = (tid < 8) ? s_warp[tid] : 0.0f;
+    float total = (tid < NW) ? s_warp[tid] : 0.0f;
     if (wid == 0) total = warp_reduce_sum(total);
     if (tid == 0) s_warp[0] = rsqrtf(total / (float)H + eps);
     __syncthreads();
@@ -290,8 +294,8 @@ __global__ void k_wide_read_rmsnorm_v4(const float* __restrict__ streams,
 
     uint2* out4 = reinterpret_cast<uint2*>(out + (int64_t)t * H);
     #pragma unroll
-    for (int k = 0; k < 6; ++k) {
-        int i = tid + k * 256;
+    for (int k = 0; k < MAXK; ++k) {
+        int i = tid + k * BS;
         if (i < H4) {
             uint2 wbits = wreg[k];
             float2 w01 = nc_bf162_to_f32x2_dev(wbits.x);
@@ -383,13 +387,28 @@ void nc_wide_read_rmsnorm(const float* streams, const float* d_read_param,
     if (R == 3 && (H & 3) == 0 && H <= 6144) {
         const bool fuse_q8 = (out_act_q8 != nullptr && T <= 6 && (H & 127) == 0);
         const bool fuse_xq = (!fuse_q8 && out_xq != nullptr && out_xsc != nullptr && T <= 8 && (H & 31) == 0);
-        ncpdl::launch(k_wide_read_rmsnorm_v4, dim3(T), dim3(256), 0, stream,
-            streams, d_read_param, norm_w, out, H, eps, prebaked,
-            fuse_q8 ? out_act_q8 : nullptr,
-            fuse_q8 ? nc_act_img_col_bytes(H) : 0,
-            fuse_q8 ? nc_act_img_dsz(H) : 0,
-            fuse_xq ? out_xq : nullptr,
-            fuse_xq ? out_xsc : nullptr);
+#if defined(STRATA_USE_HIP)
+        int dev = 0;
+        cudaDeviceProp prop{};
+        const bool use_b1024 = cudaGetDevice(&dev) == cudaSuccess &&
+                               cudaGetDeviceProperties(&prop, dev) == cudaSuccess &&
+                               nc_gfx90a_wide_rmsnorm_b1024_policy(prop.gcnArchName, T, H, R, prebaked, fuse_q8);
+#else
+        const bool use_b1024 = false;
+#endif
+        if (use_b1024) {
+            ncpdl::launch(k_wide_read_rmsnorm_v4<1024>, dim3(T), dim3(1024), 0, stream,
+                streams, d_read_param, norm_w, out, H, eps, prebaked,
+                out_act_q8, nc_act_img_col_bytes(H), nc_act_img_dsz(H), nullptr, nullptr);
+        } else {
+            ncpdl::launch(k_wide_read_rmsnorm_v4<256>, dim3(T), dim3(256), 0, stream,
+                streams, d_read_param, norm_w, out, H, eps, prebaked,
+                fuse_q8 ? out_act_q8 : nullptr,
+                fuse_q8 ? nc_act_img_col_bytes(H) : 0,
+                fuse_q8 ? nc_act_img_dsz(H) : 0,
+                fuse_xq ? out_xq : nullptr,
+                fuse_xq ? out_xsc : nullptr);
+        }
     } else {
         k_wide_read_rmsnorm<<<T, 256, 0, stream>>>(streams, d_read_param, norm_w, out, H, R, eps, prebaked);
         if (out_act_q8 != nullptr && T <= 6) nc_quant_bf16_to_act_img(out, out_act_q8, T, H, stream);
