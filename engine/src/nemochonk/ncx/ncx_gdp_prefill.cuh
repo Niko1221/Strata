@@ -1756,7 +1756,6 @@ static void launch_gdp_prefill_fused_t(__nv_bfloat16* d_fused, __nv_bfloat16* q_
         k_gdp_scan_prompt_v70<<<dim3(H, 2), 1024, 0, st>>>(d_fused, s_gates[dev], ssm, d_o, T, H);
     } else
 #else
-    (void)wy_ws; (void)wy_ws_bytes;
     static const bool scan_wave_off = scan_env && (scan_mode == 0 || scan_mode == 2);
     if constexpr (HEADS == 24) {
         if (scan_mode == 0 && !scan_wave_off && launch_gdp_wy_gfx12(d_fused, A_log, dt_bias, ssm, d_o, T, H, decay_lower_bound, st)) {
@@ -1766,13 +1765,27 @@ static void launch_gdp_prefill_fused_t(__nv_bfloat16* d_fused, __nv_bfloat16* q_
             k_gdp_onorm_gated_strided<HEADS><<<(total_heads + 3) / 4, 128, 0, st>>>(d_o, d_fused, o_norm_w, d_onorm, total_heads, H, eps);
             return;
         } else if (!scan_wave_off && scan_mode != 1 && hip_grouped_arch_gen() >= 10) {
-            k_gdp_scan_wave<<<dim3(H, 8), 128, 0, st>>>(d_fused, A_log, dt_bias, ssm, d_o, T, H, decay_lower_bound);
+            const size_t per_ch_r2 = (size_t)H * sizeof(GdpChunkR2);
+            const int max_sub_r2 = (wy_ws && per_ch_r2 > 0) ? (int)std::min<size_t>(64u, wy_ws_bytes / per_ch_r2) : 0;
+            if (scan_mode != 3 && T >= 32 && max_sub_r2 >= 4) {
+                const int n_chunks = (T + 7) / 8;
+                GdpChunkR2* r2_ws = reinterpret_cast<GdpChunkR2*>(wy_ws);
+                for (int ch0 = 0; ch0 < n_chunks; ch0 += max_sub_r2) {
+                    const int sc = std::min(max_sub_r2, n_chunks - ch0);
+                    const int t_base = ch0 * 8;
+                    k_gdp_gram_prep_r2<<<dim3(sc, H), 128, 0, st>>>(d_fused, A_log, dt_bias, r2_ws, t_base, T, H, decay_lower_bound);
+                    k_gdp_scan_r2<<<dim3(H, 8), 128, 0, st>>>(d_fused, r2_ws, ssm, d_o, t_base, sc, H);
+                }
+            } else {
+                k_gdp_scan_wave<<<dim3(H, 8), 128, 0, st>>>(d_fused, A_log, dt_bias, ssm, d_o, T, H, decay_lower_bound);
+            }
             if (g_probe) g_probe("g_scan");
             const int total_heads = T * H;
             k_gdp_onorm_gated_strided<HEADS><<<(total_heads + 3) / 4, 128, 0, st>>>(d_o, d_fused, o_norm_w, d_onorm, total_heads, H, eps);
             return;
         }
     }
+    (void)wy_ws; (void)wy_ws_bytes;
 #endif
     if (scan_mode == 1) {
         k_gdp_scan_strided<HEADS><<<dim3(H, 32), 32, 0, st>>>(d_fused, A_log, dt_bias, ssm, d_o, T, H, decay_lower_bound);
