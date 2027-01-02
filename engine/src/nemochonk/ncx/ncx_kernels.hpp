@@ -165,6 +165,10 @@ int launch_mqa_prefill_dense(void* cublas_handle, const __nv_bfloat16* q, const 
 // RDNA2, Q8_0 K/V, prompt chunks (ncx_hip_mqa_r2.cuh); false when it does not apply
 bool launch_mqa_prefill_r2_q8(const __nv_bfloat16* q, const void* k_cache, const void* v_cache, const int32_t* sparse_idx, int topk, __nv_bfloat16* out,
                               int pos_start, int T, int n_heads, cudaStream_t st);
+bool launch_mqa_decode_r2_q8(const __nv_bfloat16* q, const void* k_cache, const void* v_cache,
+                             const int32_t* sparse_idx, int topk, __nv_bfloat16* out,
+                             float* split_out, float* split_ml,
+                             int pos_start, int T, int n_heads, cudaStream_t st);
 bool launch_mqa_prefill_whole_row_q8(const __nv_bfloat16* q, const uint8_t* k_cache, const uint8_t* v_cache,
                                      const int32_t* sparse_idx, int topk, __nv_bfloat16* out,
                                      int pos_start, int T, int n_heads, cudaStream_t st);

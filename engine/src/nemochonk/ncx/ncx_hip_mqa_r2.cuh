@@ -305,6 +305,219 @@ static bool launch_impl(const __nv_bfloat16* q, const void* k_cache, const void*
     return true;
 }
 
+// Opt-in split-K one-wave fdot2 Q8_0 decode/verify MQA (T=1..8, constant N_SPLITS=16 -> 0-ULP row-invariant T=1==T=2..8).
+// Uses the same FP16 dot2 math as prefill k_mqa_r2_q8 (#12018); gated strictly behind NCX_MQA_DEC_R2=1 (default OFF).
+__global__ void __launch_bounds__(CH) k_mqa_dec_r2_q8(
+    const uint32_t* __restrict__ qx, const float* __restrict__ qs,
+    const uint8_t* __restrict__ ck, const uint8_t* __restrict__ cv,
+    const int32_t* __restrict__ sparse_idx, int topk,
+    float* __restrict__ po, float* __restrict__ pml,
+    int pos_start, int n_splits) {
+#if NCX_MQA_R2_DEV
+    __shared__ __align__(16) char kst[CH * KST];
+    __shared__ __align__(16) uint32_t ps[CH / 2][G];
+    __shared__ __align__(16) uint32_t vsc[NB][CH / 2];
+    __shared__ __align__(16) int coff[CH];
+    const int row = blockIdx.x, hg = blockIdx.y, sp_id = blockIdx.z, lane = threadIdx.x;
+    const int kv_len = sparse_idx ? topk : (pos_start + row + 1);
+    const int chunk = ((kv_len + n_splits - 1) / n_splits + 31) & ~31;
+    const int i0 = sp_id * chunk;
+    const int i1 = min(i0 + chunk, kv_len);
+    const int32_t* sp = sparse_idx ? sparse_idx + (size_t) row * topk : nullptr;
+    const u8x* qr = reinterpret_cast<const u8x*>(qx + (size_t) row * (HD / 2) * HEADS + hg * G);
+    const float qdown = qs[row];
+    float acc[G][8], lsum[G], mrun[G];
+#pragma unroll
+    for (int h = 0; h < G; ++h) {
+        lsum[h] = 0.0f; mrun[h] = -INFINITY;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) acc[h][k] = 0.0f;
+    }
+#pragma unroll 1
+    for (int c0 = i0; c0 < i1; c0 += CH) {
+        const int c = c0 + lane;
+        const int r = (c < i1) ? (sp ? sp[c] : c) : -1;
+        const bool ok = (r >= 0);
+        const int mine = ok ? r * ROW : 0;
+        coff[lane] = mine;
+        float ksf[NB];
+        uint16_t* vh = reinterpret_cast<uint16_t*>(&vsc[0][0]);
+#pragma unroll
+        for (int b = 0; b < NB; ++b) {
+            ksf[b] = (float) __builtin_bit_cast(_Float16, *reinterpret_cast<const uint16_t*>(ck + (size_t) mine + b * 34));
+            vh[b * CH + lane] = *reinterpret_cast<const uint16_t*>(cv + (size_t) mine + b * 34);
+        }
+        wsync();
+        const auto load_v = [&](int key) -> uint2 { return reinterpret_cast<const U2u*>(cv + (size_t) coff[key] + (lane >> 2) * 34 + 2 + (lane & 3) * 8)->v; };
+        uint2 vn[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) vn[i] = load_v(i);
+        {
+            uint4 x[8][2];
+            const int blk = lane & 7;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const uint8_t* src = ck + (size_t) coff[4 * i + (lane >> 3)] + blk * 34 + 2;
+                x[i][0] = reinterpret_cast<const U4u*>(src)->v;
+                x[i][1] = reinterpret_cast<const U4u*>(src + 16)->v;
+            }
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                uint2* d = reinterpret_cast<uint2*>(kst + (4 * i + (lane >> 3)) * KST + blk * 32);
+                d[0] = make_uint2(x[i][0].x, x[i][0].y); d[1] = make_uint2(x[i][0].z, x[i][0].w);
+                d[2] = make_uint2(x[i][1].x, x[i][1].y); d[3] = make_uint2(x[i][1].z, x[i][1].w);
+            }
+        }
+        wsync();
+        float sc[G];
+#pragma unroll
+        for (int h = 0; h < G; ++h) sc[h] = 0.0f;
+        const char* kr = kst + lane * KST;
+#pragma unroll
+        for (int b = 0; b < NB; ++b) {
+            float part[G];
+#pragma unroll
+            for (int h = 0; h < G; ++h) part[h] = 0.0f;
+#pragma unroll 1
+            for (int s = 0; s < 4; ++s) {
+                const uint2 kw = *reinterpret_cast<const uint2*>(kr + b * 32 + s * 8);
+                h2 k[4];
+                k[0] = codes(kw.x, kw.x, 0x0c010c00u); k[1] = codes(kw.x, kw.x, 0x0c030c02u);
+                k[2] = codes(kw.y, kw.y, 0x0c010c00u); k[3] = codes(kw.y, kw.y, 0x0c030c02u);
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const u8x qv = qr[(b * 16 + s * 4 + j) * 2];
+#pragma unroll
+                    for (int h = 0; h < G; ++h) part[h] = dot2(qv[h], k[j], part[h]);
+                }
+            }
+#pragma unroll
+            for (int h = 0; h < G; ++h) sc[h] = fmaf(part[h], ksf[b], sc[h]);
+        }
+        float alpha[G];
+        bool rescale = false;
+        _Float16* ph = reinterpret_cast<_Float16*>(&ps[0][0]);
+#pragma unroll
+        for (int h = 0; h < G; ++h) {
+            const float s = ok ? sc[h] * qdown : -INFINITY;
+            const float mnew = first(fmaxf(mrun[h], wmax(s)));
+            const float a = mrun[h] == mnew ? 1.0f : exp2f(mrun[h] - mnew);
+            const _Float16 p = ok ? (_Float16) exp2f(s - mnew) : (_Float16) 0.0f;
+            mrun[h] = mnew;
+            lsum[h] = fmaf(lsum[h], a, (float) p);
+            ph[((lane >> 1) * G + h) * 2 + (lane & 1)] = p;
+            alpha[h] = a;
+            rescale = rescale || a != 1.0f;
+        }
+        if (rescale) {
+#pragma unroll
+            for (int h = 0; h < G; ++h)
+#pragma unroll
+                for (int k = 0; k < 8; ++k) acc[h][k] *= alpha[h];
+        }
+        wsync();
+        const auto pair = [&](int j, uint2 a, uint2 b) {
+            const h2 vs = as_h2(vsc[lane >> 2][j]);
+            h2 v[8];
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const uint32_t sel = 0x0c000c00u | (uint32_t) k | ((uint32_t) (4 + k) << 16);
+                v[k] = codes(b.x, a.x, sel) * vs;
+                v[4 + k] = codes(b.y, a.y, sel) * vs;
+            }
+            const uint4 pw0 = reinterpret_cast<const uint4*>(&ps[j][0])[0], pw1 = reinterpret_cast<const uint4*>(&ps[j][0])[1];
+            const uint32_t p[G] = {pw0.x, pw0.y, pw0.z, pw0.w, pw1.x, pw1.y, pw1.z, pw1.w};
+#pragma unroll
+            for (int h = 0; h < G; ++h)
+#pragma unroll
+                for (int k = 0; k < 8; ++k) acc[h][k] = dot2(p[h], v[k], acc[h][k]);
+        };
+#pragma unroll 1
+        for (int j = 0; j < CH / 2; j += 2) {
+            const uint2 a0 = vn[0], b0 = vn[1], a1 = vn[2], b1 = vn[3];
+            if (j + 2 < CH / 2) {
+#pragma unroll
+                for (int i = 0; i < 4; ++i) vn[i] = load_v(2 * j + 4 + i);
+            }
+            pair(j, a0, b0);
+            pair(j + 1, a1, b1);
+        }
+        wsync();
+    }
+#pragma unroll
+    for (int h = 0; h < G; ++h) {
+        const int th = row * HEADS + hg * G + h;
+        const float l = wsum(lsum[h]);
+        float* dst = po + ((size_t) th * n_splits + sp_id) * HD + lane * 8;
+        *reinterpret_cast<float4*>(dst) = make_float4(acc[h][0], acc[h][1], acc[h][2], acc[h][3]);
+        *reinterpret_cast<float4*>(dst + 4) = make_float4(acc[h][4], acc[h][5], acc[h][6], acc[h][7]);
+        if (lane == 0) {
+            const size_t mi = ((size_t) th * n_splits + sp_id) * 2;
+            pml[mi] = mrun[h];
+            pml[mi + 1] = l;
+        }
+    }
+#else
+    (void) qx; (void) qs; (void) ck; (void) cv; (void) sparse_idx; (void) topk; (void) po; (void) pml; (void) pos_start; (void) n_splits;
+#endif
+}
+
+__global__ void __launch_bounds__(256) k_mqa_dec_r2_merge(
+    const float* __restrict__ po, const float* __restrict__ pml,
+    __nv_bfloat16* __restrict__ out, int n_splits) {
+    const int th = blockIdx.x, d = threadIdx.x;
+    float gm = -INFINITY;
+    for (int s = 0; s < n_splits; ++s) gm = fmaxf(gm, pml[((size_t) th * n_splits + s) * 2]);
+    float gs = 0.0f, ga = 0.0f;
+    for (int s = 0; s < n_splits; ++s) {
+        const float m = pml[((size_t) th * n_splits + s) * 2];
+        const float l = pml[((size_t) th * n_splits + s) * 2 + 1];
+        if (l > 0.0f) {
+            const float w = exp2f(m - gm);
+            gs = fmaf(l, w, gs);
+            ga = fmaf(po[((size_t) th * n_splits + s) * HD + d], w, ga);
+        }
+    }
+    out[(size_t) th * HD + d] = __float2bfloat16_rn(gs > 0.0f ? (ga / gs) : 0.0f);
+}
+
+static bool launch_decode_impl(
+    const __nv_bfloat16* q, const void* k_cache, const void* v_cache,
+    const int32_t* sparse_idx, int topk, __nv_bfloat16* out,
+    float* split_out, float* split_ml,
+    int pos_start, int T, int n_heads, cudaStream_t st) {
+    static const bool dec_r2_on = std::getenv("NCX_MQA_DEC_R2") && std::atoi(std::getenv("NCX_MQA_DEC_R2")) != 0;
+    if (!dec_r2_on || T < 1 || T > 8 || n_heads != HEADS || !split_out || !split_ml) return false;
+    hipPointerAttribute_t at{};
+    if (hipPointerGetAttributes(&at, k_cache) != hipSuccess) { (void) hipGetLastError(); return false; }
+    const int dev = at.device;
+    int cur = -1;
+    if (hipGetDevice(&cur) != hipSuccess || dev < 0 || dev > 15) return false;
+    Scratch& s = scratch(dev);
+    if (s.ok < 0) s.ok = device_ok(dev) ? 1 : 0;
+    if (s.ok != 1) return false;
+    if (T > s.cap) {
+        if (cur != dev) (void) hipSetDevice(dev);
+        if (s.qx) cudaFree(s.qx);
+        if (s.qs) cudaFree(s.qs);
+        s.qx = nullptr; s.qs = nullptr; s.cap = 0;
+        const int cap = (T + 1023) & ~1023;
+        void *a = nullptr, *b = nullptr;
+        const bool got = cudaMalloc(&a, (size_t) cap * (HD / 2) * HEADS * 4) == cudaSuccess && cudaMalloc(&b, (size_t) cap * 4) == cudaSuccess;
+        if (!got && a) cudaFree(a);
+        if (cur != dev) (void) hipSetDevice(cur);
+        if (!got) { (void) cudaGetLastError(); s.ok = 0; return false; }
+        s.qx = static_cast<uint32_t*>(a); s.qs = static_cast<float*>(b); s.cap = cap;
+    }
+    constexpr int N_SPLITS = 16;
+    k_mqa_r2_q<<<T, 256, 0, st>>>(q, s.qx, s.qs, 0.0625f * 1.4426950408889634f);
+    k_mqa_dec_r2_q8<<<dim3(T, HEADS / G, N_SPLITS), CH, 0, st>>>(
+        s.qx, s.qs, static_cast<const uint8_t*>(k_cache), static_cast<const uint8_t*>(v_cache),
+        sparse_idx, topk, split_out, split_ml, pos_start, N_SPLITS);
+    k_mqa_dec_r2_merge<<<T * HEADS, HD, 0, st>>>(split_out, split_ml, out, N_SPLITS);
+    return true;
+}
+
 }  // namespace mqar2
 }  // namespace ncx
 #endif  // STRATA_USE_HIP
