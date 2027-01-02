@@ -30,7 +30,7 @@ const RING_LINES: usize = 300;
 
 /// `<data>/` : where Strata keeps its engine, runtime and logs on this system.
 pub fn data_dir() -> PathBuf {
-    if let Some(dir) = std::env::var_os("STRATA_DESKTOP_DATA_DIR") {
+    if let Some(dir) = std::env::var_os("STRATA_DESKTOP_DATA_DIR").filter(|dir| !dir.is_empty()) {
         return PathBuf::from(dir);
     }
     platform_data_dir()

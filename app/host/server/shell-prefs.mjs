@@ -20,7 +20,11 @@ export const validPort = value => Number.isInteger(value) && value >= 1024 && va
 export const validWindowDrawing = value => typeof value === 'string' && WINDOW_DRAWING_MODES.includes(value);
 
 export function shellPrefsFile({ env = process.env } = {}) {
-  return join(dirname(componentsDirectory({ env })), 'shell-prefs.json');
+  // Match shell.rs. An explicit components folder keeps its existing preferences.
+  const dir = env.STRATA_COMPONENTS_DIR || !env.STRATA_DESKTOP_DATA_DIR
+    ? dirname(componentsDirectory({ env }))
+    : env.STRATA_DESKTOP_DATA_DIR;
+  return join(dir, 'shell-prefs.json');
 }
 
 /** The file's content with every field checked; anything missing or wrong is the default. */

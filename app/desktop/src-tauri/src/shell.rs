@@ -242,7 +242,17 @@ impl Default for Prefs {
 pub const LANGUAGES: [&str; 13] = ["en", "zh", "ja", "de", "fr", "es", "it", "sv", "ru", "pt", "ko", "he", "ar"];
 
 pub fn prefs_path() -> PathBuf {
-    crate::desktoplog::data_dir().join("shell-prefs.json")
+    let components = std::env::var_os("STRATA_COMPONENTS_DIR").map(PathBuf::from);
+    prefs_path_for(components.as_deref(), &crate::desktoplog::data_dir())
+}
+
+// Keep the host's existing file beside relocated components, even with a separate desktop folder.
+fn prefs_path_for(components: Option<&Path>, desktop: &Path) -> PathBuf {
+    let dir = components
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| p.parent().unwrap_or(p))
+        .unwrap_or(desktop);
+    dir.join("shell-prefs.json")
 }
 
 /// The file's text as choices; anything missing or out of range is the default.
@@ -970,6 +980,16 @@ pub fn apply_autostart(enabled: bool) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shell_prefs_follow_the_host_components_parent() {
+        let desktop = Path::new("desktop");
+        let relocated = Path::new("custom/components/");
+        assert_eq!(prefs_path_for(Some(relocated), desktop), Path::new("custom/shell-prefs.json"));
+        for components in [None, Some(Path::new(""))] {
+            assert_eq!(prefs_path_for(components, desktop), desktop.join("shell-prefs.json"));
+        }
+    }
 
     #[test]
     fn the_file_gives_choices_and_anything_wrong_is_the_default() {
