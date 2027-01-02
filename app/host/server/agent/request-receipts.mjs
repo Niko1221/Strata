@@ -12,6 +12,7 @@ export function setAsideRows(file, table, log) {
   const kept = setAside(file, log, undefined, undefined, 'part'), rows = [];
   try {
     const old = new DatabaseSync(kept, { readOnly: true });
+    old.enableDefensive?.(false);            // on by default since Node 24.14, and it makes SQLite ignore the pragma below
     old.exec('PRAGMA writable_schema = ON');   // else a file that was cut off is refused as a whole
     try { for (const row of old.prepare(`SELECT * FROM ${table}`).iterate()) rows.push(row); } finally { old.close(); }
   } catch { /* the rest cannot be read */ }
