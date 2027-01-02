@@ -143,6 +143,65 @@ void rows_bp(const uint8_t* w, size_t row_bytes, int npairs, const ActQ* const* 
     }
 }
 
+#if STRATA_AVXVNNI
+#if defined(__GNUC__) || defined(__clang__)
+#define STRATA_Q2BP_VNNI_INLINE __attribute__((target("avxvnni"), always_inline)) inline
+#define STRATA_Q2BP_VNNI_FN     __attribute__((target("avxvnni"), noinline))
+#else
+#define STRATA_Q2BP_VNNI_INLINE __forceinline
+#define STRATA_Q2BP_VNNI_FN     __declspec(noinline)
+#endif
+template <int NT>
+STRATA_Q2BP_VNNI_INLINE void row_bp_acc_vnni(const uint8_t* row, const ActQ* const* a, int npairs, __m256* acc) {
+    for (int t = 0; t < NT; ++t) acc[t] = _mm256_setzero_ps();
+    const __m256i m3 = _mm256_set1_epi8(3);
+    const __m256i zero = _mm256_setzero_si256();
+    const __m256i didx = _mm256_setr_epi32(0, 0, 0, 0, 1, 1, 1, 1);
+    for (int p = 0; p < npairs; ++p) {
+        const uint8_t* blk = row + (size_t) p * 36;
+        uint16_t d0, d1;
+        std::memcpy(&d0, blk, 2);
+        std::memcpy(&d1, blk + 18, 2);
+        const __m128 d01 = _mm_cvtph_ps(_mm_cvtsi32_si128((int) ((uint32_t) d0 | ((uint32_t) d1 << 16))));
+        const __m256 dp = _mm256_permutevar8x32_ps(_mm256_castps128_ps256(d01), didx);
+        const __m256i c = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_loadu_si128((const __m128i*) (blk + 2))),
+                                                  _mm_loadu_si128((const __m128i*) (blk + 20)), 1);
+        const __m256i c0 = _mm256_and_si256(c, m3);
+        const __m256i c1 = _mm256_and_si256(_mm256_srli_epi16(c, 2), m3);
+        const __m256i c2 = _mm256_and_si256(_mm256_srli_epi16(c, 4), m3);
+        const __m256i c3 = _mm256_and_si256(_mm256_srli_epi16(c, 6), m3);
+        for (int t = 0; t < NT; ++t) {
+            const int8_t* q = a[t]->qp + (size_t) p * 128;
+            __m256i s = _mm256_dpbusd_avx_epi32(zero, c0, _mm256_load_si256((const __m256i*) q));
+            s = _mm256_dpbusd_avx_epi32(s, c1, _mm256_load_si256((const __m256i*) (q + 32)));
+            s = _mm256_dpbusd_avx_epi32(s, c2, _mm256_load_si256((const __m256i*) (q + 64)));
+            s = _mm256_dpbusd_avx_epi32(s, c3, _mm256_load_si256((const __m256i*) (q + 96)));
+            const __m256i i32 = _mm256_sub_epi32(s, _mm256_load_si256((const __m256i*) (a[t]->psum + p * 8)));
+            const __m256 v = _mm256_mul_ps(_mm256_cvtepi32_ps(i32), _mm256_load_ps(a[t]->pscale + p * 8));
+            acc[t] = _mm256_fmadd_ps(dp, v, acc[t]);
+        }
+    }
+}
+
+template <int NT>
+STRATA_Q2BP_VNNI_FN void rows_bp_vnni(const uint8_t* w, size_t row_bytes, int npairs, const ActQ* const* a,
+                                      float* const* out, int r0, int r1) {
+    int r = r0;
+    for (; r + 4 <= r1; r += 4) {
+        __m256 acc[4][NT];
+        for (int k = 0; k < 4; ++k) row_bp_acc_vnni<NT>(w + (size_t) (r + k) * row_bytes, a, npairs, acc[k]);
+        for (int t = 0; t < NT; ++t) _mm_storeu_ps(out[t] + r, reduce4(acc[0][t], acc[1][t], acc[2][t], acc[3][t]));
+    }
+    for (; r < r1; ++r) {
+        __m256 acc[NT];
+        row_bp_acc_vnni<NT>(w + (size_t) r * row_bytes, a, npairs, acc);
+        for (int t = 0; t < NT; ++t) out[t][r] = reduce1(acc[t]);
+    }
+}
+#undef STRATA_Q2BP_VNNI_INLINE
+#undef STRATA_Q2BP_VNNI_FN
+#endif
+
 const bool kBitplane = [] {
     const char* e = std::getenv("STRATA_Q2_BITPLANE");
     return e != nullptr && e[0] == '1';
@@ -178,6 +237,22 @@ void q2_0_gguf_rows_multi_avx2(const uint8_t* w, size_t row_bytes, int nblocks, 
         return;
     }
     const int np = nblocks / 2;
+#if STRATA_AVXVNNI
+    if (cpu_avxvnni_ok()) {
+        switch (nt) {
+            case 1: rows_bp_vnni<1>(w, row_bytes, np, a, out, r0, r1); return;
+            case 2: rows_bp_vnni<2>(w, row_bytes, np, a, out, r0, r1); return;
+            case 3: rows_bp_vnni<3>(w, row_bytes, np, a, out, r0, r1); return;
+            case 4: rows_bp_vnni<4>(w, row_bytes, np, a, out, r0, r1); return;
+            default:
+                for (int t0 = 0; t0 < nt; t0 += 4) {
+                    const int k = nt - t0 < 4 ? nt - t0 : 4;
+                    q2_0_gguf_rows_multi_avx2(w, row_bytes, nblocks, a + t0, k, out + t0, r0, r1);
+                }
+                return;
+        }
+    }
+#endif
     switch (nt) {
         case 1: rows_bp<1>(w, row_bytes, np, a, out, r0, r1); break;
         case 2: rows_bp<2>(w, row_bytes, np, a, out, r0, r1); break;
