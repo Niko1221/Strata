@@ -1143,6 +1143,26 @@ class ToolChoiceNoneTest(unittest.TestCase):
             with self.subTest(body):
                 self.answer(body, want)
 
+    def test_when_the_result_is_lost_with_the_call(self):
+        """Whether the text before a left-out call holds the result; the question was "31 times 27 in Paris?"."""
+        def call(**kw):
+            return ('<atem:function_calls>\n<atem:invoke name="submit_answer">\n' + "".join(
+                f'<atem:parameter name="{k}">{v}</atem:parameter>\n' for k, v in kw.items()) + "</atem:invoke>\n</atem:function_calls>")
+        for body, lost in (
+            ("837" + self.CALL, False), ("It is **837**." + self.CALL, False), ("31 * 27 = 837" + call(answer=837, of="31"), False),
+            (self.CALL + "837", False), ("Let me see." + self.CALL + " Sure.", False),         # text after the call: the model went on
+            ("837", False), ("", False), ("`" + self.CALL.replace("\n", "") + "`", False),      # no call was left out
+            (self.CALL, True), ("Calculating, then submitting." + self.CALL, True), ("1837 and 8371" + self.CALL, True),
+            ("837" + self.CALL + call(answer="odd"), True),                                    # a second call's result is missing
+            ("I'll look up Paris." + call(city="Paris"), True), ("Let me look." + call(), True),
+            (self.CALL.partition("</atem:invoke>")[0], True),                                  # left open by the model
+        ):
+            with self.subTest(body):
+                p = MuseOutputParser(tools=self.TOOLS, stream_tools=True, parse_tools=False)
+                for c in " to=user" + MSG + body:
+                    p.feed(c)
+                self.assertEqual(p.answer_lost(lambda: "31 times 27 in Paris?"), lost)
+
     def test_text_about_calls_stays(self):
         for body in ("```xml\n" + self.CALL + "\n```\nThat is a call.", "Write `" + self.CALL.replace("\n", "") + "` for it.",
                      "> " + self.CALL.replace("\n", "") + "\nso it says", 'x = "' + self.CALL.replace("\n", "").replace('"', "") + '"',

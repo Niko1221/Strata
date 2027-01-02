@@ -4737,6 +4737,17 @@ class MuseOutputParser(JsonOutputParser):
         return self._dialect.state in ("reasoning", "content")
 
     @property
+    def left_out_call(self) -> bool:
+        """tool_choice "none": a call was left out of the answer."""
+        return self._dialect.left_out
+
+    def answer_lost(self, asked=str) -> bool:
+        return self._dialect.answer_lost(asked)
+
+    def reopen_answer(self) -> str:
+        return self._dialect.reopen_answer()
+
+    @property
     def unread_tool_channel_chars(self) -> int:
         return self._dialect.unread_tool_channel_chars
 

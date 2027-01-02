@@ -775,6 +775,10 @@ class MuseDialect:
         self._tool_channel_prose_chars = 0
         self._tool_channel_md_cleared = False
         self.unread_tool_channel_chars = 0
+        self._shown = ""                   # tool_choice "none": the answer's text so far,
+        self._left_out: list[str] = []     # ... the calls left out since its last word,
+        self.left_out = False              # ... whether any was,
+        self._gap = False                  # ... and a second part of the answer starts (reopen_answer)
 
     def _reset_content_state(self) -> None:
         self._in_fence = False
@@ -791,8 +795,16 @@ class MuseDialect:
         self._tool_channel_md_cleared = False
 
     def _emit_content(self, out: list, text: str, kind: str = "content") -> None:
+        if self._gap:                                           # a paragraph of its own behind the text before the call
+            text = text.lstrip()
+            if text:
+                self._gap, text = False, ("\n\n" if self._shown.strip() else "") + text
         if not text:
             return
+        if not self.parse_tools:
+            self._shown += text
+            if text.strip():
+                self._left_out.clear()
         out.append((kind, text))
         self._prev_char = text[-1]
         self._at_line_start = (text[-1] == "\n")
@@ -1435,9 +1447,45 @@ class MuseDialect:
         block, self.buf = self.buf[:j + len(close)], self.buf[j + len(close):]
         if not wrapper and m.group(1) is None and close == "</atem:invoke>":
             self._pending_calls_close, self._pending_ws = True, ""
-        if not calls_in(block, self._call_type_arg(), allow_unclosed=False):
+        if calls_in(block, self._call_type_arg(), allow_unclosed=False):
+            self._left_out.append(block)
+            self.left_out = True
+        else:
             self._emit_content(out, block, kind="literal")
         return True
+
+    def answer_lost(self, asked=str) -> bool:
+        """tool_choice "none": the reply ends in a call that was left out, and the text before it does not hold the result: every value
+        the call was given, one of them at least not from the question (`asked()`; "I'll look up Paris." is no answer)."""
+        open_end = self.buf.strip()
+        if open_end and not self._unfinished_call(open_end):
+            return False
+        ends = self._left_out + ([open_end] if open_end else [])
+        if not ends:
+            return False
+        todo, values = [], []
+        for block in ends:
+            for call in calls_in(block, self._call_type_arg(), allow_unclosed=block is open_end, string_ok=True):
+                todo += [json.loads(a) for a in _ARGS.findall(call)]
+        while todo:
+            v = todo.pop()
+            todo += v.values() if isinstance(v, dict) else v if isinstance(v, list) else ()
+            if not isinstance(v, (dict, list)) and str(v).strip():
+                values.append(r"(?<!\w)" + r"\s+".join(map(re.escape, str(v).split())) + r"(?!\w)")
+        if not all(re.search(v, self._shown) for v in values):
+            return True
+        question = asked()
+        return all(re.search(v, question) for v in values)
+
+    def reopen_answer(self) -> str:
+        """What follows the left-out call in the model's context: its result, which says that it was not run (without one the model
+        ends at once or makes a result up), and the opening of the answer.  The parser goes on reading at that opening."""
+        name = next(g for g in _OPENS.search((self._left_out or [self.buf])[-1]).groups() if g)
+        self.left_out = self._gap = True
+        self.buf, self.state, self.recipient = "", "content", "user"
+        self._reset_content_state()
+        return (f'{EOT}{START_TOK}tool {name}{MSG}<tool_output name="{name}">\nNot run: tool calls are turned off for this reply. '
+                f'Answer the user in text.\n</tool_output>{EOT}{START_TOK}assistant to=user{MSG}')
 
     def _unfinished_call(self, block: str) -> bool:
         """tool_choice "none": the answer ends in `block`, a call without its closing tags (left open by the model, #11397, or cut by the
