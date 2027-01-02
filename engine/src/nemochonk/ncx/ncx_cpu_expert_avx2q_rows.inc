@@ -105,7 +105,11 @@ NCX_Q_FN inline void rows_mx_q_r(const Tables& T, const uint8_t* base, const uin
             const __m128i lo = _mm_shuffle_epi8(lut, _mm_and_si128(raw, m15));
             const __m128i hi = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(raw, 4), m15));
             const __m256i W = _mm256_set_m128i(hi, lo);
+#if defined(NCX_Q_VNNI_INT8) && NCX_Q_VNNI_INT8
+            const __m256i dp = _mm256_dpbssd_epi32(_mm256_setzero_si256(), W, x);
+#else
             const __m256i dp = q_dpbusd(_mm256_setzero_si256(), _mm256_abs_epi8(W), _mm256_sign_epi8(x, W));
+#endif
             const __m256 s = _mm256_set1_ps(T.mx_half[sc[r][c]] * dc);
             acc[r] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(dp), s, acc[r]);
         }
