@@ -785,6 +785,12 @@ static int ncx_sample_gpu_ptr(Engine& e, const float* d_row_logits, std::vector<
             init_ok = true;
         } else {
             (void)cudaGetLastError();
+            if (h_cnt) { (void)cudaFreeHost(h_cnt); h_cnt = nullptr; }
+            if (d_cnt) { (void)cudaFree(d_cnt); d_cnt = nullptr; }
+            if (h_cands) { (void)cudaFreeHost(h_cands); h_cands = nullptr; }
+            if (d_cands) { (void)cudaFree(d_cands); d_cands = nullptr; }
+            if (d_hist) { (void)cudaFree(d_hist); d_hist = nullptr; }
+            if (d_cut) { (void)cudaFree(d_cut); d_cut = nullptr; }
         }
     }
     if (gpu_sample_on && init_ok) {
@@ -834,6 +840,23 @@ struct NcxBatchSampler {
     int prepared_rows = 0;
     int cap = FAST_CAND;  // candidates per prepared row
 
+    NcxBatchSampler() = default;
+    ~NcxBatchSampler() { release(); }
+    NcxBatchSampler(const NcxBatchSampler&) = delete;
+    NcxBatchSampler& operator=(const NcxBatchSampler&) = delete;
+
+    void release() {
+        if (d_max) { (void)cudaFree(d_max); d_max = nullptr; }
+        if (d_cnt) { (void)cudaFree(d_cnt); d_cnt = nullptr; }
+        if (h_cnt) { (void)cudaFreeHost(h_cnt); h_cnt = nullptr; }
+        if (d_cands) { (void)cudaFree(d_cands); d_cands = nullptr; }
+        if (h_cands) { (void)cudaFreeHost(h_cands); h_cands = nullptr; }
+        if (d_hists) { (void)cudaFree(d_hists); d_hists = nullptr; }
+        if (d_cuts) { (void)cudaFree(d_cuts); d_cuts = nullptr; }
+        init_ok = false;
+        prepared_rows = 0;
+    }
+
     bool ensure() {
         if (init_done) return init_ok;
         init_done = true;
@@ -847,13 +870,7 @@ struct NcxBatchSampler {
             init_ok = true;
         } else {
             (void)cudaGetLastError();
-            if (d_max) { (void)cudaFree(d_max); d_max = nullptr; }
-            if (d_cnt) { (void)cudaFree(d_cnt); d_cnt = nullptr; }
-            if (h_cnt) { (void)cudaFreeHost(h_cnt); h_cnt = nullptr; }
-            if (d_cands) { (void)cudaFree(d_cands); d_cands = nullptr; }
-            if (h_cands) { (void)cudaFreeHost(h_cands); h_cands = nullptr; }
-            if (d_hists) { (void)cudaFree(d_hists); d_hists = nullptr; }
-            if (d_cuts) { (void)cudaFree(d_cuts); d_cuts = nullptr; }
+            release();
         }
         return init_ok;
     }
