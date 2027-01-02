@@ -1619,9 +1619,14 @@ class StrataEngine:
         self.terminal_stages = read_engine_stage_log(log, log_start) if log else []
         self.info.pop("commit_warning", None)           # this start only: a restart that no longer warns clears it
         try:                                            # #1607: the engine's Windows commit-limit warning, for the Monitor and the app
-            warned = commit_limit.commit_warning(start_log_text(log, log_start)) if log else None
+            start_log = start_log_text(log, log_start)
+            warned = commit_limit.commit_warning(start_log)
             if warned:
                 self.info["commit_warning"] = warned
+            if self.nemochonk_engine:
+                pin_warning = commit_limit.nemochonk_pin_warning(start_log)
+                if pin_warning:
+                    print(f"[strata] WARNING: {pin_warning}", flush=True)
         except Exception:                               # noqa: BLE001 - a note must never stop a start
             pass
         try:                                            # which drafter runs, and in plain words why not the one that was asked for

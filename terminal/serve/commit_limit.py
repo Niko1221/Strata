@@ -1,4 +1,4 @@
-"""serve/commit_limit.py - the engine's Windows commit-limit warning (#1607), as a fact the Monitor and the app can read.
+"""serve/commit_limit.py - Windows commit-limit warnings for the Monitor and app (#1607) and NemoChonk startup (#13201).
 
 On Windows the engine compares what a run plans to allocate on the host with the commit that is left (RAM + page file) and, when it will not fit, writes one line
 to its log: "strata serve: WARNING the Windows commit limit is 92.8 GiB (RAM + page file) and 0.8 GiB of it is left, but this run plans 2.0 GiB of host
@@ -27,3 +27,18 @@ def commit_warning(log_text: str) -> dict | None:
         return None
     return {"limit_gib": float(found.group("limit")), "left_gib": float(found.group("left")),
             "planned_gib": float(found.group("planned")), "floor_gib": float(found.group("floor"))}
+
+
+_NCX_PIN_CAP = re.compile(
+    r"^\[ncx\] Windows commit headroom: capping pinned RAM ([0-9]+\.[0-9]{2}) -> ([0-9]+\.[0-9]{2}) GiB "
+    r"\(avail commit [0-9]+\.[0-9]{2} / [0-9]+\.[0-9]{2} GiB\)\r?$", re.MULTILINE)
+
+
+def nemochonk_pin_warning(log_text: str) -> str:
+    """The Windows guard reduces the budget before NemoChonk tries to pin the memory."""
+    match = _NCX_PIN_CAP.search(log_text)
+    if not match:
+        return ""
+    before, after = match.groups()
+    return (f"NemoChonk reduced the pinned RAM budget from {before} GiB to {after} GiB to stay within the Windows commit limit "
+            "(RAM plus page file). This may slow generation. Consider increasing the Windows page file.")
