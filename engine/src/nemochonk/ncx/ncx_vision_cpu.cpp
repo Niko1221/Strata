@@ -592,10 +592,11 @@ NCXV_AVX2 static inline __m256 bf16r_avx2(__m256 x) {
 }
 
 // Accurate cleanroom IEEE-754 range-reduced degree-6 polynomial expf (< 2e-7 relative error).
+// Operand order (x second) preserves NaN through x86 vmaxps/vminps.
 NCXV_AVX2 static inline __m256 exp256_ps(__m256 x) {
     const __m256 x_lo = _mm256_set1_ps(-87.33654475f);
     const __m256 x_hi = _mm256_set1_ps(88.0f);
-    const __m256 xc = _mm256_min_ps(_mm256_max_ps(x, x_lo), x_hi);
+    const __m256 xc = _mm256_min_ps(x_hi, _mm256_max_ps(x_lo, x));
     const __m256 log2e = _mm256_set1_ps(1.44269504088896341f);
     const __m256 ln2_hi = _mm256_set1_ps(0.693359375f);
     const __m256 ln2_lo = _mm256_set1_ps(-2.12194440e-4f);
