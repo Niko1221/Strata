@@ -78085,6 +78085,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_PIN_PARK_TOKENS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 33753,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:972"
+   ],
+   "status": "opt-in",
+   "owner": "program",
+   "note": "With strata_prefix: a branch longer than N tokens past the pinned prefix is parked like any other conversation, so that the return to it is a cache hit. Unset or -1: never parked at the pin. 0: every branch parks.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_PIN_RESERVE_GIB",
    "backends": [
     "cuda-hip"

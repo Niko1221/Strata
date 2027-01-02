@@ -33746,9 +33746,19 @@ int main(int argc, char** argv) {
             // (a sibling query of the last one).  What the last query added past it is its private suffix - a few
             // dozen tokens, cheaper to read than the prefix's whole K/V is to copy to the host - so it is not parked:
             // N queries keep one prefix.  A request without pin=, or one that resumes anywhere else, parks as before.
+            // STRATA_PIN_PARK_TOKENS=N (opt-in): a branch longer than N tokens past the pin is a conversation of its own
+            // (an agent whose sub-agent shares its system prompt and tools), so it parks as any other and the return to it is a hit, not a
+            // re-read of its history.  Unset or -1: never parked at the pin.  0: every branch parks.
+            static const int64_t pin_park_tokens = [] {
+                const char* v = std::getenv("STRATA_PIN_PARK_TOKENS");
+                const int64_t n = v != nullptr && v[0] != '\0' ? (int64_t) std::max(-1LL, std::atoll(v)) : (int64_t) -1;
+                if (n >= 0) std::fprintf(stderr, "strata serve: STRATA_PIN_PARK_TOKENS=%lld: a branch longer than that past a pinned prefix is parked\n", (long long) n);
+                return n;
+            }();
             bool pin_sibling = false;
             if (req_pin > 0 && req_ckpt && o.prompt_cache >= 3 && !from_live && !incoming && slot_source < 0 &&
-                resume == req_pin && live_ok)
+                resume == req_pin && live_ok &&
+                (pin_park_tokens < 0 || (int64_t) live.size() - resume <= pin_park_tokens))
                 for (const ConvCheckpoint& c : checks)
                     if ((int64_t) c.ids.size() == resume && c.pinned) pin_sibling = true;
             // The live branch past this request's resume point is only the reply this prompt replaces: the request resumes from
