@@ -189,7 +189,9 @@ EXL3_AVX512 void band_avx512(const Exl3Part& m, const float* xh, int tc0, int ks
             const __m512i p2 = m2 ? _mm512_maskz_loadu_epi32(m2, w + 32) : _mm512_setzero_si512();
             const __m512i p3 = m3 ? _mm512_maskz_loadu_epi32(m3, w + 48) : _mm512_setzero_si512();
             __m512 a = acc[t];
+#if defined(__GNUC__) || defined(__clang__)
 #pragma GCC unroll 16
+#endif
             for (int r = 0; r < 16; ++r) {
                 const __m512i wa = gather_words<K>(T, T.i0, T.hi0, r, p0, p1, p2, p3);
                 const __m512i wb = gather_words<K>(T, T.i1, T.hi1, r, p0, p1, p2, p3);
@@ -241,9 +243,13 @@ EXL3_AVX512 void band_avx512_n(const Exl3Part& m, const float* const* xh, int tc
             const __m512i p2 = m2 ? _mm512_maskz_loadu_epi32(m2, w + 32) : _mm512_setzero_si512();
             const __m512i p3 = m3 ? _mm512_maskz_loadu_epi32(m3, w + 48) : _mm512_setzero_si512();
             __m512 a[N];
+#if defined(__GNUC__) || defined(__clang__)
 #pragma GCC unroll 8
+#endif
             for (int i = 0; i < N; ++i) a[i] = acc[t][i];
+#if defined(__GNUC__) || defined(__clang__)
 #pragma GCC unroll 16
+#endif
             for (int r = 0; r < 16; ++r) {
                 const __m512i wa = gather_words<K>(T, T.i0, T.hi0, r, p0, p1, p2, p3);
                 const __m512i wb = gather_words<K>(T, T.i1, T.hi1, r, p0, p1, p2, p3);
@@ -253,10 +259,14 @@ EXL3_AVX512 void band_avx512_n(const Exl3Part& m, const float* const* xh, int tc
                     low16);
                 const __m512 f = _mm512_cvtepi32_ps(
                     _mm512_madd_epi16(_mm512_maddubs_epi16(_mm512_mullo_epi32(st, mult), ones8), ones16));
+#if defined(__GNUC__) || defined(__clang__)
 #pragma GCC unroll 8
+#endif
                 for (int i = 0; i < N; ++i) a[i] = _mm512_fmadd_ps(f, _mm512_set1_ps(xk[i][r]), a[i]);
             }
+#if defined(__GNUC__) || defined(__clang__)
 #pragma GCC unroll 8
+#endif
             for (int i = 0; i < N; ++i) acc[t][i] = a[i];
         }
     }
@@ -302,9 +312,13 @@ EXL3_AVX512 void rows_avx512_n(const Exl3Part& m, const float* const* xh, int ks
             const __m512i p2 = m2 ? _mm512_maskz_loadu_epi32(m2, w + 32) : _mm512_setzero_si512();
             const __m512i p3 = m3 ? _mm512_maskz_loadu_epi32(m3, w + 48) : _mm512_setzero_si512();
             __m512 a[N];
+#if defined(__GNUC__) || defined(__clang__)
 #pragma GCC unroll 8
+#endif
             for (int i = 0; i < N; ++i) a[i] = _mm512_loadu_ps(acc[i] + t * 16);
+#if defined(__GNUC__) || defined(__clang__)
 #pragma GCC unroll 16
+#endif
             for (int r = 0; r < 16; ++r) {
                 const __m512i wa = gather_words<K>(T, T.i0, T.hi0, r, p0, p1, p2, p3);
                 const __m512i wb = gather_words<K>(T, T.i1, T.hi1, r, p0, p1, p2, p3);
@@ -314,10 +328,14 @@ EXL3_AVX512 void rows_avx512_n(const Exl3Part& m, const float* const* xh, int ks
                     low16);
                 const __m512 f = _mm512_cvtepi32_ps(
                     _mm512_madd_epi16(_mm512_maddubs_epi16(_mm512_mullo_epi32(st, mult), ones8), ones16));
+#if defined(__GNUC__) || defined(__clang__)
 #pragma GCC unroll 8
+#endif
                 for (int i = 0; i < N; ++i) a[i] = _mm512_fmadd_ps(f, _mm512_set1_ps(xk[i][r]), a[i]);
             }
+#if defined(__GNUC__) || defined(__clang__)
 #pragma GCC unroll 8
+#endif
             for (int i = 0; i < N; ++i) _mm512_storeu_ps(acc[i] + t * 16, a[i]);
         }
     }
@@ -351,7 +369,9 @@ EXL3_AVX512 void decode_chunk(const Exl3Part& m, int tc0, int ks0, int ks1, floa
             const __m512i p1 = m1 ? _mm512_maskz_loadu_epi32(m1, w + 16) : _mm512_setzero_si512();
             const __m512i p2 = m2 ? _mm512_maskz_loadu_epi32(m2, w + 32) : _mm512_setzero_si512();
             const __m512i p3 = m3 ? _mm512_maskz_loadu_epi32(m3, w + 48) : _mm512_setzero_si512();
+#if defined(__GNUC__) || defined(__clang__)
 #pragma GCC unroll 16
+#endif
             for (int r = 0; r < 16; ++r) {
                 const __m512i wa = gather_words<K>(T, T.i0, T.hi0, r, p0, p1, p2, p3);
                 const __m512i wb = gather_words<K>(T, T.i1, T.hi1, r, p0, p1, p2, p3);
@@ -378,7 +398,9 @@ EXL3_AVX512 void gemm_tile(const float* wc, int kr, const float* const* x, float
         for (int k = 0; k < kr; ++k, w += 128) {
             const __m512 w0 = _mm512_load_ps(w), w1 = _mm512_load_ps(w + 16), w2 = _mm512_load_ps(w + 32),
                          w3 = _mm512_load_ps(w + 48);
+#if defined(__GNUC__) || defined(__clang__)
 #pragma GCC unroll 8
+#endif
             for (int t = 0; t < TB; ++t) {
                 const __m512 xv = _mm512_set1_ps(x[t][k]);
                 a[t][0] = _mm512_fmadd_ps(xv, w0, a[t][0]);
