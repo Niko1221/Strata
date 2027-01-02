@@ -3,7 +3,9 @@
 // IQ4_NL(20), IQ3_S(21), IQ2_S(22), IQ4_XS(23), Q8_0(28), BF16(30), F16(31) at K=1536.
 // AVX-512 VNNI kernels live in hy4_cpu_k512.cpp so MSVC builds only that TU with /arch:AVX512.
 // Copyright (c) 2026 Niko1221 and the Strata contributors, SPDX-License-Identifier: MIT.
-#pragma once
+#if defined(HY4_GCPU_VNNI_PASS) || !defined(STRATA_HY4_CPU_GGUF_H)
+#ifndef HY4_GCPU_VNNI_PASS
+#define STRATA_HY4_CPU_GGUF_H
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -678,20 +680,34 @@ inline void rows_gemm_scalar(int code, const uint8_t* W, int nrows, const GgufAc
 }
 
 // ==================================================================================================== AVX2 (+ AVX-VNNI) Fast Kernels
-#if (defined(__x86_64__) || defined(_M_X64)) && !defined(HY4_NO_FAST)
-
 #if defined(__clang__)
-#define HY4_GCPU_PUSH_AVX2 _Pragma("clang attribute push (__attribute__((target(\"avx2,fma,f16c\"))), apply_to=function)")
-#define HY4_GCPU_POP       _Pragma("clang attribute pop")
+#define HY4_GCPU_PUSH_AVX2      _Pragma("clang attribute push (__attribute__((target(\"avx2,fma,f16c\"))), apply_to=function)")
+#define HY4_GCPU_PUSH_AVX2_VNNI _Pragma("clang attribute push (__attribute__((target(\"avx2,fma,f16c,avxvnni\"))), apply_to=function)")
+#define HY4_GCPU_POP            _Pragma("clang attribute pop")
 #elif defined(__GNUC__)
-#define HY4_GCPU_PUSH_AVX2 _Pragma("GCC push_options") _Pragma("GCC target(\"avx2,fma,f16c\")")
-#define HY4_GCPU_POP       _Pragma("GCC pop_options")
+#define HY4_GCPU_PUSH_AVX2      _Pragma("GCC push_options") _Pragma("GCC target(\"avx2,fma,f16c\")")
+#define HY4_GCPU_PUSH_AVX2_VNNI _Pragma("GCC push_options") _Pragma("GCC target(\"avx2,fma,f16c,avxvnni\")")
+#define HY4_GCPU_POP            _Pragma("GCC pop_options")
 #else
 #define HY4_GCPU_PUSH_AVX2
+#define HY4_GCPU_PUSH_AVX2_VNNI
 #define HY4_GCPU_POP
 #endif
+#endif  // !HY4_GCPU_VNNI_PASS
 
+#if (defined(__x86_64__) || defined(_M_X64)) && !defined(HY4_NO_FAST)
+#if defined(HY4_GCPU_VNNI_PASS)
+namespace hy4 {
+namespace gcpu {
+namespace {
+namespace vnni {
+#undef HY4_GCPU_VNNI
+#define HY4_GCPU_VNNI 1
+HY4_GCPU_PUSH_AVX2_VNNI
+#else
+#define HY4_GCPU_VNNI 0
 HY4_GCPU_PUSH_AVX2
+#endif
 
 static inline int32_t hsum_epi32_256(__m256i v) {
     __m128i lo = _mm256_castsi256_si128(v);
@@ -714,7 +730,20 @@ static inline float cvt_f16_avx2(uint16_t h) {
 }
 
 static inline __m256i dot_u8_s8_32_avx2(__m256i u8, __m256i s8, __m256i ones16) {
+#if HY4_GCPU_VNNI
+    (void)ones16;
+    return _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), u8, s8);
+#else
     return _mm256_madd_epi16(_mm256_maddubs_epi16(u8, s8), ones16);
+#endif
+}
+
+static inline __m256i dot_i16_pair_add_avx2(__m256i qlo, __m256i xlo, __m256i qhi, __m256i xhi) {
+#if HY4_GCPU_VNNI
+    return _mm256_dpwssd_avx_epi32(_mm256_madd_epi16(qlo, xlo), qhi, xhi);
+#else
+    return _mm256_add_epi32(_mm256_madd_epi16(qlo, xlo), _mm256_madd_epi16(qhi, xhi));
+#endif
 }
 
 // Convert 32-bit sign mask (bit j = 1 -> negate lane j) into 32 bytes of (+1 / -1) for _mm256_sign_epi8.
@@ -810,7 +839,7 @@ static inline void row_dot_q6k_avx2(const uint8_t* row, const GgufActRow* const*
                 }
             }
         }
-        for (int t = 0; t < M; ++t) acc[t] += wd * X[t]->blk[s].d * (float)isum[t];
+        for (int t = 0; t < M; ++t) acc[t] = std::fmaf(wd * X[t]->blk[s].d, (float)isum[t], acc[t]);
     }
     for (int t = 0; t < M; ++t) out[t] = acc[t];
 }
@@ -850,7 +879,7 @@ static inline void row_dot_q3k_avx2(const uint8_t* row, const GgufActRow* const*
                 }
             }
         }
-        for (int t = 0; t < M; ++t) acc[t] += wd * X[t]->blk[s].d * (float)isum[t];
+        for (int t = 0; t < M; ++t) acc[t] = std::fmaf(wd * X[t]->blk[s].d, (float)isum[t], acc[t]);
     }
     for (int t = 0; t < M; ++t) out[t] = acc[t];
 }
@@ -929,9 +958,9 @@ static inline void row_dot_q80_avx2(const uint8_t* row, const GgufActRow* const*
             const __m256i qhi = _mm256_cvtepi8_epi16(_mm256_extracti128_si256(qv, 1));
             for (int t = 0; t < M; ++t) {
                 const __m256i xv = _mm256_loadu_si256((const __m256i*)(X[t]->blk[s].qs + ib * 32));
-                const __m256i p = _mm256_add_epi32(
-                    _mm256_madd_epi16(qlo, _mm256_cvtepi8_epi16(_mm256_castsi256_si128(xv))),
-                    _mm256_madd_epi16(qhi, _mm256_cvtepi8_epi16(_mm256_extracti128_si256(xv, 1))));
+                const __m256i p = dot_i16_pair_add_avx2(
+                    qlo, _mm256_cvtepi8_epi16(_mm256_castsi256_si128(xv)),
+                    qhi, _mm256_cvtepi8_epi16(_mm256_extracti128_si256(xv, 1)));
                 acc[t] += wd * X[t]->blk[s].d * (float)hsum_epi32_256(p);
             }
         }
@@ -1162,7 +1191,7 @@ static inline void row_dot_iq3s_avx2(const uint8_t* row, const GgufActRow* const
                 isum[t] += sc * hsum_epi32_256(dot_u8_s8_32_avx2(mag, xs, ones));
             }
         }
-        for (int t = 0; t < M; ++t) acc[t] += wd * X[t]->blk[s].d * (float)isum[t];
+        for (int t = 0; t < M; ++t) acc[t] = std::fmaf(wd * X[t]->blk[s].d, (float)isum[t], acc[t]);
     }
     for (int t = 0; t < M; ++t) out[t] = acc[t];
 }
@@ -1184,13 +1213,13 @@ static inline void row_dot_iq4xs_avx2(const uint8_t* row, const GgufActRow* cons
             const __m256i qhi = _mm256_cvtepi8_epi16(_mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(q16, 4), m0f)));
             for (int t = 0; t < M; ++t) {
                 const __m256i xv = _mm256_loadu_si256((const __m256i*)(X[t]->blk[s].qs + ib * 32));
-                const __m256i p = _mm256_add_epi32(
-                    _mm256_madd_epi16(qlo, _mm256_cvtepi8_epi16(_mm256_castsi256_si128(xv))),
-                    _mm256_madd_epi16(qhi, _mm256_cvtepi8_epi16(_mm256_extracti128_si256(xv, 1))));
+                const __m256i p = dot_i16_pair_add_avx2(
+                    qlo, _mm256_cvtepi8_epi16(_mm256_castsi256_si128(xv)),
+                    qhi, _mm256_cvtepi8_epi16(_mm256_extracti128_si256(xv, 1)));
                 isum[t] += ls * hsum_epi32_256(p);
             }
         }
-        for (int t = 0; t < M; ++t) acc[t] += wd * X[t]->blk[s].d * (float)isum[t];
+        for (int t = 0; t < M; ++t) acc[t] = std::fmaf(wd * X[t]->blk[s].d, (float)isum[t], acc[t]);
     }
     for (int t = 0; t < M; ++t) out[t] = acc[t];
 }
@@ -1209,9 +1238,9 @@ static inline void row_dot_iq4nl_avx2(const uint8_t* row, const GgufActRow* cons
             const __m256i qhi = _mm256_cvtepi8_epi16(_mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(q16, 4), m0f)));
             for (int t = 0; t < M; ++t) {
                 const __m256i xv = _mm256_loadu_si256((const __m256i*)(X[t]->blk[s].qs + ib * 32));
-                const __m256i p = _mm256_add_epi32(
-                    _mm256_madd_epi16(qlo, _mm256_cvtepi8_epi16(_mm256_castsi256_si128(xv))),
-                    _mm256_madd_epi16(qhi, _mm256_cvtepi8_epi16(_mm256_extracti128_si256(xv, 1))));
+                const __m256i p = dot_i16_pair_add_avx2(
+                    qlo, _mm256_cvtepi8_epi16(_mm256_castsi256_si128(xv)),
+                    qhi, _mm256_cvtepi8_epi16(_mm256_extracti128_si256(xv, 1)));
                 acc[t] += wd * X[t]->blk[s].d * (float)hsum_epi32_256(p);
             }
         }
@@ -1291,7 +1320,29 @@ static inline void rows_gemm_avx2(int code, const uint8_t* W, int nrows, const G
 }
 
 HY4_GCPU_POP
-#endif  // x86_64 && !HY4_NO_FAST
-
+#if defined(HY4_GCPU_VNNI_PASS)
+}  // namespace vnni
+}  // namespace
 }  // namespace gcpu
 }  // namespace hy4
+#endif
+#endif  // x86_64 && !HY4_NO_FAST
+
+#ifndef HY4_GCPU_VNNI_PASS
+}  // namespace gcpu
+}  // namespace hy4
+
+#if (defined(__x86_64__) || defined(_M_X64)) && !defined(HY4_NO_FAST) && defined(HY4_GCPU_ENABLE_AVXVNNI) && HY4_GCPU_ENABLE_AVXVNNI
+#define HY4_GCPU_VNNI_PASS 1
+#include "hy4_cpu_gguf.h"
+#undef HY4_GCPU_VNNI_PASS
+namespace hy4 {
+namespace gcpu {
+static inline void rows_gemm_avxvnni(int code, const uint8_t* W, int nrows, const GgufActRow* const* X, int m, float* out, int pf) {
+    vnni::rows_gemm_avx2(code, W, nrows, X, m, out, pf);
+}
+}  // namespace gcpu
+}  // namespace hy4
+#endif
+#endif  // !HY4_GCPU_VNNI_PASS
+#endif  // HY4_GCPU_VNNI_PASS || !STRATA_HY4_CPU_GGUF_H
