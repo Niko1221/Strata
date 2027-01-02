@@ -28,7 +28,8 @@ KNOWN = {"--serve": 0, "--info": 0, "--bench": 0, "--version": 0, "--model": 1, 
          "--mtp-gguf": 1, "--mtp-depth": 1, "--mtp-adaptive": 1, "--cuda-graph": 1, "--mtp-sample": 1, "--mmproj": 1, "--image": 1, "--lookup": 1, "--lookup-max-t": 1, "--dump-taps": 1,
          "--pp": 1, "--tg": 1, "--repeats": 1, "--port": 1, "--host": 1, "--served-model-name": 1, "--script": 1, "--record": 1, "--delay": 1,
          # the flags of the ncx pack runtime (nc/cuda): memory (Computer use rule), pictures, drafting, prefix reuse
-         "--ram-gib": 1, "--vram-gib": 1, "--vram-gib1": 1, "--dmtp5": 1, "--vision": 1, "--vision-mode": 1, "--prefix-cache": 1, "--max-ckpts": 1, "--cpu-experts": 1}
+         "--ram-gib": 1, "--vram-gib": 1, "--vram-gib1": 1, "--dmtp5": 1, "--vision": 1, "--vision-mode": 1, "--prefix-cache": 1, "--max-ckpts": 1, "--cpu-experts": 1,
+         "--vram-elastic": 0}
 EOS_ID = 2
 #: NEMOCHONK_MOCK_PREDICT=1: the mock is the nc/fastmtp engine: it takes `predict=<ids>` and prints the longer DONE (see the docstring).  Without it unknown keys are ignored, as the PR engine ignores them.
 PREDICT = os.environ.get("NEMOCHONK_MOCK_PREDICT") == "1"

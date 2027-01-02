@@ -751,6 +751,14 @@ struct Engine {
     bool kv_grow_checked = false;
     bool pool_elastic = false;
     bool force_pool_for_elastic_kv = false;  // FULL + elastic KV would overflow budget at full max_ctx -> use shrinkable VMM POOL
+    // --vram-elastic (#533, POST /v1/vram): the expert pool is always VMM backed (POOL mode even when all experts fit) and
+    // the serve command VRAM <reserve_mib> [dev] trims or grows its tail hot slots between requests.
+    bool vram_elastic_on = false;   // flag asked for
+    bool vram_elastic = false;      // flag active (CUDA, one GPU, PoolArena in use)
+    bool serve_mode = false;        // --serve (the VRAM command exists only there)
+    size_t vram_pool_limit = 0;     // max mapped pool bytes the last VRAM command allows (0 = pool_arena.reserved_bytes())
+    long long vram_start_reserve_mib = -1;  // free MiB at the end of load: what `VRAM` (no number) restores
+    std::vector<int> vram_evicted_g;        // slot -> expert evicted by a VRAM shrink, restored on grow (-1 none)
     size_t kv_headroom = 128ull << 20;  // VRAM ensure_kv_for() keeps free when the KV grows (Windows: the load-time reserve, see setup_experts)
     int kv_resident_arg = -1;   // --kv-resident <cells>: -1=auto, 0=off, >0=VRAM resident cells
     int kv_grow_arg = -1;       // --kv-grow / --no-kv-grow: -1=auto, 0=off, 1=force on
@@ -1392,9 +1400,14 @@ struct Engine {
     void setup_experts_peer();
     bool ensure_kv_for(int tokens, int slot = -1);
     size_t trim_kv_for(int keep_tokens);
+    void sync_pool_slots_to_mapped(bool remember_evicted);
+    void restore_hot_pool_to(size_t target_bytes);
+    bool vram_resize(long long reserve_mib, int dev, long long* out_reserve_mib,
+                     long long* out_free_mib, long long* out_mapped_mib, std::string& err);
     void clear_slot(int slot);
     void shrink_hot_pool_for_kv(size_t want_free, const char* reason = "KV growth", int min_hot = 0);
     void restore_hot_pool_after_kv(size_t target_bytes = 0);
+    size_t vram_pool_cap() const { return vram_pool_limit ? vram_pool_limit : pool_arena.reserved_bytes(); }
     void trim_slot(int i, int keep = 0, bool restore = true);
     struct VisEvict { int slot; int g; uint64_t last; };
     std::vector<VisEvict> vis_ev;
@@ -3231,6 +3244,23 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
         // Unified HIP VMM now routes through kv_arena / pool_arena (--kv-grow); legacy ekv stays off.
         elastic_kv = false;
 #endif
+        if (vram_elastic_on) {
+#if defined(STRATA_USE_HIP)
+            vram_elastic_on = false;
+            std::fprintf(stderr, "[ncx] --vram-elastic is off: NVIDIA only\n");
+#else
+            if (!serve_mode) {
+                vram_elastic_on = false;
+                std::fprintf(stderr, "[ncx] --vram-elastic is off: only with --serve\n");
+            } else if (peer_dev >= 0 || split_on() || tp_on() || batch_slots > 1) {
+                vram_elastic_on = false;
+                std::fprintf(stderr, "[ncx] --vram-elastic is off: one GPU, single request only (not with --peer-device/--layer-split/--tp/--parallel)\n");
+            } else if ((size_t)strata::nemochonk::nc_vmm_granularity(dev) == 0) {
+                vram_elastic_on = false;
+                std::fprintf(stderr, "[ncx] --vram-elastic is off: the driver or this GPU offers no virtual memory management\n");
+            }
+#endif
+        }
         const double plan_base_gib = std::min((double)tb0, (double)fb0 + 0.78 * 1073741824.0) / 1073741824.0;
         Plan p = plan(plan_base_gib, vram_cap_gib);
 #if defined(STRATA_USE_HIP)
@@ -3798,6 +3828,15 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
     reset();
     size_t fb = 0, tb = 0;
     ncx_mem_info(&fb, &tb);
+    if (vram_elastic) {
+        vram_pool_limit = pool_arena.mapped_bytes();
+        vram_start_reserve_mib = (long long)(fb >> 20);
+        std::fprintf(stderr, "[ncx] --vram-elastic ON: pool %.2f GiB mapped (reserved %.2f GiB, granule %.1f MiB, chunk %.1f MiB), "
+                             "hot slots %d of %d, start reserve %lld MiB\n",
+                     pool_arena.mapped_bytes() / 1073741824.0, pool_arena.reserved_bytes() / 1073741824.0,
+                     pool_arena.granule() / 1048576.0, pool_arena.chunk_size() / 1048576.0,
+                     tier.nhot_active, tier.nhot, vram_start_reserve_mib);
+    }
 #if defined(STRATA_USE_HIP)
     {
         // HIP leaves a sticky "invalid argument" from an unchecked probe during setup; the per-block cudaGetLastError() checks would report it as a
@@ -4190,7 +4229,7 @@ void Engine::setup_experts() {
     uint32_t max_slab = 0;
     for (auto& x : pack.experts) max_slab = std::max(max_slab, x.bytes);
     tier.slot_bytes = max_slab;
-    tier.full = !peer && !tp_on() && !force_pool_for_elastic_kv && (n4 + (64ull << 20) <= avail);
+    tier.full = !peer && !tp_on() && !force_pool_for_elastic_kv && !vram_elastic_on && (n4 + (64ull << 20) <= avail);
     // the table of every slab (copied from pre-populated h_tab_meta)
     std::vector<ncx::ExpDesc> tab = h_tab_meta;
     if (tier.full) {
@@ -4764,6 +4803,26 @@ void Engine::setup_experts() {
     // Exact-size packing: the hot slots are as large as the slab of the expert seeded into them (the pack mixes slab sizes from
     // 1680 to 3264 KiB), the scratch slots used by prefill batches stay uniform at the largest size.
     size_t pool_bytes = avail & ~(size_t)16383;
+    if (vram_elastic_on && !peer && !split_on() && !tp_on()) {
+        // --vram-elastic runs even an all-fitting pack as a VMM POOL so POST /v1/vram can give tail hot slots back:
+        // reserve only what the full hot layout plus its scratch slots needs, not all free VRAM.
+        size_t hot_sum = 0;
+        for (const auto& x : pack.experts) hot_sum += x.bytes;
+        int nscr_full = std::min(std::max(acfg.scratch_min, (int)total_experts / std::max(1, acfg.scratch_div)), acfg.scratch_max);
+        nscr_full = std::max(2, std::min(nscr_full, std::max(2, (int)total_experts / 2)));
+        // The elastic layout puts the first 16 (min_full) hot slots at max-slab size, then exact expert sizes.
+        const size_t required = hot_sum + (size_t)(nscr_full + 16) * tier.slot_bytes;
+        if (avail >= required) {
+#if defined(STRATA_USE_HIP)
+            size_t gran = 0;   // --vram-elastic is off on HIP; nothing to round here
+#else
+            size_t gran = (size_t)strata::nemochonk::nc_vmm_granularity(dev);
+#endif
+            size_t want = gran > 0 ? ((required + gran - 1) / gran) * gran : required;
+            if (want > avail) want = avail;
+            pool_bytes = (want & ~(size_t)16383);
+        }
+    }
 #if defined(STRATA_USE_HIP)
     // Explicit override (NCX_W2_COLSKIP=1) in POOL mode: strictly OPT-IN (OOTB never evicts hot experts!).
     // Allocates per-layer split col-W2 buffers for A/B & parity verification on cards where the model runs in POOL mode.
@@ -4868,12 +4927,19 @@ void Engine::setup_experts() {
     for (int attempt = 0; attempt < 8; ++attempt) {
         const int neq = (int)std::min<size_t>(total_experts, pool_bytes / tier.slot_bytes);
         if (neq < MIN_POOL_SLOTS) { std::fprintf(stderr, "[ncx] VRAM budget too small for the expert pool (%d slots; minimum %d)\n", neq, MIN_POOL_SLOTS); std::exit(6); }
-        if (want_pool_vmm && pool_arena.init(dev, pool_bytes, pool_chunk_hint, std::min(pool_bytes, kv_fine_tail))) {
+        if ((want_pool_vmm || vram_elastic_on) && pool_arena.init(dev, pool_bytes, pool_chunk_hint, std::min(pool_bytes, kv_fine_tail))) {
             pool_elastic = true;
+            if (vram_elastic_on) vram_elastic = true;
             tier.d_pool = pool_arena.base();
             pool_bytes = pool_arena.mapped_bytes();
             bytes_experts += pool_bytes;
             break;
+        }
+        if (vram_elastic_on) {
+            // The VMM pool could not be created: keep the static pool (capped above when all experts fit) and turn the command off.
+            vram_elastic_on = false;
+            vram_elastic = false;
+            std::fprintf(stderr, "[ncx] --vram-elastic is off: the driver or this GPU offers no virtual memory management\n");
         }
         // If PoolArena VMM failed while kv_elastic is ON, the static cudaMalloc/hipMalloc fallback cannot shrink or
         // lend chunks at runtime — hold the full elastic KV growth budget + headroom so ensure_kv_for() never OOMs!
@@ -4968,6 +5034,7 @@ void Engine::setup_experts() {
         }
         tier.nhot = nh;
         tier.nhot_active = nh;
+        if (vram_elastic) vram_evicted_g.assign((size_t)nh, -1);
         size_t sc_off = pool_elastic ? 0 : off;
         for (int i = 0; i < tier.nscratch; ++i) {
             tier.slot_off.push_back(sc_off);
@@ -6028,6 +6095,78 @@ void Engine::shrink_hot_pool_for_kv(size_t want_free, const char* reason, int mi
 
 static constexpr size_t KV_HEADROOM = 128ull << 20;
 
+// Evict every hot slot that no longer fits in the currently mapped pool bytes; with remember_evicted the expert of
+// each evicted slot is kept in vram_evicted_g so a later VRAM grow puts the same expert back into the same slot.
+void Engine::sync_pool_slots_to_mapped(bool remember_evicted) {
+    if (!pool_elastic) return;
+    const size_t mapped = pool_arena.mapped_bytes();
+    int nh = tier.nhot_active;
+    const int old = nh;
+    while (nh > 0 && tier.slot_off[(size_t)nh - 1] + tier.slot_cap[(size_t)nh - 1] > mapped) {
+        --nh;
+        const int g = tier.slot_g[(size_t)nh];
+        if (g >= 0) {
+            tier.res[(size_t)g] = -1;
+            tier.slot_g[(size_t)nh] = -1;
+            tier.last[(size_t)nh] = 0;
+            tab_dirty[(size_t)(g / NEXP)] = 1;
+            if (remember_evicted && nh < (int)vram_evicted_g.size()) vram_evicted_g[(size_t)nh] = g;
+        } else if (remember_evicted && nh < (int)vram_evicted_g.size()) {
+            vram_evicted_g[(size_t)nh] = -1;
+        }
+    }
+    if (nh != old) {
+        tier.nhot_active = nh;
+        vlru.rebuild(tier.nhot_active, tier.slot_cap, tier.slot_g, tier.last);
+        if (d_tab_all) {
+            for (size_t sl = 0; sl < tab_dirty.size(); ++sl) if (tab_dirty[sl]) tab_flush((int)sl);
+            CK(cudaStreamSynchronize(st));
+        }
+        if (sm120_overlap_on) sm120_overlap_dirty = true;
+    }
+}
+
+// Grow the pool toward target_bytes and re-activate the hot slots that fit; experts previously evicted by a VRAM
+// command are fetched back into their old slots.
+void Engine::restore_hot_pool_to(size_t target_bytes) {
+    if (!pool_elastic) return;
+    const size_t reserved = pool_arena.reserved_bytes();
+    if (target_bytes > reserved) target_bytes = reserved;
+    const size_t before = pool_arena.mapped_bytes();
+    if (target_bytes > before) {
+        const size_t got = pool_arena.grow_to(target_bytes);
+        if (got <= before) return;
+    }
+    const size_t mapped = pool_arena.mapped_bytes();
+    int nh = tier.nhot_active;
+    const int old = nh;
+    while (nh < tier.nhot && tier.slot_off[(size_t)nh] + tier.slot_cap[(size_t)nh] <= mapped) ++nh;
+    if (nh <= old) return;
+    bool any_refill = false;
+    for (int s = old; s < nh; ++s) {
+        const int g = (s < (int)vram_evicted_g.size()) ? vram_evicted_g[(size_t)s] : -1;
+        if (g >= 0 && g < (int)tier.res.size() && tier.res[(size_t)g] < 0 && tier.slot_g[(size_t)s] < 0) {
+            fetch_expert(g, s);
+            tier.slot_g[(size_t)s] = g;
+            tier.res[(size_t)g] = s;
+            tier.last[(size_t)s] = ++tier.clock;
+            tab_dirty[(size_t)(g / NEXP)] = 1;
+            vram_evicted_g[(size_t)s] = -1;
+            any_refill = true;
+        }
+    }
+    if (any_refill) CK(cudaStreamSynchronize(st));
+    std::fprintf(stderr, "[ncx] elastic pool restore: hot slots %d -> %d (pool mapped %.2f GiB%s)\n",
+                 old, nh, mapped / 1073741824.0, any_refill ? ", experts refilled" : "");
+    tier.nhot_active = nh;
+    vlru.rebuild(tier.nhot_active, tier.slot_cap, tier.slot_g, tier.last);
+    if (d_tab_all) {
+        for (size_t sl = 0; sl < tab_dirty.size(); ++sl) if (tab_dirty[sl]) tab_flush((int)sl);
+        CK(cudaStreamSynchronize(st));
+    }
+    if (sm120_overlap_on) sm120_overlap_dirty = true;
+}
+
 void Engine::restore_hot_pool_after_kv(size_t target_bytes) {
     if (!pool_elastic || tier.nhot_active >= tier.nhot) return;
     size_t total_kv_mapped = 0;
@@ -6050,19 +6189,77 @@ void Engine::restore_hot_pool_after_kv(size_t target_bytes) {
     }
 #endif
     const size_t headroom = (batch_slots > 1 || vram_cap_gib > 0.0) ? (64ull << 20) : 0ull;
-    const size_t target = ncx::compute_elastic_pool_restore_target(
+    size_t target = ncx::compute_elastic_pool_restore_target(
         target_bytes, pool_arena.reserved_bytes(), pool_arena.mapped_bytes(),
         total_kv_mapped, eff_free, headroom, gran);
-    const size_t mapped = (target > pool_arena.mapped_bytes()) ? pool_arena.grow_to(target) : pool_arena.mapped_bytes();
-    int nh = tier.nhot_active;
-    while (nh < tier.nhot && tier.slot_off[(size_t)nh] + tier.slot_cap[(size_t)nh] <= mapped) ++nh;
-    if (nh > tier.nhot_active) {
-        std::fprintf(stderr, "[kv] elastic pool restore: hot slots %d -> %d (pool mapped %.2f GiB)\n",
-                     tier.nhot_active, nh, mapped / 1073741824.0);
-        tier.nhot_active = nh;
-        vlru.rebuild(tier.nhot_active, tier.slot_cap, tier.slot_g, tier.last);
-        if (sm120_overlap_on) sm120_overlap_dirty = true;
+    // Never grow past the limit the last VRAM command (POST /v1/vram) set.
+    target = std::min(target, vram_pool_cap());
+    restore_hot_pool_to(target);
+}
+
+// #533, the serve command `VRAM <reserve_mib> [dev]`: keep reserve_mib MiB of VRAM free on the card by unmapping tail
+// pool chunks (evicting the coldest hot slots), or map chunks again when more is free than asked.  reserve_mib < 0
+// (the bare `VRAM` command) only grows the full pool back, never trims.  Returns false with the engine's reason in `err`.
+bool Engine::vram_resize(long long reserve_mib, int dev, long long* out_reserve_mib,
+                         long long* out_free_mib, long long* out_mapped_mib, std::string& err) {
+    if (!vram_elastic) {
+        err = "VRAM needs an engine started with --vram-elastic (one NVIDIA GPU, --serve)";
+        return false;
     }
+    if (peer_dev >= 0 || split_on() || tp_on()) { err = "VRAM: one GPU only"; return false; }
+    if (batch_slots > 1) { err = "VRAM: not with --parallel"; return false; }
+    if (dev < 0) dev = 0;
+    if (dev != 0) { err = "VRAM: no such device"; return false; }
+    if (pp_on) { err = "VRAM: not while a prompt is running"; return false; }
+    const long long start_r = vram_start_reserve_mib >= 0 ? vram_start_reserve_mib : 0;
+    const bool restore_start = reserve_mib < 0;      // `VRAM` with no number: grow the full pool back, never trim
+    const long long target_mib = restore_start ? 0 : reserve_mib;
+    const long long report_mib = restore_start ? start_r : reserve_mib;
+    if (target_mib < 0) { err = "VRAM: reserve_mib must be 0 or more"; return false; }
+    // Between requests: no stream may still be using a chunk that is about to be unmapped.
+    CK(cudaStreamSynchronize(st));
+    if (st2) CK(cudaStreamSynchronize(st2));
+    if (st3) CK(cudaStreamSynchronize(st3));
+    if (nxt) nxt_w->run([this] { nxt->reset(); });
+    if (stc) CK(cudaStreamSynchronize(stc));
+    std::fill(promo_pending.begin(), promo_pending.end(), 0);
+    ++promo_gen;
+    size_t fb = 0, tb = 0;
+    ncx_mem_info(&fb, &tb);
+    const size_t R = (size_t)target_mib << 20;
+    const size_t scratch_end = (size_t)tier.nscratch * tier.slot_bytes;
+    const int min_keep = std::min(tier.nhot_active, 2);
+    const size_t floor_bytes = min_keep > 0 ? (tier.slot_off[(size_t)min_keep - 1] + tier.slot_cap[(size_t)min_keep - 1])
+                                             : scratch_end;
+    if (!restore_start && fb < R) {
+        const size_t deficit = R - fb;
+        const size_t freed = pool_arena.trim_bytes(deficit, std::max(scratch_end, floor_bytes));
+        if (freed > 0) {
+            sync_pool_slots_to_mapped(true);
+            ncx_mem_info(&fb, &tb);
+        }
+    } else if ((restore_start || fb > R) && pool_arena.mapped_bytes() < pool_arena.reserved_bytes()) {
+        // Grow: map pool chunks while VRAM beyond the requested reserve is free (this also takes back room a KV borrow used).
+        const size_t cap = pool_arena.reserved_bytes();
+        const size_t extra = fb > R ? fb - R : 0;
+        const size_t gran = pool_arena.granule();
+        const size_t target = std::min(cap, pool_arena.mapped_bytes() + (gran > 0 ? (extra / gran) * gran : 0));
+        const size_t before = pool_arena.mapped_bytes();
+        const size_t got = target > before ? pool_arena.grow_to(target) : before;
+        if (got > before) restore_hot_pool_to(got);
+        ncx_mem_info(&fb, &tb);
+    }
+    vram_pool_limit = pool_arena.mapped_bytes();
+    if (out_reserve_mib) *out_reserve_mib = report_mib;
+    if (out_free_mib) *out_free_mib = (long long)(fb >> 20);
+    if (out_mapped_mib) *out_mapped_mib = (long long)(pool_arena.mapped_bytes() >> 20);
+    if (tier.nhot_active > 0 && tier.nhot > 0) {
+        const int keep_pct = (int)(100LL * tier.nhot_active / tier.nhot);
+        std::fprintf(stderr, "[ncx] VRAM: reserve %lld MiB, pool mapped %.2f of %.2f GiB, hot slots %d of %d (%d%%), free %lld MiB\n",
+                     report_mib, pool_arena.mapped_bytes() / 1073741824.0, pool_arena.reserved_bytes() / 1073741824.0,
+                     tier.nhot_active, tier.nhot, keep_pct, (long long)(fb >> 20));
+    }
+    return true;
 }
 
 void Engine::kv_ensure(int upto) {
@@ -6659,8 +6856,13 @@ size_t Engine::trim_kv_for(int keep_tokens) {
     std::fill(promo_pending.begin(), promo_pending.end(), 0);
     const size_t ret_before = kv_arena.returned_chunks();
     if (pool_elastic && tier.nhot_active < tier.nhot &&
+        kv_arena.granule() == pool_arena.granule() &&
         pool_arena.chunk_size() == pool_arena.granule()) {
-        kv_arena.shrink_with(safe_keep, [&](auto h) { return pool_arena.give_chunk(h); });
+        const size_t cap = vram_pool_cap();
+        kv_arena.shrink_with(safe_keep, [&](auto h) {
+            if (pool_arena.mapped_bytes() + pool_arena.granule() > cap) return false;
+            return pool_arena.give_chunk(h);
+        });
     } else {
         kv_arena.shrink(safe_keep);
     }
@@ -8176,7 +8378,11 @@ void Engine::pool_group(const std::vector<int>& experts, const std::vector<std::
     // (all earlier copies have run by then) and a layer makes at most 3 calls. Prefill groups keep the pageable path (several groups per layer, no wait between them).
     // A filtered pool may have just one slot large enough for a miss. Multi-row
     // decode can then issue more groups than the 16 entries of the pinned ring.
-    const bool ring = (T <= 8) && h_tab_ring != nullptr && (!peer || T == 1 || tier.nhot_active >= 16);
+    // Bound the group count: run_moe_pool caps a group at tier.nhot_active, so a tiny elastic pool (VRAM shrink)
+    // with multi-row decode would lap the 16-entry ring and overwrite a table whose cudaMemcpyAsync has not run yet.
+    const int pg_cap = std::max(1, tier.nhot_active > 0 ? tier.nhot_active : tier.nscratch);
+    const int pg_groups = (T * TOPK + pg_cap - 1) / pg_cap + 2;  // + resident group / phase 4-5 second call
+    const bool ring = (T <= 8) && h_tab_ring != nullptr && (!peer || T == 1 || tier.nhot_active >= 16) && pg_groups <= 16;
     std::vector<ncx::ExpDesc> tab_v;
     std::vector<int> pairs_v;
     ncx::ExpDesc* tab = nullptr;
@@ -8591,6 +8797,12 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
     if (phase == 3 && decode_like) {
         kcopy = kcopy_opt && !cpool;
         const cudaStream_t sf = kcopy ? st : stc;
+        if (!kcopy) {
+            // #12560/#12613 follow-up: phase-3 uploads (hot victims and tmp_scratch slots) must not overwrite slabs that
+            // expert kernels still queued on st -- including the previous layer's phase-2 pool_group -- are reading.
+            CK(cudaEventRecord(ev_comp[0], st));
+            CK(cudaStreamWaitEvent(stc, ev_comp[0], 0));
+        }
         // decode with copy overlap: missed experts on GPU are admitted into the hot region (or scratch if cold) and copied on stc (or st with NCX_KCOPY=1)
         // while CPU-computed misses run in parallel and hot CPU misses promote asynchronously in the background on stc.
         std::vector<char> protect((size_t)tier.nslots, 0);
@@ -8709,6 +8921,12 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
     // missing experts: decode steps admit hot misses into VRAM (or scratch if cold), prefill batches use the scratch region
     std::vector<char> bg_protect((size_t)tier.nslots, 0);
     if (decode_like) for (int e : resident) bg_protect[(size_t)tier.res[(size_t)(base_g + e)]] = 1;
+    if (decode_like && tier.nhot_active > 0 && pp.early && miss_stc && !missing.empty()) {
+        // #12560/#12613 follow-up: the first group's stc uploads must also wait until st has finished reading the slots
+        // that kernels queued earlier in this decode step (previous layers / phase-4 early launch) still use.
+        CK(cudaEventRecord(ev_comp[0], st));
+        CK(cudaStreamWaitEvent(stc, ev_comp[0], 0));
+    }
     size_t i = 0;
     while (i < missing.size()) {
         std::vector<int> grp;
@@ -8808,7 +9026,13 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
             }
         }
     }
-    if (decode_like && async_promo && !cpu_list.empty()) enqueue_async_promos(l, cpu_list, bg_protect);
+    if (decode_like && async_promo && !cpu_list.empty()) {
+        if (tier.nhot_active > 0) {  // the background promotions land on stc and may evict a slot an st kernel still reads
+            CK(cudaEventRecord(ev_comp[0], st));
+            CK(cudaStreamWaitEvent(stc, ev_comp[0], 0));
+        }
+        enqueue_async_promos(l, cpu_list, bg_protect);
+    }
     if (!cjobs.empty()) {
         cpool->wait();
         if (cpu_mapped && T <= 8) {
@@ -8903,8 +9127,13 @@ void Engine::trim_slot(int i, int keep, bool restore) {
     if (!before) return;
     // A cancelled prefill can still have queued writes to this slot.
     CK(cudaStreamSynchronize(st));
-    if (pool_elastic && tier.nhot_active < tier.nhot && pool_arena.chunk_size() == pool_arena.granule()) {
-        arena.shrink_with(keep, [&](auto h) { return pool_arena.give_chunk(h); });
+    if (pool_elastic && tier.nhot_active < tier.nhot && arena.granule() == pool_arena.granule() &&
+        pool_arena.chunk_size() == pool_arena.granule()) {
+        const size_t cap = vram_pool_cap();
+        arena.shrink_with(keep, [&](auto h) {
+            if (pool_arena.mapped_bytes() + pool_arena.granule() > cap) return false;
+            return pool_arena.give_chunk(h);
+        });
     } else {
         arena.shrink(keep);
     }
@@ -10775,6 +11004,7 @@ static int ncx_main_impl(int argc, char** argv) {
 #endif
     int spec_arg = -1;
     bool no_mtp_arg = false, no_look_arg = false, no_pred_arg = false;
+    bool vram_elastic_arg = false;
     // strata-nemochonk compatible entry points: --version, --info FILE [--kv], --serve (flags in any order)
     if (std::string(argv[1]) == "--version" || std::string(argv[1]) == "-v") {
 #if defined(STRATA_USE_HIP)
@@ -10885,6 +11115,7 @@ static int ncx_main_impl(int argc, char** argv) {
         else if (a == "--ram-gib") ram_gib_arg = std::atof(nx().c_str());
         else if (a == "--vram-reserve-mib") g_vram_reserve_mib = std::atof(nx().c_str());
         else if (a == "--vram-reserve") g_vram_reserve_mib = std::atof(nx().c_str()) * 1024.0;
+        else if (a == "--vram-elastic") vram_elastic_arg = true;
         else if (a == "--predict") predict_arg = nx();
         else if (a == "--spec") spec_arg = std::atoi(nx().c_str());
         else if (a == "--no-mtp") no_mtp_arg = true;
@@ -11061,6 +11292,8 @@ static int ncx_main_impl(int argc, char** argv) {
         return 0;
     }
     Engine e;
+    e.serve_mode = (cmd == "serve");
+    e.vram_elastic_on = vram_elastic_arg;
     e.kv_resident_arg = kv_resident_cli;
 #if !defined(STRATA_USE_HIP)
     e.head_lora_paths = std::move(head_files.paths);
