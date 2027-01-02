@@ -859,6 +859,17 @@ public:
     uint64_t resident_bytes() const { return complement_bytes_; }
     bool complement_pinned() const { return complement_pinned_; }
     bool complement_ready() const { return complement_ready_; }
+#if defined(STRATA_Q4_LITE)
+    bool resident_reset_all_pinned() const { return complement_pinned_ && !complement_partial_; }
+    // A rotating complement has a different ownership table; the normal
+    // full-coverage exchange path can still use it, but not exact offset repair.
+    const std::vector<uint64_t>* resident_reset_offsets() const {
+        return complement_ready_ && !exchange_storage_.active() ? &complement_offsets_ : nullptr;
+    }
+    void resident_reset_quiesce() { ram_stop(); }
+    bool restore_resident_offsets(const std::vector<uint64_t>& snapshot);
+#endif
+
     uint64_t locked_bytes() const { return complement_locked_; }
     /// Lend-region slots whose experts the compact copy holds (the last ones of the cache).
     int64_t resident_lent_slots() const { return complement_lent_slots_; }

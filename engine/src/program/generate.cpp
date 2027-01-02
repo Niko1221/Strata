@@ -17248,6 +17248,10 @@ int main(int argc, char** argv) {
     // q4_tier_reset: the VRAM residency the first request saw (a snapshot taken at its resume == 0);
     // a new request starts from it again when the adaptive tier is on (see the reset in the serve loop).
     std::vector<int32_t> tier_res0;
+#if defined(STRATA_HAVE_Q4S) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+    std::vector<uint8_t> tier_ram0;
+    std::vector<uint64_t> tier_ram_offsets0;
+#endif
     std::vector<float> tier_usage0;   // its usage counters: the tier's swaps fall on the same rounds
     int64_t tier_rounds0 = 0;         // and the round counter restarts from the same phase
     int64_t tier_slots0 = 0;          // xcache live slot count when snapshot was captured (guards elastic resize)
@@ -34767,7 +34771,15 @@ int main(int argc, char** argv) {
                     const bool tier_reset_on = strata::core::tier_reset_wanted(
                         ::strata::program::RuntimeConfig::value("STRATA_Q4_TIER_RESET"),
                         ::strata::program::RuntimeConfig::value("STRATA_SPEC_FIXED"));
-                    if (tier_reset_on && srcp == &src && src.complement_ready()) {
+                    const bool needs_ram = tier_reset_on && srcp == &src && src.complement_ready();
+                    bool exchange_reset = false;
+#if defined(STRATA_HAVE_Q4S) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+                    // The existing repeatable/reset policy chooses whether to reset; the
+                    // backend and RAM coverage choose how. No extra HIP or mode-2 switch.
+                    exchange_reset = needs_ram && src.gguf_mode() &&
+                                     !strata::kernels::cpu::expert_layout().sk && !nib::any_on() && !fs_swap;
+#endif
+                    if (needs_ram && !exchange_reset) {
                         // #12835 / #12818: in resident-RAM complement mode (fs_swap), overwriting VRAM slots
                         // without exchanging displaced experts back into FileExpertSource's RAM complement
                         // orphans those experts from both VRAM and RAM, causing thousands of disk reads.
@@ -34781,10 +34793,33 @@ int main(int argc, char** argv) {
                         // slots so the final swap batch lands in host_res and never races with reset copies.
                         adapt_quiesce();
                         const int64_t cur_slots = xcache.slots();
+#if defined(STRATA_HAVE_Q4S) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+                        std::vector<uint8_t> ram_now;
+                        const std::vector<uint64_t>* ram_offsets = nullptr;
+                        if (exchange_reset) {
+                            if (a_err.load()) {
+                                std::printf("ERR q4 tier reset: adaptive work failed before reset\n");
+                                std::fflush(stdout);
+                                return 1;
+                            }
+                            // Do not install queued promotions belonging to the previous request.
+                            if (ram_adapt2.on) src.resident_reset_quiesce();
+                            ram_now.resize(host_res.size());
+                            for (size_t i = 0; i < ram_now.size(); ++i)
+                                ram_now[i] = src.has_resident(i / g.n_expert, i % g.n_expert);
+                            ram_offsets = src.resident_reset_offsets();
+                        }
+#endif
                         const int64_t cur_kvg_lo = kvg.from_cache ? kvg.lo : -1;
                         const int64_t cur_kvg_top = kvg.from_cache ? kvg.top : -1;
                         auto rebase_tier_snap = [&]() {
                             tier_res0 = host_res;
+#if defined(STRATA_HAVE_Q4S) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+                            tier_ram0 = ram_now;
+                            tier_ram_offsets0.clear();
+                            if (exchange_reset && ram_offsets)
+                                tier_ram_offsets0 = *ram_offsets;
+#endif
                             tier_usage0 = drive.d.usage;
                             tier_rounds0 = rounds;
                             tier_slots0 = cur_slots;
@@ -34792,12 +34827,30 @@ int main(int argc, char** argv) {
                             tier_kvg_top0 = cur_kvg_top;
                         };
                         if (tier_res0.empty() || tier_slots0 != cur_slots ||
-                            tier_kvg_lo0 != cur_kvg_lo || tier_kvg_top0 != cur_kvg_top) {
+                            tier_kvg_lo0 != cur_kvg_lo || tier_kvg_top0 != cur_kvg_top
+#if defined(STRATA_HAVE_Q4S) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+                            || tier_ram0.size() != ram_now.size()
+#endif
+                            ) {
                             rebase_tier_snap();
                         } else if (tier_res0.size() == host_res.size()) {
                             std::vector<strata::core::TierResetFill> tf;
-                            if (strata::core::tier_reset_plan(host_res, tier_res0, g.n_expert, tf)) {
-                                cudaStreamSynchronize(main_stream);
+                            const bool gpu_changed = strata::core::tier_reset_plan(host_res, tier_res0, g.n_expert, tf);
+                            bool ram_changed = false;
+                            bool reset_complete = true;
+#if defined(STRATA_HAVE_Q4S) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+                            const bool full_reset = exchange_reset && strata::core::resident_reset_complete(tier_res0, tier_ram0);
+                            ram_changed = exchange_reset && (ram_now != tier_ram0 ||
+                                ((!full_reset || !src.resident_reset_all_pinned()) && ram_offsets &&
+                                 *ram_offsets != tier_ram_offsets0));
+#endif
+                            if (gpu_changed || ram_changed) {
+                                reset_complete = false;
+                                if (cudaStreamSynchronize(main_stream) != cudaSuccess) {
+                                    std::printf("ERR q4 tier reset: stream synchronization failed before copying\n");
+                                    std::fflush(stdout);
+                                    return 1;
+                                }
                                 const auto& tlay = strata::kernels::cpu::expert_layout();
                                 std::string terr;
                                 // Validate slot bounds, VMM mapping (never write into [kvg.lo, kvg.top) unmapped
@@ -34826,6 +34879,29 @@ int main(int argc, char** argv) {
                                         break;
                                     }
                                 }
+#if defined(STRATA_HAVE_Q4S) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+                                std::vector<strata::core::ResidentResetSwap> moves;
+                                if (exchange_reset && all_ready) {
+                                    // Full coverage never falls through to file-backed refill.
+                                    // For partial coverage, validate both snapshots before changing either tier.
+                                    all_ready = strata::core::resident_reset_plan(host_res, tier_res0, g.n_expert, cur_slots,
+                                        [&](int64_t l, int64_t e) { return !full_reset || ram_now[l * g.n_expert + e]; }, moves);
+                                    if (full_reset) {
+                                        all_ready = all_ready && src.resident_reset_all_pinned() &&
+                                            src.exchange_capacity() > 0 &&
+                                            strata::core::resident_reset_matches_ram(moves, ram_now, tier_ram0, g.n_expert);
+                                        for (const auto& m : moves) {
+                                            const size_t bytes = tlay.blob_bytes(m.layer, m.incoming);
+                                            if (m.from >= 0 && (!xcache.slot_mapped(m.from) ||
+                                                xcache.slot_capacity(m.from) < bytes)) all_ready = false;
+                                        }
+                                    } else {
+                                        std::vector<strata::core::ResidentRamMove> ram_moves;
+                                        all_ready = all_ready && ram_offsets &&
+                                            strata::core::resident_ram_reset_plan(*ram_offsets, tier_ram_offsets0, g.n_expert, ram_moves);
+                                    }
+                                }
+#endif
                                 if (any_unmapped) {
                                     rebase_tier_snap();
                                 } else {
@@ -34842,13 +34918,68 @@ int main(int argc, char** argv) {
                                             return tb && xcache.fill_slot_blocking(f.slot, tb, terr, tbytes);
                                         };
                                         using strata::core::TierResetResult;
-                                        const auto result = strata::core::tier_reset_refill(tf, host_res, g.n_expert, copy);
+                                        const auto result = [&]() -> TierResetResult {
+#if defined(STRATA_HAVE_Q4S) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+                                            if (exchange_reset && full_reset) {
+                                                // On pinned storage queue each swap on one stream and fence
+                                                // before committing the host ownership. HIP avoids its
+                                                // blocking-fill staging memcpy; no extra buffer is needed.
+                                                const bool queued = src.exchange_pinned();
+                                                for (const auto& m : moves) {
+                                                    const size_t bytes = tlay.blob_bytes(m.layer, m.incoming);
+                                                    const bool ok = strata::core::resident_reset_swap(m, src,
+                                                        [&](int32_t slot, uint8_t* p) {
+                                                            return (queued ? cudaMemcpyAsync(p, xcache.device_slot(slot), bytes,
+                                                                cudaMemcpyDeviceToHost, main_stream) :
+                                                                cudaMemcpy(p, xcache.device_slot(slot), bytes, cudaMemcpyDeviceToHost)) == cudaSuccess;
+                                                        },
+                                                        [&](int32_t slot, const uint8_t* p) {
+                                                            return queued ? xcache.fill_slot(slot, p, main_stream, terr, bytes) :
+                                                                xcache.fill_slot_blocking(slot, p, terr, bytes);
+                                                        },
+                                                        [&](int32_t dst, int32_t from) {
+                                                            auto* p = xcache.device_slot(dst);
+                                                            const size_t cap = xcache.slot_capacity(dst);
+                                                            const auto pad = std::min<size_t>(512, cap - bytes);
+                                                            if (queued) {
+                                                                return cudaMemcpyAsync(p, xcache.device_slot(from), bytes,
+                                                                    cudaMemcpyDeviceToDevice, main_stream) == cudaSuccess &&
+                                                                    (!pad || cudaMemsetAsync(p + bytes, 0, pad, main_stream) == cudaSuccess);
+                                                            }
+                                                            return cudaMemcpy(p, xcache.device_slot(from), bytes,
+                                                                cudaMemcpyDeviceToDevice) == cudaSuccess &&
+                                                                (!pad || cudaMemset(p + bytes, 0, pad) == cudaSuccess);
+                                                        },
+                                                        [&] { return cudaStreamSynchronize(queued ? main_stream : (cudaStream_t)0) == cudaSuccess; });
+                                                    if (!ok) {
+                                                        (void) cudaStreamSynchronize(queued ? main_stream : (cudaStream_t)0);
+                                                        std::fprintf(stderr, "strata serve: resident tier reset failed at layer %d slot %d\n",
+                                                                     m.layer, m.dst);
+                                                        return TierResetResult::unrecoverable;
+                                                    }
+                                                }
+                                                return TierResetResult::complete;
+                                            }
+#endif
+                                            const auto filled = strata::core::tier_reset_refill(tf, host_res, g.n_expert, copy);
+#if defined(STRATA_HAVE_Q4S) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+                                            // Partial coverage already needs file fallback. Repair the exact
+                                            // saved RAM offsets after successful GPU fills, reading only
+                                            // weights absent from the current RAM copy. Refuse a partial
+                                            // repair rather than serving with a half-restored snapshot.
+                                            if (filled == TierResetResult::complete && exchange_reset &&
+                                                ram_changed && !src.restore_resident_offsets(tier_ram_offsets0))
+                                                return TierResetResult::unrecoverable;
+#endif
+                                            return filled;
+                                        }();
                                         if (result == TierResetResult::unrecoverable) {
                                             std::printf("ERR q4 tier reset: cannot restore expert weights after a failed refill\n");
                                             std::fflush(stdout);
                                             return 1;
                                         }
-                                        if (result == TierResetResult::complete) host_res = tier_res0;
+                                        reset_complete = result == TierResetResult::complete;
+                                        if (reset_complete) host_res = tier_res0;
                                         if (d_res != nullptr) {
                                             const cudaError_t tre_err = res_put(d_res);
                                             if (tre_err != cudaSuccess) {
@@ -34870,18 +35001,24 @@ int main(int argc, char** argv) {
                                             std::fprintf(stderr, "strata serve: q4 tier reset: refill failed, previous weights restored\n");
                                         }
                                     } else {
-                                        std::fprintf(stderr, "strata serve: q4 tier reset: skipped unavailable slots\n");
+                                        std::fprintf(stderr, "%s\n", exchange_reset ?
+                                            "strata serve: resident tier reset skipped: unsupported placement or incomplete exchange plan" :
+                                            "strata serve: q4 tier reset: skipped unavailable slots");
                                     }
                                 }
                             }
-                            if (tier_usage0.size() == drive.d.usage.size()) drive.d.usage = tier_usage0;
-                            rounds = tier_rounds0;
-                            if (!drive.d.fetch_avail.empty()) drive.d.fetch_avail.assign(drive.d.fetch_avail.size(), 0);
-                            if (!drive.d.in_flight.empty()) drive.d.in_flight.assign(drive.d.in_flight.size(), 0);
-                            if (drive.d.res_dirty) { drive.d.res_dirty = false; drive.d.res_dirty_idx.clear(); }
-                            pending.clear();
-                            pending_age = 0;
-                            policy = strata::spec::DraftPolicy(S);
+                            // A refused/rolled-back resident reset must not pretend the
+                            // old placement was restored by resetting its usage state.
+                            if (reset_complete || !exchange_reset) {
+                                if (tier_usage0.size() == drive.d.usage.size()) drive.d.usage = tier_usage0;
+                                rounds = tier_rounds0;
+                                if (!drive.d.fetch_avail.empty()) drive.d.fetch_avail.assign(drive.d.fetch_avail.size(), 0);
+                                if (!drive.d.in_flight.empty()) drive.d.in_flight.assign(drive.d.in_flight.size(), 0);
+                                if (drive.d.res_dirty) { drive.d.res_dirty = false; drive.d.res_dirty_idx.clear(); }
+                                pending.clear();
+                                pending_age = 0;
+                                policy = strata::spec::DraftPolicy(S);
+                            }
                         }
                     }
                 }

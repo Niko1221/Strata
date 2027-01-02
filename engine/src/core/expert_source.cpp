@@ -11,6 +11,9 @@
 #include "strata/core/page_cache_drop.hpp"
 #include "strata/core/ple_residency.hpp"
 #include "strata/core/resident_ram_copy.hpp"
+#if defined(STRATA_Q4_LITE)
+#include "strata/core/q4_tier_reset.hpp"
+#endif
 #include "strata/platform/aux_cpus.hpp"
 #include "strata/core/remote_experts.hpp"
 #include "strata/core/peer_experts.hpp"
@@ -5768,6 +5771,41 @@ int64_t FileExpertSource::commit_exchanges() {
     exchanges_ += n;
     return n;
 }
+
+#if defined(STRATA_Q4_LITE)
+bool FileExpertSource::restore_resident_offsets(const std::vector<uint64_t>& snapshot) {
+    if (!resident_reset_offsets() || !complement_host_ || !staged_.empty() ||
+        fs_swap_.load(std::memory_order_acquire) != nullptr) return false;
+    static_assert(kNoComplement == kResetNoRam);
+    std::vector<ResidentRamMove> moves;
+    if (!resident_ram_reset_plan(complement_offsets_, snapshot, n_expert_, moves)) return false;
+    // The snapshots contain the same set of offsets per layer. Check bounds
+    // before copying any weights, including those participating in cycles.
+    for (size_t i = 0; i < snapshot.size(); ++i) {
+        const uint64_t at = snapshot[i], bytes = layer_blob_bytes_[i / n_expert_];
+        if (at != kNoComplement && (at > complement_bytes_ || bytes > complement_bytes_ - at)) return false;
+    }
+    for (const auto& m : moves) {
+        if (!m.from_ram) {
+            // Existing file-backed promotion: reads into scratch before it
+            // changes any slot. A failure is fatal to the reset's caller.
+            if (!replace_resident(m.layer, m.incoming, m.outgoing)) return false;
+            continue;
+        }
+        const size_t in = size_t(m.layer) * n_expert_ + m.incoming;
+        const size_t out = size_t(m.layer) * n_expert_ + m.outgoing;
+        const size_t bytes = layer_blob_bytes_[m.layer];
+        auto* a = (uint8_t*) complement_host_ + complement_offsets_[in];
+        auto* b = (uint8_t*) complement_host_ + complement_offsets_[out];
+        if (ram_adapt_buf_.size() < bytes) ram_adapt_buf_.resize(bytes);
+        std::memcpy(ram_adapt_buf_.data(), a, bytes);
+        std::memcpy(a, b, bytes);
+        std::memcpy(b, ram_adapt_buf_.data(), bytes);
+        std::swap(complement_offsets_[in], complement_offsets_[out]);
+    }
+    return complement_offsets_ == snapshot;
+}
+#endif
 
 bool FileExpertSource::replace_resident(int64_t layer, int64_t in, int64_t out) {
     if (!complement_ready_ || complement_host_ == nullptr || exchange_storage_.active() || !staged_.empty() ||

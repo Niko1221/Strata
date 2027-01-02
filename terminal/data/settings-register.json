@@ -90546,7 +90546,7 @@
    "doc_mentions": [],
    "status": "rollback",
    "owner": "cuda-hip",
-   "note": "Default ON (=1) resets Q4 expert tier placement cleanly on conversation reset; =0 disables.",
+   "note": "Q4 tier reset follows STRATA_SPEC_FIXED when unset. 0 disables it; a nonzero value requests it. Eligible single-device CUDA/HIP Q4 Lite GGUF uses RAM-preserving exchanges with full pinned coverage or restores displaced RAM slots with partial coverage. Unsupported complements stay skipped; normal non-repeatable generation is unchanged.",
    "retire_after": "",
    "retired_in": ""
   },
