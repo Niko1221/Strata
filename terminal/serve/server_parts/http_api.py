@@ -60,7 +60,14 @@ class Server(ThreadingHTTPServer):
         if not isinstance(sys.exc_info()[1], ConnectionError):   # a client that hangs up needs no stack trace
             super().handle_error(request, client_address)
 
+    def shutdown(self):
+        for srv in getattr(self, "extra_servers", ()):
+            srv.shutdown()
+        super().shutdown()
+
     def server_close(self):
+        for srv in getattr(self, "extra_servers", ()):
+            srv.server_close()
         # the hardware sampler serve() started for this server stops with it (test isolation: every Service a test
         # started used to leave its sampler running, 21 of them after test_responses, which slowed test_parallel's timing)
         tel = getattr(getattr(self, "svc", None), "telemetry", None)

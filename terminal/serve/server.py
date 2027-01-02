@@ -13697,12 +13697,31 @@ def api_key_limits_of(value, slots: int):
     return out
 
 
-def serve(svc: Service, host="127.0.0.1", port=8095) -> ThreadingHTTPServer:
+def serve(svc: Service, host="127.0.0.1", port=8095, extra_hosts=()) -> ThreadingHTTPServer:
     svc.host_names = host_names_for(host, svc.allowed_hosts, svc.trusted_origins)
+    extras = [] if host in ("0.0.0.0", "::", "") else [
+        h for h in dict.fromkeys(str(x).strip() for x in (extra_hosts or ())) if h and h != host
+    ]
+    for extra in extras:
+        svc.host_names |= host_names_for(extra, svc.allowed_hosts, svc.trusted_origins)
     svc.start_telemetry()
-    httpd = Server((host, port), make_handler(svc))
+    handler = make_handler(svc)
+    httpd = Server((host, port), handler)
     httpd.svc = svc
+    bound_port = httpd.server_address[1]
+    extra_servers = []
+    try:
+        for extra in extras:
+            extra_servers.append(Server((extra, bound_port), handler))
+    except Exception:
+        for srv in extra_servers:
+            srv.server_close()
+        httpd.server_close()
+        raise
+    httpd.extra_servers = extra_servers
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    for srv in extra_servers:
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
     return httpd
 
 
@@ -14703,10 +14722,17 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         print(f"[strata] {e}: set a key, or leave it out", file=sys.stderr)
         return 2
     # A key is recommended on a network, never required (owner decision 2026-10-20): the banner below warns once.
-    try:                                                # before the minutes of loading: is the port free?
-        Server((a.host, a.port), BaseHTTPRequestHandler).server_close()
-    except OSError as e:
-        ap.error(listen_problem(a.host, a.port, e))
+    raw_extra = cfg.get("extra_hosts") or []
+    if not isinstance(raw_extra, list) or any(not isinstance(h, str) or not h.strip() for h in raw_extra):
+        ap.error('config "extra_hosts" must be a list of host addresses')
+    extra_hosts = [] if a.host in ("0.0.0.0", "::", "") else [
+        h.strip() for h in dict.fromkeys(raw_extra) if h.strip() != a.host
+    ]
+    for bind_host in (a.host, *extra_hosts):
+        try:                                                # before the minutes of loading: is the port free?
+            Server((bind_host, a.port), BaseHTTPRequestHandler).server_close()
+        except OSError as e:
+            ap.error(listen_problem(bind_host, a.port, e))
     if cfg:
         _autocorrect_shape_config(cfg)
     if cfg.get("tokenizer"):
@@ -15335,7 +15361,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
               f"chat: {', '.join(hub.servers)}", flush=True)
         hub.start()
         atexit.register(hub.close)                      # the servers Strata started end with it
-    httpd = serve(svc, host=a.host, port=a.port)
+    httpd = serve(svc, host=a.host, port=a.port, extra_hosts=extra_hosts)
     bound_port = httpd.server_address[1]               # --port 0: report the port the OS actually assigned
     svc.start_idle_unload()
     svc.start_vision_idle()
@@ -15347,7 +15373,10 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     print(f"       open http://{here}:{bound_port}/ in a browser to chat; close this window to stop the model", flush=True)
     if a.host not in ("127.0.0.1", "localhost", "::1"):
         # issue #26: reachable from other devices - say at which address, and what can still block it
-        ips = [f"[{a.host}]"] if ":" in a.host and a.host != "::" else [] if a.host == "::" else lan_addresses()
+        ips = ([f"[{a.host}]"] if ":" in a.host and a.host != "::"
+               else [] if a.host == "::"
+               else lan_addresses() if a.host in ("0.0.0.0", "")
+               else [a.host])
         for ip in ips:
             print(f"       from other devices: http://{ip}:{bound_port}/   (API: http://{ip}:{bound_port}/v1)", flush=True)
         if not ips:
