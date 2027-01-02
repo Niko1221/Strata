@@ -1001,11 +1001,11 @@ int main() {
             CHECK(prompt_f16_resolve(nullptr, a, false, false));
             CHECK(prompt_f16_resolve(nullptr, a, false, true));
 #if defined(STRATA_Q4_LITE)
-            // #12248 & #12358/#12488: keep STRATA_PCIE_SIDE Linux-only on Q4-Lite (Windows WDDM decode -19..-26% regression)
-            // and keep STRATA_MMVQ_WIDE_EXACT=1 on both Linux and Windows RDNA2.
+            // STRATA_PCIE_SIDE stays opt-in on both OSes (Windows WDDM -19..-26% #12248; Linux long-session -12%);
+            // keep STRATA_MMVQ_WIDE_EXACT=1 on both Linux and Windows RDNA2 (#12358/#12488).
             const auto lin103 = strata::core::gfx103_discrete_exact_env(a, false, false);
             const auto win103 = strata::core::gfx103_discrete_exact_env(a, false, true);
-            CHECK(contains(lin103, "STRATA_PCIE_SIDE"));
+            CHECK(!contains(lin103, "STRATA_PCIE_SIDE"));
             CHECK(!contains(win103, "STRATA_PCIE_SIDE"));
             CHECK(contains(lin103, "STRATA_MMVQ_WIDE_EXACT"));
             CHECK(contains(win103, "STRATA_MMVQ_WIDE_EXACT"));
