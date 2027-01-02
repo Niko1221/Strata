@@ -326,7 +326,7 @@ export function SettingsEngine() {
       open({ action: 'stage', offer, group });
       return;
     }
-    if (busy) {
+    if (!fromQueue && busy) {
       setError({ message: tr('Unload models and wait for active work to finish first.') });
       return;
     }
