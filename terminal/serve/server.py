@@ -15273,10 +15273,6 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     if recovery is not False and recovery not in ("stop", "recover"):
         raise SystemExit("[strata] config \"reasoning_loop_recovery\" must be false, \"stop\" or \"recover\", "
                          f"not {recovery!r}")
-    if recovery == "recover" and svc.nemochonk:
-        print("[strata] reasoning_loop_recovery \"recover\" is not supported for nemochonk; using \"stop\" instead",
-              flush=True)
-        recovery = "stop"
     svc.reasoning_loop_recovery = recovery
     monitor_env = env if a.engine == "strata" else None
     telemetry_backend = monitor_backend(cfg, monitor_env)

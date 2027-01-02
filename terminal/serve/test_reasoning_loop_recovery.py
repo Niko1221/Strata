@@ -416,6 +416,52 @@ class NemochonkReasoningGuards(unittest.TestCase):
         self.assertEqual(events[-1][1]['finish'], 'length')
         self.assertLess(events[-1][1]['completion_tokens'], 20000)
 
+    def test_nemochonk_recover_mode_closes_the_thinking_and_answers(self):
+        engine, service = self._service([self.loop, 'Final answer.</s>'])
+        service.reasoning_loop_recovery = 'recover'
+        events = list(service.run(self.ids, True, [], 40000, {}, threading.Event()))
+        self.assertEqual(len(engine.calls), 2)
+        self.assertEqual(events[-1][1]['finish'], 'stop')
+        self.assertEqual(events[-1][1]['reasoning_recoveries'], 1)
+        content = ''.join(e.text or '' for kind, e in events if kind == 'event' and e.kind == 'content')
+        self.assertEqual(content, 'Final answer.')
+        resumed = engine.calls[1][0]
+        self.assertEqual(resumed[:len(self.ids)], self.ids)     # the same prompt goes on, nothing is swapped
+        self.assertTrue(self.tok.decode(resumed).endswith('[/THINK]'))
+
+    def test_nemochonk_recover_from_the_config_is_kept(self):
+        import contextlib
+        import io
+        import json
+        import os
+        import tempfile
+        from unittest import mock
+        from serve import server
+
+        class NemochonkMock(MockEngine):
+            nemochonk_engine = True
+
+        class Started(Exception):
+            pass
+
+        for value, want in (('recover', 'recover'), (True, 'recover'), ('stop', 'stop'), (False, False)):
+            with self.subTest(value=value), tempfile.TemporaryDirectory() as td:
+                config = Path(td) / 'run.json'
+                config.write_text(json.dumps({'model_name': 'fixture', 'arch': 'nemochonk', 'reasoning_loop_recovery': value}),
+                                  encoding='utf-8')
+                with mock.patch.dict(os.environ, {'STRATA_BLOCKING_CONSOLE': '1'}), \
+                        mock.patch('strata_control.runtime.acquire_activity_lease', return_value=None), \
+                        mock.patch.object(server, 'Server', lambda *a, **k: mock.Mock()), \
+                        mock.patch.object(server.lifeline, 'install_stop_handlers'), \
+                        mock.patch.object(server, 'MockEngine', NemochonkMock), \
+                        mock.patch.object(server, 'serve', side_effect=Started) as serve, \
+                        contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()), \
+                        self.assertRaises(Started):     # the config is read before the port is opened
+                    server.main(['--engine', 'mock', '--config', str(config), '--port', '0'])
+                service = serve.call_args.args[0]
+                self.assertTrue(service.nemochonk)
+                self.assertEqual(service.reasoning_loop_recovery, want)
+
     def test_budget_wrap_up_takes_precedence_over_loop_stop(self):
         # At n=2560, reasoning_loop_recovery="stop" triggers on self.loop (coverage=1.0).
         # With reasoning_budget_tokens=2560, the thinking budget must wrap up cleanly instead of aborting.
