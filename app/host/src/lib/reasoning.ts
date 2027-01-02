@@ -108,6 +108,43 @@ function conciseMilestone(text: string, max = 82): string {
   return clean;
 }
 
+export const EMPTY_REASONING_PROGRESS: ReasoningProgress = {
+  current: null,
+  steps: [],
+  majorSteps: [],
+  previewSteps: [],
+  previewHasActive: false,
+  totalSteps: 0,
+};
+
+function createUniqueStepAppender(list: string[]) {
+  const counts = new Map<string, number>();
+  let lastNorm: string | null = null;
+
+  return (value: string) => {
+    const norm = normalizeStepKey(value);
+    if (!norm || norm.length < 4) return;
+    if (lastNorm !== null) {
+      if (lastNorm === norm) return;
+      // If the newer line extends the previous partial line in-place, replace rather than duplicate.
+      if (norm.startsWith(lastNorm) || lastNorm.startsWith(norm)) {
+        const prevCount = counts.get(lastNorm) ?? 0;
+        if (prevCount <= 1) counts.delete(lastNorm);
+        else counts.set(lastNorm, prevCount - 1);
+        list[list.length - 1] = value;
+        counts.set(norm, (counts.get(norm) ?? 0) + 1);
+        lastNorm = norm;
+        return;
+      }
+    }
+    if (!counts.has(norm)) {
+      list.push(value);
+      counts.set(norm, 1);
+      lastNorm = norm;
+    }
+  };
+}
+
 /**
  * Extracts live thought headline + calm, genuine major structural milestones from a model's thinking stream.
  * - `current`: newest clean human-readable thought (safe to update live in the top bar).
@@ -124,25 +161,9 @@ export function extractReasoningSteps(text: string | undefined, maxSteps = 12): 
   const rawLines = raw.split(/\r?\n/);
   const majorSteps: string[] = [];
   const liveSteps: string[] = [];
+  const pushMajor = createUniqueStepAppender(majorSteps);
+  const pushLive = createUniqueStepAppender(liveSteps);
   let inFence = false;
-
-  const pushUnique = (list: string[], value: string) => {
-    const norm = normalizeStepKey(value);
-    if (!norm || norm.length < 4) return;
-    const prev = list.at(-1);
-    if (prev) {
-      const prevNorm = normalizeStepKey(prev);
-      if (prevNorm === norm) return;
-      // If the newer line extends the previous partial line in-place, replace rather than duplicate.
-      if (norm.startsWith(prevNorm) || prevNorm.startsWith(norm)) {
-        list[list.length - 1] = value;
-        return;
-      }
-    }
-    if (!list.some(item => normalizeStepKey(item) === norm)) {
-      list.push(value);
-    }
-  };
 
   for (let i = 0; i < rawLines.length; i++) {
     const rawLine = rawLines[i];
@@ -169,8 +190,8 @@ export function extractReasoningSteps(text: string | undefined, maxSteps = 12): 
         // Avoid flashing a 1-2 word incomplete heading mid-stream on the last line.
         if (!(isLastLine && !isCjk && wordCount < 2 && candidate.length < 10)) {
           const formatted = conciseMilestone(candidate);
-          pushUnique(majorSteps, formatted);
-          pushUnique(liveSteps, formatted);
+          pushMajor(formatted);
+          pushLive(formatted);
         }
       }
       continue;
@@ -183,11 +204,11 @@ export function extractReasoningSteps(text: string | undefined, maxSteps = 12): 
       const isCjk = CJK_RE.test(headingPart);
       if (headingPart.length >= 4 && !isCodeLikeReasoningLine(headingPart)) {
         const formatted = conciseMilestone(headingPart);
-        pushUnique(liveSteps, formatted);
+        pushLive(formatted);
         // Treat bold titles as major milestones unless it's a tiny single-word bulleted key-value (e.g. "- **CDN**: ...").
         const tinyBulletKey = isUnnumberedBullet && !!trailing && !isCjk && wordCount < 2 && headingPart.length < 12;
         if (!tinyBulletKey && (isCjk || wordCount >= 2 || (!trailing && headingPart.length >= 6))) {
-          pushUnique(majorSteps, formatted);
+          pushMajor(formatted);
         }
         continue;
       }
@@ -208,8 +229,8 @@ export function extractReasoningSteps(text: string | undefined, maxSteps = 12): 
 
     // Explicit phase-change headers ("Step 1: ...", "Phase 2 — ...") are always major milestones.
     if (EXPLICIT_PHASE_RE.test(cleaned) && (isCjk || wordCount >= 3)) {
-      pushUnique(majorSteps, formatted);
-      pushUnique(liveSteps, formatted);
+      pushMajor(formatted);
+      pushLive(formatted);
       continue;
     }
 
@@ -224,14 +245,14 @@ export function extractReasoningSteps(text: string | undefined, maxSteps = 12): 
         ((isCjk ? cleaned.length >= 6 : wordCount >= 4 && cleaned.length >= 24) && !FILE_OR_CDN_FRAG_RE.test(cleaned));
       if (looksLikePhase) {
         const majorLabel = conciseMilestone(labelTitle ?? cleaned);
-        pushUnique(majorSteps, majorLabel);
-        pushUnique(liveSteps, majorLabel);
+        pushMajor(majorLabel);
+        pushLive(majorLabel);
         continue;
       }
     }
 
     if (isUnnumberedBullet || isTopLevelNumbered || MILESTONE_LEAD_RE.test(cleaned) || cleaned.length >= 16) {
-      pushUnique(liveSteps, formatted);
+      pushLive(formatted);
     }
   }
 

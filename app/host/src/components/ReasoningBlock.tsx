@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { tr } from '../lib/i18n';
 import type { ChatMessage } from '../lib/types';
-import { atBottom, extractReasoningSteps, thoughtDuration } from '../lib/reasoning';
+import { atBottom, EMPTY_REASONING_PROGRESS, extractReasoningSteps, thoughtDuration } from '../lib/reasoning';
 import { formatStepDuration, meaningfulWorkSteps, stepWords, type WorkLogStep } from '../lib/work-log';
 import { Icon } from './ui';
 
@@ -35,7 +35,11 @@ export function ReasoningBlock({
   useEffect(() => { if (open && stick && body.current) body.current.scrollTop = body.current.scrollHeight; }, [text, open, stick]);
   useEffect(() => { if (open) { setStick(true); requestAnimationFrame(() => { if (body.current) body.current.scrollTop = body.current.scrollHeight; }); } }, [open]);
 
-  const progress = useMemo(() => extractReasoningSteps(text), [text]);
+  const needsProgress = thinking || (streaming && !open);
+  const progress = useMemo(
+    () => (needsProgress ? extractReasoningSteps(text) : EMPTY_REASONING_PROGRESS),
+    [needsProgress, text],
+  );
   const liveTook = thinking && Number.isFinite(startMs) ? thoughtDuration((message.reasoningMs ?? 0) + Math.max(0, now - startMs)) : null;
   const took = thoughtDuration(message.reasoningMs);
   const label = thinking
