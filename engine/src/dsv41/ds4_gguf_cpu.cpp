@@ -37,6 +37,11 @@
                         (!defined(__clang__) && defined(__GNUC__) && __GNUC__ >= 11))
 #define MX_AVXVNNI 1
 #endif
+// AVX-VNNI-INT8's intrinsics (vpdpbssd): GCC 13, Clang 16, MSVC 17.8+
+#if defined(MX_X86) && ((defined(_MSC_VER) && _MSC_VER >= 1938) || (defined(__clang__) && __clang_major__ >= 16) || \
+                        (!defined(__clang__) && defined(__GNUC__) && __GNUC__ >= 13))
+#define MX_AVXVNNI_INT8 1
+#endif
 
 namespace strata::ds4::gguf {
 namespace {
@@ -137,6 +142,13 @@ MX_AVX2 void rows_avx2(const uint8_t* w, size_t rb, int k, int r0, int r1, const
 #define MXK_VNNI 1
 #include "ds4_mx_kern.inc"
 #endif
+#if defined(MX_AVXVNNI_INT8)
+#define MXK_NS mx_avxvnni_int8
+#define MXK_ATTR MX_TARGET("avx2,fma,avxvnniint8")
+#define MXK_256 1
+#define MXK_VNNI_INT8 1
+#include "ds4_mx_kern.inc"
+#endif
 #define MXK_NS mx_avx512
 #define MXK_ATTR MX_TARGET("avx512f,avx512bw,fma")
 #define MXK_512 1
@@ -212,7 +224,7 @@ void rows_q_scalar(const uint8_t* w, size_t rb, int k, int r0, int r1, const voi
 
 // ---- which tiers this CPU runs
 struct Cpu {
-    bool avx2 = false, vnni256 = false, avx512 = false, vnni512 = false, vbmi = false, bmi2 = false;
+    bool avx2 = false, vnni256 = false, vnni_int8 = false, avx512 = false, vnni512 = false, vbmi = false, bmi2 = false;
 };
 Cpu detect() {
     Cpu c;
@@ -242,15 +254,18 @@ Cpu detect() {
 #endif
     if ((xcr0 & 0x6) != 0x6) return c;   // the OS saves the YMM state
     cpuid(7, 0);
-    const unsigned b7 = r[1], c7 = r[2];
+    const unsigned a7 = r[0], b7 = r[1], c7 = r[2];
     c.avx2 = (b7 >> 5) & 1u;
     const bool zmm_os = (xcr0 & 0xE6) == 0xE6;
     c.avx512 = c.avx2 && zmm_os && ((b7 >> 16) & 1u) && ((b7 >> 30) & 1u);   // F, BW
     c.vnni512 = c.avx512 && ((c7 >> 11) & 1u);
     c.vbmi = c.avx512 && ((c7 >> 1) & 1u);   // AVX-512 VBMI
     c.bmi2 = (b7 >> 8) & 1u;
-    cpuid(7, 1);
-    c.vnni256 = c.avx2 && ((r[0] >> 4) & 1u);   // AVX-VNNI
+    if (a7 >= 1) {
+        cpuid(7, 1);
+        c.vnni256 = c.avx2 && ((r[0] >> 4) & 1u);    // AVX-VNNI (EAX[4])
+        c.vnni_int8 = c.avx2 && ((r[3] >> 4) & 1u);  // AVX-VNNI-INT8 (EDX[4])
+    }
 #endif
     return c;
 }
@@ -354,6 +369,9 @@ bool mx_tier_ok(int t) {
 #if defined(MX_AVXVNNI)
         case kMxAvxVnni: return cpu().vnni256;
 #endif
+#if defined(MX_AVXVNNI_INT8)
+        case kMxAvxVnniInt8: return cpu().vnni_int8;
+#endif
         case kMxAvx512: return cpu().avx512;
         case kMxAvx512Vnni: return cpu().vnni512;
         default: return false;
@@ -364,6 +382,7 @@ const char* mx_tier_name(int t) {
         case kMxScalar: return "scalar";
         case kMxAvx2: return "avx2";
         case kMxAvxVnni: return "avxvnni";
+        case kMxAvxVnniInt8: return "avxvnniint8";
         case kMxAvx512: return "avx512";
         case kMxAvx512Vnni: return "avx512vnni";
         default: return "?";
@@ -399,6 +418,9 @@ void mx_rows_tier(int t, const uint8_t* w, size_t rb, int k, int r0, int r1, con
         case kMxAvx2: return mx_avx2::rows(w, rb, k, r0, r1, act, n, y, tb, pf);
 #if defined(MX_AVXVNNI)
         case kMxAvxVnni: return mx_avxvnni::rows(w, rb, k, r0, r1, act, n, y, tb, pf);
+#endif
+#if defined(MX_AVXVNNI_INT8)
+        case kMxAvxVnniInt8: return mx_avxvnni_int8::rows(w, rb, k, r0, r1, act, n, y, tb, pf);
 #endif
         case kMxAvx512: return mx_avx512::rows(w, rb, k, r0, r1, act, n, y, tb, pf);
         case kMxAvx512Vnni: return mx_avx512vnni::rows(w, rb, k, r0, r1, act, n, y, tb, pf);
