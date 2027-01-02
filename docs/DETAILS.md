@@ -1562,6 +1562,15 @@ below sm_80 and without a card).
 
 ---
 
+## Server switches (off by default)
+
+These are read by the server process, not by the engine. Set one in the server's environment or in the run configuration's
+`"env"` (which wins). The server says so in one line at start when a switch is on. Unset, nothing changes.
+
+| Switch | What it does |
+|---|---|
+| `STRATA_ASYNC_COMPACT=N` (**lossy**) | the client's compaction instruction is learned from its first compaction request; after a later answer on a prompt of N tokens or more the summary is written in the idle time, and a compaction request for exactly that conversation is answered with it. Any arriving request cancels the background run. The stored summary is greedy. `STRATA_ASYNC_COMPACT_MARK` (which messages ask for compaction), `STRATA_ASYNC_COMPACT_KEEP` (4). |
+
 ## CPU workers and thread placement
 
 ### How many CPU threads (`--pool-workers`)
