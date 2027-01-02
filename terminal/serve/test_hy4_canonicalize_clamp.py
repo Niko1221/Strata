@@ -41,6 +41,23 @@ def _make_service(engine: MockEngine) -> Service:
     return svc
 
 
+@pytest.mark.parametrize("requested,minimum,expected", [
+    (1, 0, 1), (300, 0, 300), (10000, 0, 1024), (None, 0, 1024), (10000, 2048, 2048),
+])
+def test_hy4_pad_preserves_answer_room(requested, minimum, expected):
+    eng = MockEngine(ByteTokenizer(), "done", max_context=131072)
+    svc = _make_service(eng)
+    try:
+        messages, tools, kwargs = frontend.openai_to_messages(
+            {"messages": [{"role": "user", "content": "x" * 125000}], "reasoning_effort": "none"}
+        )
+        ids, _, limit = svc.prepare(messages, tools, kwargs, requested, req={"strata_min_completion_tokens": minimum})
+        assert 2048 < eng.max_context - 8 - len(ids) < len(ids) // 20
+        assert limit == expected
+    finally:
+        frontend.use_family(None)
+
+
 def test_hy4_fit_max_tokens_applies_canonicalization_pad():
     tok = ByteTokenizer()
     eng = MockEngine(tok, "done")
@@ -80,5 +97,20 @@ def test_hy4_reactive_zero_token_retry_clamps_max_new(err_msg):
         assert any(kind == "done" for kind, _ in events)
         content = "".join(ev.text for kind, ev in events if kind == "event" and ev.kind == "content")
         assert "recovered" in content
+    finally:
+        frontend.use_family(None)
+
+
+def test_hy4_no_retry_when_canonical_prompt_fills_context():
+    eng = _CanonRejectOnceEngine(ByteTokenizer(), "the prompt and its 300 new tokens need 8492 of 8192 context positions")
+    svc = _make_service(eng)
+    try:
+        messages, tools, kwargs = frontend.openai_to_messages(
+            {"messages": [{"role": "user", "content": "hi"}], "reasoning_effort": "none"}
+        )
+        ids, thinking, limit = svc.prepare(messages, tools, kwargs, 300)
+        with pytest.raises(ValueError, match="8492 of 8192"):
+            list(svc.run(ids, thinking, tools, limit, {}, threading.Event()))
+        assert eng.calls == [300]
     finally:
         frontend.use_family(None)
