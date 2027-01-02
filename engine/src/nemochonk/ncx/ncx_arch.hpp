@@ -54,6 +54,7 @@ struct ArchInfo {
     std::string pci_bus_id;
     std::string uuid;
     bool integrated = false;
+    bool is_navi21 = false;
     ArchClass cls = ArchClass::UNKNOWN;
 };
 
@@ -108,6 +109,19 @@ struct ArchConfig {
     double cpu_on_pool_frac = 0;  // > 0: CPU experts for the misses even below 16 host threads while the pool holds less than this share of the experts (sp-fleet: 2080 Ti +47% decode)
     int default_tmax = 512;     // prefill chunk (tokens) when --tmax is not given
     bool shortcut_overlap = false;  // nc-fastmtp: decode windows run the mixer on a 2nd stream beside the routed experts (ShortcutMoE: they read the pre-mixer residual)
+#if defined(STRATA_USE_HIP)
+    bool sh_early = false;          // sp-mega: early shared expert behind mixer on 2nd stream (NCX_SH_EARLY overrides)
+    bool early_launch = false;      // sp-moe: early resident expert launch before sync (NCX_EARLY overrides)
+#else
+    bool sh_early = true;
+    bool early_launch = true;
+#endif
+    bool l2_prefetch = false;       // sp-trunk: side-stream next-layer weight warm-up into L2/Infinity Cache (NCX_PF overrides)
+    int pf_mode = 3;                // NCX_PF_MODE overrides (2 = next GDP w_in, 3 = shared + next GDP w_in)
+    int pf_blocks = 0;              // 0 = auto (max(8, sm_count*11/50)); NCX_PF_BLOCKS overrides
+    int hip_q8h_rw = 0;             // AMD RDNA2: single-launch q8h trunk GEMV RW (0=off, 2=RW2 x16 bit-exact; NCX_HIP_Q8H overrides)
+    int r2_gemm_i8 = 0;             // AMD RDNA2: 64x64x64 sdot4 trunk prefill GEMM (0=fdot2, 1=sdot4; NCX_R2_GEMM_I8 overrides)
+    int r2_sdot4 = 0;               // AMD RDNA2: grouped prefill (0=fdot2, 1=legacy, 2=64x16, 3=64x32, 4=64x64, 5=adaptive; NCX_R2_SDOT4 overrides)
     bool measured = false;      // true only for entries measured on a card of this class
     const char* source = "";    // which card measured the numbers (or what they were copied from)
 };
@@ -172,7 +186,7 @@ inline bool detect_arch(int dev, ArchInfo& a) {
         if (g.rfind("gfx1201", 0) == 0 || g.rfind("gfx1200", 0) == 0) a.cls = ArchClass::RDNA4;
         else if (g.rfind("gfx1151", 0) == 0 || g.rfind("gfx1150", 0) == 0) a.cls = ArchClass::RDNA35;
         else if (g.rfind("gfx110", 0) == 0) a.cls = ArchClass::RDNA3;
-        else if (g.rfind("gfx103", 0) == 0) a.cls = ArchClass::RDNA2;
+        else if (g.rfind("gfx103", 0) == 0) { a.cls = ArchClass::RDNA2; a.is_navi21 = (g.rfind("gfx1030", 0) == 0); }
         else a.cls = ArchClass::UNKNOWN;
         a.name += std::string(" (") + g.substr(0, g.find(':')) + ")";
     }
@@ -193,6 +207,7 @@ inline ArchConfig arch_table(ArchClass c) {
     ArchConfig k;  // defaults = what the PRO 6000 measured
     switch (c) {
         case ArchClass::BW_BIG:
+            k.l2_prefetch = true;
             k.measured = true;
             k.shortcut_overlap = true;  // nc-fastmtp 12-18: measured on an RTX 5090 (Compact, pool mode)
             k.grouped_prefill = true;   // sp-trunk 12-19: TF32 tensor-core grouped experts for prefill (nc/spark ef143e83de): PRO 6000 Compact 4096 prefill 783 -> 2403 tok/s
@@ -410,8 +425,8 @@ inline ArchConfig arch_table(ArchClass c) {
             // gfx1030/1031/1032: no WMMA and no sudot4; uses v_dot4_i32_i8 (sdot4) + zero-spill v_dot2_f32_f16 (fdot2) GEMM & grouped prefill.
             k.trunk_dp = true;
             k.expert_i8 = 2;           // RX 6700 XT A/B: 2-plane sdot4 beats 1-plane (20.73 vs 20.25 tok/s, golden 97.28% vs ref)
-            k.wmma_gemm = true;        // selects zero-spill RDNA2 fdot2 64x64x32 double-buffered LDS GEMM
-            k.grouped_prefill = true;  // selects zero-spill RDNA2 fdot2 64x16 grouped prefill (4K PP 152 -> 318 tok/s w/ pp4096)
+            k.wmma_gemm = true;        // selects zero-spill RDNA2 fdot2 64x64x32 double-buffered LDS GEMM (sdot4 opt-in via NCX_R2_GEMM_I8=1)
+            k.grouped_prefill = true;  // selects zero-spill RDNA2 fdot2 64x16 grouped prefill (sdot4 adaptive opt-in via NCX_R2_SDOT4=5)
             k.grouped_i8 = 0;          // RDNA2 has no INT8 WMMA
             k.hip_lds_tb = false;
             k.default_tmax = 1024;     // RDNA2 12 GB A/B: tmax 1024 + borrowed pp-pool 4096 -> 318 PP / 22.3 decode (+55% PP vs tmax 2048)
@@ -481,6 +496,26 @@ inline void arch_vram_rules(ArchConfig& k, const ArchInfo& a, double vram_cap_gi
             break;
         case ArchClass::RDNA2:
             if (gib <= 8.5) k.default_tmax = 1024;
+#if !defined(_WIN32)
+            if (a.is_navi21 && gib >= 14.5) {
+                // RX 6800 XT 16 GB (gfx1030, Navi 21, 72 CUs, 128 MB Infinity Cache, Linux ROCm 7.14.1):
+                // sdot4 64x64x64 GEMM + adaptive 16/32/64 grouped prefill (+92-106% live prefill) and
+                // q8h RW=4 + overlap + sh_early (+5-15% decode, bit-exact).
+                // Keep early_launch and l2_prefetch OFF on RDNA2: pipelining hipEventDisableTiming + hipEventSynchronize
+                // with concurrent stc/stp hipStreamNonBlocking queues triggers intermittent RDNA2 AQL/SDMA hangs under
+                // sustained multi-turn serve (~1/10K-1/20K tokens, same hipEventDisableTiming class as #12888); both OFF
+                // passed 25/25 long core_v6 prompts (~120K decode tokens) with zero hangs.
+                k.r2_gemm_i8 = 1;
+                k.r2_sdot4 = 5;
+                k.hip_q8h_rw = 4;
+                k.shortcut_overlap = true;
+                k.sh_early = true;
+                k.early_launch = false;
+                k.l2_prefetch = false;
+                k.measured = true;
+                k.source = "RX 6800 XT gfx1030 (Linux, Navi 21 16 GB / 128 MB IC): RDNA2 zero-spill sdot4 GEMM+adaptive grouped, q8h RW=4, overlap+sh_early";
+            }
+#endif
 #if defined(STRATA_USE_HIP) && defined(_WIN32)
             // #12671: Windows WDDM on discrete 16 GB RDNA2 (RX 6800/6800 XT/6900 XT/6950 XT, gfx1030)
             // commits ~2.38 GiB post-pool WDDM/GART overhead across 256 MiB pinned arenas + H2D seeding;
@@ -512,6 +547,14 @@ inline void arch_apply_env(ArchConfig& k) {
     if (const char* v = std::getenv("NCX_RESERVE_GIB")) k.reserve_gib = std::atof(v);
     if (const char* v = std::getenv("NCX_DRAFT")) k.drafting_default_on = std::atoi(v) != 0;
     if (const char* v = std::getenv("NCX_OVERLAP")) k.shortcut_overlap = std::atoi(v) != 0;
+    if (const char* v = std::getenv("NCX_SH_EARLY")) k.sh_early = std::atoi(v) != 0;
+    if (const char* v = std::getenv("NCX_EARLY")) k.early_launch = std::atoi(v) != 0;
+    if (const char* v = std::getenv("NCX_PF")) k.l2_prefetch = std::atoi(v) != 0;
+    if (const char* v = std::getenv("NCX_PF_MODE")) k.pf_mode = std::atoi(v);
+    if (const char* v = std::getenv("NCX_PF_BLOCKS")) k.pf_blocks = std::max(1, std::atoi(v));
+    if (const char* v = std::getenv("NCX_HIP_Q8H")) k.hip_q8h_rw = std::atoi(v);
+    if (const char* v = std::getenv("NCX_R2_GEMM_I8")) k.r2_gemm_i8 = std::atoi(v);
+    if (const char* v = std::getenv("NCX_R2_SDOT4")) k.r2_sdot4 = std::atoi(v);
     if (const char* v = std::getenv("NCX_DCUT")) k.dcut = (float)std::atof(v);
     k.mtp_max_depth = std::max(1, std::min(7, env_int("NCX_MTP_DEPTH", k.mtp_max_depth)));
     if (const char* v = std::getenv("NCX_SPEC_MTP")) k.spec_mtp = std::atoi(v) != 0;

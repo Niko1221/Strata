@@ -96,9 +96,10 @@ template <int RW, bool X16, bool ACT, typename OutT>
 static void launch_h_k(const int8_t* q, const float* sc, const __nv_bfloat16* x, int N, int K, bool fwht, float cs, OutT* y, cudaStream_t st) {
     switch (K) {
         case 1536: launch_h_inst<1536, RW, X16, ACT, OutT>(q, sc, x, N, fwht, cs, y, st); break;
+        case 2048: launch_h_inst<2048, RW, X16, ACT, OutT>(q, sc, x, N, fwht, cs, y, st); break;
         case 3072: launch_h_inst<3072, RW, X16, ACT, OutT>(q, sc, x, N, fwht, cs, y, st); break;
         case 4096: launch_h_inst<4096, RW, X16, ACT, OutT>(q, sc, x, N, fwht, cs, y, st); break;
-        case 6144: launch_h_inst<6144, RW, X16, ACT, OutT>(q, sc, x, N, fwht, cs, y, st); break;
+        case 6144: launch_h_inst<6144, (RW > 2 ? 2 : RW), X16, ACT, OutT>(q, sc, x, N, fwht, cs, y, st); break;
         default: break;
     }
 }

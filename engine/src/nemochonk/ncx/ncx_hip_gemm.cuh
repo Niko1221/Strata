@@ -709,6 +709,157 @@ __global__ void __launch_bounds__(256, 2) k_gemm_fdot2_64_r2(
 #endif
 }
 
+
+// ------------------------------------------------------------------------------------------------
+// 4b. RDNA2 (gfx1030/1031/1032) Zero-Spill Double-Buffered LDS 64x64x64 GEMM using v_dot4_i32_i8 (sdot4)
+//     256 threads (16x16), 4x4 register tile per thread (16 FP32 + 16 INT32 accumulators -> zero spills!).
+//     2x raw MAC throughput vs fdot2 (4 MACs/instr vs 2), half K iterations, zero weight FP16 conversion,
+//     and kGrpM=8 L2/Infinity-Cache swizzle.
+// ------------------------------------------------------------------------------------------------
+template <int CODE, typename OutT>
+__global__ void __launch_bounds__(256, 2) k_gemm_sdot4_64_r2(
+    const void* __restrict__ w_raw, const float* __restrict__ w_sc,
+    const uint16_t* __restrict__ w_sd, const uint32_t* __restrict__ w_su,
+    const int8_t* __restrict__ a, const float* __restrict__ a_sc,
+    int M, int N, int K, OutT* __restrict__ y) {
+#if defined(NCX_HIP_HAVE_FDOT2)
+    const int tid = (int)threadIdx.x;
+    const int tm = tid >> 4;   // 0..15 (rows 4*tm .. 4*tm+3)
+    const int tn = tid & 15;   // 0..15 (cols 4*tn .. 4*tn+3)
+
+    // L2 / Infinity-Cache friendly swizzle (kGrpM = 8 M-tiles before advancing N)
+    constexpr int kGrpM = 8;
+    const int n_grid = (int)gridDim.x;
+    const int m_grid = (int)gridDim.y;
+    const int lin = (int)blockIdx.y * n_grid + (int)blockIdx.x;
+    const int grp_sz = kGrpM * n_grid;
+    const int grp_id = lin / grp_sz;
+    const int first_m = grp_id * kGrpM;
+    const int m_in_grp = min(m_grid - first_m, kGrpM);
+    const int in_grp = lin % grp_sz;
+    const int m0 = (first_m + (in_grp % m_in_grp)) * 64;
+    const int n0 = (in_grp / m_in_grp) * 64;
+
+    alignas(16) __shared__ uint32_t sa[2][16][68];   // 8.5 KiB: [buf][k_word][m] -> zero-conflict ds_read_b128
+    alignas(16) __shared__ uint32_t sw[2][16][68];   // 8.5 KiB: [buf][k_word][n] -> zero-conflict ds_read_b128
+    alignas(16) __shared__ float s_asc[2][64];
+    alignas(16) __shared__ float s_wsc[2][64];
+
+    const int lr = tid >> 2;         // 0..63
+    const int lc = (tid & 3) * 16;   // 0, 16, 32, 48 bytes
+    const int kp0 = (tid & 3) * 4;   // 0, 4, 8, 12 uint32 words
+    const int ldsx = K >> 7;
+
+    auto load_a = [&](int k0) -> uint4 {
+        const int gm = m0 + lr;
+        return (gm < M) ? *reinterpret_cast<const uint4*>(a + (size_t)gm * K + k0 + lc) : make_uint4(0u, 0u, 0u, 0u);
+    };
+    auto store_tile = [&](uint4 v, uint32_t (&s)[16][68]) {
+        s[kp0 + 0][lr] = v.x;
+        s[kp0 + 1][lr] = v.y;
+        s[kp0 + 2][lr] = v.z;
+        s[kp0 + 3][lr] = v.w;
+    };
+    auto load_w = [&](int k0) -> uint4 {
+        const int gn = n0 + lr;
+        if (gn >= N) return make_uint4(0u, 0u, 0u, 0u);
+        if constexpr (CODE == DC_S8) {
+            return *reinterpret_cast<const uint4*>(static_cast<const int8_t*>(w_raw) + (size_t)gn * K + k0 + lc);
+        } else {
+            const uint2 p = *reinterpret_cast<const uint2*>(static_cast<const uint8_t*>(w_raw) + (size_t)gn * (K >> 1) + ((k0 + lc) >> 1));
+            return make_uint4((uint32_t)qsub::s4_unpack4_lo(p.x), (uint32_t)qsub::s4_unpack4_hi(p.x),
+                              (uint32_t)qsub::s4_unpack4_lo(p.y), (uint32_t)qsub::s4_unpack4_hi(p.y));
+        }
+    };
+    auto load_sc = [&](int k0) -> float {
+        if (tid < 64) {
+            const int gm = m0 + tid;
+            return (gm < M) ? a_sc[(size_t)gm * ldsx + (k0 >> 7)] : 0.f;
+        } else if (tid < 128) {
+            const int gn = n0 + (tid - 64);
+            return load_w_scale<CODE>(w_sc, w_sd, w_su, gn, N, k0 >> 6, K);
+        }
+        return 0.f;
+    };
+    auto store_sc = [&](float v, int b) {
+        if (tid < 64) s_asc[b][tid] = v;
+        else if (tid < 128) s_wsc[b][tid - 64] = v;
+    };
+
+    float facc[4][4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i)
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) facc[i][j] = 0.f;
+
+    if (K > 0) {
+        uint4 va_nxt = load_a(0);
+        uint4 vw_nxt = load_w(0);
+        float sc_nxt = load_sc(0);
+        store_tile(va_nxt, sa[0]);
+        store_tile(vw_nxt, sw[0]);
+        store_sc(sc_nxt, 0);
+        __syncthreads();
+
+        int buf = 0;
+        #pragma unroll 1
+        for (int k0 = 0; k0 < K; k0 += 64, buf ^= 1) {
+            const bool has_nxt = (k0 + 64 < K);
+            if (has_nxt) {
+                va_nxt = load_a(k0 + 64);
+                vw_nxt = load_w(k0 + 64);
+                sc_nxt = load_sc(k0 + 64);
+            }
+            int32_t iacc[4][4];
+            #pragma unroll
+            for (int i = 0; i < 4; ++i)
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) iacc[i][j] = 0;
+
+            #pragma unroll 2
+            for (int kp = 0; kp < 16; ++kp) {
+                const uint4 a4 = *reinterpret_cast<const uint4*>(&sa[buf][kp][tm * 4]);
+                const uint4 b4 = *reinterpret_cast<const uint4*>(&sw[buf][kp][tn * 4]);
+                const int va[4] = {(int)a4.x, (int)a4.y, (int)a4.z, (int)a4.w};
+                const int vb[4] = {(int)b4.x, (int)b4.y, (int)b4.z, (int)b4.w};
+                #pragma unroll
+                for (int i = 0; i < 4; ++i)
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j)
+                        iacc[i][j] = __dp4a(va[i], vb[j], iacc[i][j]);
+            }
+            const float4 as4 = *reinterpret_cast<const float4*>(&s_asc[buf][tm * 4]);
+            const float4 ws4 = *reinterpret_cast<const float4*>(&s_wsc[buf][tn * 4]);
+            const float as[4] = {as4.x, as4.y, as4.z, as4.w};
+            const float ws[4] = {ws4.x, ws4.y, ws4.z, ws4.w};
+            #pragma unroll
+            for (int i = 0; i < 4; ++i)
+                #pragma unroll
+                for (int j = 0; j < 4; ++j)
+                    facc[i][j] = fmaf((float)iacc[i][j], as[i] * ws[j], facc[i][j]);
+
+            if (has_nxt) {
+                store_tile(va_nxt, sa[buf ^ 1]);
+                store_tile(vw_nxt, sw[buf ^ 1]);
+                store_sc(sc_nxt, buf ^ 1);
+                __syncthreads();
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int t = m0 + tm * 4 + i;
+        if (t >= M) continue;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int r = n0 + tn * 4 + j;
+            if (r < N) y[(size_t)t * N + r] = cvt_out<OutT>(facc[i][j]);
+        }
+    }
+#endif
+}
+
 // Per-device persistent workspace for HIP trunk prefill GEMM (multi-GPU safe for #12376)
 struct HipGemmWs {
     int8_t* ah = nullptr;
@@ -718,6 +869,7 @@ struct HipGemmWs {
 };
 static HipGemmWs g_gemm_ws[16];
 static int g_gemm_wmma_on = 0;  // controlled by arch table / NCX_WMMA_GEMM
+static int g_r2_gemm_i8 = 0;
 static int g_hip_arch_gen[16] = {};  // per-device: 12 = RDNA4, 11 = RDNA3/3.5, 10 = RDNA2
 
 static int hip_arch_gen() {
@@ -731,7 +883,7 @@ static int hip_arch_gen() {
         const std::string g = p.gcnArchName;
         if (g.rfind("gfx120", 0) == 0) gval = 12;
         else if (g.rfind("gfx11", 0) == 0) gval = 11;
-        else if (g.rfind("gfx103", 0) == 0) gval = 10;
+        else if (g.rfind("gfx1030", 0) == 0 || g.rfind("gfx1031", 0) == 0 || g.rfind("gfx1032", 0) == 0) gval = 10;
     }
     g_hip_arch_gen[idx] = gval;
     return gval;
@@ -777,6 +929,27 @@ static bool launch_hip_gemm_impl(
         return true;
     }
     if (gen == 10) {
+        if (g_r2_gemm_i8 != 0) {
+            const size_t need_a = (size_t)M * K;
+            const size_t need_s = (size_t)M * (K >> 7) * sizeof(float);
+            if (need_a > ws.ah_cap || need_s > ws.asc_cap) {
+                if (ws.ah) cudaFree(ws.ah);
+                if (ws.asc) cudaFree(ws.asc);
+                ws.ah = nullptr; ws.asc = nullptr; ws.ah_cap = ws.asc_cap = 0;
+                if (cudaMalloc(&ws.ah, need_a) != cudaSuccess || cudaMalloc(&ws.asc, need_s) != cudaSuccess) {
+                    (void)cudaGetLastError();
+                    if (ws.ah) { cudaFree(ws.ah); ws.ah = nullptr; }
+                    if (ws.asc) { cudaFree(ws.asc); ws.asc = nullptr; }
+                    return false;
+                }
+                ws.ah_cap = need_a; ws.asc_cap = need_s;
+            }
+            if (act) k_hip_xq_i8<true><<<dim3(K / 128, M), 32, 0, st>>>(x, K, fwht ? 1 : 0, clamp_scale, ws.ah, ws.asc);
+            else k_hip_xq_i8<false><<<dim3(K / 128, M), 32, 0, st>>>(x, K, fwht ? 1 : 0, clamp_scale, ws.ah, ws.asc);
+            dim3 grid((unsigned)((N + 63) / 64), (unsigned)((M + 63) / 64));
+            k_gemm_sdot4_64_r2<CODE, OutT><<<grid, 256, 0, st>>>(w_raw, w_sc, w_sd, w_su, ws.ah, ws.asc, M, N, K, y);
+            return true;
+        }
         const size_t need_h = (size_t)M * K * sizeof(_Float16);
         if (need_h > ws.xh_cap) {
             if (ws.xh) cudaFree(ws.xh);

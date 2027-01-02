@@ -33,6 +33,7 @@ void launch_gather_embed(const __nv_bfloat16* table, const int* d_ids, int T, in
 extern void (*g_probe)(const char*);
 extern int g_expert_mode;
 extern int g_trunk_dp;  // Ampere class: dp4a single-token trunk GEMV (ncx_sm86_trunk.cuh)
+extern int g_hip_q8h;   // AMD RDNA2: fused single-launch q8h trunk GEMV (0=off, 2=RW2 x16 bit-exact)
 extern int g_expert_i8;  // Ampere class (ncx_sm86_experts.cuh): 1 = int8 activations, 2 = 16-bit activations (two int8 planes); needs ExpertScratch::aq / as
 void set_expert_shapes(int w1r, int w2p, int int8);
 void set_grouped_prefill(bool on);
@@ -62,7 +63,8 @@ void launch_gemv_q8_bf16(const int8_t* q, const float* sc, const float* xh, int 
 void launch_gemv_q8_f32(const int8_t* q, const float* sc, const float* xh, int M, int N, int K, float* y, cudaStream_t st);
 bool gemv_fused_supported(int K);
 int gemv_bench_main();
-void set_gemm_wmma(bool on);  // AMD: native Wave32 INT8 WMMA / RDNA2 fdot2 GEMM for M > 8 (ncx_hip_gemm.cuh)
+void set_gemm_wmma(bool on);
+void set_r2_sdot4(int gemm_i8, int grouped_mode);  // AMD: native Wave32 INT8 WMMA / RDNA2 fdot2 GEMM for M > 8 (ncx_hip_gemm.cuh)
 void set_hip_lds_tb(int mode);  // AMD: LDS-staged TB=8 multi-token decode trunk GEMV (0=off, 1=M>=2, 2=M>=1)
 bool launch_gemm_q8_wmma_bf16(const int8_t* q, const float* sc, const __nv_bfloat16* x, int M, int N, int K, bool fwht, __nv_bfloat16* y, cudaStream_t st);
 bool launch_gemm_q8_wmma_act_bf16(const int8_t* q, const float* sc, const __nv_bfloat16* x, int M, int N, int K, bool fwht, float cs, __nv_bfloat16* y, cudaStream_t st);
@@ -284,7 +286,7 @@ bool launch_repack_iq_to_r4(int src_code, const uint8_t* src, uint8_t* dst, int6
 #endif
 void launch_decode_iq_h(int code, const uint8_t* src, int rows, int cols, __half* out, cudaStream_t st);
 void launch_decode_iq_to_q8_64(int code, const uint8_t* src, int rows, int cols, int8_t* wq, float* wsc, cudaStream_t st);
-void hip_act_buf_ptrs(int8_t** xq, float** xsc);
+void hip_act_buf_ptrs(int8_t** xq, float** xsc, cudaStream_t st = nullptr);
 void launch_gemv_iq_bf16(int code, const uint8_t* raw, const __nv_bfloat16* x, int M, int N, int K, bool act, float cs, __nv_bfloat16* y, cudaStream_t st, bool x_prequant = false);
 void launch_gemv_iq_f32(int code, const uint8_t* raw, const __nv_bfloat16* x, int M, int N, int K, float* y, cudaStream_t st, bool act = false, float cs = 0.f);
 void launch_gdp_in_iq6(const int codes[4], const uint8_t* const raws[4], const int ns[4],
