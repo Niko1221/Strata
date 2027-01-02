@@ -28,6 +28,11 @@ int main() {
     have[1] = true;
     check(pick_window_victim(have, 8, 7, 0) == 1, "size 1 can be freed");
     check(pick_window_victim(have, 8, 1, 0) == 0, "size 1 kept");
+    bool have_wide[13] = {};
+    have_wide[1] = have_wide[2] = have_wide[3] = have_wide[4] = have_wide[5] = have_wide[12] = true;
+    check(pick_window_victim(have_wide, 12, 5, 0, 5) == 12, "min_t=5 evicts wide lookup graph t=12 when keep=5");
+    have_wide[12] = false;
+    check(pick_window_victim(have_wide, 12, 5, 0, 5) == 0, "min_t=5 never evicts T<=4 core solo graphs when keep=5");
     std::printf("window_evict_test: %d checks passed\n", checks);
     return 0;
 }
