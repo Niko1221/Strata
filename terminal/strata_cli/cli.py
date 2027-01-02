@@ -975,6 +975,22 @@ def _launch_plan(ref: str, cli: argparse.Namespace | None = None) -> tuple[dict,
     notes = io.StringIO()
     with contextlib.redirect_stdout(notes):
         engine_argv = engine_args(effective_cfg)
+        # Check the resolved window. Auto may have replaced MTP with DFlash2.
+        if "--mtp" in engine_argv and "--native" in engine_argv and "--pack" in engine_argv:
+            # generate.cpp takes the last occurrence of each option.
+            options = dict(zip(engine_argv, engine_argv[1:]))
+            pack = options.get("--pack")
+            spec = options.get("--spec")
+            if pack and (Path(cfg.get("cwd") or path.parent) / pack / "native_experts.txt").is_file():
+                # Metal defaults to 2, the other backends to 0.
+                default = 2 if str(cfg.get("backend")).lower() == "metal" else 0
+                try:
+                    window = int(spec) if spec is not None else default
+                except ValueError:
+                    window = 0
+                if window < 2:
+                    detail = f"Got --spec {spec}." if spec is not None else "No --spec was supplied."
+                    print(f"[strata] warning: native MTP pack needs --spec 2 or higher. {detail}")
     plan = {"profile": saved["id"] if saved else None, "profile_revision": revision,
             "source_config": str(path), "model_name": cfg.get("model_name"),
             "effective": values, "origin": origins, "server_argv": server_args,

@@ -47,6 +47,44 @@ class OperatorProfileTests(unittest.TestCase):
             code = main(list(args))
         return code, json.loads(output.getvalue())
 
+    def test_native_mtp_plan_checks_the_resolved_window(self):
+        from strata_control import drafting
+        cfg = json.loads(self.config.read_text(encoding="utf-8"))
+        pack = self.root / "packs" / "gyro"
+        pack.mkdir(parents=True)
+        marker = pack / "native_experts.txt"
+        marker.touch()
+        rt = self.root / "mtp" / "rt"
+        rt.mkdir(parents=True)
+        (rt / "experts.bin").write_bytes(b"x")
+        (rt / "draft_vocab.bin").write_bytes(b"x")
+        draft = drafting.pack_path(self.root)
+        draft.parent.mkdir(parents=True)
+        draft.write_bytes(b"x" * (2 << 20))
+        args = ["--pack", str(pack), "--native", str(self.shard), "--prefill", "auto", "--mtp", str(rt)]
+        cfg.update(model_name="qwen3.8-flash-next-gyro-gyro-s", backend="cuda", drafting="mtp")
+
+        def plan(spec):
+            cfg["args"] = args + (["--spec", spec] if spec else [])
+            self.config.write_text(json.dumps(cfg), encoding="utf-8")
+            code, result = self.command("serve", "--config", str(self.config), "--offline", "--plan", "--json")
+            self.assertEqual(code, 0)
+            return result["plan"]["engine_argv"], "--spec 2 or higher" in " ".join(result["plan"]["notes"])
+
+        with mock.patch.object(drafting, "hardware_of_config", return_value=("cuda", ["sm_120"])):
+            for spec in (None, "1", "2", "4"):
+                argv, warned = plan(spec)
+                self.assertIn("--mtp", argv)
+                self.assertEqual(warned, spec in (None, "1"))
+            marker.unlink()
+            self.assertFalse(plan(None)[1])
+            marker.touch()
+            cfg["drafting"] = "auto"
+            argv, warned = plan(None)
+            self.assertNotIn("--mtp", argv)
+            self.assertEqual(argv[argv.index("--spec") + 1], "6")
+            self.assertFalse(warned)
+
     def test_saved_overrides_drive_serve_plan_without_rewriting_run_config_or_starting(self):
         before = self.config.read_bytes()
         code, created = self.command("profile", "create", "four-gpu", "--from-config", str(self.config),
