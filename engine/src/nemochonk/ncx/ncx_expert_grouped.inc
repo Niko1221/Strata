@@ -311,12 +311,17 @@ static bool launch_expert_pairs_grouped(const ExpDesc* tab, const int* d_ids, co
     const bool hip_use_r2 = (hip_gen == 10);
     // RDNA2 (gfx103x): zero-spill fdot2 (64x16) is default (RX 6700 XT A/B: 317.8 vs 313.8 tok/s, golden 97.28% vs 96.77%);
     // NCX_R2_SDOT4=1 selects the 8-row v_dot4_i32_i8 (sdot4) grouped prefill kernel.
-    static const int r2_sdot4_env = std::getenv("NCX_R2_SDOT4") ? std::atoi(std::getenv("NCX_R2_SDOT4")) : 0;
+    // NCX_R2_SDOT4: 0=fdot2 (64x16), 1=legacy 8-row, 2=64x16, 3=64x32, 4=64x64, 5=adaptive 16/32/64 (Navi 21 default)
+    const int r2_sdot4_env = g_r2_sdot4;
     const bool hip_use_r2_sdot4 = hip_use_r2 && (r2_sdot4_env != 0) && sc.aq != nullptr && sc.as != nullptr;
     if (hip_gen != 10 && hip_gen != 11 && hip_gen != 12) return false;
     { static bool said = false; if (!said) { said = true;
+        const char* r2_lbl = (r2_sdot4_env == 5) ? "AMD RDNA2 sdot4-2d adaptive 16/32/64" :
+                             (r2_sdot4_env == 4) ? "AMD RDNA2 sdot4-2d 64x64" :
+                             (r2_sdot4_env == 3) ? "AMD RDNA2 sdot4-2d 64x32" :
+                             (r2_sdot4_env == 2) ? "AMD RDNA2 sdot4-2d 64x16" : "AMD RDNA2 sdot4";
         std::fprintf(stderr, "[ncx] grouped prefill experts active (%s)\n",
-                     hip_use_r2_sdot4 ? "AMD RDNA2 sdot4" : (hip_use_r2 ? "AMD RDNA2 fdot2" : (hip_use_i8 ? "AMD INT8 WMMA" : "AMD f16 WMMA"))); } }
+                     hip_use_r2_sdot4 ? r2_lbl : (hip_use_r2 ? "AMD RDNA2 fdot2" : (hip_use_i8 ? "AMD INT8 WMMA" : "AMD f16 WMMA"))); } }
 #else
     const size_t smem1 = (size_t)NCX_GPC * NCX_XST1 * sizeof(float), smem2 = (size_t)NCX_GPC * NCX_XST2 * sizeof(float);
     if (!g_grouped_attr[gdev]) {
@@ -432,6 +437,37 @@ static bool launch_expert_pairs_grouped(const ExpDesc* tab, const int* d_ids, co
         return true;
     }
     if (hip_use_r2_sdot4) {
+        const int r2_mode = (r2_sdot4_env == 5) ? ((g_cur_T >= 1024) ? 4 : ((g_cur_T >= 256) ? 3 : 2)) : r2_sdot4_env;
+        if (r2_mode == 4) {
+            const int need2_64 = 512 + (np + 63) / 64;
+            k_group_pairs_t<64><<<1, 1024, 0, st>>>(tab, d_ids, d_pairs, np, gs.order, gs.wl, gs.wl + gs.cap2, gs.wl + 2 * gs.cap2, gs.ng);
+            k_expert_w1_r2_sdot4_64<<<dim3(4096 / 64, need2_64), 256, 0, st>>>(tab, gs.order, wl_e, wl_s, wl_c, gs.ng, sc.z, e8p, K10, sc.h);
+            if (g_probe) g_probe("x_w1");
+            k_expert_act_q8_hip<<<dim3(4096 / 1024, np), 256, 0, st>>>(tab, d_ids, d_pairs, sc.h, clamp_scale, sc.aq, sc.as);
+            k_expert_w2_r2_sdot4_64<<<dim3(768 / 64, need2_64), 256, 0, st>>>(tab, gs.order, wl_e, wl_s, wl_c, gs.ng, sc.aq, sc.as, e8p, sc.y);
+            if (g_probe) g_probe("x_w2");
+            return true;
+        }
+        if (r2_mode == 3) {
+            const int need2_32 = 512 + (np + 31) / 32;
+            k_group_pairs_t<32><<<1, 1024, 0, st>>>(tab, d_ids, d_pairs, np, gs.order, gs.wl, gs.wl + gs.cap2, gs.wl + 2 * gs.cap2, gs.ng);
+            k_expert_w1_r2_sdot4_2d<32><<<dim3(4096 / 64, need2_32), 256, 0, st>>>(tab, gs.order, wl_e, wl_s, wl_c, gs.ng, sc.z, e8p, K10, sc.h);
+            if (g_probe) g_probe("x_w1");
+            k_expert_act_q8_hip<<<dim3(4096 / 1024, np), 256, 0, st>>>(tab, d_ids, d_pairs, sc.h, clamp_scale, sc.aq, sc.as);
+            k_expert_w2_r2_sdot4_2d<32><<<dim3(768 / 64, need2_32), 256, 0, st>>>(tab, gs.order, wl_e, wl_s, wl_c, gs.ng, sc.aq, sc.as, e8p, sc.y);
+            if (g_probe) g_probe("x_w2");
+            return true;
+        }
+        if (r2_mode == 2) {
+            const int need2_16 = 512 + (np + 15) / 16;
+            k_group_pairs_t<16><<<1, 1024, 0, st>>>(tab, d_ids, d_pairs, np, gs.order, gs.wl, gs.wl + gs.cap2, gs.wl + 2 * gs.cap2, gs.ng);
+            k_expert_w1_r2_sdot4_2d<16><<<dim3(4096 / 64, need2_16), 256, 0, st>>>(tab, gs.order, wl_e, wl_s, wl_c, gs.ng, sc.z, e8p, K10, sc.h);
+            if (g_probe) g_probe("x_w1");
+            k_expert_act_q8_hip<<<dim3(4096 / 1024, np), 256, 0, st>>>(tab, d_ids, d_pairs, sc.h, clamp_scale, sc.aq, sc.as);
+            k_expert_w2_r2_sdot4_2d<16><<<dim3(768 / 64, need2_16), 256, 0, st>>>(tab, gs.order, wl_e, wl_s, wl_c, gs.ng, sc.aq, sc.as, e8p, sc.y);
+            if (g_probe) g_probe("x_w2");
+            return true;
+        }
         const int need2_8 = 512 + (np + 7) / 8;
         k_group_pairs_t<8><<<1, 1024, 0, st>>>(tab, d_ids, d_pairs, np, gs.order, gs.wl, gs.wl + gs.cap2, gs.wl + 2 * gs.cap2, gs.ng);
         k_expert_w1_r2_sdot4<<<dim3(4096 / 16, need2_8), 256, 0, st>>>(tab, gs.order, wl_e, wl_s, wl_c, gs.ng, sc.z, e8p, K10, sc.h);
