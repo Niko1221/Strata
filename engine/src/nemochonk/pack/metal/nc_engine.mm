@@ -2341,17 +2341,21 @@ struct Engine {
         return true;
     }
 
-    void reset() {
+    void reset_for(uint32_t next_need_cells) {
         tok_slot = 0;
         chain_ids = false;
         memset([CONVALL contents], 0, [CONVALL length]);
         memset([RECALL contents], 0, [RECALL length]);
-        if (kv_lazy && kv_cap > kv_resident_cells) {
+        if (next_need_cells > 0u) {
+            (void)kv_prepare_for_restore(next_need_cells);
+        } else if (kv_lazy && kv_cap > kv_resident_cells) {
             if (kv_reallocate_to(kv_resident_cells, 0u, /*log_event=*/true, "kv-shrink")) {
                 ++kv_shrink_count;
             }
         }
     }
+
+    void reset() { reset_for(0u); }
 
     id<MTLComputePipelineState> try_pso(const char* name) {
         auto pit = pso_ptr.find(name);
@@ -5366,14 +5370,47 @@ struct ServeSpec {
     uint32_t Lm = 0, Tc = 0, next = 0;  // next == number of main-model tokens processed (== cached.size()) when valid
 };
 
-// In-session prefix checkpoint (#11148): DSA KV/indexer caches are position-indexed in unified memory, so rewinding to
-// any earlier prefix position only requires restoring the compact GDP recurrent state (CONVALL + RECALL, ~35 MiB) and
-// optionally the MTP ring state (~4 MiB).
+struct MetalImgSig {
+    uint64_t hash = 0;
+    uint64_t bytes = 0;
+    int n_tokens = 0;
+};
+
+static bool metal_imgs_prefix_match(const std::vector<MetalImgSig>& c_imgs,
+                                    const std::vector<uint64_t>& req_h,
+                                    const std::vector<uint64_t>& req_b) {
+    if (c_imgs.size() > req_h.size()) return false;
+    for (size_t i = 0; i < c_imgs.size(); ++i) {
+        if (c_imgs[i].hash != req_h[i] || c_imgs[i].bytes != req_b[i]) return false;
+    }
+    return true;
+}
+
+static bool metal_imgs_match_live(const std::vector<MetalImgSig>& c_imgs,
+                                  const std::vector<MetalImgSig>& live_imgs) {
+    if (c_imgs.size() > live_imgs.size()) return false;
+    for (size_t i = 0; i < c_imgs.size(); ++i) {
+        if (c_imgs[i].hash != live_imgs[i].hash || c_imgs[i].bytes != live_imgs[i].bytes ||
+            c_imgs[i].n_tokens != live_imgs[i].n_tokens) return false;
+    }
+    return true;
+}
+
+static bool metal_imgs_equal(const std::vector<MetalImgSig>& a, const std::vector<MetalImgSig>& b) {
+    return a.size() == b.size() && metal_imgs_match_live(a, b);
+}
+
+// In-session prefix checkpoint (#11148, #12886): DSA KV/indexer caches are position-indexed in unified memory, so
+// rewinding to any earlier prefix position only requires restoring the compact GDP recurrent state (~35 MiB) and
+// optionally the MTP ring state (~4 MiB). Also tracks complete image signatures for multimodal prefix reuse and
+// explicit `pin=` protection (#12268).
 struct MetalCkpt {
     std::vector<int> toks;
+    std::vector<MetalImgSig> imgs;
     std::vector<uint8_t> conv;
     std::vector<uint8_t> rec;
     bool has_mtp = false;
+    bool pinned = false;
     ServeSpec ss;
     uint32_t mtp_mpos_lo = 0;
     std::vector<uint8_t> mtp_kc, mtp_vc, mtp_ks, mtp_vs, hrows, idsm;
@@ -5384,10 +5421,12 @@ struct MetalCkpt {
     }
 };
 
-// Host-RAM conversation cache (#11148): parks a conversation's active DSA KV slice [0..toks.size()) plus its GDP
-// checkpoints when an intervening session (e.g. subagent or title request) runs, then restores it on return.
+// Host-RAM conversation cache (#11148, #12886): parks a conversation's active DSA KV slice [0..toks.size()) plus its
+// GDP checkpoints and image signatures when an intervening session (e.g. subagent or title request) runs, then
+// restores it on return.
 struct MetalParkedConv {
     std::vector<int> toks;
+    std::vector<MetalImgSig> imgs;
     int prompt_len = 0;
     std::vector<uint8_t> kv_blob;
     std::vector<uint8_t> live_conv;
@@ -5467,9 +5506,11 @@ static void metal_ckpt_restore(Engine& eng, const MetalCkpt& c, ServeSpec& ss) {
 }
 
 static size_t metal_park_save(const Engine& eng, MetalParkedConv& p, const std::vector<int>& live,
+                              const std::vector<MetalImgSig>& live_imgs,
                               const std::vector<MetalCkpt>& cks, const ServeSpec& ss) {
     const size_t len = live.size();
     p.toks = live;
+    p.imgs = live_imgs;
     const size_t k_b = len * size_t(eng.kv_row_bytes(256));
     const size_t v_b = len * size_t(eng.kv_row_bytes(256));
     const size_t ik_b = len * size_t(eng.kv_row_bytes(128));
@@ -5511,7 +5552,8 @@ static size_t metal_park_save(const Engine& eng, MetalParkedConv& p, const std::
     }
     p.ckpts.clear();
     for (const auto& c : cks) {
-        if (c.toks.size() <= len && metal_lcp(c.toks, live, c.toks.size()) == c.toks.size()) {
+        if (c.toks.size() <= len && metal_lcp(c.toks, live, c.toks.size()) == c.toks.size() &&
+            metal_imgs_match_live(c.imgs, live_imgs)) {
             p.ckpts.push_back(c);
         }
     }
@@ -5745,6 +5787,7 @@ static int run_serve_protocol(Engine& eng, uint32_t ctx, int eos_id, const std::
         return true;
     };
     std::vector<int> cached;  // tokens whose effect is in the engine state
+    std::vector<MetalImgSig> live_imgs;  // complete images encoded inside `cached`
     int live_prompt_len = 0;
     std::vector<MetalCkpt> cks;
     uint64_t ck_clock = 0;
@@ -5752,29 +5795,97 @@ static int run_serve_protocol(Engine& eng, uint32_t ctx, int eos_id, const std::
     std::vector<std::unique_ptr<MetalParkedConv>> parked;
     size_t parked_bytes = 0;
     uint64_t park_clock = 0, park_evictions = 0;
+    auto imgs_for_prefix = [&](const std::vector<int>& toks, size_t pos_len, const std::vector<MetalImgSig>& src_imgs,
+                               std::vector<MetalImgSig>& out_imgs) -> bool {
+        out_imgs.clear();
+        int n_img_tok = 0;
+        for (size_t i = 0; i < pos_len; ++i) if (toks[i] == 10) ++n_img_tok;
+        if (n_img_tok == 0) return true;
+        int acc = 0;
+        for (const auto& im : src_imgs) {
+            if (acc >= n_img_tok) break;
+            if (acc + im.n_tokens > n_img_tok) return false;  // boundary lands inside an image
+            out_imgs.push_back(im);
+            acc += im.n_tokens;
+        }
+        return acc == n_img_tok;
+    };
+    // #12886: stratified multi-scale checkpoint eviction so 177K+ prompts retain checkpoints across [4K..end]
+    // instead of sliding-tail LRU dropping everything below 114K. Protects pinned checkpoints, the 4 most-recently
+    // used checkpoints, and the earliest anchor, evicting the unpinned interior checkpoint with smallest neighbor gap.
+    auto evict_one_ckpt = [&]() {
+        if (cks.empty()) return;
+        const size_t nc = cks.size();
+        std::vector<size_t> by_pos(nc);
+        for (size_t i = 0; i < nc; ++i) by_pos[i] = i;
+        std::sort(by_pos.begin(), by_pos.end(), [&](size_t a, size_t b) {
+            return cks[a].toks.size() < cks[b].toks.size();
+        });
+        std::vector<size_t> by_used = by_pos;
+        std::sort(by_used.begin(), by_used.end(), [&](size_t a, size_t b) {
+            return cks[a].used > cks[b].used;
+        });
+        std::vector<bool> keep(nc, false);
+        for (size_t i = 0; i < nc; ++i) if (cks[i].pinned) keep[i] = true;
+        const size_t keep_recent = std::min<size_t>(4u, nc);
+        for (size_t r = 0; r < keep_recent; ++r) keep[by_used[r]] = true;
+        if (nc >= 4u) keep[by_pos.front()] = true;  // keep earliest anchor for early edits/subagent branching
+        size_t victim = nc;
+        size_t best_gap = ~size_t(0);
+        for (size_t k = 0; k < nc; ++k) {
+            const size_t idx = by_pos[k];
+            if (keep[idx]) continue;
+            size_t gap = ~size_t(0);
+            if (k > 0 && k + 1 < nc) {
+                gap = cks[by_pos[k + 1]].toks.size() - cks[by_pos[k - 1]].toks.size();
+            } else if (k + 1 < nc) {
+                gap = cks[by_pos[k + 1]].toks.size();
+            } else if (k > 0) {
+                gap = cks[idx].toks.size() - cks[by_pos[k - 1]].toks.size();
+            }
+            if (victim == nc || gap < best_gap || (gap == best_gap && cks[idx].used < cks[victim].used)) {
+                victim = idx;
+                best_gap = gap;
+            }
+        }
+        if (victim == nc) {
+            for (size_t i = 0; i < nc; ++i) {
+                if (cks[i].pinned) continue;
+                if (victim == nc || cks[i].used < cks[victim].used) victim = i;
+            }
+            if (victim == nc) {
+                victim = 0;
+                for (size_t i = 1; i < nc; ++i) if (cks[i].used < cks[victim].used) victim = i;
+            }
+        }
+        cks.erase(cks.begin() + long(victim));
+    };
     auto prune = [&]() {
         for (size_t i = 0; i < cks.size();) {
-            if (metal_lcp(cks[i].toks, cached, cks[i].toks.size()) < cks[i].toks.size())
+            if (metal_lcp(cks[i].toks, cached, cks[i].toks.size()) < cks[i].toks.size() ||
+                !metal_imgs_match_live(cks[i].imgs, live_imgs))
                 cks.erase(cks.begin() + long(i));
             else ++i;
         }
     };
-    auto add_ckpt = [&](size_t pos_len, bool save_mtp) {
+    auto add_ckpt = [&](size_t pos_len, bool save_mtp, bool pin_ckpt = false) {
         if (!prefix_cache || max_ckpts <= 0 || pos_len < 16 || cached.size() < pos_len) return;
+        std::vector<MetalImgSig> c_imgs;
+        if (!imgs_for_prefix(cached, pos_len, live_imgs, c_imgs)) return;
         for (auto& c : cks) {
-            if (c.toks.size() == pos_len && metal_lcp(c.toks, cached, pos_len) == pos_len) {
+            if (c.toks.size() == pos_len && metal_lcp(c.toks, cached, pos_len) == pos_len &&
+                metal_imgs_equal(c.imgs, c_imgs)) {
                 if (save_mtp && !c.has_mtp) metal_ckpt_save(eng, c, ss_, true);
+                if (pin_ckpt) c.pinned = true;
                 c.used = ++ck_clock;
                 return;
             }
         }
-        if (int(cks.size()) >= max_ckpts) {
-            size_t v = 0;
-            for (size_t i = 1; i < cks.size(); ++i) if (cks[i].used < cks[v].used) v = i;
-            cks.erase(cks.begin() + long(v));
-        }
+        while (int(cks.size()) >= max_ckpts) evict_one_ckpt();
         MetalCkpt c;
         c.toks.assign(cached.begin(), cached.begin() + long(pos_len));
+        c.imgs = std::move(c_imgs);
+        c.pinned = pin_ckpt;
         metal_ckpt_save(eng, c, ss_, save_mtp);
         c.used = ++ck_clock;
         cks.push_back(std::move(c));
@@ -5783,16 +5894,18 @@ static int run_serve_protocol(Engine& eng, uint32_t ctx, int eos_id, const std::
         if (!conv_on || int(cached.size()) < conv_min_tokens) return;
         const size_t len = cached.size();
         for (auto& pp : parked) {
-            if (pp->toks.size() == len && metal_lcp(pp->toks, cached, len) == len) {
+            if (pp->toks.size() == len && metal_lcp(pp->toks, cached, len) == len &&
+                metal_imgs_equal(pp->imgs, live_imgs)) {
                 pp->used = ++park_clock;
                 return;
             }
         }
         for (size_t i = 0; i < parked.size();) {
-            const bool strict_full = parked[i]->toks.size() < len &&
+            const bool imgs_ok = metal_imgs_match_live(parked[i]->imgs, live_imgs);
+            const bool strict_full = imgs_ok && parked[i]->toks.size() < len &&
                                      metal_lcp(parked[i]->toks, cached, parked[i]->toks.size()) == parked[i]->toks.size();
             const size_t plen = (parked[i]->prompt_len > 0) ? size_t(parked[i]->prompt_len) : 0;
-            const bool strict_prompt = plen > 0 && plen < len && plen <= parked[i]->toks.size() &&
+            const bool strict_prompt = imgs_ok && plen > 0 && plen < len && plen <= parked[i]->toks.size() &&
                                        metal_lcp(parked[i]->toks, cached, plen) == plen;
             if (parked[i].get() != protect && (strict_full || strict_prompt)) {
                 parked_bytes -= parked[i]->total_bytes();
@@ -5807,7 +5920,8 @@ static int run_serve_protocol(Engine& eng, uint32_t ctx, int eos_id, const std::
                     std::min(size_t([eng.HROWS length]), size_t(ss_.Tc) * 3072u * 4u) + std::min(size_t([eng.IDSM length]), size_t(ss_.Tc) * 4u);
         }
         for (const auto& c : cks) {
-            if (c.toks.size() <= len && metal_lcp(c.toks, cached, c.toks.size()) == c.toks.size()) need += c.total_bytes();
+            if (c.toks.size() <= len && metal_lcp(c.toks, cached, c.toks.size()) == c.toks.size() &&
+                metal_imgs_match_live(c.imgs, live_imgs)) need += c.total_bytes();
         }
         if (need > conv_cache_bytes) return;
         while (int(parked.size()) >= conv_cache_slots || parked_bytes + need > conv_cache_bytes) {
@@ -5823,7 +5937,7 @@ static int run_serve_protocol(Engine& eng, uint32_t ctx, int eos_id, const std::
         }
         const double tp0 = now_s();
         std::unique_ptr<MetalParkedConv> p(new MetalParkedConv());
-        const size_t pb = metal_park_save(eng, *p, cached, cks, ss_);
+        const size_t pb = metal_park_save(eng, *p, cached, live_imgs, cks, ss_);
         p->prompt_len = (live_prompt_len > 0 && size_t(live_prompt_len) <= len) ? live_prompt_len : int(len);
         p->used = ++park_clock;
         const size_t n_ck = p->ckpts.size();
@@ -5845,6 +5959,7 @@ static int run_serve_protocol(Engine& eng, uint32_t ctx, int eos_id, const std::
         ss >> max_new;
         SamplerCfg sc;
         int hold_n = -1, hold_id = -1;
+        long long req_pin = 0;
         bool prefill_only = false;
         std::vector<std::string> image_paths;
         std::string idstr;
@@ -5871,7 +5986,7 @@ static int run_serve_protocol(Engine& eng, uint32_t ctx, int eos_id, const std::
         };
         while (ss >> tok) {
             auto eq = tok.find('=');
-            if (eq == std::string::npos) { idstr = tok; break; }
+            if (eq == std::string::npos) { idstr = tok; continue; }
             const std::string k = tok.substr(0, eq), v = tok.substr(eq + 1);
             if (k == "temperature" || k == "temp") sc.temperature = atof(v.c_str());
             else if (k == "top_p") sc.top_p = atof(v.c_str());
@@ -5885,6 +6000,7 @@ static int run_serve_protocol(Engine& eng, uint32_t ctx, int eos_id, const std::
             else if (k == "prefill") prefill_only = atoi(v.c_str()) != 0;
             else if (k == "image") image_paths.push_back(pct_decode(v));
             else if (k == "hold") parse_hold(v, hold_n, hold_id);
+            else if (k == "pin") req_pin = atoll(v.c_str());
         }
         std::vector<int> ids;
         {
@@ -5902,35 +6018,119 @@ static int run_serve_protocol(Engine& eng, uint32_t ctx, int eos_id, const std::
         if (n == 0) { printf("ERR empty prompt\n"); fflush(stdout); continue; }
         if (n + 1 >= ctx) { printf("ERR prompt of %u tokens does not fit the %u-token context\n", n, ctx); fflush(stdout); continue; }
         max_new = std::min<int>(max_new, int(ctx) - int(n) - 1);
-        // #11505: encode any attached images on CPU via portable Pixtral encoder (with LRU cache + STOP cancellation)
-        std::vector<uint16_t> all_img_bf16;
-        std::vector<int> img_slot_of_pos;
+        // Hash image files upfront so prefix & conversation-cache matching works seamlessly for multimodal histories (#12886).
         const bool has_img = !image_paths.empty();
-        eng.img_patch_n = 0;
+        std::vector<uint64_t> req_img_h, req_img_b;
         if (has_img) {
             if (!eng.vis_ok) {
                 printf("ERR images_not_enabled (start with --vision PACK)\n");
                 fflush(stdout);
                 continue;
             }
+            req_img_h.assign(image_paths.size(), 0);
+            req_img_b.assign(image_paths.size(), 0);
+            for (size_t k = 0; k < image_paths.size(); ++k) {
+                if (!hash_file(image_paths[k], req_img_h[k], req_img_b[k])) {
+                    req_img_h[k] = 0;
+                    req_img_b[k] = 0;
+                }
+            }
+        }
+        // Prefix reuse (#11148, #12886): pick the longest matching state among live KV, in-session GDP checkpoints,
+        // and host-RAM parked conversations (including multimodal image histories, leaving >= 1 token for logits).
+        uint32_t reused = 0;
+        size_t live_match = 0;
+        if (prefix_cache && !cached.empty() && cached.size() < ids.size()) {
+            if (metal_lcp(cached, ids, cached.size()) == cached.size() &&
+                metal_imgs_prefix_match(live_imgs, req_img_h, req_img_b)) {
+                live_match = cached.size();
+            }
+        }
+        MetalCkpt* best_ck = nullptr;
+        MetalParkedConv* best_parked = nullptr;
+        const MetalCkpt* best_parked_ck = nullptr;
+        size_t best_parked_len = 0;
+        if (prefix_cache) {
+            for (auto& c : cks) {
+                const size_t pc = c.toks.size();
+                if (pc >= ids.size()) continue;
+                if (metal_lcp(c.toks, ids, pc) < pc) continue;
+                if (!metal_imgs_prefix_match(c.imgs, req_img_h, req_img_b)) continue;
+                if (!best_ck || pc > best_ck->toks.size()) best_ck = &c;
+            }
+            if (conv_on) {
+                for (auto& pp : parked) {
+                    if (pp->toks.size() < ids.size() && pp->toks.size() > best_parked_len &&
+                        metal_lcp(pp->toks, ids, pp->toks.size()) == pp->toks.size() &&
+                        metal_imgs_prefix_match(pp->imgs, req_img_h, req_img_b)) {
+                        best_parked = pp.get();
+                        best_parked_ck = nullptr;
+                        best_parked_len = pp->toks.size();
+                    }
+                    for (const auto& c : pp->ckpts) {
+                        const size_t pc = c.toks.size();
+                        if (pc >= ids.size() || pc < best_parked_len) continue;
+                        if (metal_lcp(c.toks, ids, pc) < pc) continue;
+                        if (!metal_imgs_prefix_match(c.imgs, req_img_h, req_img_b)) continue;
+                        // #11800: on an equal-length match for the same parked conversation, prefer an aligned end checkpoint carrying valid MTP state
+                        const bool eq_upgrade = (pc == best_parked_len && best_parked == pp.get() &&
+                                                 best_parked_ck == nullptr && c.has_mtp && c.ss.valid && c.ss.next == pc);
+                        if (pc > best_parked_len || eq_upgrade) {
+                            best_parked = pp.get();
+                            best_parked_ck = &c;
+                            best_parked_len = pc;
+                        }
+                    }
+                }
+            }
+        }
+        const size_t ck_len = best_ck ? best_ck->toks.size() : 0;
+        enum class ReuseKind { Cold, Live, ActiveCkpt, Parked };
+        ReuseKind rkind = ReuseKind::Cold;
+        size_t planned_reused = 0;
+        const std::vector<MetalImgSig>* matched_imgs_ptr = nullptr;
+        if (live_match > 0 && live_match >= ck_len && live_match >= best_parked_len) {
+            rkind = ReuseKind::Live;
+            planned_reused = live_match;
+            matched_imgs_ptr = &live_imgs;
+        } else if (best_ck && ck_len >= best_parked_len) {
+            rkind = ReuseKind::ActiveCkpt;
+            planned_reused = ck_len;
+            matched_imgs_ptr = &best_ck->imgs;
+        } else if (best_parked && best_parked_len > 0) {
+            rkind = ReuseKind::Parked;
+            planned_reused = best_parked_len;
+            matched_imgs_ptr = best_parked_ck ? &best_parked_ck->imgs : &best_parked->imgs;
+        }
+        // #11505 / #12886: encode ONLY trailing images not already inside the matched prefix before touching engine state.
+        std::vector<uint16_t> all_img_bf16;
+        std::vector<int> img_slot_of_pos;
+        std::vector<MetalImgSig> new_live_imgs;
+        bool has_new_img_tokens = false;
+        eng.img_patch_n = 0;
+        if (has_img) {
+            const size_t img_skip = matched_imgs_ptr ? matched_imgs_ptr->size() : 0;
+            if (matched_imgs_ptr) new_live_imgs = *matched_imgs_ptr;
             bool img_cancelled = false, img_failed = false;
             std::string img_err;
             auto cancel_cb = [&]() -> bool {
                 if (lq.take_stop()) { img_cancelled = true; return true; }
                 return img_cancelled;
             };
-            int total_img_toks = 0;
-            for (const auto& ipath : image_paths) {
+            int total_new_img_toks = 0;
+            for (size_t k = img_skip; k < image_paths.size(); ++k) {
                 if (cancel_cb()) break;
-                uint64_t fh = 0, fb = 0;
-                const bool have_h = hash_file(ipath, fh, fb);
+                const std::string& ipath = image_paths[k];
+                const uint64_t fh = req_img_h[k], fb = req_img_b[k];
+                const bool have_h = (fb > 0);
                 bool hit = false;
                 if (have_h) {
                     for (auto& ce : img_cache) {
                         if (ce.hash == fh && ce.bytes == fb) {
                             ce.used = ++img_cache_clock;
                             all_img_bf16.insert(all_img_bf16.end(), ce.emb.begin(), ce.emb.end());
-                            total_img_toks += ce.n_tokens;
+                            total_new_img_toks += ce.n_tokens;
+                            new_live_imgs.push_back(MetalImgSig{fh, fb, ce.n_tokens});
                             hit = true;
                             break;
                         }
@@ -5949,7 +6149,8 @@ static int run_serve_protocol(Engine& eng, uint32_t ctx, int eos_id, const std::
                     break;
                 }
                 const int n_tok = int(out_bf16.size() / 3072u);
-                total_img_toks += n_tok;
+                total_new_img_toks += n_tok;
+                new_live_imgs.push_back(MetalImgSig{fh, fb, n_tok});
                 all_img_bf16.insert(all_img_bf16.end(), out_bf16.begin(), out_bf16.end());
                 if (have_h && !out_bf16.empty()) {
                     const size_t eb = out_bf16.size() * sizeof(uint16_t);
@@ -5981,58 +6182,16 @@ static int run_serve_protocol(Engine& eng, uint32_t ctx, int eos_id, const std::
             }
             img_slot_of_pos.assign(n, -1);
             int cur_img_tok = 0;
-            for (uint32_t i = 0; i < n; ++i) {
+            for (uint32_t i = uint32_t(planned_reused); i < n; ++i) {
                 if (ids[i] == 10) img_slot_of_pos[i] = cur_img_tok++;
             }
-            if (cur_img_tok != total_img_toks) {
-                printf("ERR image_token_mismatch (prompt=%d encoded=%d)\n", cur_img_tok, total_img_toks);
+            if (cur_img_tok != total_new_img_toks) {
+                printf("ERR image_token_mismatch (prompt=%d encoded=%d)\n", cur_img_tok, total_new_img_toks);
                 fflush(stdout);
                 continue;
             }
+            has_new_img_tokens = (total_new_img_toks > 0);
         }
-        // Prefix reuse (#11148): pick the longest matching state among live KV, in-session GDP checkpoints,
-        // and host-RAM parked conversations (always leaving >= 1 token to prefill for logits).
-        uint32_t reused = 0;
-        size_t live_match = 0;
-        if (prefix_cache && !has_img && !cached.empty() && cached.size() < ids.size()) {
-            if (metal_lcp(cached, ids, cached.size()) == cached.size()) live_match = cached.size();
-        }
-        MetalCkpt* best_ck = nullptr;
-        MetalParkedConv* best_parked = nullptr;
-        const MetalCkpt* best_parked_ck = nullptr;
-        size_t best_parked_len = 0;
-        if (prefix_cache && !has_img) {
-            for (auto& c : cks) {
-                const size_t pc = c.toks.size();
-                if (pc >= ids.size()) continue;
-                if (metal_lcp(c.toks, ids, pc) < pc) continue;
-                if (!best_ck || pc > best_ck->toks.size()) best_ck = &c;
-            }
-            if (conv_on) {
-                for (auto& pp : parked) {
-                    if (pp->toks.size() < ids.size() && pp->toks.size() > best_parked_len &&
-                        metal_lcp(pp->toks, ids, pp->toks.size()) == pp->toks.size()) {
-                        best_parked = pp.get();
-                        best_parked_ck = nullptr;
-                        best_parked_len = pp->toks.size();
-                    }
-                    for (const auto& c : pp->ckpts) {
-                        const size_t pc = c.toks.size();
-                        if (pc >= ids.size() || pc < best_parked_len) continue;
-                        if (metal_lcp(c.toks, ids, pc) < pc) continue;
-                        // #11800: on an equal-length match for the same parked conversation, prefer an aligned end checkpoint carrying valid MTP state
-                        const bool eq_upgrade = (pc == best_parked_len && best_parked == pp.get() &&
-                                                 best_parked_ck == nullptr && c.has_mtp && c.ss.valid && c.ss.next == pc);
-                        if (pc > best_parked_len || eq_upgrade) {
-                            best_parked = pp.get();
-                            best_parked_ck = &c;
-                            best_parked_len = pc;
-                        }
-                    }
-                }
-            }
-        }
-        const size_t ck_len = best_ck ? best_ck->toks.size() : 0;
         const bool greedy = sc.temperature <= 0.0;
         static const bool prefix_debug = getenv("NC_PREFIX_DEBUG") != nullptr && atoi(getenv("NC_PREFIX_DEBUG")) != 0;
         if (prefix_debug) {
@@ -6042,60 +6201,71 @@ static int run_serve_protocol(Engine& eng, uint32_t ctx, int eos_id, const std::
                 for (const auto& pp : parked) parked_lcp = std::max(parked_lcp, metal_lcp(pp->toks, ids, ids.size()));
             }
             const char* sel = "cold";
-            size_t sel_len = 0;
+            size_t sel_len = planned_reused;
             const char* has_mtp_str = "n/a";
-            if (live_match > 0 && live_match >= ck_len && live_match >= best_parked_len) {
-                sel = "live"; sel_len = live_match;
+            if (rkind == ReuseKind::Live) {
+                sel = "live";
                 has_mtp_str = (ss_.valid && ss_.next == live_match) ? "1" : "0";
-            } else if (best_ck && ck_len >= best_parked_len) {
-                sel = "active-ckpt"; sel_len = ck_len;
+            } else if (rkind == ReuseKind::ActiveCkpt) {
+                sel = "active-ckpt";
                 has_mtp_str = best_ck->has_mtp ? "1" : "0";
-            } else if (best_parked && best_parked_len > 0) {
-                sel = best_parked_ck ? "parked-ckpt" : "parked"; sel_len = best_parked_len;
+            } else if (rkind == ReuseKind::Parked) {
+                sel = best_parked_ck ? "parked-ckpt" : "parked";
                 has_mtp_str = best_parked_ck ? (best_parked_ck->has_mtp ? "1" : "0") : (best_parked->live_has_mtp ? "1" : "0");
             }
-            fprintf(stderr, "[metal] prefix-debug: prefix_cache=%d conv_on=%d ids=%zu cached=%zu live_lcp=%zu parked_lcp=%zu active_ckpt=%zu best_parked=%zu selected=%s reused=%zu ckpt_has_mtp=%s\n",
-                    prefix_cache ? 1 : 0, conv_on ? 1 : 0, ids.size(), cached.size(), live_lcp, parked_lcp, ck_len, best_parked_len, sel, sel_len, has_mtp_str);
+            fprintf(stderr, "[metal] prefix-debug: prefix_cache=%d conv_on=%d ids=%zu cached=%zu live_lcp=%zu parked_lcp=%zu active_ckpt=%zu best_parked=%zu imgs=%zu/%zu pin=%lld selected=%s reused=%zu ckpt_has_mtp=%s\n",
+                    prefix_cache ? 1 : 0, conv_on ? 1 : 0, ids.size(), cached.size(), live_lcp, parked_lcp, ck_len, best_parked_len,
+                    image_paths.size(), live_imgs.size(), req_pin, sel, sel_len, has_mtp_str);
         }
-        if (live_match > 0 && live_match >= ck_len && live_match >= best_parked_len) {
+        if (rkind == ReuseKind::Live) {
             reused = uint32_t(live_match);
-        } else if (best_ck && ck_len >= best_parked_len) {
+        } else if (rkind == ReuseKind::ActiveCkpt) {
             if (conv_on && cached.size() > ck_len && int(cached.size() - metal_lcp(cached, ids, cached.size())) >= conv_min_tokens)
                 park_live();
             metal_ckpt_restore(eng, *best_ck, ss_);
             reused = uint32_t(ck_len);
             best_ck->used = ++ck_clock;
             cached.resize(reused);
+            live_imgs = best_ck->imgs;
             prune();
-        } else if (best_parked && best_parked_len > 0) {
+        } else if (rkind == ReuseKind::Parked) {
             best_parked->used = ++park_clock;
             park_live(best_parked);
             const double tr0 = now_s();
             const size_t cp_bytes = metal_park_restore(eng, *best_parked, best_parked_ck, ss_);
             reused = uint32_t(best_parked_len);
             cached.assign(best_parked->toks.begin(), best_parked->toks.begin() + long(reused));
+            live_imgs = best_parked_ck ? best_parked_ck->imgs : best_parked->imgs;
             cks.clear();
             for (const auto& c : best_parked->ckpts) {
-                if (c.toks.size() <= reused && metal_lcp(c.toks, cached, c.toks.size()) == c.toks.size()) {
+                if (c.toks.size() <= reused && metal_lcp(c.toks, cached, c.toks.size()) == c.toks.size() &&
+                    metal_imgs_match_live(c.imgs, live_imgs)) {
                     MetalCkpt copy = c;
                     copy.used = ++ck_clock;
                     cks.push_back(std::move(copy));
                 }
             }
-            while (int(cks.size()) > max_ckpts) {
-                size_t v = 0;
-                for (size_t i = 1; i < cks.size(); ++i) if (cks[i].toks.size() < cks[v].toks.size()) v = i;
-                cks.erase(cks.begin() + long(v));
-            }
+            while (int(cks.size()) > max_ckpts) evict_one_ckpt();
             fprintf(stderr, "[metal] conv-cache: restored %u tokens (%.1f MiB) in %.1f ms\n",
                     reused, cp_bytes / 1048576.0, (now_s() - tr0) * 1000.0);
         } else {
             park_live();
-            eng.reset();
+            // #12886: size KV directly for the incoming prompt `n` instead of shrinking to 16,384 and immediately
+            // growing 4x back to 196,608 on every cold request.
+            eng.reset_for(n);
             cached.clear();
+            live_imgs.clear();
             cks.clear();
             live_prompt_len = 0;
             ss_.valid = false;
+        }
+        if (has_img) live_imgs = std::move(new_live_imgs);
+        // #12886: pre-size KV capacity ONCE for the full known prompt length `n` (single blit if growing, zero
+        // repeated doubling copies during the 4K prefill loop).
+        if (!eng.ensure_kv_capacity(n, reused)) {
+            printf("ERR kv_oom\n");
+            fflush(stdout);
+            continue;
         }
         // Speculative drafting: enabled for both greedy (T=0) and sampled (T>0, Target Direct Sample Match) when
         // context has verify-window headroom. If reused > 0 and MTP state was invalidated (e.g., prior turn ended
@@ -6138,6 +6308,12 @@ static int run_serve_protocol(Engine& eng, uint32_t ctx, int eos_id, const std::
             eng.run_cb([&]() { eng.encode_mtp(ss_.Tc, ss_.Lm, eng.HROWS, 0, true); });
         }
         live_prompt_len = int(n);
+        const uint32_t pin_pos = (prefix_cache && req_pin >= 16 && req_pin < (long long)n) ? uint32_t(req_pin) : 0u;
+        if (pin_pos > 0u && pin_pos <= reused) {
+            for (auto& c : cks) {
+                if (c.toks.size() == pin_pos) c.pinned = true;
+            }
+        }
         uint32_t pre_tail = 0;
         if (prefix_cache && n >= 18) {
             uint32_t pt = n;
@@ -6147,13 +6323,14 @@ static int run_serve_protocol(Engine& eng, uint32_t ctx, int eos_id, const std::
         }
         while (pos < n) {
             uint32_t T = std::min<uint32_t>(n - pos, eng.TMAX);
+            if (pin_pos > pos && pos + T > pin_pos) T = pin_pos - pos;
             if (pre_tail > pos && pos + T > pre_tail) T = pre_tail - pos;
             if (prefix_cache) {
                 const uint32_t to4k = 4096u - (pos % 4096u);
                 if (to4k < T) T = to4k;
             }
             memcpy([eng.IDS contents], ids.data() + pos, T * 4);
-            if (has_img) {
+            if (has_new_img_tokens) {
                 std::vector<float> patch_embs;
                 std::vector<uint32_t> patch_rows;
                 for (uint32_t r = 0; r < T; ++r) {
@@ -6171,7 +6348,8 @@ static int run_serve_protocol(Engine& eng, uint32_t ctx, int eos_id, const std::
                 eng.img_patch_n = 0;
             }
             const bool last = (pos + T == n);
-            const bool ckpt_here = prefix_cache && !last && (((pos + T) % 4096u == 0u) || (pre_tail > 0u && pos + T == pre_tail));
+            const bool is_pin = (pin_pos > 0u && pos + T == pin_pos);
+            const bool ckpt_here = prefix_cache && !last && (((pos + T) % 4096u == 0u) || is_pin || (pre_tail > 0u && pos + T == pre_tail));
             const bool ckpt_mtp_ok = use_spec && ckpt_here && (pos + T - 1u >= first_cell);
             const bool split_pair = last || ckpt_mtp_ok;
             const uint32_t chunk_end = split_pair ? (pos + T - 1u) : (pos + T);
@@ -6199,12 +6377,12 @@ static int run_serve_protocol(Engine& eng, uint32_t ctx, int eos_id, const std::
                     ss_.Lm = pos - 1u;
                     ss_.Tc = 1u;
                     ss_.next = pos;
-                    add_ckpt(pos, true);
+                    add_ckpt(pos, true, is_pin);
                     // Feed the held boundary pair (ids[pos], HROWS[0]) so prefill continues with complete MTP cache
                     ((int*)[eng.IDSM contents])[0] = ids[pos];
                     eng.run_cb([&]() { eng.encode_mtp(1u, pos - 1u, eng.HROWS, 0, true); });
                 } else {
-                    add_ckpt(pos, false);
+                    add_ckpt(pos, false, is_pin);
                 }
             }
             const double el = now_s() - t0;

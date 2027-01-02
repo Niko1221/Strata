@@ -9,7 +9,12 @@
 
 #include <cstddef>
 #include <cstdint>
+#ifdef STRATA_Q4_LITE
+#include <cstdlib>
+#endif
 #include <vector>
+#include <unordered_map>
+#include <utility>
 
 namespace strata::core {
 
@@ -58,12 +63,81 @@ inline bool resident_reset_plan(const std::vector<int32_t>& current, const std::
     return true;
 }
 
+// RAM completeness is about weights, not the number of registered host bytes.
+inline bool resident_reset_complete(const std::vector<int32_t>& gpu, const std::vector<uint8_t>& ram) {
+    if (gpu.size() != ram.size() || gpu.empty()) return false;
+    for (size_t i = 0; i < gpu.size(); ++i)
+        if (gpu[i] < 0 && !ram[i]) return false;
+    return true;
+}
+
+// The exchange path keeps the mirror status of each GPU slot. Validate that
+// the resulting RAM membership is the saved membership before any transfer.
+inline bool resident_reset_matches_ram(const std::vector<ResidentResetSwap>& moves,
+                                       std::vector<uint8_t> current, const std::vector<uint8_t>& snapshot,
+                                       int64_t n_expert) {
+    if (n_expert <= 0 || current.size() != snapshot.size()) return false;
+    for (const auto& m : moves) {
+        const size_t base = size_t(m.layer) * size_t(n_expert);
+        std::swap(current[base + m.incoming], current[base + m.outgoing]);
+    }
+    return current == snapshot;
+}
+
+// Restore the exact RAM offsets for a partially covered, non-rotating copy.
+// Move already-resident weights first, then read only missing target weights.
+// Every move stays within a layer (identical blob size). No read is needed for
+// a cyclic permutation of resident slots.
+struct ResidentRamMove {
+    int32_t layer, incoming, outgoing;
+    bool from_ram;
+};
+inline constexpr uint64_t kResetNoRam = UINT64_MAX;
+inline bool resident_ram_reset_plan(const std::vector<uint64_t>& current,
+                                    const std::vector<uint64_t>& snapshot, int64_t n_expert,
+                                    std::vector<ResidentRamMove>& moves) {
+    moves.clear();
+    if (n_expert <= 0 || current.empty() || current.size() != snapshot.size() ||
+        current.size() > INT32_MAX || current.size() % size_t(n_expert)) return false;
+    if (current == snapshot) return true;
+    std::unordered_map<uint64_t, size_t> owner;
+    owner.reserve(current.size());
+    size_t targets = 0;
+    for (size_t i = 0; i < current.size(); ++i)
+        if (current[i] != kResetNoRam && !owner.emplace(current[i], i).second) return false;
+    for (size_t i = 0; i < snapshot.size(); ++i) {
+        if (snapshot[i] == kResetNoRam) continue;
+        ++targets;
+        const auto it = owner.find(snapshot[i]);
+        if (it == owner.end() || it->second / n_expert != i / n_expert) return false;
+    }
+    if (targets != owner.size()) return false;
+    auto live = current;
+    std::vector<ResidentRamMove> plan;
+    for (bool from_ram : {true, false}) {
+        for (size_t i = 0; i < live.size(); ++i) {
+            if (snapshot[i] == kResetNoRam || live[i] == snapshot[i] ||
+                (live[i] != kResetNoRam) != from_ram) continue;
+            const size_t out = owner.at(snapshot[i]);
+            // During the second pass all resident targets have already landed.
+            if (snapshot[out] == live[out]) return false;
+            plan.push_back({int32_t(i / n_expert), int32_t(i % n_expert), int32_t(out % n_expert), from_ram});
+            if (from_ram) owner[live[i]] = out;
+            owner[snapshot[i]] = i;
+            std::swap(live[i], live[out]);
+        }
+    }
+    if (live != snapshot) return false;
+    moves.swap(plan);
+    return true;
+}
+
 // The caller quiesces adaptive work and validates the slots before starting.
 // Use a single existing exchange buffer. Only the expert without a mirror
 // needs to come back to RAM. Two GPU-only experts need one on-device copy.
-template<class Source, class Download, class Upload, class DeviceCopy>
+template<class Source, class Download, class Upload, class DeviceCopy, class Finish>
 inline bool resident_reset_swap(const ResidentResetSwap& s, Source& src,
-                                Download download, Upload upload, DeviceCopy copy) {
+                                Download download, Upload upload, DeviceCopy copy, Finish finish) {
     const auto* in = src.resident_blob(s.layer, s.incoming);
     const auto* out = src.resident_blob(s.layer, s.outgoing);
     if (!in && s.from < 0) return false;
@@ -75,6 +149,9 @@ inline bool resident_reset_swap(const ResidentResetSwap& s, Source& src,
         return false;
     }
     if (s.from >= 0 && !upload(s.from, out ? out : tmp)) return false;
+    // Queued transfers must finish before the exchange buffer or an input
+    // RAM slot is reused. Blocking callers can supply a no-op fence.
+    if (!finish()) return false;
     if (bool(in) == bool(out)) return true;
     const int32_t give = in ? s.incoming : s.outgoing;
     const int32_t take = in ? s.outgoing : s.incoming;
@@ -86,6 +163,17 @@ struct TierResetFill {
     int32_t layer;   ///< the snapshot's (layer, expert) that lived in that slot
     int32_t expert;
 };
+
+#ifdef STRATA_Q4_LITE
+/// Whether a new request starts with the reset.  `reset` is STRATA_Q4_TIER_RESET: a value decides, 0 is
+/// off.  Unset or empty, the reset follows `spec_fixed` (STRATA_SPEC_FIXED), the setting of someone who asks
+/// for answers that repeat (the repeatable modes set it).  Everyone else keeps the shorter prompt time;
+/// equal greedy requests can then differ, as they did before the reset existed.
+inline bool tier_reset_wanted(const char* reset, const char* spec_fixed) {
+    if (reset != nullptr && reset[0] != '\0') return std::atoi(reset) != 0;
+    return spec_fixed != nullptr && spec_fixed[0] == '1';   // as spec/draft_policy.cpp reads it
+}
+#endif
 
 /// The slots that must be refilled with the snapshot's expert: every (layer, expert) that was
 /// resident in `snap` and is now away from its snapshot slot (evicted, swapped for another expert,
@@ -100,6 +188,30 @@ inline bool tier_reset_plan(const std::vector<int32_t>& cur, const std::vector<i
         fills.push_back(TierResetFill{snap[i], (int32_t) (i / (size_t) n_expert), (int32_t) (i % (size_t) n_expert)});
     }
     return !fills.empty();
+}
+
+enum class TierResetResult { complete, rolled_back, unrecoverable };
+
+/// A failed blocking copy may already have modified its destination. Recover every
+/// attempted slot still named by the current map, including the failing slot.
+/// Look up previous owners only on failure. No extra storage or copies on success.
+template<class Copy>
+inline TierResetResult tier_reset_refill(const std::vector<TierResetFill>& fills,
+                                         const std::vector<int32_t>& current, int64_t n_expert, Copy copy) {
+    for (size_t i = 0; i < fills.size(); ++i) {
+        if (copy(fills[i])) continue;
+        for (size_t j = 0; j <= i; ++j) {
+            const int32_t slot = fills[j].slot;
+            for (size_t id = 0; id < current.size(); ++id) {
+                if (current[id] != slot) continue;
+                const TierResetFill old{slot, (int32_t) (id / n_expert), (int32_t) (id % n_expert)};
+                if (!copy(old)) return TierResetResult::unrecoverable;
+                break;
+            }
+        }
+        return TierResetResult::rolled_back;
+    }
+    return TierResetResult::complete;
 }
 
 }  // namespace strata::core

@@ -17,7 +17,7 @@ __global__ void __launch_bounds__(256) k_r9700_transpose_rel_proj_f16(
     const float* __restrict__ rel_proj_src,   // [d_rel, rel_extent]
     half_t* __restrict__ rel_proj_t_dst,      // [rel_extent, 16]
     int d_rel, int rel_extent) {
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1201__)
+#if defined(__HIP_DEVICE_COMPILE__) && INK_GFX12
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     const int tot = rel_extent * 16;
     if (idx >= tot) return;
@@ -52,7 +52,7 @@ __global__ void __launch_bounds__(128) k_r9700_qrkv_norm_chunk(
     int base_pos, bool apply_tau,
     float qk_clip, float rel_clip, float rms_eps,
     int M, int n_head, int n_kv, int head_dim, int d_rel) {
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1201__)
+#if defined(__HIP_DEVICE_COMPILE__) && INK_GFX12
     const int bx = blockIdx.x;
     const int m = blockIdx.y;
     if (m >= M) return;
@@ -152,7 +152,7 @@ __global__ void __launch_bounds__(256) k_r9700_kv_commit_chunk_tail(
     float* __restrict__ k_scales,
     float* __restrict__ v_scales,
     int elems, int swa_ring) {
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1201__)
+#if defined(__HIP_DEVICE_COMPILE__) && INK_GFX12
     const int m = start_m + blockIdx.x;
     if (m >= M) return;
     const int tid = threadIdx.x;
@@ -246,7 +246,7 @@ __global__ void __launch_bounds__(128, 2) k_r9700_flash_swa_gqa_prefill_fused(
     const half_t* __restrict__ v_chunk_f16,     // [M, n_kv_heads * 128] contiguous intra-chunk V
     float* __restrict__ O_out,
     int M, int n_q_heads, int n_kv_heads, int swa_window, int swa_ring, int max_rel) {
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1201__) && INK_HAS_WMMA
+#if defined(__HIP_DEVICE_COMPILE__) && INK_GFX12 && INK_HAS_WMMA
     constexpr int BQ = 64, BK = 64, HD = 128;
     constexpr int LDK = HD + 8;   // 136 -> 64 * 136 * 2 = 17,408 B
     constexpr int LDV = BK + 8;   //  72 -> 128 * 72 * 2 = 18,432 B
@@ -665,7 +665,7 @@ __global__ void __launch_bounds__(256) k_r9700_logits_topk128(
     int32_t* __restrict__ out_idx,          // [n_rows, 128]
     uint8_t* __restrict__ out_finite,       // [n_rows]
     int n_rows, int V) {
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1201__)
+#if defined(__HIP_DEVICE_COMPILE__) && INK_GFX12
     const int row = blockIdx.x;
     if (row >= n_rows) return;
     const int tid = threadIdx.x;
@@ -716,6 +716,7 @@ __global__ void __launch_bounds__(256) k_r9700_logits_topk128(
     __shared__ float s_wmax[8];
     __shared__ int32_t s_wid[8];
     __shared__ int32_t s_wpos[8];
+    __shared__ int32_t s_win;
 
 #pragma unroll
     for (int k = 0; k < kLoc; ++k) {
@@ -751,10 +752,10 @@ __global__ void __launch_bounds__(256) k_r9700_logits_topk128(
             }
             out_val[static_cast<size_t>(row) * 128 + out_k] = gv;
             out_idx[static_cast<size_t>(row) * 128 + out_k] = gi;
-            s_wpos[0] = gp;
+            s_win = gp;
         }
         __syncthreads();
-        if (tid == s_wpos[0]) ++cur_k;
+        if (tid == s_win) ++cur_k;
     }
     if (tid == 0) out_finite[row] = static_cast<uint8_t>(s_fin != 0 ? 1 : 0);
 #else
