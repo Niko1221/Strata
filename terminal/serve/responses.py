@@ -195,8 +195,9 @@ def _agent_message(item, param) -> str:
     return f"Message from {author} to {recipient}:\n{body}"
 
 
-def input_messages(req: dict) -> list[dict]:
-    """`instructions` + `input` -> the chat template's messages."""
+def input_messages(req: dict, found_listed: bool = False) -> list[dict]:
+    """`instructions` + `input` -> the chat template's messages.  `found_listed`: the tools a search found are in the
+    template's tool list (found_tool_list), so the search's result only names them."""
     messages = []
     instructions = req.get("instructions")
     if instructions not in (None, ""):
@@ -334,7 +335,7 @@ def input_messages(req: dict) -> list[dict]:
     for m in messages:
         found = m.pop("_found", None)
         if found is not None:
-            m["content"] = _found_declarations(*found, searched)
+            m["content"] = _found_declarations(*found, searched, found_listed)
     # leading system/developer messages (Codex: instructions, then its developer message) become one system message
     # at the start; later ones become user messages in place, as on the chat path
     lead = 0
@@ -469,16 +470,16 @@ def request_tools(req: dict):
     return tools or None, names, skipped
 
 
-def _found_tools(item, param):
+def _found_tools(item, param, *, listed=False):
     """A `tool_search_output` item -> (the declarations of the tools it found, their names, {namespace: its
     description})."""
     tools, names, ns_descriptions = [], {}, {}
     found = item.get("tools")
-    _declare_tools(found if isinstance(found, list) else [], param + ".tools", tools, names, [], ns_descriptions)
+    _declare_tools(found if isinstance(found, list) else [], param + ".tools", tools, names, [], None if listed else ns_descriptions)
     return tools, names, ns_descriptions
 
 
-def _found_declarations(item, param, searched: set) -> str:
+def _found_declarations(item, param, searched: set, listed: bool = False) -> str:
     """A tool search's result as the model reads it, at the place the search answered: the tools no earlier search
     declared, as the template declares tools (one JSON object per line in <tools>), each namespace's description said
     once in the conversation, before its first tools.  A tool found again is only named.  `searched` holds what
@@ -486,6 +487,8 @@ def _found_declarations(item, param, searched: set) -> str:
     tools, _, ns_descriptions = _found_tools(item, param)
     if not tools:
         return "No tools matched this search."
+    if listed:
+        return "These functions can be called from now on: " + ", ".join(dict.fromkeys(t["name"] for t in tools))
     new = [t for t in tools if t["name"] not in searched]
     again = [t["name"] for t in tools if t["name"] in searched]
     searched.update(t["name"] for t in new)
@@ -504,21 +507,32 @@ def _found_declarations(item, param, searched: set) -> str:
     return "\n".join(parts)
 
 
-def client_found_tools(req: dict):
+def client_found_tools(req: dict, *, listed=False):
     """#4621: the request-scoped list of the tools Codex's client-side tool searches found in this request's input
     (`tool_search_output` items) -> (declarations in request_tools' template form, {template name: (namespace, name,
     kind)} as request_tools' `names`).  A tool found twice is listed once; a request with no search returns ([], {}).
-    The prompt has them where each search answered (input_messages), never in its tool list: adding them there would
-    change the prompt's start and drop the conversation cache with every search.  Whether the tool-call parser and the
-    response accept these names is decided where the request's tools and names reach them (serve/server.py's
-    /v1/responses handler, after the prompt is made): that eligibility change is separate (ENG-SERVE)."""
+    For listed tools the namespace description belongs on the declaration, as for request tools. Otherwise the
+    search result carries it once and the parser receives the declarations after rendering."""
     tools, names = [], {}
     for i, item in enumerate(req.get("input") if isinstance(req.get("input"), list) else []):
         if isinstance(item, dict) and item.get("type") == "tool_search_output":
-            found, found_names, _ = _found_tools(item, f"input[{i}]")
+            found, found_names, _ = _found_tools(item, f"input[{i}]", listed=listed)
             tools += [t for t in found if t["name"] not in names]   # a tool found twice is declared once
             names = {**found_names, **names}
     return tools, names
+
+
+def found_tool_list(tools, req: dict):
+    """A model that calls only the functions in its template's tool list (Qwen4 does not call one that appears in a
+    tool result: it writes `exec_command` instead) gets what the client's searches found there too, after the
+    request's own tools, in the order they were found -> (tools, {template name: (namespace, name, kind)})."""
+    found, found_names = client_found_tools(req, listed=True)
+    if tools is None or not found:
+        return tools, {}
+    # Within one output _declare keeps the last mapping for a flat name. Keep its matching schema too.
+    declared = {t["name"] for t in tools}
+    unique = {t["name"]: t for t in found}
+    return tools + [t for name, t in unique.items() if name not in declared], found_names
 
 
 def _turn_body(req: dict):

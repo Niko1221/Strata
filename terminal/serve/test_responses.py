@@ -23,7 +23,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from serve import frontend, responses  # noqa: E402
 from serve.frontend import ChatTemplate, Event, ToolCall  # noqa: E402
 from serve.responses import (Assembler, ENCRYPTED_PREFIX, ResponsesError, collect, input_messages, prompt_made,  # noqa: E402
-                             prompt_tools, request_tools, client_found_tools, template_kwargs, text_format,
+                             prompt_tools, request_tools, client_found_tools, found_tool_list, template_kwargs, text_format,
                              thread_title_events)
 from serve.server import ByteTokenizer, MockEngine, Service, serve  # noqa: E402
 
@@ -181,6 +181,29 @@ class Parsing(unittest.TestCase):
                                                                                                   "function")}))
         empty = input_messages({"input": [{**FOUND, "tools": []}]})
         self.assertEqual(empty[0]["content"], "No tools matched this search.")
+
+    def test_found_tools_join_the_tool_list_for_a_model_that_calls_only_listed_tools(self):
+        """Qwen4 wrote `exec_command` instead of a function it had only read in a tool result: its finds go in the
+        tool list (after the request's own tools) and the search's result only names them."""
+        call = {"type": "tool_search_call", "call_id": "s1", "execution": "client", "arguments": {"query": "files"}}
+        req = {"tools": [*TOOLS, SEARCH_TOOL], "input": [{"role": "user", "content": "go"}, call, FOUND]}
+        tools, names, _ = request_tools(req)
+        listed, found_names = found_tool_list(tools, req)
+        self.assertEqual([t["name"] for t in listed], ["exec_command", "tool_search", "mcp__fs.read"])
+        self.assertEqual(found_names, {"mcp__fs.read": ("mcp__fs", "read", "function")})
+        self.assertEqual(input_messages(req, found_listed=True)[-1]["content"],
+                         "These functions can be called from now on: mcp__fs.read")
+        self.assertEqual(found_tool_list(tools, {"input": "hi"}), (tools, {}))
+        self.assertEqual(found_tool_list(None, req), (None, {}))
+
+    def test_listed_search_keeps_namespace_context_and_one_schema_per_name(self):
+        duplicate = {**FOUND, "tools": FOUND["tools"] * 2}
+        req = {"tools": [SEARCH_TOOL], "input": [duplicate, {**FOUND, "call_id": "s2"}]}
+        listed, names = found_tool_list(request_tools(req)[0], req)
+        self.assertEqual([t["name"] for t in listed], ["tool_search", "mcp__fs.read"])
+        self.assertEqual(listed[-1]["description"], "Files.")
+        self.assertEqual(names["mcp__fs.read"], ("mcp__fs", "read", "function"))
+        self.assertEqual(input_messages(req, found_listed=True)[0]["content"].count("mcp__fs.read"), 1)
 
     def test_a_namespace_is_described_once_and_a_tool_found_again_is_only_named(self):
         """Two searches of one turn find the same namespace: its description is said once, before its tools, and the
@@ -520,6 +543,15 @@ class Server(unittest.TestCase):
 
 
 class OverHttp(Server):
+    def test_qwen4_without_a_tool_list_keeps_the_search_result_in_history(self):
+        self.svc.family = "qwen4"
+        call = {"type": "tool_search_call", "call_id": "s1", "execution": "client", "arguments": {"query": "files"}}
+        status, _ = self.post({"model": "m", "input": [{"role": "user", "content": "go"}, call, FOUND]})
+        self.assertEqual(status, 200)
+        prompt = self.tok.decode(self.engine.last_prompt)
+        self.assertIn("mcp__fs: Files.", prompt)
+        self.assertIn('"name": "mcp__fs.read"', prompt)
+
     def test_non_streaming_text_with_reasoning(self):
         code, r = self.post({"model": "m", "input": "hi", "store": False})
         self.assertEqual(code, 200)
