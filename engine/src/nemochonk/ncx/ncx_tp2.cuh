@@ -284,10 +284,12 @@ public:
                 cudaFree(d_peer_flag_[r]); d_peer_flag_[r] = nullptr;
                 cudaFree(d_seq_[r]); d_seq_[r] = nullptr;
                 cudaFree(d_bulk_peer_[r]); d_bulk_peer_[r] = nullptr;
+                cudaFree(d_bulk_peer2_[r]); d_bulk_peer2_[r] = nullptr;
             }
             if (h_box_[r]) { cudaFreeHost(h_box_[r]); h_box_[r] = nullptr; }
             if (h_flag_[r]) { cudaFreeHost(h_flag_[r]); h_flag_[r] = nullptr; }
             if (h_bulk_[r]) { cudaFreeHost(h_bulk_[r]); h_bulk_[r] = nullptr; }
+            if (h_bulk2_[r]) { cudaFreeHost(h_bulk2_[r]); h_bulk2_[r] = nullptr; }
         }
         if (h_status_) { cudaFreeHost(h_status_); h_status_ = nullptr; }
         inited_ = false;
@@ -323,7 +325,8 @@ public:
         for (int r = 0; r < 2; ++r) {
             if (cudaHostAlloc((void**)&h_box_[r], box_bytes, cudaHostAllocPortable | cudaHostAllocMapped) != cudaSuccess ||
                 cudaHostAlloc((void**)&h_flag_[r], flag_bytes, cudaHostAllocPortable | cudaHostAllocMapped) != cudaSuccess ||
-                cudaHostAlloc((void**)&h_bulk_[r], bulk_bytes, cudaHostAllocPortable) != cudaSuccess) {
+                cudaHostAlloc((void**)&h_bulk_[r], bulk_bytes, cudaHostAllocPortable) != cudaSuccess ||
+                cudaHostAlloc((void**)&h_bulk2_[r], bulk_bytes, cudaHostAllocPortable) != cudaSuccess) {
                 return fail("tp2: cudaHostAlloc mailbox/bulk failed");
             }
             std::memset(h_box_[r], 0, box_bytes);
@@ -339,7 +342,8 @@ public:
             timeout_cycles_[r] = (uint64_t)clock_khz * 10000ull;  // ~10 seconds watchdog
             if (cudaMalloc(&d_seq_[r], seq_bytes) != cudaSuccess ||
                 cudaMemset(d_seq_[r], 0, seq_bytes) != cudaSuccess ||
-                cudaMalloc(&d_bulk_peer_[r], bulk_bytes) != cudaSuccess) {
+                cudaMalloc(&d_bulk_peer_[r], bulk_bytes) != cudaSuccess ||
+                cudaMalloc(&d_bulk_peer2_[r], bulk_bytes) != cudaSuccess) {
                 return fail("tp2: cudaMalloc d_seq/d_bulk_peer failed");
             }
         }
@@ -458,8 +462,58 @@ public:
             if (rank == 0) ar_dual_calls_.fetch_add(1, std::memory_order_relaxed);
             return;
         }
-        allreduce_f32_bulk_to_bf16(rank, d_a, d_out_a, T, cols_a, st);
-        allreduce_f32_bulk_to_bf16(rank, d_b, d_out_b, T, cols_b, st);
+        allreduce_f32_dual_bulk_to_bf16(rank, d_a, d_out_a, cols_a, d_b, d_out_b, cols_b, T, st);
+    }
+
+    // Bulk prefill dual AllReduce (T > 32): exchange mixer + routed partials in ONE pair of barriers
+    // (instead of two sequential bulk allreduces), halving stream syncs/barriers for the fused ShortcutMoE pair.
+    void allreduce_f32_dual_bulk_to_bf16(int rank,
+                                         const float* d_a, __nv_bfloat16* d_out_a, int cols_a,
+                                         const float* d_b, __nv_bfloat16* d_out_b, int cols_b,
+                                         int T, cudaStream_t st) {
+        const int maxc = std::max(cols_a, cols_b);
+        const size_t rows_per = std::max<size_t>(1, bulk_cap_floats_ / (size_t)std::max(1, maxc));
+        const size_t step = std::min<size_t>((size_t)T, rows_per);
+        for (size_t r0 = 0; r0 < (size_t)T; r0 += step) {
+            const int rows = (int)std::min<size_t>(step, (size_t)T - r0);
+            const size_t na = (size_t)rows * (size_t)cols_a;
+            const size_t nb = (size_t)rows * (size_t)cols_b;
+            const size_t ba = na * sizeof(float), bb = nb * sizeof(float);
+            const float* a_in = d_a + r0 * (size_t)cols_a;
+            const float* b_in = d_b + r0 * (size_t)cols_b;
+            __nv_bfloat16* a_out = d_out_a + r0 * (size_t)cols_a;
+            __nv_bfloat16* b_out = d_out_b + r0 * (size_t)cols_b;
+            if (transport_ == Tp2Transport::kPeer) {
+                bulk_in_ptr_[rank] = a_in;
+                bulk_in_ptr2_[rank] = b_in;
+                cudaStreamSynchronize(st);
+                bulk_barrier();
+                cudaMemcpyPeerAsync(d_bulk_peer_[rank], dev_[rank], bulk_in_ptr_[1 - rank], dev_[1 - rank], ba, st);
+                cudaMemcpyPeerAsync(d_bulk_peer2_[rank], dev_[rank], bulk_in_ptr2_[1 - rank], dev_[1 - rank], bb, st);
+                const size_t n4a = na >> 2, n4b = nb >> 2;
+                tp2_detail::k_tp2_add_f32_to_bf16<<<(unsigned)((n4a + 255) / 256), 256, 0, st>>>(
+                    a_in, d_bulk_peer_[rank], a_out, n4a);
+                tp2_detail::k_tp2_add_f32_to_bf16<<<(unsigned)((n4b + 255) / 256), 256, 0, st>>>(
+                    b_in, d_bulk_peer2_[rank], b_out, n4b);
+                cudaStreamSynchronize(st);
+                bulk_barrier();
+            } else {
+                cudaMemcpyAsync(h_bulk_[rank], a_in, ba, cudaMemcpyDeviceToHost, st);
+                cudaMemcpyAsync(h_bulk2_[rank], b_in, bb, cudaMemcpyDeviceToHost, st);
+                cudaStreamSynchronize(st);
+                bulk_barrier();
+                cudaMemcpyAsync(d_bulk_peer_[rank], h_bulk_[1 - rank], ba, cudaMemcpyHostToDevice, st);
+                cudaMemcpyAsync(d_bulk_peer2_[rank], h_bulk2_[1 - rank], bb, cudaMemcpyHostToDevice, st);
+                const size_t n4a = na >> 2, n4b = nb >> 2;
+                tp2_detail::k_tp2_add_f32_to_bf16<<<(unsigned)((n4a + 255) / 256), 256, 0, st>>>(
+                    a_in, d_bulk_peer_[rank], a_out, n4a);
+                tp2_detail::k_tp2_add_f32_to_bf16<<<(unsigned)((n4b + 255) / 256), 256, 0, st>>>(
+                    b_in, d_bulk_peer2_[rank], b_out, n4b);
+                cudaStreamSynchronize(st);
+                bulk_barrier();
+            }
+        }
+        if (rank == 0) ar_bulk_calls_.fetch_add(1, std::memory_order_relaxed);
     }
 
     // Bulk prefill AllReduce (T > 32): synchronized between Rank 0 and Rank 1 threads via two-phase host barrier
@@ -648,11 +702,14 @@ private:
     uint32_t* d_peer_flag_[2] = {};
     uint32_t* d_seq_[2] = {};
     float* d_bulk_peer_[2] = {};
+    float* d_bulk_peer2_[2] = {};
     float* h_box_[2] = {};
     uint32_t* h_flag_[2] = {};
     float* h_bulk_[2] = {};
+    float* h_bulk2_[2] = {};
     uint32_t* h_status_ = nullptr;
     const float* bulk_in_ptr_[2] = {};
+    const float* bulk_in_ptr2_[2] = {};
     std::mutex bar_mu_;
     std::condition_variable bar_cv_;
     int bar_arrived_ = 0;
