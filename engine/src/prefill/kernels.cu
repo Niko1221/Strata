@@ -124,6 +124,15 @@ __device__ __forceinline__ void pf_lds_barrier() {
     __syncthreads();
 #endif
 }
+// One term of a row's sum of squares. Every kernel that writes a row scale must round it the same way. ROCm clang fuses
+// ss + x * x in some of them and not in others, so HIP asks for the fused form by name (hip_prefill_gr_write_norm_parity).
+__device__ __forceinline__ float sq_add(float ss, float x) {
+#if defined(__HIPCC__)
+    return fmaf(x, x, ss);
+#else
+    return ss + x * x;
+#endif
+}
 __device__ float block_sum(float v, float* sh) {
     const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
     v = warp_sum(v);
@@ -172,7 +181,7 @@ __global__ void gr_norm_kernel(const float* __restrict__ R, const float* __restr
     const int c = (int) (row % HC);
     const float* r = R + row * N;
     float ss = 0.0f;
-    for (int d = threadIdx.x; d < N; d += blockDim.x) ss += r[d] * r[d];
+    for (int d = threadIdx.x; d < N; d += blockDim.x) ss = sq_add(ss, r[d]);
     const float rs = rsqrtf(block_sum(ss, sh) / (float) N + eps);
     for (int d = threadIdx.x; d < N; d += blockDim.x) {
         const float v = r[d] * rs * w[c * N + d];
@@ -193,7 +202,7 @@ __global__ void gr_norm_rs_kernel(const float* __restrict__ R, const float* __re
     const float* r = R + row * N;
     const int64_t xo = (row / HC) * ldx + (int64_t) c * N;   // the BF16 image's row (token stride ldx)
     float ss = 0.0f;
-    for (int d = threadIdx.x; d < N; d += blockDim.x) ss += r[d] * r[d];
+    for (int d = threadIdx.x; d < N; d += blockDim.x) ss = sq_add(ss, r[d]);
     const float rs = rsqrtf(block_sum(ss, sh) / (float) N + eps);
     if (threadIdx.x == 0) rs_out[row] = rs;
     for (int d = threadIdx.x; d < N; d += blockDim.x) {
@@ -361,7 +370,7 @@ gr_write_norm_rs_exact_tok_kernel(float* __restrict__ R, const float* __restrict
         __syncthreads();
         float ss = 0.0f;
 #pragma unroll
-        for (int d = tid; d < N; d += 256) ss += xs[d] * xs[d];
+        for (int d = tid; d < N; d += 256) ss = sq_add(ss, xs[d]);
         const float rs = rsqrtf(block_sum(ss, sh) / (float) N + eps);
         if (tid == 0) rs_out[row] = rs;
         if (x4) {
@@ -432,7 +441,7 @@ __global__ void __launch_bounds__(256) gr_write_norm_rs_kernel(float* __restrict
             __syncthreads();
             float ss = 0.0f;
 #pragma unroll
-            for (int d = threadIdx.x; d < N; d += 256) ss += xs[d] * xs[d];
+            for (int d = threadIdx.x; d < N; d += 256) ss = sq_add(ss, xs[d]);
             const float rs = rsqrtf(block_sum(ss, sh) / (float) N + eps);
             if (threadIdx.x == 0) rs_out[row] = rs;
             k = 0;
@@ -463,7 +472,7 @@ __global__ void __launch_bounds__(256) gr_write_norm_rs_kernel(float* __restrict
         const float x = fmaf(bo[t * N + d], sc, r[d]);
         r[d] = x;
         v[k] = x;
-        ss += x * x;
+        ss = sq_add(ss, x);
     }
     const float rs = rsqrtf(block_sum(ss, sh) / (float) N + eps);
     if (threadIdx.x == 0) rs_out[row] = rs;
@@ -685,7 +694,7 @@ __global__ void __launch_bounds__(256, 4) gr_write_norm_rs_tok_kernel(
 #if !defined(__HIPCC__)
         __syncthreads();
 #pragma unroll
-        for (int d = tid; d < N; d += 256) ss += xs[d] * xs[d];
+        for (int d = tid; d < N; d += 256) ss = sq_add(ss, xs[d]);
 #endif
         const float rs = rsqrtf(block_sum(ss, sh) / (float) N + eps);
         if (tid == 0) rs_out[row] = rs;
@@ -871,7 +880,7 @@ __global__ void gr_norm_rs_r16_kernel(const uint16_t* __restrict__ R16, const fl
     float ss = 0.0f;
     for (int d = threadIdx.x; d < N; d += blockDim.x) {
         const float rv = __half2float(*reinterpret_cast<const __half*>(r + d)) * 4.0f;
-        ss += rv * rv;
+        ss = sq_add(ss, rv);
     }
     const float rs = rsqrtf(block_sum(ss, sh) / (float) N + eps);
     if (threadIdx.x == 0) rs_out[row] = rs;
@@ -1619,7 +1628,7 @@ __global__ void __launch_bounds__(256) gr_write_cvec_norm_rs_kernel(
         if (steer) xv = mode == 0 ? fmaf(-dot, v_l[d], xv) : xv + v_l[d];
         r[d] = xv;
         x[k] = xv;
-        ss += xv * xv;
+        ss = sq_add(ss, xv);
     }
     const float rs = rsqrtf(block_sum(ss, sh) / (float) N + eps);
     if (threadIdx.x == 0) rs_out[row] = rs;
