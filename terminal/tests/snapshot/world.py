@@ -239,7 +239,7 @@ class World:
             try:
                 from serve import server
                 st.enter_context(mock.patch.object(server, "_CARD_CLASS", [drafting.card_class(archs)]))
-                st.enter_context(mock.patch.object(server, "gpu_vram_mib", lambda gl, hip=False: {} if m.unified or vram is None else {int((gl or [0])[0]): vram}))
+                st.enter_context(mock.patch.object(server, "gpu_vram_mib", lambda gl, hip=False, intel=False: {} if m.unified or vram is None else {int((gl or [0])[0]): vram}))
             except ImportError:                                  # serve needs its packages: a world without them still plans
                 pass
             if m.os == "macos":
