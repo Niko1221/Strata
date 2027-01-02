@@ -668,6 +668,11 @@ bool serve_window_group(WindowLayer& a, WindowMailbox& m, std::atomic<uint32_t>&
     int planned_eids[kWindowEntries] = {};
     bool planned_ssd = false;
     const int cpu_count = cpu ? plan_window_cpu(a, m, grp_tokens, distinct, nd, owner, planned_jobs, planned_eids, planned_ssd) : 0;
+    if (cpu_count && planned_ssd && ssd_store && ssd_store->active()) {
+        // Start the SSD misses for this layer as soon as the plan exists, instead of waiting for the
+        // CPU worker to reach the job: the reads of consecutive queued layers now overlap in flight.
+        for (int k = 0; k < cpu_count; ++k) ssd_store->prefetch_expert(a.block, planned_eids[k]);
+    }
     if (cpu_count) {
         std::unique_lock<std::mutex> lock(cpu->mutex);
         cpu->cv.wait(lock, [&] { return cpu->q_count < 2 || window_exec.stop.load(); });
