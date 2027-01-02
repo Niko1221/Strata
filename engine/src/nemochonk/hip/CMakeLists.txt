@@ -115,6 +115,8 @@ if(WIN32)
 endif()
 
 enable_testing()
+add_test(NAME ncx_hip_kv_trim COMMAND ncx kvtrimtest)
+set_tests_properties(ncx_hip_kv_trim PROPERTIES SKIP_RETURN_CODE 77)
 
 # the register lane exchanges of ncx_hip_dpp.cuh against HIP's own shuffle (77 = no GPU)
 set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/ncx_hip_dpp_test.cu PROPERTIES LANGUAGE HIP)

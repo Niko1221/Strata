@@ -6315,6 +6315,9 @@ void Engine::kv_trim() {
             r_slots.reserve(kv_ev.size());
             for (const VisEvict& v : kv_ev) {
                 if (v.slot >= 0 && v.slot < tier.nhot_active && v.g >= 0) {
+                    // An evicted expert can be promoted while KV owns its old slot.
+                    // Keep the live mapping and let the LRU reuse the empty tail slot.
+                    if (tier.res[(size_t)v.g] >= 0) continue;
                     tier.res[(size_t)v.g] = v.slot;
                     tier.slot_g[(size_t)v.slot] = v.g;
                     tier.last[(size_t)v.slot] = v.last;
@@ -10719,6 +10722,54 @@ int cmd_s5check(const std::string& model) {
 __global__ void k_vmm_fill(uint32_t* p, size_t n, uint32_t tag) {
     for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) p[i] = tag ^ (uint32_t)(i * 2654435761u);
 }
+// Exercise HIP pool-tail restoration without model weights or VMM support.
+static int ncx_kv_trim_test() {
+    int devices = 0;
+    if (hipGetDeviceCount(&devices) != hipSuccess || !devices) return 77;
+    auto engine = std::make_unique<Engine>();
+    Engine& e = *engine;
+    Tier& t = e.tier;
+    e.hip_dyn_kv = e.hip_dyn_kv_borrowed = true;
+    e.kv_cap_ctx = 16384;
+    e.kv_old_nhot = t.nhot = t.nslots = 3;
+    t.full = false;
+    t.nhot_active = 1;
+    // Expert 0 came back in slot 0 after KV borrowed slots 1 and 2.
+    // Expert 1 still needs its original slot and payload restored.
+    e.kv_ev = {{2, 0, 1}, {1, 1, 2}};
+    t.res = {0, -1};
+    t.slot_g = {0, -1, -1};
+    t.last = {3, 0, 0};
+    t.slot_off = {0, 256, 512};
+    t.slot_cap.assign(3, 256);
+    e.tab_dirty.resize(1);
+    e.pack.experts.resize(2);
+    for (auto& x : e.pack.experts) x.bytes = 256;
+    uint8_t* src = nullptr;
+    CK(hipHostMalloc(&src, 512));
+    std::memset(src, 0x5a, 512);
+    t.pin_ptr = {src, src + 256};
+    CK(hipMalloc(&t.d_pool, 768));
+    CK(hipMemset(t.d_pool, 0, 768));
+    CK(hipStreamCreate(&e.st));
+    CK(hipStreamCreate(&e.stc));
+    CK(hipEventCreate(&e.ev_copy));
+    e.kv_trim();
+    uint8_t data[768];
+    CK(hipMemcpy(data, t.d_pool, sizeof(data), hipMemcpyDeviceToHost));
+    const bool ok = t.nhot_active == 3 && t.res == std::vector<int>{0, 1} &&
+                    t.slot_g == std::vector<int>{0, 1, -1} && t.last == std::vector<uint64_t>{3, 2, 0} &&
+                    data[256] == 0x5a && data[512] == 0;
+    CK(hipEventDestroy(e.ev_copy));
+    CK(hipStreamDestroy(e.stc));
+    CK(hipStreamDestroy(e.st));
+    e.stc = e.st = nullptr;
+    CK(hipFree(t.d_pool));
+    CK(hipHostFree(src));
+    std::printf("HIP KV trim: %s\n", ok ? "OK" : "FAIL");
+    return ok ? 0 : 1;
+}
+
 static int ncx_vmmtest() {
     setvbuf(stdout, nullptr, _IONBF, 0);
     const size_t bytes = 2u << 20;
@@ -10798,6 +10849,7 @@ static int ncx_main_impl(int argc, char** argv) {
     if (cmd == "pptest") return cmd_pptest();  // sp-pp-trunk: INT8 MMA trunk prefill GEMM unit test (no model)
     if (cmd == "gbench") return ncx::gemv_bench_main();  // trunk GEMV microbench (no model)
 #if defined(STRATA_USE_HIP)
+    if (cmd == "kvtrimtest") return ncx_kv_trim_test();
     if (cmd == "vmmtest") return ncx_vmmtest();  // elastic KV buffers: independence + kernel write / read-back
 #endif
     std::string model, ids_s, prompts, out, taps, teacher_dir, dmtp_path, vision_pack, vision_mode = "auto", image_path, ids_file, gpu_ids_arg;
