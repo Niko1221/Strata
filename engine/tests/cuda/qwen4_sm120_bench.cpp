@@ -241,8 +241,11 @@ int main() {
 
             cudaMemcpy(d_x, h_x.data(), x_bytes, cudaMemcpyHostToDevice);
             strata::kernels::native_quantize_q8_1(d_x, d_xq_gguf, op.K, M, stream);
-            strata::kernels::qwen4_sm120_quantize_act(d_x, d_xq_sm, d_meta_sm, M, op.K, stream, false);
-            cudaStreamSynchronize(stream);
+            const bool quantized = strata::kernels::qwen4_sm120_quantize_act(d_x, d_xq_sm, d_meta_sm, M, op.K, stream, false);
+            if (!quantized || cudaStreamSynchronize(stream) != cudaSuccess) {
+                std::fprintf(stderr, "%s M=%d: activation quantization failed\n", op.name, M);
+                return 1;
+            }
 
             auto run_live = [&]() {
                 if (op.ggml_type == 8) strata::kernels::native_q8_0_mmvq(d_w, d_xq_gguf, d_y_live, op.K, op.N, M, stream);
@@ -252,7 +255,7 @@ int main() {
                 else strata::kernels::native_iq4_xs_mmvq(d_w, d_xq_gguf, d_y_live, op.K, op.N, M, stream);
             };
             auto run_sm_q81 = [&]() {
-                strata::kernels::qwen4_sm120_bench_dense_q81(op.id, op.ggml_type, d_w, d_xq_sm, d_meta_sm, d_y_sm, M, stream, false);
+                return strata::kernels::qwen4_sm120_bench_dense_q81(op.id, op.ggml_type, d_w, d_xq_sm, d_meta_sm, d_y_sm, M, stream, false);
             };
 #ifdef STRATA_Q4_LITE
             auto run_sm_e2e = [&]() -> bool {
@@ -264,17 +267,48 @@ int main() {
             };
 #else
             auto run_sm_f32 = [&]() {
-                strata::kernels::qwen4_sm120_bench_dense_f32(op.id, op.ggml_type, d_w, d_x, d_y_sm, M, stream, false);
+                return strata::kernels::qwen4_sm120_bench_dense_f32(op.id, op.ggml_type, d_w, d_x, d_y_sm, M, stream, false);
             };
 #endif
-
+            auto release = [&]() {
+                cudaFree(d_x);
+                cudaFree(d_xq_gguf);
+                cudaFree(d_xq_sm);
+                cudaFree(d_meta_sm);
+                cudaFree(d_y_live);
+                cudaFree(d_y_sm);
+            };
+#ifndef STRATA_Q4_LITE
+            // Wave-0 make_plan accepts M=1/4/8. Its gdn_out_proj has no Q4_K
+            // format. Test both refusals instead of timing an empty stream.
+            if (M == 2 || M == 3 || (op.id == 2 && op.ggml_type == 12)) {
+                const bool q81 = run_sm_q81();
+                const bool f32 = run_sm_f32();
+                if (cudaStreamSynchronize(stream) != cudaSuccess || q81 || f32) {
+                    std::fprintf(stderr, "%s M=%d: expected both Wave-0 dispatches to decline\n", op.name, M);
+                    return 1;
+                }
+                std::printf("%-34s | %d |  expected Wave-0 refusal (Q8_1 and F32)\n", op.name, M);
+                release();
+                continue;
+            }
+#endif
+            // A failed launch must not produce a latency or speedup.
+            const auto checked = [&](auto launch) {
+                return [&, launch]() {
+                    if (!launch()) {
+                        std::fprintf(stderr, "%s M=%d: dispatch refused\n", op.name, M);
+                        std::exit(1);
+                    }
+                };
+            };
             run_live();
 #ifdef STRATA_Q4_LITE
-            if (!run_sm_e2e()) ++failures;
+            checked(run_sm_e2e)();
 #else
-            run_sm_q81();
+            checked(run_sm_q81)();
 #endif
-            cudaStreamSynchronize(stream);
+            if (cudaStreamSynchronize(stream) != cudaSuccess) return 1;
 
             std::vector<float> h_live(size_t(M) * size_t(op.N));
             std::vector<float> h_sm(size_t(M) * size_t(op.N));
@@ -292,25 +326,20 @@ int main() {
 
             const int iters = op.N > 100000 ? 7 : 15;
             const double t_live = bench_cold_us(stream, l2_buf, l2_bytes, iters, run_live);
-            const double t_sm_q81 = bench_cold_us(stream, l2_buf, l2_bytes, iters, run_sm_q81);
+            const double t_sm_q81 = bench_cold_us(stream, l2_buf, l2_bytes, iters, checked(run_sm_q81));
 #ifdef STRATA_Q4_LITE
-            const double t_sm_e2e = bench_cold_us(stream, l2_buf, l2_bytes, iters, [&]() { (void) run_sm_e2e(); });
+            const double t_sm_e2e = bench_cold_us(stream, l2_buf, l2_bytes, iters, checked(run_sm_e2e));
             std::printf("%-34s | %d | %7.1f | %9.1f | %9.1f | %8.2fx | %.2e\n",
                         op.name, M, t_live, t_sm_q81, t_sm_e2e,
                         t_sm_e2e > 0.0 ? t_live / t_sm_e2e : 0.0, rel_l2);
 #else
-            const double t_sm_f32 = bench_cold_us(stream, l2_buf, l2_bytes, iters, run_sm_f32);
+            const double t_sm_f32 = bench_cold_us(stream, l2_buf, l2_bytes, iters, checked(run_sm_f32));
             std::printf("%-34s | %d | %7.1f | %12.1f | %12.1f | %9.2fx | %.2e\n",
                         op.name, M, t_live, t_sm_q81, t_sm_f32,
                         t_sm_q81 > 0.0 ? t_live / t_sm_q81 : 0.0, rel_l2);
 #endif
 
-            cudaFree(d_x);
-            cudaFree(d_xq_gguf);
-            cudaFree(d_xq_sm);
-            cudaFree(d_meta_sm);
-            cudaFree(d_y_live);
-            cudaFree(d_y_sm);
+            release();
         }
         cudaFree(d_w);
     }

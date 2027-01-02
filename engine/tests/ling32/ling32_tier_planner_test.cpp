@@ -1,10 +1,14 @@
 // ling32_tier_planner_test: the memory-tier planner on a synthetic Section 3 and on the fixture's directory.
 #include "strata/ling32/ling32_file.hpp"
+#include "strata/ling32/ling32_plan_json.hpp"
+#include "strata/ling32/serve_execution.hpp"
 #include "strata/ling32/ling32_tier_planner.hpp"
+#include "ling32_latent.hpp"
 
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -36,6 +40,172 @@ static std::vector<strata::artifact::StrataExpertEntry> synth(int n_moe, int n_e
 }
 
 int main(int argc, char** argv) {
+    if (argc >= 3 && std::strcmp(argv[1], "--dump-probe-json") == 0) {
+        Ling32ProbeV1Input probe{};
+        probe.backend = serve_backend_name();
+        probe.engine_version = "0.1.99";
+        probe.model_pack = "Ling-3.2-Air.strata";
+        probe.context_tokens = 8192;
+        probe.prefill_chunk = 1024;
+        probe.kv_format = strata::memory::KvFormat::Fp32;
+        probe.has_gpu_total_gib = true;
+        probe.gpu_total_gib = 24.0;
+        if (std::strcmp(argv[2], "feasible_24g") == 0) {
+            probe.feasible = true;
+            probe.requested_sequences = 1;
+            probe.resident_conversations = 1;
+            probe.effective_decode_width = 1;
+            probe.min_decode_rows = 1;
+            probe.verification_rows = 32;
+            probe.has_max_safe_tokens = true;
+            probe.max_safe_tokens = 8192;
+            probe.limiting_factor = "none";
+            probe.has_kv_mib = true;
+            probe.kv_mib_at_ctx = 126.0;
+            probe.kv_growth_safe = true;
+            probe.has_expert_metrics = true;
+            probe.tier_mode = TierMode::B;
+            probe.pool_mode = true;
+            probe.total_experts = 20480;
+            probe.vram_slots_at_idle = 3357;
+            probe.vram_slots_at_full_ctx = 3357;
+            probe.floor_slots_required = 24;
+            probe.vram_resident_pct = 25.8;
+            probe.experts_vram_mib = 19353.6;
+            probe.experts_ram_mib = 75079.7;
+            probe.experts_ssd_mib = 0.0;
+            probe.has_prefill_metrics = true;
+            probe.chunk_tokens = 1024;
+            probe.scratch_vram_mib = 1284.0;
+            probe.logits_rows = 32;
+            probe.has_vram_metrics = true;
+            probe.usable_budget_mib = 24576.0;
+            probe.safety_reserve_mib = 500.0;
+            probe.trunk_mib = 3900.0;
+            probe.init_peak_mib = 23800.0;
+            probe.steady_idle_mib = 22516.0;
+            probe.kv_at_0pct_mib = 126.0;
+            probe.kv_at_50pct_mib = 63.0;
+            probe.kv_at_100pct_mib = 126.0;
+            probe.prefill_scratch_peak_mib = 1284.0;
+            probe.worst_case_total_peak_mib = 23800.0;
+            probe.headroom_at_peak_mib = 276.0;
+            probe.has_host_ram = true;
+            probe.host_ram_available_mib = 131072.0;
+            probe.host_ram_pinned_mib = 75079.7;
+            probe.host_ram_pageable_mib = 1536.0;
+            probe.host_ram_rss_steady_mib = 76615.7;
+            probe.host_ram_rss_peak_mib = 76615.7;
+        } else if (std::strcmp(argv[2], "infeasible_parallel") == 0) {
+            probe.feasible = false;
+            probe.requested_sequences = 2;
+            probe.rejection = {"parallel_exceeds_max_sequences",
+                               "Ling-3.2-Air supports 1 active session (--parallel 1)", "scheduler"};
+        } else {
+            probe.feasible = false;
+            probe.requested_sequences = 1;
+            probe.gpu_total_gib = 8.0;
+            probe.rejection = {"out_of_vram_budget", "--tier vram: card cannot hold all experts", "memory"};
+            probe.limiting_factor = "kv_vram";
+        }
+        std::printf("%s\n", format_ling32_probe_v1_json(probe).c_str());
+        return probe.feasible ? 0 : 2;
+    }
+    {
+        using namespace strata::execution;
+        ExecutionRequest req{};
+        req.backend = serve_backend();
+        CHECK(serve_execution(req, 1, 0, 0, false, false));
+        req.sequences = 2;
+        CHECK(!serve_execution(req, 64, 0, 0, false, false));
+        req.sequences = 1;
+        req.required.vision = VisionMode::exclusive;
+        CHECK(!serve_execution(req, 64, 0, 0, false, false));
+        CHECK(serve_execution(req, 64, 0, 0, false, true));
+        req.required.vision = VisionMode::disabled;
+        req.drafter = DrafterKind::mtp;
+        req.draft_tokens = 4;
+        CHECK(!serve_execution(req, 64, 0, 0, false, false));
+        CHECK(!serve_execution(req, 4, 0, 0, true, false));
+        CHECK(!serve_execution(req, 64, 4, 0, true, false));
+        CHECK(!serve_execution(req, 64, 32, 4, true, false));
+        CHECK(serve_execution(req, 5, 5, 5, true, false));
+        req.draft_tokens = 8;
+        CHECK(serve_execution(req, 9, 0, 0, true, false));
+        req.draft_tokens = 9;
+        CHECK(!serve_execution(req, 64, 0, 0, true, false));
+
+        // SV-13: GENI vision turns take plain decode (ling32_serve.hpp:327);
+        // requesting BOTH vision and speculative MTP in one request fails closed.
+        ExecutionRequest both{};
+        both.backend = serve_backend();
+        both.required.vision = VisionMode::exclusive;
+        both.drafter = DrafterKind::mtp;
+        both.draft_tokens = 4;
+        const auto both_sched = serve_execution(both, 64, 32, 0, true, true);
+        CHECK(!both_sched);
+        CHECK(both_sched.error && std::strstr(both_sched.error, "MTP") != nullptr);
+
+        // Two-mode server validation: text turns use MTP, image turns explicitly drop MTP.
+        const auto dual = serve_execution_modes(64, 32, 0, true, 4, true, true, true);
+        CHECK(static_cast<bool>(dual));
+        CHECK(dual.vision_requested && dual.vision_drops_mtp);
+        CHECK(dual.text.decode_rows == 1 && dual.text.verify_rows == 32 && dual.text.draft_tokens == 4);
+        CHECK(dual.image.decode_rows == 1 && dual.image.draft_tokens == 0);
+        // Missing vision file still fails closed when vision is required.
+        CHECK(!serve_execution_modes(64, 32, 0, true, 4, true, false, true));
+        // Insufficient verify rows still fails closed on text MTP even with vision loaded.
+        CHECK(!serve_execution_modes(64, 4, 0, true, 4, true, true, true));
+
+        // CLI mode validation: allow --serve --engine-builder and --plan --engine-builder,
+        // reject offline jobs, --serve + --plan, and bare --engine-builder.
+        CHECK(validate_cli_mode(false, false, false, true));
+        CHECK(validate_cli_mode(true, true, false, false));
+        CHECK(validate_cli_mode(true, false, true, false));
+        CHECK(!validate_cli_mode(true, true, true, false));
+        CHECK(!validate_cli_mode(true, false, false, false));
+        const auto off = validate_cli_mode(true, true, false, true);
+        CHECK(!off && off.error && std::strstr(off.error, "cannot combine --serve with offline jobs") != nullptr);
+        CHECK(!validate_cli_mode(true, false, true, true));
+        CHECK(serve_backend() == Backend::cuda || serve_backend() == Backend::hip ||
+              serve_backend() == Backend::sycl || serve_backend() == Backend::metal);
+
+        // Shared KvFormat identity via latent_parse() + Checkpoint II reconciliation.
+        LatentFmt lf = LatentFmt::F32;
+        CHECK(latent_parse("f32", &lf) && latent_to_kv_format(lf) == strata::memory::KvFormat::Fp32);
+        CHECK(latent_parse("f16", &lf) && latent_to_kv_format(lf) == strata::memory::KvFormat::Fp16);
+        CHECK(latent_parse("q8_0", &lf) && latent_to_kv_format(lf) == strata::memory::KvFormat::Q8_0);
+        CHECK(latent_parse("f16x2", &lf) && latent_to_kv_format(lf) == strata::memory::KvFormat::F16X2);
+        const auto typed = serve_execution_modes(64, 32, 0, true, 4, true, true, true, 1,
+                                                 strata::memory::KvFormat::Q8_0, true);
+        CHECK(static_cast<bool>(typed));
+        AllocationSnapshot alloc{};
+        alloc.allocated_sequences = 1;
+        alloc.allocated_decode_writers = 1;
+        alloc.allocated_verify_rows = 32;
+        alloc.allocated_kv = strata::memory::KvFormat::Q8_0;
+        alloc.kv_growing = true;
+        alloc.drafter_loaded = DrafterKind::mtp;
+        alloc.drafter_max_tokens = 4;
+        CHECK(reconcile_allocation(typed.text, alloc).ok());
+        alloc.allocated_kv = strata::memory::KvFormat::Fp16;
+        CHECK(!reconcile_allocation(typed.text, alloc).ok());
+
+        // Serial rejection on --parallel 2.
+        CHECK(!serve_execution_modes(64, 32, 0, false, 0, false, false, false, 2));
+
+        // JSON serializer handles finite, NaN, Inf, and control characters safely.
+        Ling32ProbeV1Input jp{};
+        jp.feasible = false;
+        jp.has_vram_metrics = true;
+        jp.usable_budget_mib = std::numeric_limits<double>::infinity();
+        jp.safety_reserve_mib = std::numeric_limits<double>::quiet_NaN();
+        jp.rejection = {"out_of_vram_budget", "bad\n\"msg\"", "memory"};
+        const std::string jout = format_ling32_probe_v1_json(jp);
+        CHECK(jout.find("\"schema\":\"strata-engine-plan\"") != std::string::npos);
+        CHECK(jout.find("\"engine_name\":\"strata-ling32\"") != std::string::npos);
+        CHECK(jout.find("nan") == std::string::npos && jout.find("inf") == std::string::npos);
+    }
     constexpr uint64_t GiB = 1ull << 30, MiB = 1ull << 20;
     {   // the table
         const int n_moe = 6, n_exp = 32;

@@ -44,6 +44,7 @@ struct Options {
     // counts go into the file, so the next run places experts differently and greedy output / KL move between runs.
     bool profile_readonly = false;
     bool expert_cache = true;         // experts move between VRAM and the CPU lane as they are used
+    bool deterministic = false;       // opt-in (--deterministic): disable async swaps, idle settle, and live timing probes
     // the CPU lane's experts read in place from the model's files, the page cache keeping what fits, instead of
     // copied into RAM: 1 on, 0 off, -1 (auto) where the RAM this process can get does not hold them
     int mmap_experts = -1;

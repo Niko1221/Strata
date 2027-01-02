@@ -15,6 +15,8 @@
 #include "strata/ling32/ling32_selfcheck.hpp"
 #include "strata/ling32/ling32_vision.hpp"
 #include "strata/ling32/ling32_tier_planner.hpp"
+#include "strata/ling32/ling32_plan_json.hpp"
+#include "strata/ling32/serve_execution.hpp"
 #include "ling32_latent.hpp"
 #ifdef LING32_HAVE_CUDA
 #include "ling32_engine.hpp"
@@ -36,7 +38,9 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <chrono>
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -137,6 +141,9 @@ int cmd_export_tokenizer(const std::string& file, const std::string& dir) {
 // ------------------------------------------------------------------------------------------------ the run
 struct RunOpts {
     std::string model, ids_csv, tokens_file, jobs, out;
+    bool engine_builder = false;
+    bool plan_json = false;             // --plan --engine-builder --json: emit strata-engine-plan v1 JSON
+    int parallel = 1;                   // --parallel N (Ling32 is serial-only; N != 1 rejected by EngineBuilder)
     bool serve = false;                 // --serve: the engine line protocol on stdin / stdout (ling32_serve.hpp)
     int gen = 0, ctx = 8192, chunk = 0, device = 0, topk = 64;   // chunk 0 = by the card (2048 from 30 GiB, else 1024; AMD: at most 1024)
     bool act_q8 = false, clamp_after = true, lookahead = false, selfcheck = true;
@@ -257,7 +264,7 @@ std::vector<int> parse_ids(const std::string& s) {
 // ---- device defaults (the same rule for every backend; each flag stays an override)
 // MLA kernel of prefill chunks: the tensor-core kernel (mma.sync, hi/lo split) exists for NVIDIA sm_80+ only; on AMD (and on older cards) the scalar fp32 kernel serves.
 int default_mla_prefill_kernel(int device) {
-#if defined(STRATA_USE_HIP)
+#if !defined(LING32_HAVE_CUDA) || defined(STRATA_USE_HIP)
     (void)device;
     return 1;
 #else
@@ -272,10 +279,14 @@ int default_mla_prefill_kernel(int device) {
 // more than the scratch of the AMD WMMA kernels is sized for (1024 tokens, ling32_wmma2.inc / w2_reserve) and, on a Windows integrated GPU, never more than the real allocatable memory
 // allows: the runtime reports 108 GiB there while a process can allocate about 63 (the planner probes the cap; here the visible size is not trusted).
 int default_prefill_chunk(int device) {
-    cudaDeviceProp dp{};
     double gib = 24.0;
+#ifdef LING32_HAVE_CUDA
+    cudaDeviceProp dp{};
     if (cudaGetDeviceProperties(&dp, device) == cudaSuccess) gib = static_cast<double>(dp.totalGlobalMem) / 1073741824.0;
     cudaGetLastError();
+#else
+    (void)device;   // Host-only plans use the same fallback as an unavailable card.
+#endif
     int chunk = gib >= 70.0 ? 4096 : gib >= 30.0 ? 2048 : 1024;   // measured on the PRO 6000: 4096 prefills ~5 % faster than 2048 (the expert weights are streamed once per chunk) at twice the activation memory
 #if defined(STRATA_USE_HIP)
     // gfx12 (R9700): 2048 (the wide expert tiles of the WMMA kernels fill from about 32 pairs per expert, i.e. from 2048 tokens: 4K prefill 918 -> 1,084 tok/s, 16K 918 -> 1,095, bit-identical; the
@@ -306,6 +317,7 @@ uint64_t host_ram_available() {
 #endif
 }
 
+#ifdef LING32_HAVE_CUDA
 // Windows (HIP) integrated GPU: a process can allocate only part of the memory the runtime reports (about 63 GiB of 108 on Strix Halo), and hipMalloc and hipHostMalloc draw from the SAME cap.
 // Probe it: 1 GiB pieces until the allocation fails (a few seconds at most), everything freed again.  Pageable pages registered with the driver (hipHostRegister) are not counted.
 uint64_t probe_gpu_alloc_cap(int device) {
@@ -343,6 +355,7 @@ uint64_t probe_gpu_alloc_cap(int device) {
     return static_cast<uint64_t>(v.size()) * kGiB;
 }
 
+#endif
 constexpr double kGiB = 1073741824.0;
 
 // Linux: a "Key: N kB" line of /proc/meminfo or /proc/self/status
@@ -457,39 +470,377 @@ bool make_plan(const Ling32File& f, const RunOpts& o, uint64_t vram_free, uint64
     return true;
 }
 
+Ling32ProbeV1Input make_base_probe(const RunOpts& o) {
+    Ling32ProbeV1Input p{};
+    p.backend = serve_backend_name();
+#ifdef LING32_VERSION
+    p.engine_version = LING32_VERSION;
+#endif
+    p.model_pack = o.model;
+    p.context_tokens = std::max(1, o.ctx);
+    p.requested_sequences = std::max(1, o.parallel);
+    p.kv_format = latent_to_kv_format(o.latent);
+    p.kv_grow = o.kv_init_rows() > 0;
+    p.prefill_chunk = o.chunk;
+    if (!o.vis.file.empty()) {
+        p.vision_mode = (o.vis.backend == "cpu" || o.vis.backend == "gpu") ? o.vis.backend : "on";
+    } else {
+        p.vision_mode = "off";
+    }
+    p.drafter = (o.spec_mtp || !o.mtp_file.empty()) ? "mtp" : "none";
+    if (o.vram_budget_gib > 0.0) {
+        p.has_vram_budget_gib = true;
+        p.vram_budget_gib = o.vram_budget_gib;
+    }
+    if (o.hw_vram_gib > 0.0) {
+        p.has_gpu_total_gib = true;
+        p.gpu_total_gib = o.hw_vram_gib;
+    }
+    return p;
+}
+
+int emit_plan_json_rejection(const RunOpts& o, const char* code, const std::string& msg,
+                             const char* component = "builder") {
+    auto probe = make_base_probe(o);
+    probe.feasible = false;
+    probe.rejection = {code, msg, component};
+    probe.limiting_factor = (std::strcmp(code, "out_of_vram_budget") == 0) ? "kv_vram"
+                          : (std::strcmp(code, "out_of_host_ram_budget") == 0) ? "host_ram"
+                          : (std::strcmp(code, "vision_unsupported_in_engine_builder") == 0) ? "vision_headroom"
+                          : "unknown";
+    std::printf("%s\n", format_ling32_probe_v1_json(probe).c_str());
+    return 2;
+}
+
 // strata-ling32 --plan FILE [--tier ..] [--vram-budget-gib N] [--ram-budget-gib N] [--hw-vram-gib N --hw-ram-gib N | --plan-table]: what the planner would do
 int cmd_plan(const RunOpts& o) {
+    const bool json_mode = o.plan_json && o.engine_builder;
     std::string err;
     Ling32File f;
-    if (!f.open(o.model, err, false)) { std::fprintf(stderr, "strata-ling32: %s\n", err.c_str()); return 1; }
+    if (!f.open(o.model, err, false)) {
+        if (json_mode) return emit_plan_json_rejection(o, "pack_open_failed", err, "artifact");
+        std::fprintf(stderr, "strata-ling32: %s\n", err.c_str());
+        return 1;
+    }
     const auto& dir = f.reader().expert_directory();
     RankTable rt;
-    if (!build_rank_table(dir.data(), dir.size(), f.cfg().n_exp, rt, err)) { std::fprintf(stderr, "strata-ling32: %s\n", err.c_str()); return 1; }
-    std::printf("Section 4: %.2f GiB, %d ranks x %d layers, slab %.2f..%.2f MiB; ranks are %.1f..%.1f MiB per layer-set (rank 0 %.1f, rank 511 %.1f)\n", rt.total / kGiB, rt.n_exp, rt.n_moe,
-                rt.min_slab / 1048576.0, rt.max_slab / 1048576.0, (rt.prefix[1] - rt.prefix[0]) / 1048576.0, (rt.prefix[rt.n_exp] - rt.prefix[rt.n_exp - 1]) / 1048576.0,
-                (rt.prefix[1] - rt.prefix[0]) / 1048576.0, (rt.prefix[rt.n_exp] - rt.prefix[rt.n_exp - 1]) / 1048576.0);
-    for (int r : {1, 23, 50, 71, 125, 178, 256, 512}) std::printf("  prefix of %3d ranks: %7.3f GiB\n", r, rt.bytes_of_ranks(r) / kGiB);
-    const TierSizes sz = make_sizes(f, o);
-    std::printf("engine sizes: trunk %.2f GiB, latent cache %s %.0f MiB (ctx %d), chunk %d\n", sz.trunk_bytes / kGiB, latent_name(o.latent), sz.latent_bytes / 1048576.0, o.ctx, o.chunk);
-    for (LatentFmt lf : {LatentFmt::F32, LatentFmt::F16, LatentFmt::Q8, LatentFmt::F16X2}) {   // the cache at every precision (per position of all MLA layers, and at this ctx)
-        RunOpts ol = o;
-        ol.latent = lf;
-        const TierSizes sl = make_sizes(f, ol);
-        std::printf("  latent %-3s: %6.0f B per position over all MLA layers, %8.0f MiB at ctx %d\n", latent_name(lf), static_cast<double>(sl.latent_bytes) / std::max(1, o.ctx), sl.latent_bytes / 1048576.0, o.ctx);
+    if (!build_rank_table(dir.data(), dir.size(), f.cfg().n_exp, rt, err)) {
+        if (json_mode) return emit_plan_json_rejection(o, "pack_open_failed", err, "artifact");
+        std::fprintf(stderr, "strata-ling32: %s\n", err.c_str());
+        return 1;
     }
+    if (!json_mode) {
+        std::printf("Section 4: %.2f GiB, %d ranks x %d layers, slab %.2f..%.2f MiB; ranks are %.1f..%.1f MiB per layer-set (rank 0 %.1f, rank 511 %.1f)\n", rt.total / kGiB, rt.n_exp, rt.n_moe,
+                    rt.min_slab / 1048576.0, rt.max_slab / 1048576.0, (rt.prefix[1] - rt.prefix[0]) / 1048576.0, (rt.prefix[rt.n_exp] - rt.prefix[rt.n_exp - 1]) / 1048576.0,
+                    (rt.prefix[1] - rt.prefix[0]) / 1048576.0, (rt.prefix[rt.n_exp] - rt.prefix[rt.n_exp - 1]) / 1048576.0);
+        for (int r : {1, 23, 50, 71, 125, 178, 256, 512}) std::printf("  prefix of %3d ranks: %7.3f GiB\n", r, rt.bytes_of_ranks(r) / kGiB);
+    }
+    const TierSizes sz = make_sizes(f, o);
+    if (!json_mode) {
+        std::printf("engine sizes: trunk %.2f GiB, latent cache %s %.0f MiB (ctx %d), chunk %d\n", sz.trunk_bytes / kGiB, latent_name(o.latent), sz.latent_bytes / 1048576.0, o.ctx, o.chunk);
+        for (LatentFmt lf : {LatentFmt::F32, LatentFmt::F16, LatentFmt::Q8, LatentFmt::F16X2}) {   // the cache at every precision (per position of all MLA layers, and at this ctx)
+            RunOpts ol = o;
+            ol.latent = lf;
+            const TierSizes sl = make_sizes(f, ol);
+            std::printf("  latent %-3s: %6.0f B per position over all MLA layers, %8.0f MiB at ctx %d\n", latent_name(lf), static_cast<double>(sl.latent_bytes) / std::max(1, o.ctx), sl.latent_bytes / 1048576.0, o.ctx);
+        }
+    }
+    bool plan_ok = true;
+    bool any_plan_ok = false;
+    bool plan_tiered = false;
+    int plan_kv_rows = 0;
+    TierPlan last_plan{};
+    TierSizes last_sizes = sz;
+    double last_vg = 24.0;
+    double last_rg = 0.0;
     auto show = [&](double vg, double rg, const RunOpts& oo) {
         TierHardware hw;
-        hw.vram_bytes = static_cast<uint64_t>(vg * kGiB);
-        hw.ram_bytes = static_cast<uint64_t>(rg * kGiB);
-        const TierPlan p = plan_tier(hw, make_request(oo), rt, make_sizes(f, oo));
-        std::printf("  card %5.1f GiB + RAM %6.1f GiB: %s\n", vg, rg, p.describe().c_str());
-        for (const auto& n : p.notes) std::printf("      note: %s\n", n.c_str());
+        hw.vram_bytes = static_cast<uint64_t>(std::max(0.0, vg) * kGiB);
+        hw.ram_bytes = static_cast<uint64_t>(std::max(0.0, rg) * kGiB);
+        RunOpts po = oo;
+        po.kv_plan_rows = oo.kv_init_rows();
+        po.regrow_plan = oo.regrow();
+        TierSizes cur_sz = make_sizes(f, po);
+        TierPlan p = plan_tier(hw, make_request(oo), rt, cur_sz);
+        if (p.ok && p.mode == TierMode::A && po.kv_plan_rows > 0) {
+            po.kv_plan_rows = 0;
+            po.regrow_plan = false;
+            cur_sz = make_sizes(f, po);
+            p = plan_tier(hw, make_request(oo), rt, cur_sz);
+        }
+        p.kv_rows = po.kv_plan_rows;
+        if (!json_mode) {
+            std::printf("  card %5.1f GiB + RAM %6.1f GiB: %s\n", vg, rg, p.describe().c_str());
+            for (const auto& n : p.notes) std::printf("      note: %s\n", n.c_str());
+        }
+        plan_ok = p.ok;
+        if (p.ok) any_plan_ok = true;
+        plan_tiered = p.mode != TierMode::A;
+        plan_kv_rows = p.kv_rows;
+        last_plan = p;
+        last_sizes = cur_sz;
+        last_vg = vg;
+        last_rg = rg;
     };
     if (o.plan_table) {
         for (double vg : {8.0, 12.0, 16.0, 24.0, 32.0, 48.0, 96.0})
             for (double rg : {16.0, 32.0, 64.0, 128.0}) show(vg, rg, o);
     } else {
         show(o.hw_vram_gib > 0 ? o.hw_vram_gib : 24.0, o.hw_ram_gib > 0 ? o.hw_ram_gib : static_cast<double>(host_ram_available()) / kGiB, o);
+    }
+    if (o.engine_builder) {
+        const int logits = o.logits_rows_opt >= 0 ? o.logits_rows_opt : 32;
+        const bool regrow_active = !o.plan_table && plan_tiered && plan_kv_rows > 0 && o.regrow();
+        const int scratch = regrow_active ? o.decode_rows_opt : 0;
+        const int draft_tokens = o.spec_block_set ? o.spec_block : 4;
+        const auto kv_fmt = latent_to_kv_format(o.latent);
+        const bool kv_grow_active = (!o.plan_table && plan_kv_rows > 0);
+        const auto modes = serve_execution_modes(o.chunk, logits, scratch,
+                                                 !o.mtp_file.empty(), draft_tokens, o.spec_mtp,
+                                                 !o.vis.file.empty(), !o.vis.file.empty(),
+                                                 o.parallel, kv_fmt, kv_grow_active);
+        const bool tier_infeasible = (!o.plan_table && !plan_ok) || (o.plan_table && !any_plan_ok);
+
+        constexpr double kMiB = 1048576.0;
+        const int vram_slots = last_plan.pool_mode
+            ? last_plan.dyn_slots
+            : (last_plan.vram_ranks * rt.n_moe + last_plan.dyn_slots);
+        const int floor_slots = (last_plan.mode == TierMode::A) ? 0 : 24;
+
+        const uint64_t full_lrows = static_cast<uint64_t>(logits > 0 ? std::min(logits, o.chunk) : o.chunk);
+        const uint64_t full_act_bytes = static_cast<uint64_t>(o.chunk) * 1200ull * 1024 +
+                                        full_lrows * static_cast<uint64_t>(last_sizes.vocab) * 4 + 64ull * 1048576ull;
+        const uint64_t init_lrows = static_cast<uint64_t>(logits > 0 ? std::min(logits, last_sizes.chunk) : last_sizes.chunk);
+        const uint64_t init_act_bytes = static_cast<uint64_t>(last_sizes.chunk) * 1200ull * 1024 +
+                                        init_lrows * static_cast<uint64_t>(last_sizes.vocab) * 4 + 64ull * 1048576ull;
+        const uint64_t regrow_scratch_delta_bytes =
+            (regrow_active && full_act_bytes > init_act_bytes) ? (full_act_bytes - init_act_bytes) : 0;
+
+        // Unified GROSS usable_budget_mib consistent with ncx_plan_json.hpp (HW-2).
+        const double gross_vram_mib = (o.vram_budget_gib > 0.0 ? std::min(o.vram_budget_gib, last_vg) : last_vg) * 1024.0;
+        const uint64_t margin_bytes = last_plan.vram_budget / (last_plan.pool_mode ? 100 : 40);
+        const uint64_t net_budget_bytes = last_plan.vram_budget > margin_bytes ? last_plan.vram_budget - margin_bytes : 0;
+        const double safety_reserve_mib = std::max(0.0, gross_vram_mib - static_cast<double>(net_budget_bytes) / kMiB);
+        const uint64_t peak_vram_bytes = last_plan.vram_fixed + last_plan.dyn_bytes + last_plan.vram_prefix_bytes;
+        const double init_peak_mib = static_cast<double>(peak_vram_bytes) / kMiB;
+
+        const double kv_100_mib = static_cast<double>(sz.latent_bytes) / kMiB;
+        const double kv_0_mib = kv_grow_active ? (static_cast<double>(last_sizes.latent_bytes) / kMiB) : kv_100_mib;
+        const double kv_50_mib = kv_grow_active
+            ? std::min(kv_100_mib, std::max(kv_0_mib, 0.5 * kv_100_mib))
+            : kv_100_mib;
+        const uint64_t kv_growth_delta_bytes =
+            (kv_grow_active && sz.latent_bytes > last_sizes.latent_bytes) ? (sz.latent_bytes - last_sizes.latent_bytes) : 0;
+
+        const bool gpu_vision = !o.vis.file.empty() &&
+            (o.vis.backend == "gpu" || (o.vis.backend != "cpu" && last_vg >= 24.0));
+        const double vision_peak_mib = gpu_vision ? 1200.0 : 0.0;
+        const uint64_t vision_peak_bytes = gpu_vision ? (1200ull * 1048576ull) : 0;
+
+        const uint64_t slot_stride = std::max<uint64_t>(1, last_plan.slot_bytes);
+        const uint64_t floor_dyn_bytes = static_cast<uint64_t>(floor_slots) * slot_stride;
+        const uint64_t base_non_dyn_full_bytes =
+            last_plan.vram_fixed + last_plan.vram_prefix_bytes + kv_growth_delta_bytes;
+        const uint64_t avail_dyn_full_bytes =
+            net_budget_bytes > base_non_dyn_full_bytes ? (net_budget_bytes - base_non_dyn_full_bytes) : 0;
+        int dyn_slots_full = 0;
+        if (last_plan.mode != TierMode::A && avail_dyn_full_bytes > 0) {
+            if (last_plan.dyn_big > 0 && last_plan.slot_small > 0) {
+                const uint64_t big_bytes = static_cast<uint64_t>(last_plan.dyn_big) * slot_stride;
+                if (avail_dyn_full_bytes >= big_bytes) {
+                    dyn_slots_full = last_plan.dyn_big +
+                        static_cast<int>((avail_dyn_full_bytes - big_bytes) / last_plan.slot_small);
+                } else {
+                    dyn_slots_full = static_cast<int>(avail_dyn_full_bytes / slot_stride);
+                }
+            } else {
+                dyn_slots_full = static_cast<int>(avail_dyn_full_bytes / slot_stride);
+            }
+            dyn_slots_full = std::min(last_plan.dyn_slots, dyn_slots_full);
+        }
+        const int vram_slots_full = (last_plan.mode == TierMode::A)
+            ? vram_slots
+            : (last_plan.pool_mode ? dyn_slots_full : (last_plan.vram_ranks * rt.n_moe + dyn_slots_full));
+
+        // On Mode B/C, ExpertStore lends dynamic pool bytes above the 24-slot floor for lazy KV growth,
+        // transient regrow prefill scratch, and elastic GPU vision. Mode A has no ExpertStore lender,
+        // so GPU vision peak adds directly to worst_case_total_peak_mib.
+        const uint64_t shrinkable_dyn_bytes =
+            (last_plan.mode != TierMode::A && last_plan.dyn_bytes > floor_dyn_bytes)
+                ? (last_plan.dyn_bytes - floor_dyn_bytes)
+                : 0;
+        const uint64_t transient_peak_growth_bytes =
+            kv_growth_delta_bytes + std::max(vision_peak_bytes, regrow_scratch_delta_bytes);
+        const uint64_t unabsorbed_growth_bytes =
+            transient_peak_growth_bytes > shrinkable_dyn_bytes
+                ? (transient_peak_growth_bytes - shrinkable_dyn_bytes)
+                : 0;
+        const uint64_t worst_peak_bytes = peak_vram_bytes + unabsorbed_growth_bytes;
+        const double worst_peak_mib = static_cast<double>(worst_peak_bytes) / kMiB;
+        const double headroom_mib = gross_vram_mib - safety_reserve_mib - worst_peak_mib;
+
+        const bool init_vram_over = !o.plan_table &&
+            ((last_plan.vram_total_planned > last_plan.vram_budget) || (peak_vram_bytes > net_budget_bytes));
+        const bool kv_floor_breach = !o.plan_table && (last_plan.mode != TierMode::A) &&
+            (dyn_slots_full < floor_slots ||
+             (kv_grow_active && (base_non_dyn_full_bytes + floor_dyn_bytes > net_budget_bytes)));
+        const bool peak_vram_over = !o.plan_table && (headroom_mib < 0.0);
+
+        if (json_mode) {
+            auto probe = make_base_probe(o);
+            probe.has_gpu_total_gib = true;
+            probe.gpu_total_gib = last_vg;
+            probe.has_kv_mib = true;
+            probe.kv_mib_at_ctx = kv_100_mib;
+            probe.kv_elastic = kv_grow_active;
+            probe.kv_elastic_start_ctx = plan_kv_rows;
+            probe.kv_growth_safe = !tier_infeasible && !init_vram_over && !kv_floor_breach && !peak_vram_over;
+
+            probe.has_expert_metrics = true;
+            probe.tier_mode = last_plan.mode;
+            probe.pool_mode = last_plan.pool_mode;
+            probe.total_experts = rt.n_exp * rt.n_moe;
+            probe.vram_slots_at_idle = vram_slots;
+            probe.vram_slots_at_full_ctx = vram_slots_full;
+            probe.floor_slots_required = floor_slots;
+            probe.experts_vram_mib = static_cast<double>(last_plan.vram_prefix_bytes + last_plan.dyn_bytes) / kMiB;
+            probe.experts_ram_mib = static_cast<double>(last_plan.ram_prefix_bytes + last_plan.ring_bytes) / kMiB;
+            probe.experts_ssd_mib = static_cast<double>(last_plan.ssd_bytes) / kMiB;
+            probe.vram_resident_pct = rt.total > 0
+                ? std::min(100.0, 100.0 * static_cast<double>(last_plan.vram_prefix_bytes + last_plan.dyn_bytes) / static_cast<double>(rt.total))
+                : 0.0;
+            probe.ssd_working_set_gib = static_cast<double>(last_plan.ssd_bytes) / kGiB;
+            probe.ssd_streaming_active = last_plan.mode == TierMode::C;
+
+            probe.has_prefill_metrics = true;
+            probe.chunk_tokens = o.chunk;
+            probe.logits_rows = logits;
+            probe.scratch_vram_mib = static_cast<double>(full_act_bytes) / kMiB;
+
+            probe.has_vram_metrics = true;
+            probe.usable_budget_mib = gross_vram_mib;
+            probe.safety_reserve_mib = safety_reserve_mib;
+            probe.trunk_mib = static_cast<double>(last_sizes.trunk_bytes) / kMiB;
+            probe.init_peak_mib = init_peak_mib;
+            probe.steady_idle_mib = init_peak_mib;
+            probe.kv_at_0pct_mib = kv_0_mib;
+            probe.kv_at_50pct_mib = kv_50_mib;
+            probe.kv_at_100pct_mib = kv_100_mib;
+            probe.prefill_scratch_peak_mib = probe.scratch_vram_mib;
+            probe.vision_encode_peak_mib = vision_peak_mib;
+            probe.worst_case_total_peak_mib = worst_peak_mib;
+            probe.headroom_at_peak_mib = headroom_mib;
+
+            probe.has_host_ram = true;
+            probe.host_ram_available_mib = last_rg * 1024.0;
+            probe.host_ram_pinned_mib = static_cast<double>(last_plan.ram_prefix_bytes + last_plan.ring_bytes) / kMiB;
+            probe.host_ram_pageable_mib = static_cast<double>(last_plan.host_fixed) / kMiB;
+            probe.host_ram_rss_steady_mib = static_cast<double>(last_plan.ram_total_planned) / kMiB;
+            probe.host_ram_rss_peak_mib = probe.host_ram_rss_steady_mib;
+
+            if (!o.vis.file.empty()) {
+                probe.vision_resolved_mode = gpu_vision ? "gpu_elastic" : "cpu";
+                probe.vision_vram_idle_mib = 0.0;
+                probe.vision_vram_encode_peak_mib = probe.vision_encode_peak_mib;
+            }
+            if (o.spec_mtp && !o.mtp_file.empty()) {
+                probe.drafter_selected = "mtp";
+                probe.drafter_k_max = draft_tokens;
+                probe.drafter_vram_delta_mib = static_cast<double>(make_request(o).mtp_bytes) / kMiB;
+            }
+
+            if (o.parallel != 1) {
+                probe.feasible = false;
+                probe.rejection = {"parallel_exceeds_max_sequences",
+                                   "Ling-3.2-Air supports 1 active session (--parallel 1)", "scheduler"};
+                probe.limiting_factor = "unknown";
+                std::printf("%s\n", format_ling32_probe_v1_json(probe).c_str());
+                return 2;
+            }
+            if (tier_infeasible) {
+                probe.feasible = false;
+                const bool ram_err = last_plan.error.find("RAM") != std::string::npos;
+                probe.rejection = {ram_err ? "out_of_host_ram_budget" : "out_of_vram_budget",
+                                   last_plan.error.empty() ? "tier plan is infeasible for the requested hardware budget" : last_plan.error,
+                                   "memory"};
+                probe.limiting_factor = ram_err ? "host_ram" : "kv_vram";
+                std::printf("%s\n", format_ling32_probe_v1_json(probe).c_str());
+                return 2;
+            }
+            if (init_vram_over) {
+                probe.feasible = false;
+                probe.rejection = {"out_of_vram_budget",
+                                   "VRAM budget cannot fit engine fixed allocations and minimum expert pool",
+                                   "memory"};
+                probe.limiting_factor = "kv_vram";
+                std::printf("%s\n", format_ling32_probe_v1_json(probe).c_str());
+                return 2;
+            }
+            if (kv_floor_breach) {
+                probe.feasible = false;
+                probe.rejection = {"kv_full_context_breaches_expert_pool_floor",
+                                   "full-context KV growth shrinks the dynamic expert pool below the 24-slot floor",
+                                   "memory"};
+                probe.limiting_factor = "kv_vram";
+                std::printf("%s\n", format_ling32_probe_v1_json(probe).c_str());
+                return 2;
+            }
+            if (peak_vram_over) {
+                probe.feasible = false;
+                const bool vis_limit = gpu_vision && (kv_growth_delta_bytes == 0);
+                probe.rejection = {"out_of_vram_budget",
+                                   vis_limit ? "GPU vision encode peak exceeds available VRAM headroom"
+                                             : "worst-case peak VRAM exceeds usable budget after safety reserve",
+                                   "memory"};
+                probe.limiting_factor = vis_limit ? "vision_headroom" : "kv_vram";
+                if (vis_limit) {
+                    probe.vision_resolved_mode = "rejected";
+                    probe.vision_rejection_reason = probe.rejection.message;
+                }
+                std::printf("%s\n", format_ling32_probe_v1_json(probe).c_str());
+                return 2;
+            }
+            if (!modes) {
+                probe.feasible = false;
+                const char* err_s = modes.error();
+                const bool is_draft = err_s && (std::strstr(err_s, "draft") != nullptr || std::strstr(err_s, "speculation") != nullptr || std::strstr(err_s, "MTP") != nullptr);
+                const bool is_vis = err_s && std::strstr(err_s, "image") != nullptr;
+                probe.rejection = {is_draft ? "drafter_unsupported_in_engine_builder"
+                                   : is_vis ? "vision_unsupported_in_engine_builder"
+                                            : "engine_probe_failed",
+                                   err_s ? err_s : "execution contract rejected",
+                                   "builder"};
+                probe.limiting_factor = is_vis ? "vision_headroom" : "unknown";
+                if (is_draft) probe.drafter_rejection_reason = probe.rejection.message;
+                if (is_vis) { probe.vision_resolved_mode = "rejected"; probe.vision_rejection_reason = probe.rejection.message; }
+                std::printf("%s\n", format_ling32_probe_v1_json(probe).c_str());
+                return 2;
+            }
+            probe.feasible = true;
+            probe.resident_conversations = modes.text.sequences;
+            probe.effective_decode_width = modes.text.decode_rows;
+            probe.min_decode_rows = 1;
+            probe.verification_rows = modes.text.verify_rows;
+            probe.has_max_safe_tokens = true;
+            probe.max_safe_tokens = o.ctx;
+            probe.limiting_factor = "none";
+            std::printf("%s\n", format_ling32_probe_v1_json(probe).c_str());
+            return 0;
+        }
+        if (tier_infeasible || init_vram_over || kv_floor_breach || peak_vram_over) {
+            std::fprintf(stderr, "strata-ling32: EngineBuilder: tier plan is infeasible for the requested hardware budget\n");
+            return 2;
+        }
+        if (!modes) {
+            std::fprintf(stderr, "strata-ling32: EngineBuilder: %s (MTP needs a sidecar and block + 1 rows)\n",
+                         modes.error());
+            return 2;
+        }
+        const char* vis_mode = modes.vision_drops_mtp ? "exclusive(plain-decode,drops-mtp)"
+                               : (modes.vision_requested ? "exclusive" : "off");
+        std::printf("EngineBuilder: backend=%s sessions=%d decode_rows=%d verify_rows=%d mtp_drafts=%d vision=%s\n",
+                    serve_backend_name(), modes.text.sequences, modes.text.decode_rows,
+                    modes.text.verify_rows, modes.text.draft_tokens, vis_mode);
     }
     return 0;
 }
@@ -877,6 +1228,46 @@ int cmd_run(const RunOpts& o_in) {
             std::printf("tier store: host-to-device link moved %.1f GB/s (pinned 256 MiB copies, median of 3)\n", h2d_gbps);
         }
     }
+    // Resolve AMD gfx11/gfx12 default MLA cache format BEFORE EngineBuilder planning so
+    // planned_modes and E.init(eo) agree on the exact KV format with zero post-plan override.
+    LatentFmt resolved_latent = o.latent;
+#if defined(STRATA_USE_HIP)
+    // AMD gfx11 / gfx12: the default MLA cache is the pre-split fp16 hi / lo planes (same bytes as fp32, fp32-class accuracy) read by the WMMA kernel: 1.8x (gfx1151) to 3x (gfx1201) faster
+    // attention than the scalar fp32 kernel at long context, golden-neutral (P8-LONGCTX-RESULTS.md).  --latent f32 selects the scalar kernel, --exact too.
+    if (!o.latent_set && o.latent == LatentFmt::F32 && o.mla_kernel > 0) {
+        cudaDeviceProp dp{};
+        if (cudaGetDeviceProperties(&dp, o.device) == cudaSuccess &&
+            (std::strncmp(dp.gcnArchName, "gfx11", 5) == 0 || std::strncmp(dp.gcnArchName, "gfx12", 5) == 0)) {
+            resolved_latent = LatentFmt::F16X2;
+            std::printf("MLA cache: f16x2 (pre-split fp16 planes, WMMA kernel); --latent f32 for the scalar fp32 kernel\n");
+        }
+    }
+#endif
+    // --mtp-auto may have released the sidecar and replanned the tiers.
+    // Reject a forced window that would be clamped or fail after weight upload,
+    // and validate text-turn MTP and exclusive image-turn vision contracts separately (SV-13).
+    ServeModeSchedules planned_modes{};
+    if (o.engine_builder) {
+        const int scratch = tiered && plan.kv_rows > 0 && o.regrow() ? o.decode_rows_opt : 0;
+        const int draft_tokens = o.spec_block_set ? o.spec_block : 4;
+        const auto kv_fmt = latent_to_kv_format(resolved_latent);
+        const bool kv_grow_active = tiered && plan.kv_rows > 0;
+        planned_modes = serve_execution_modes(o.chunk, o.logits_rows(), scratch,
+                                              !o.mtp_file.empty(), draft_tokens, o.spec_mtp,
+                                              !o.vis.file.empty(), !o.vis.file.empty(),
+                                              o.parallel, kv_fmt, kv_grow_active);
+        if (!planned_modes) {
+            std::fprintf(stderr, "strata-ling32: EngineBuilder: %s (MTP needs a sidecar and block + 1 rows)\n",
+                         planned_modes.error());
+            return 2;
+        }
+        const char* vis_mode = planned_modes.vision_drops_mtp ? "exclusive(plain-decode,drops-mtp)"
+                               : (planned_modes.vision_requested ? "exclusive" : "off");
+        std::fprintf(stderr,
+                     "strata-ling32: EngineBuilder: backend=%s %d session, %d decode row, %d verify rows, %d MTP drafts, vision=%s\n",
+                     serve_backend_name(), planned_modes.text.sequences, planned_modes.text.decode_rows,
+                     planned_modes.text.verify_rows, planned_modes.text.draft_tokens, vis_mode);
+    }
     l32::trace("main: plan done, loading the model (%s)", tiered ? "tiered" : "tier A");
     GpuModel M;
     LoadOptions lo;
@@ -981,18 +1372,7 @@ int cmd_run(const RunOpts& o_in) {
     }
 #endif
     eo.capture = !o.layer_out.empty();
-    eo.latent = o.latent;
-#if defined(STRATA_USE_HIP)
-    // AMD gfx11 / gfx12: the default MLA cache is the pre-split fp16 hi / lo planes (same bytes as fp32, fp32-class accuracy) read by the WMMA kernel: 1.8x (gfx1151) to 3x (gfx1201) faster
-    // attention than the scalar fp32 kernel at long context, golden-neutral (P8-LONGCTX-RESULTS.md).  --latent f32 selects the scalar kernel, --exact too.
-    if (!o.latent_set && o.latent == LatentFmt::F32 && o.mla_kernel > 0) {
-        cudaDeviceProp dp{};
-        if (cudaGetDeviceProperties(&dp, o.device) == cudaSuccess && (std::strncmp(dp.gcnArchName, "gfx11", 5) == 0 || std::strncmp(dp.gcnArchName, "gfx12", 5) == 0)) {
-            eo.latent = LatentFmt::F16X2;
-            std::printf("MLA cache: f16x2 (pre-split fp16 planes, WMMA kernel); --latent f32 for the scalar fp32 kernel\n");
-        }
-    }
-#endif
+    eo.latent = resolved_latent;
     eo.emul_lat = o.emul_lat;
     eo.emul_pe = o.emul_pe;
     eo.age_recent = o.age_recent;
@@ -1136,6 +1516,37 @@ int cmd_run(const RunOpts& o_in) {
                 res.tokens_per_verify = ss.tokens_per_verify();
                 return true;
             };
+        }
+        if (o.engine_builder) {
+            int actual_verify_rows = eo.max_tokens;
+            if (eo.logits_rows > 0) actual_verify_rows = std::min(actual_verify_rows, eo.logits_rows);
+            if (eo.scratch_regrow && eo.decode_rows > 0) actual_verify_rows = std::min(actual_verify_rows, eo.decode_rows);
+            strata::execution::AllocationSnapshot text_alloc{};
+            text_alloc.allocated_sequences = 1;
+            text_alloc.allocated_decode_writers = 1;
+            text_alloc.allocated_verify_rows = actual_verify_rows;
+            text_alloc.allocated_kv = latent_to_kv_format(eo.latent);
+            text_alloc.kv_growing = eo.kv_init_ctx > 0;
+            text_alloc.drafter_loaded = E.spec_active()
+                ? strata::execution::DrafterKind::mtp
+                : strata::execution::DrafterKind::none;
+            text_alloc.drafter_max_tokens = E.spec_active() ? (o.spec_block_set ? o.spec_block : 4) : 0;
+            if (const auto rec = strata::execution::reconcile_allocation(planned_modes.text, text_alloc); !rec) {
+                std::fprintf(stderr, "strata-ling32: EngineBuilder post-allocation check failed: %s\n", rec.reason);
+                return 2;
+            }
+            if (planned_modes.vision_requested) {
+                strata::execution::AllocationSnapshot img_alloc = text_alloc;
+                img_alloc.drafter_loaded = strata::execution::DrafterKind::none;
+                img_alloc.drafter_max_tokens = 0;
+                img_alloc.vision_mode = serve_vr
+                    ? strata::execution::VisionMode::exclusive
+                    : strata::execution::VisionMode::disabled;
+                if (const auto rec = strata::execution::reconcile_allocation(planned_modes.image, img_alloc); !rec) {
+                    std::fprintf(stderr, "strata-ling32: EngineBuilder vision post-allocation check failed: %s\n", rec.reason);
+                    return 2;
+                }
+            }
         }
         return ling32_serve(E, sc);
     }
@@ -1704,6 +2115,7 @@ int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);   // unbuffered even when redirected to a file (job logs; the MSVC CRT has no line buffering and rejects _IOLBF with size 0)
     if (argc >= 2 && !std::strcmp(argv[1], "--version")) { std::printf("strata-ling32 %s\n", LING32_VERSION); return 0; }   // no GPU, no model: the engine installer probes this
     if (argc >= 4 && !std::strcmp(argv[1], "--info") && !std::strcmp(argv[3], "--kv")) return cmd_info_kv(argv[2]);
+#ifdef LING32_HAVE_CUDA
     if (argc >= 2 && !std::strcmp(argv[1], "--probe-cap")) {   // one line for launchers: the GPU allocation cap of this process in GiB (and what the runtime reports)
         const uint64_t cap = probe_gpu_alloc_cap(0);
         size_t fr = 0, tot = 0;
@@ -1711,11 +2123,34 @@ int main(int argc, char** argv) {
         std::printf("gpu_alloc_cap_gib=%.1f runtime_total_gib=%.1f\n", cap / 1073741824.0, tot / 1073741824.0);
         return 0;
     }
+#endif
     if (argc >= 3 && !std::strcmp(argv[1], "--info")) return cmd_info(argv[2]);
     if (argc >= 3 && !std::strcmp(argv[1], "--selfcheck")) return cmd_selfcheck(argv[2]);
     if (argc >= 4 && !std::strcmp(argv[1], "--export-tokenizer")) return cmd_export_tokenizer(argv[2], argv[3]);
     if (argc >= 4 && !std::strcmp(argv[1], "--vision-encode")) return cmd_vision_encode(argc, argv);
     RunOpts o;
+    std::string cli_err;
+    auto parse_strict_int = [](const std::string& s, int& out) noexcept -> bool {
+        if (s.empty()) return false;
+        char* end = nullptr;
+        errno = 0;
+        const long v = std::strtol(s.c_str(), &end, 10);
+        if (errno != 0 || end == s.c_str() || *end != '\0' || v < INT_MIN || v > INT_MAX) return false;
+        out = static_cast<int>(v);
+        return true;
+    };
+    auto parse_strict_double = [](const std::string& s, double& out) noexcept -> bool {
+        if (s.empty()) return false;
+        char* end = nullptr;
+        errno = 0;
+        const double v = std::strtod(s.c_str(), &end);
+        if (errno != 0 || end == s.c_str() || *end != '\0' || !std::isfinite(v)) return false;
+        out = v;
+        return true;
+    };
+    auto note_cli_err = [&](const std::string& msg) {
+        if (cli_err.empty()) cli_err = msg;
+    };
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto nx = [&]() -> std::string { return i + 1 < argc ? argv[++i] : std::string(); };
@@ -1725,8 +2160,18 @@ int main(int argc, char** argv) {
         else if (a == "--jobs") o.jobs = nx();
         else if (a == "--out") o.out = nx();
         else if (a == "--gen") o.gen = std::atoi(nx().c_str());
-        else if (a == "--ctx") o.ctx = std::atoi(nx().c_str());
-        else if (a == "--chunk") o.chunk = std::atoi(nx().c_str());
+        else if (a == "--ctx") {
+            const std::string v = nx();
+            int parsed = 0;
+            if (!parse_strict_int(v, parsed) || parsed < 1) note_cli_err("--ctx must be an integer >= 1");
+            else o.ctx = parsed;
+        }
+        else if (a == "--chunk") {
+            const std::string v = nx();
+            int parsed = 0;
+            if (!parse_strict_int(v, parsed) || parsed < 0) note_cli_err("--chunk must be an integer in 0..4096");
+            else o.chunk = parsed;
+        }
         else if (a == "--logits-rows") o.logits_rows_opt = std::atoi(nx().c_str());
         else if (a == "--kv-init") o.kv_init_opt = std::atoi(nx().c_str());
         else if (a == "--regrow") { const std::string v = nx(); o.regrow_opt = (v == "on" || v == "1") ? 1 : 0; }
@@ -1738,13 +2183,23 @@ int main(int argc, char** argv) {
         else if (a == "--clamp") o.clamp_after = nx() != "before";
         else if (a == "--lookahead") o.lookahead = true;
         else if (a == "--serve") o.serve = true;
+        else if (a == "--engine-builder") o.engine_builder = true;
+        else if (a == "--json") o.plan_json = true;
+        else if (a == "--parallel") {
+            const std::string v = nx();
+            int parsed = 0;
+            if (!parse_strict_int(v, parsed) || parsed < 1) note_cli_err("--parallel must be an integer >= 1");
+            else o.parallel = parsed;
+        }
         else if (a == "--lookahead-json") o.lookahead_json = nx();
         else if (a == "--la-nomask") o.la_nomask = true;
         else if (a == "--profile") o.profile = true;
         else if (a == "--graph") o.graph = true;
         else if (a == "--no-graph") o.graph = false;
         else if (a == "--no-fuse-router") o.fuse_router = false;
+#ifdef LING32_HAVE_CUDA
         else if (a == "--kda-chunk") gpu::g_kda_chunk_force = std::atoi(nx().c_str());   // 16 or 32: the chunk length of the chunk-parallel KDA (default: by the device shared memory)
+#endif
         else if (a == "--no-kda-par") o.kda_par = false;
         else if (a == "--fuse-experts") o.fuse_experts = true;
         else if (a == "--pdl") o.pdl = true;
@@ -1772,8 +2227,18 @@ int main(int argc, char** argv) {
         else if (a == "--cpu-threads") o.cpu_threads = std::atoi(nx().c_str());
         else if (a == "--coverage") o.coverage = true;
         else if (a == "--tier") o.tier = nx();
-        else if (a == "--vram-budget-gib") o.vram_budget_gib = std::atof(nx().c_str());
-        else if (a == "--ram-budget-gib") o.ram_budget_gib = std::atof(nx().c_str());
+        else if (a == "--vram-budget-gib") {
+            const std::string v = nx();
+            double parsed = 0.0;
+            if (!parse_strict_double(v, parsed) || parsed < 0.0) note_cli_err("--vram-budget-gib must be a finite number >= 0");
+            else o.vram_budget_gib = parsed;
+        }
+        else if (a == "--ram-budget-gib") {
+            const std::string v = nx();
+            double parsed = 0.0;
+            if (!parse_strict_double(v, parsed) || parsed < 0.0) note_cli_err("--ram-budget-gib must be a finite number >= 0");
+            else o.ram_budget_gib = parsed;
+        }
         else if (a == "--turbo-ssd") o.turbo_ssd = true;
         else if (a == "--turbo-ssd-threshold") o.turbo_threshold = static_cast<float>(std::atof(nx().c_str()));
         else if (a == "--prefetch") o.prefetch = nx() != "off";
@@ -1788,8 +2253,18 @@ int main(int argc, char** argv) {
         else if (a == "--force-ram-ranks") o.force_ram_ranks = std::atoi(nx().c_str());
         else if (a == "--force-dyn-slots") o.force_dyn = std::atoi(nx().c_str());
         else if (a == "--force-ring-slots") o.force_ring = std::atoi(nx().c_str());
-        else if (a == "--hw-vram-gib") o.hw_vram_gib = std::atof(nx().c_str());
-        else if (a == "--hw-ram-gib") o.hw_ram_gib = std::atof(nx().c_str());
+        else if (a == "--hw-vram-gib") {
+            const std::string v = nx();
+            double parsed = 0.0;
+            if (!parse_strict_double(v, parsed) || parsed <= 0.0) note_cli_err("--hw-vram-gib must be a finite number > 0");
+            else o.hw_vram_gib = parsed;
+        }
+        else if (a == "--hw-ram-gib") {
+            const std::string v = nx();
+            double parsed = 0.0;
+            if (!parse_strict_double(v, parsed) || parsed <= 0.0) note_cli_err("--hw-ram-gib must be a finite number > 0");
+            else o.hw_ram_gib = parsed;
+        }
         else if (a == "--kda") o.kda_seq = nx() == "seq";
         else if (a == "--no-selfcheck") o.selfcheck = false;
         else if (a == "--vision") o.vis.file = nx();
@@ -1804,17 +2279,22 @@ int main(int argc, char** argv) {
         else if (a == "--mm-runs") o.mm_runs = nx();
         else if (a == "--layer-out") o.layer_out = nx();
         else if (a == "--configs") o.configs = nx();
-        else if (a == "--latent") { o.latent_set = true; const std::string v = nx(); if (!latent_parse(v, &o.latent)) { std::fprintf(stderr, "strata-ling32: --latent f32|f16|q8|f16x2, not '%s'\n", v.c_str()); return 2; } }
+        else if (a == "--latent") { o.latent_set = true; const std::string v = nx(); if (!latent_parse(v, &o.latent)) note_cli_err("--latent f32|f16|q8|f16x2, not '" + v + "'"); }
         else if (a == "--age-mix") o.age_recent = std::atoi(nx().c_str());
-        else if (a == "--latent-emul") { const std::string v = nx(); if (!emul_parse(v, &o.emul_lat, &o.emul_pe)) { std::fprintf(stderr, "strata-ling32: --latent-emul lat=f16|q8|bf16|q10|q12|q14,pe=f16|bf16, not '%s'\n", v.c_str()); return 2; } }
+        else if (a == "--latent-emul") { const std::string v = nx(); if (!emul_parse(v, &o.emul_lat, &o.emul_pe)) note_cli_err("--latent-emul lat=f16|q8|bf16|q10|q12|q14,pe=f16|bf16, not '" + v + "'"); }
         else if (a == "--mla-prefill") { const std::string v = nx(); o.mla_prefill_kernel = v == "simt" ? 1 : (v == "tc" || v == "expanded") ? 2 : v == "tcfast" ? 3 : 0; o.mla_expanded = v == "expanded"; o.mla_prefill_set = true; }
         else if (a == "--mla-exp-slab") o.mla_exp_slab = std::atoi(nx().c_str());
         else if (a == "--mla-kernel") { o.mla_kernel_set = true; const std::string v = nx(); o.mla_kernel = v == "simt" ? 1 : v == "tc" ? 2 : v == "tcfast" ? 3 : 0; }
         else if (a == "--layers-for") o.layers_for = nx();
-        else if (a == "--spec") { const std::string v = nx(); if (v == "dfly") { std::fprintf(stderr, "strata-ling32: --spec dfly was removed: the speculative drafter is the MTP layer (--mtp Ling-3.2-Air-MTP.strata --spec mtp)\n"); return 2; } o.spec = v == "mtp"; o.spec_mtp = v == "mtp"; }
+        else if (a == "--spec") { const std::string v = nx(); if (v == "dfly") note_cli_err("--spec dfly was removed: the speculative drafter is the MTP layer (--mtp Ling-3.2-Air-MTP.strata --spec mtp)"); else { o.spec = v == "mtp"; o.spec_mtp = v == "mtp"; } }
         else if (a == "--mtp") o.mtp_file = nx();
         else if (a == "--mtp-auto") { o.mtp_file = nx(); o.mtp_auto = true; }
-        else if (a == "--spec-block") { o.spec_block = std::atoi(nx().c_str()); o.spec_block_set = true; }
+        else if (a == "--spec-block") {
+            const std::string v = nx();
+            int parsed = 0;
+            if (!parse_strict_int(v, parsed) || parsed < 1) note_cli_err("--spec-block must be an integer >= 1");
+            else { o.spec_block = parsed; o.spec_block_set = true; }
+        }
         else if (a == "--genjobs") o.genjobs = nx();
         else if (a == "--dump-hidden-jobs") o.hidden_jobs = nx();
         else if (a == "--hidden-decode") o.hidden_decode = true;
@@ -1829,7 +2309,31 @@ int main(int argc, char** argv) {
         else if (a == "--top-k") o.top_k = std::atoi(nx().c_str());
         else if (a == "--seed") o.seed = std::strtoull(nx().c_str(), nullptr, 10);
         else if (a == "--stop") { if (o.stop.size() == 2 && o.stop[0] == 156895) o.stop.clear(); o.stop.push_back(std::atoi(nx().c_str())); }
-        else { std::fprintf(stderr, "strata-ling32: unknown option %s\n", a.c_str()); return 2; }
+        else note_cli_err("unknown option " + a);
+    }
+    if (!cli_err.empty()) {
+        if (o.plan_json && o.plan_only && o.engine_builder) {
+            return emit_plan_json_rejection(o, "invalid_argument", cli_err, "cli");
+        }
+        std::fprintf(stderr, "strata-ling32: %s\n", cli_err.c_str());
+        return 2;
+    }
+    if (o.plan_json && !(o.plan_only && o.engine_builder)) {
+        std::fprintf(stderr, "strata-ling32: --json requires --plan and --engine-builder\n");
+        return 2;
+    }
+    if (o.plan_json && o.plan_table) {
+        return emit_plan_json_rejection(o, "invalid_argument", "--plan-table cannot be combined with --json", "cli");
+    }
+    const bool has_offline_jobs = !o.ids_csv.empty() || !o.tokens_file.empty() ||
+        !o.jobs.empty() || !o.genjobs.empty() || !o.hidden_jobs.empty() || !o.mm_runs.empty();
+    if (const auto cli_check = validate_cli_mode(o.engine_builder, o.serve, o.plan_only, has_offline_jobs);
+        !cli_check) {
+        if (o.plan_json && o.plan_only && o.engine_builder) {
+            return emit_plan_json_rejection(o, "invalid_argument", cli_check.error, "cli");
+        }
+        std::fprintf(stderr, "strata-ling32: %s\n", cli_check.error);
+        return 2;
     }
     if (o.chunk == 0) {
         o.chunk = default_prefill_chunk(o.device);
@@ -1855,15 +2359,29 @@ int main(int argc, char** argv) {
         cudaGetLastError();
     }
 #endif
+    if (o.tier != "auto" && o.tier != "vram" && o.tier != "hybrid" && o.tier != "nvme") {
+        if (o.plan_json && o.plan_only && o.engine_builder) {
+            return emit_plan_json_rejection(o, "invalid_argument", "--tier must be auto, vram, hybrid or nvme", "cli");
+        }
+        std::fprintf(stderr, "strata-ling32: --tier must be auto, vram, hybrid or nvme\n");
+        return 2;
+    }
+    if (o.chunk < 1 || o.chunk > 4096) {
+        if (o.plan_json && o.plan_only && o.engine_builder) {
+            return emit_plan_json_rejection(o, "invalid_argument", "--chunk must be 1..4096", "cli");
+        }
+        std::fprintf(stderr, "strata-ling32: --chunk must be 1..4096\n");
+        return 2;
+    }
     if (o.plan_only) return cmd_plan(o);
-    if (o.tier != "auto" && o.tier != "vram" && o.tier != "hybrid" && o.tier != "nvme") { std::fprintf(stderr, "strata-ling32: --tier must be auto, vram, hybrid or nvme\n"); return 2; }
     if (o.model.empty() || (o.ids_csv.empty() && o.tokens_file.empty() && o.jobs.empty() && o.genjobs.empty() && o.hidden_jobs.empty() && !o.serve && o.mm_runs.empty())) {
         std::fprintf(stderr,
                      "usage: strata-ling32 --info FILE | --selfcheck FILE | --export-tokenizer FILE DIR\n"
+                     "       strata-ling32 --model FILE --serve [--engine-builder]\n"
+                     "       strata-ling32 --plan FILE [--engine-builder] [--hw-vram-gib N --hw-ram-gib N | --plan-table]\n"
                      "       strata-ling32 --model FILE (--ids 1,2,3 | --tokens ids.txt) [--gen N] [--act f32|q8] [--clamp after|before] [--ctx N] [--chunk N] [--lookahead] [--temp T --top-p P --top-k K]\n"
                      "       strata-ling32 --model FILE --jobs jobs.jsonl --out DIR [--topk 64] [--lookahead --lookahead-json F]\n");
         return 2;
     }
-    if (o.chunk < 1 || o.chunk > 4096) { std::fprintf(stderr, "strata-ling32: --chunk must be 1..4096\n"); return 2; }
     return cmd_run(o);
 }

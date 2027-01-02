@@ -39,11 +39,17 @@ struct NcxBatch {
         if (e.batch_slots > 1) e.reclaim_idle = [this](int owner) {
             // step() can run inside another slot's prefill. Neither that
             // slot nor a yielded read has an active decoder yet.
+            // Prefer idle cached slots first; only reclaim LRU parked reads if
+            // no idle cached slot remains, preventing VRAM deadlock under tight memory.
             int victim = -1;
-            for (int j = 0; j < e.batch_slots; ++j) {
-                const Slot& s = slots[j];
-                if (j == owner || s.active || s.reading || s.parked || s.prefix.empty()) continue;
-                if (victim < 0 || s.last_used < slots[victim].last_used) victim = j;
+            for (int pass = 0; pass < 2 && victim < 0; ++pass) {
+                const bool want_parked = (pass == 1);
+                for (int j = 0; j < e.batch_slots; ++j) {
+                    const Slot& s = slots[j];
+                    if (j == owner || s.active || s.reading || s.prefix.empty()) continue;
+                    if (s.parked != want_parked) continue;
+                    if (victim < 0 || s.last_used < slots[victim].last_used) victim = j;
+                }
             }
             if (victim < 0) return false;
             park_slot(victim, 0);
@@ -62,7 +68,18 @@ struct NcxBatch {
             conv_park(i, s.prefix, s.turn, s.prompt_len, protect_id);
     }
 
+    bool prepare_exclusive_slot0() {
+        if (running > 0) return false;
+        park_slot(0);
+        discard(0);
+        return true;
+    }
+
     void discard(int i, bool restore = true) {
+        if (slots[i].active) {
+            slots[i].active = false;
+            if (running > 0) --running;
+        }
         slots[i].prefix.clear();
         slots[i].turn = {};
         slots[i].parked = false;
@@ -158,6 +175,19 @@ struct NcxBatch {
         auto stopped = [&]() { return stop.load() >= seq || cancelled[i].load() >= seq; };
         const bool was_parked = s.parked;
         const bool prev_cache = s.cache;
+        if (stopped()) {
+            s.emitted = 0;
+            s.active = false;
+            s.reading = false;
+            // A pre-cancelled admission that never touched slot state preserves
+            // an unrelated cached conversation in VRAM; a cancelled parked read is discarded.
+            if (was_parked || !prev_cache) discard(i);
+            s.start = now_s();
+            std::printf("DONE 0 %d %.2f 0.00 stopped 0 0 0 0 0\nBADM %d 0 turn=%zu\n",
+                        n, (s.start - start) * 1000., i, s.turn.toks.size());
+            std::fflush(stdout);
+            return;
+        }
         s.reading = true;
         s.last_used = ++lru_clock;
         s.cache = cache;
@@ -171,6 +201,20 @@ struct NcxBatch {
         const int local_reused = prefix_match ? prefix_match : turn_match;
         const ConvMatch ram = (!stopped() && cache && !was_parked && conv_find && conv_restore)
                                   ? conv_find(ids) : ConvMatch{};
+        if (stopped()) {
+            s.emitted = 0;
+            s.active = false;
+            s.reading = false;
+            s.cache = prev_cache;
+            s.parked = was_parked;
+            // Cancel arrived before mutating slot KV (e.g. during conv_find): preserve prior cached slot.
+            if (was_parked || !prev_cache) discard(i);
+            s.start = now_s();
+            std::printf("DONE 0 %d %.2f 0.00 stopped 0 0 0 0 0\nBADM %d 0 turn=%zu\n",
+                        n, (s.start - start) * 1000., i, s.turn.toks.size());
+            std::fflush(stdout);
+            return;
+        }
         const bool want_ram = (ram.id != 0 && ram.reused > local_reused);
         const int quantum = std::min(ncx::BATCH_PREFILL_ROWS, e.Tmax);
         int reused = 0;

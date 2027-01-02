@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <vector>
 
 namespace strata::core {
@@ -38,7 +39,7 @@ struct WriterWindowPlan {
 
 /// Plan one batch decode window under decode-first admission, oldest-ready fairness, and gap-budget throttling:
 ///   1. Reserve 1 committed row per active writer BEFORE assigning any speculative draft rows.
-///   2. If active writers exceed `win_cap`, admit the `win_cap` writers with the longest elapsed wait since their
+///   2. If active writers exceed either budget, admit the writers with the longest elapsed wait since their
 ///      last committed token (oldest-ready fairness, tie-broken by ascending slot ID).
 ///   3. Suppress speculative expansion (`extra_rows = 0`) when a concurrent reader is active OR when the oldest
 ///      active writer's elapsed wait already exceeds `throttle_frac * target_gap_ms` (default 0.65 * 35 ms = 22.75 ms).
@@ -51,9 +52,11 @@ inline WriterWindowPlan plan_rtx30_writer_window(
     double now_ms,
     double target_gap_ms = 35.0,
     bool concurrent_reader_active = false,
-    double throttle_frac = 0.65) {
+    double throttle_frac = 0.65,
+    int max_writers = (std::numeric_limits<int>::max)()) {
     WriterWindowPlan plan;
-    if (win_cap <= 0 || slots.empty()) return plan;
+    max_writers = (std::min)(win_cap, max_writers);
+    if (max_writers <= 0 || slots.empty()) return plan;
 
     std::vector<const WriterSlotDemand*> active;
     active.reserve(slots.size());
@@ -69,14 +72,14 @@ inline WriterWindowPlan plan_rtx30_writer_window(
 
     // Oldest-ready ordering when active writers exceed window capacity.
     std::vector<const WriterSlotDemand*> chosen = active;
-    if ((int) chosen.size() > win_cap) {
+    if ((int) chosen.size() > max_writers) {
         std::sort(chosen.begin(), chosen.end(), [&](const WriterSlotDemand* a, const WriterSlotDemand* b) {
             const double wa = now_ms > a->last_commit_ms ? (now_ms - a->last_commit_ms) : 0.0;
             const double wb = now_ms > b->last_commit_ms ? (now_ms - b->last_commit_ms) : 0.0;
             if (wa != wb) return wa > wb;  // longest waiting writer first
             return a->slot < b->slot;
         });
-        chosen.resize((size_t) win_cap);
+        chosen.resize((size_t) max_writers);
     }
 
     // Canonical ascending slot order maximizes CUDA graph reuse for identical active slot sets.

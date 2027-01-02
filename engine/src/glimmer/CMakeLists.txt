@@ -512,12 +512,18 @@ else()
   set(_glimmer_w2_archs "")
   if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.8)
     string(JOIN ";" _glimmer_arch_str ${CMAKE_CUDA_ARCHITECTURES})
-    if(_glimmer_arch_str MATCHES "(^|;)120a?($|;)")
-      list(APPEND _glimmer_w2_archs "120a")
-    endif()
-    if(_glimmer_arch_str MATCHES "(^|;)121a?($|;)")
-      list(APPEND _glimmer_w2_archs "121a")
-    endif()
+    foreach(_sm IN ITEMS 120 121)
+      if(_glimmer_arch_str MATCHES "(^|;)${_sm}a?(-real)?($|;)")
+        list(APPEND _glimmer_w2_archs "${_sm}a${CMAKE_MATCH_2}")
+        # The engine and its test instantiate NVFP4 inside the translation unit.
+        # Generic SASS alone compiles out the MMA bodies. Keep the requested
+        # images and add the corresponding native one only when it is missing.
+        if(NOT _glimmer_arch_str MATCHES "(^|;)${_sm}a(-real)?($|;)")
+          set_property(SOURCE glimmer_engine.cu tests/glimmer_unit_tests.cu APPEND PROPERTY
+            COMPILE_OPTIONS "--generate-code=arch=compute_${_sm}a,code=sm_${_sm}a")
+        endif()
+      endif()
+    endforeach()
     if(_glimmer_w2_archs)
       set(_glimmer_has_sm120_wave2 ON)
     endif()
@@ -618,14 +624,16 @@ if(STRATA_BUILD_TESTS)
   enable_testing()
   add_test(NAME glimmer_protocol_tests COMMAND glimmer_protocol_tests)
 
-  add_executable(glimmer_planner_test
-    tests/glimmer_planner_test.cpp
-  )
-  target_include_directories(glimmer_planner_test PRIVATE ${_glimmer_includes})
-  set_target_properties(glimmer_planner_test PROPERTIES
-    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
-  )
-  add_test(NAME glimmer_planner_test COMMAND glimmer_planner_test)
+  if(NOT TARGET glimmer_planner_test)
+    add_executable(glimmer_planner_test
+      tests/glimmer_planner_test.cpp
+    )
+    target_include_directories(glimmer_planner_test PRIVATE ${_glimmer_includes})
+    set_target_properties(glimmer_planner_test PROPERTIES
+      RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
+    )
+    add_test(NAME glimmer_planner_test COMMAND glimmer_planner_test)
+  endif()
 endif()
 
 if(STRATA_BUILD_TESTS AND NOT STRATA_ENABLE_HIP)

@@ -218,7 +218,7 @@ if(STRATA_BUILD_TESTS)
     set_target_properties(split_gdn_tc_test PROPERTIES CUDA_ARCHITECTURES "${STRATA_SPLIT_ARCH}-real" CUDA_STANDARD 17 CXX_STANDARD 17)
   endif()
   # fnx_run: sFNX's test driver (teacher-forced logits to an .lgr file, prompt/decode checks), the same engine objects with its own main
-  if(NOT _fnx_hip)
+  if(NOT _fnx_hip AND UNIX) # fnx_run records the loaded image with dladdr and /proc/self/maps
     set(_sp_run_src ${_sp_engine})
     list(REMOVE_ITEM _sp_run_src ${_sp}/tools/sfnx.cpp)
     add_executable(split_fnx_run ${_sp_run_src} ${_sp}/tools/fnx_run.cpp ${_sp_kparts})

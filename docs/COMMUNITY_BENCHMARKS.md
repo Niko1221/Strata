@@ -293,6 +293,23 @@ When comparing versions or settings, run both on the same machine and workload
 and list every changed setting. Preserve the per-run results: output text and
 draft acceptance can change speed even when the input is identical.
 
+## When an optimization shows no gain
+
+Before repeating an experiment, search [past reports](bench-results/) for the
+flag or kernel name. Compare the model, quantization, GPU and workload with
+yours. If a report covers the same case, link it and say what changed.
+
+Use the exact flag or kernel name in the heading so others can find the result.
+Keep the comparison with its per-run data. Say whether the change slowed the
+run, showed no measurable gain, or left the question open. A failed correctness
+check or a run that never used the new path leaves the speed question open.
+
+For example, the [IQ4_XS report on an RTX 5060 Ti](bench-results/2026-10-01-iq4xs-64gb/README.md#what-each-number-came-from)
+found no measurable benefit from routing prefetch (`STRATA_LOOKAHEAD`) with a
+40 GiB resident budget and little data left to read. A pack that needs many
+more reads per step would be a reason to test again. Link the new result back
+to the first so readers can see where the conclusion holds.
+
 ## Optional correctness checks
 
 Speed measurements alone do not establish answer quality. Include a small check
@@ -312,6 +329,24 @@ Choose lengths your configured context can hold. The script supports `--api-key`
 for an authenticated server; keep that key out of published commands. Save the
 reported actual prompt lengths, misses, errors, and skipped cases as well as
 successes. A needle test measures recall on those inputs, not overall model quality.
+
+## Make a comparison searchable
+
+Add an optional `evidence.json` file beside the report in
+`docs/bench-results/<date>-<slug>/`. The results index reads the first
+Markdown heading and the evidence file. Include the flag or kernel name
+and the conditions under which another run would be useful.
+
+Use `format` value `strata-perf-evidence` and `schema_version` 1. Record both
+commit IDs and binary hashes, the model, the machine, settings and raw
+measurements. Check that both code paths ran and that the numerical
+comparison passed before drawing a speed conclusion. If a path never ran,
+record `path_not_reached`. If correctness failed, use `correctness_failed`.
+Reserve `no_measurable_gain` for a completed comparison.
+
+Validate a file with `python3 tools/bench_results_index.py --validate-evidence PATH`.
+The index checks file existence and hash formatting. Verify the contents of
+the files against their hashes separately.
 
 ## Submit a report
 
@@ -373,6 +408,12 @@ prompt reuse, expert-cache state, timing boundaries, and memory measurement.
 
 Link per-run data and logs. Include total latency and memory observations when
 measured, with units and timing boundaries. List failures and skipped cases.
+
+### Comparison of FLAG_OR_KERNEL (if applicable)
+
+Link the baseline and candidate commits, even if the change never merged.
+For one build, link its commit and give both flag values. Link any earlier
+run. What changed for prefill and decode? What would justify a new test?
 
 ## Correctness and limitations
 

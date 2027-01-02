@@ -190,8 +190,9 @@ constexpr RoutingPolicy resolve_routing(const DeviceSnapshot& d) noexcept {
 
 constexpr backends::BackendProfile snapshot_profile(const DeviceSnapshot& d) noexcept {
     const auto routing = resolve_routing(d);
-    const bool ready = routing.family != ArchFamily::unsupported;
-    const auto max_tier = !ready ? backends::OptimizationTier::portable :
+    const bool ready = routing.family != ArchFamily::unsupported && d.processors > 0 && d.memory_bytes > 0;
+    const bool compat_only = !ready || routing.family == ArchFamily::rdna1 || routing.family == ArchFamily::gfx906;
+    const auto max_tier = compat_only ? backends::OptimizationTier::portable :
         (routing.r9700_q4_eligible || routing.xtx_q4_eligible || routing.rdna23_eligible)
             ? backends::OptimizationTier::device
             : backends::OptimizationTier::family;
@@ -210,7 +211,8 @@ constexpr backends::BackendProfile snapshot_profile(const DeviceSnapshot& d) noe
         limits,
         d.integrated,
     };
-    const backends::Nvfp4Capabilities nvfp4{ready, is_gfx11_wmma(d.gcn_arch), false, false, false};
+    const bool nvfp4_decode = ready && !compat_only;
+    const backends::Nvfp4Capabilities nvfp4{nvfp4_decode, is_gfx11_wmma(d.gcn_arch), false, false, false};
     return {
         caps,
         d.gcn_arch,
@@ -226,13 +228,31 @@ constexpr backends::BackendProfile snapshot_profile(const DeviceSnapshot& d) noe
 
 constexpr backends::ProviderContract to_provider_contract(const DeviceSnapshot& d) noexcept {
     const auto profile = snapshot_profile(d);
-    const bool ready = classify_family(d.gcn_arch) != ArchFamily::unsupported;
-    return {
-        backends::BackendKind::hip,
-        profile,
-        backends::make_operations(ready, ready, ready, ready, ready, ready,
-                                  profile.max_tier, execution::Quality::bitwise, ready),
-    };
+    const auto routing = resolve_routing(d);
+    const bool ready = routing.family != ArchFamily::unsupported && d.processors > 0 && d.memory_bytes > 0;
+    const bool hybrid_ok = ready && !d.integrated;
+    const auto fam_cap = profile.max_tier == backends::OptimizationTier::portable
+                             ? backends::OptimizationTier::portable
+                             : backends::OptimizationTier::family;
+    const bool card_device = routing.r9700_q4_eligible || routing.xtx_q4_eligible || routing.rdna23_eligible;
+    const auto proj_tier = card_device
+                               ? backends::OptimizationTier::device
+                               : ((routing.wmma || routing.family == ArchFamily::cdna)
+                                      ? fam_cap
+                                      : backends::OptimizationTier::portable);
+    const auto attn_tier = (routing.r9700_q4_eligible || routing.xtx_q4_eligible)
+                               ? backends::OptimizationTier::device
+                               : fam_cap;
+    const auto quality = ready ? execution::Quality::bitwise : execution::Quality::unchecked;
+    const std::array<backends::OperationSupport, backends::kOperationCount> ops{{
+        {backends::OperationKind::moe,        ready, profile.max_tier, quality, hybrid_ok},
+        {backends::OperationKind::projection, ready, proj_tier,        quality, hybrid_ok},
+        {backends::OperationKind::recurrence, ready, fam_cap,          quality, hybrid_ok},
+        {backends::OperationKind::attention,  ready, attn_tier,        quality, hybrid_ok},
+        {backends::OperationKind::lm_head,    ready, fam_cap,          quality, hybrid_ok},
+        {backends::OperationKind::norms_rope, ready, backends::OptimizationTier::portable, quality, hybrid_ok},
+    }};
+    return {backends::BackendKind::hip, profile, ops};
 }
 
 } // namespace strata::hip_provider

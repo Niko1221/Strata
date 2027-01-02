@@ -13,6 +13,7 @@
 
 #include <cuda_runtime.h>
 #include <algorithm>
+#include <bitset>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -400,8 +401,8 @@ int main(int argc, char** argv) {
         std::vector<int32_t> adv(131072);
         for (size_t i = 0; i < adv.size(); ++i) {
             // Thue-Morse parity mixed with periodic 3-gram collisions
-            const int pop = __builtin_popcountll((unsigned long long) i) & 1;
-            adv[i] = (i % 4 == 0) ? 7 : (pop ? 13 : 17);
+            const bool odd = (std::bitset<64>(i).count() & 1) != 0;
+            adv[i] = (i % 4 == 0) ? 7 : (odd ? 13 : 17);
         }
         // Plant a unique 14-token motif near position 128 and repeat at tail
         for (int j = 0; j < 24; ++j) adv[(size_t) (128 + j)] = 70000 + j;

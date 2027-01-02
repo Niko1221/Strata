@@ -1507,14 +1507,6 @@ int main(int argc, char** argv) {
         else fprintf(stderr, "[inkling] STRATA_INK_TAIL_SKIP=%s has no effect on the %s backend (%s): answers are exact\n", ts, backend->backend_name(), terr.c_str());
     }
 
-    if (cfg.engine_builder && cfg.bopts.kv_prealloc && requested_parallel > 1) {
-        fprintf(stderr, "--kv-prealloc requires a single slot in builder mode\n");
-        return 2;
-    }
-    if (cfg.engine_builder && (!mode_serve || requested_parallel != cfg.bopts.parallel)) {
-        fprintf(stderr, "--engine-builder requires --serve and 1..%d slots\n", kMaxParallelSlots);
-        return 2;
-    }
     if (mode_serve) {
         const int rc = run_serve_loop(cfg, mf, *backend);
         // QUIT: free the backend here, as the old end of main did, then leave without exit()'s own teardown (leave_after_quit, ink_serve.h)

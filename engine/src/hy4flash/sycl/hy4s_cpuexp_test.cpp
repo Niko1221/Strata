@@ -20,6 +20,7 @@
 #include "hy4s_cpuexp.h"
 #include "strata/artifact/strata_reader.hpp"
 #include "strata/quant/sk_codecs.hpp"
+#include "strata/quant/types.hpp"
 
 using namespace hy4s;
 using namespace strata::quant::sk;
@@ -52,7 +53,30 @@ static void make_act(std::mt19937& rng, float* x, int n) {
     }
 }
 
+// Two blocks per row, four rows plus a tail. Unit scales make every result exact.
+static bool check_gguf_rows() {
+    constexpr int type = static_cast<int>(strata::quant::Type::Q8_0);
+    constexpr int rows = 5, width = 64, block = strata::quant::kBlockQ8_0;
+    uint8_t weights[rows * 2 * block];
+    float input[width], out[rows] = {};
+    std::fill_n(input, width, 127.0f);
+    const uint16_t one = f2h(1.0f);
+    for (int i = 0; i < rows * 2; ++i) {
+        uint8_t* w = weights + i * block;
+        std::memcpy(w, &one, sizeof(one));
+        std::memset(w + sizeof(one), i + 1, block - sizeof(one));
+    }
+    if (!hy4s_gguf_cpu_dot_rows(type, weights, rows, width, input, out)) return false;
+    for (int r = 0; r < rows; ++r)
+        if (out[r] != 32 * 127 * (4 * r + 3)) return false;
+    return !hy4s_gguf_cpu_dot_rows(type, weights, rows, width - 1, input, out);
+}
+
 static int cmd_acc() {
+    if (!check_gguf_rows()) {
+        fprintf(stderr, "GGUF CPU row geometry failed\n");
+        return 1;
+    }
     const int codes[4] = {0, 2, 3, 4};
     bool all_ok = true;
     for (int code : codes) {

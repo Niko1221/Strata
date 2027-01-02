@@ -30,7 +30,7 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (std::strcmp(argv[i], "--help") == 0 || std::strcmp(argv[i], "-h") == 0) {
-            std::printf("usage: %s --native MODEL.gguf --pack PACK_DIR [--engram NGRAM.gguf | --no-engram] [--context N] [--expert-vram GIB] [--vision-shard MMPROJ.gguf] [--vision-mode cpu|gpu] [--draft dfly2.1 --draft-model DFLY.gguf] [--serve]\n", STRATA_HY4_PROGRAM_NAME);
+            std::printf("usage: %s --native MODEL.gguf --pack PACK_DIR [--engram NGRAM.gguf | --no-engram] [--context N] [--expert-vram GIB] [--vision-shard MMPROJ.gguf] [--vision-mode cpu|gpu] [--draft dfly2.1 --draft-model DFLY.gguf] [--serve [--engine-builder [--parallel 1]]]\n", STRATA_HY4_PROGRAM_NAME);
             return 0;
         }
     }

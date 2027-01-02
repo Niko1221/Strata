@@ -3,6 +3,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <initializer_list>
 
 static int fails = 0;
 #define CHECK(c) do { if (!(c)) { std::printf("FAIL line %d: %s\n", __LINE__, #c); ++fails; } } while (0)
@@ -10,6 +11,26 @@ static bool near(double a, double b) { return std::fabs(a - b) < 1e-9; }
 
 int main() {
     using namespace strata;
+    // A pinned request, even an interrupted one, must not leave its split on other active slots.
+    {
+        bool pinned = false;
+        int primary = 64;
+        std::vector<int> stages{64, 115}, pipeline{64, 90};
+        auto request = [&](bool cancel) {
+            ScopedPcieOverride scope(pinned, primary, stages, pipeline);
+            CHECK(pinned);
+            primary = 128;
+            stages.assign(2, primary);
+            if (cancel) return;
+            pipeline = stages;
+        };
+        for (bool cancel : {true, false}) {
+            request(cancel);
+            CHECK(!pinned && primary == 64);
+            CHECK(stages[0] == 64 && stages[1] == 115);
+            CHECK(pipeline[0] == 64 && pipeline[1] == 90);
+        }
+    }
     // k: the shipped 1.85 from 30 GB/s up and whenever the rule is off; 0.8 at 12 and below; linear between
     CHECK(near(pcie_pool_k(30.0, true), 1.85));
     CHECK(near(pcie_pool_k(65.0, true), 1.85));
@@ -59,7 +80,7 @@ int main() {
     CHECK(pcie_auto_split_default(false, false, false, "1"));
     CHECK(pcie_auto_split_default(false, true, false, ""));   // empty = unset
     // PcieAuto on HIP outside gfx12: on for discrete gfx103x and discrete RDNA3 (gfx1100/1101/1102), off for other parts,
-    // an integrated GPU and 026; =auto turns it on anywhere, any other value (old) leaves it off, empty = unset
+    // an integrated GPU and 026; =auto and =confirm opt in, =old leaves it off, empty = unset
     CHECK(pcie_auto_hip_default("gfx1030", true, false, nullptr));
     CHECK(pcie_auto_hip_default("gfx1031", true, false, nullptr));
     CHECK(pcie_auto_hip_default("gfx1030:xnack-", true, false, nullptr));
@@ -80,6 +101,11 @@ int main() {
     CHECK(!pcie_auto_hip_default(nullptr, true, false, nullptr));
     CHECK(pcie_auto_hip_default("gfx1100", true, false, "auto"));
     CHECK(pcie_auto_hip_default("gfx1036", false, true, "auto"));
+    CHECK(pcie_auto_hip_default("gfx1100", true, false, "confirm"));
+    CHECK(pcie_confirm_hybrid_step("confirm"));
+    CHECK(!pcie_confirm_hybrid_step(nullptr));
+    CHECK(!pcie_confirm_hybrid_step("auto"));
+    CHECK(!pcie_confirm_hybrid_step("old"));
     // STRATA_PCIE_FAST_LINK=1 (opt-in): fast discrete link (>= 20 GB/s) jumps to 1.0 when link >= 0.75 * r; slow links / APU / 026 / unset stay unchanged
     CHECK(!pcie_fast_link_on(true, false, nullptr));
     CHECK(!pcie_fast_link_on(true, false, "0"));

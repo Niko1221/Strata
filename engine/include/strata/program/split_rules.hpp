@@ -6,6 +6,11 @@
 // only falls back to the unrestricted best when no such placement can start the prompt path.
 #pragma once
 
+#pragma push_macro("min")
+#undef min
+#pragma push_macro("max")
+#undef max
+
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
@@ -76,7 +81,7 @@ inline std::vector<int64_t> share_floors(const std::vector<int64_t>& room, int64
     int64_t sum = 0;
     for (size_t i = 0; i < room.size(); ++i) {
         const double share = (room[i] > 0 ? (double) room[i] : 0.0) / total * (double) n_layers;
-        floors[i] = std::max<int64_t>(kMinStageLayers, (int64_t) share);   // truncated: the floors sum to <= n_layers
+        floors[i] = (std::max)(kMinStageLayers, static_cast<int64_t>(share));   // truncated: the floors sum to <= n_layers
         sum += floors[i];
     }
     while (sum > n_layers) {   // only through the kMinStageLayers lift of a small share
@@ -160,13 +165,11 @@ struct ExpertsHeldCandidate {
     int64_t min_spare = 0;      ///< smallest spare room (bytes) on the fullest stage after its session and experts
     double stage_max_ms = 0.0;  ///< slowest stage's layers * layer_ms (pipeline bottleneck)
     double window_ms = 0.0;     ///< predicted decode window time (ms), final tie-breaker
-#ifdef STRATA_Q4_LITE
     double routed_mass = 0.0;   ///< total routed probability mass held across all stages (0 = legacy / unpopulated)
-#endif
 };
 
 /// Ranks startable layer-split candidates by:
-///   1. maximum total experts held (`held`), or (q4_lite, #12247) maximum routed hit mass when `routed_mass > 0`
+///   1. maximum total experts held (`held`), or maximum routed hit mass when `routed_mass > 0`
 ///      (rejecting partial-residency splits that hold slightly more cold experts at lower hit mass / slower window),
 ///   2. leaving at least `min_free_bytes` (default 512 MiB) free on the fullest card (if none at max reaches
 ///      that floor, maximizes `min_spare`),
@@ -176,7 +179,6 @@ struct ExpertsHeldCandidate {
 inline size_t pick_by_experts_held(const std::vector<ExpertsHeldCandidate>& c,
                                    int64_t min_free_bytes = kSplitHeadroomBytes) {
     if (c.empty()) return 0;
-#ifdef STRATA_Q4_LITE
     constexpr double kEps = 1e-6;
     bool have_mass = false;
     double max_mass = 0.0;
@@ -233,7 +235,6 @@ inline size_t pick_by_experts_held(const std::vector<ExpertsHeldCandidate>& c,
         }
         if (best != SIZE_MAX) return best;
     }
-#endif
     int64_t max_held = c[0].held;
     for (size_t i = 1; i < c.size(); ++i)
         if (c[i].held > max_held) max_held = c[i].held;
@@ -397,3 +398,6 @@ inline std::string fewer_cards_advice(const std::string& gone, const std::string
 }
 
 }  // namespace strata::program::split_rules
+
+#pragma pop_macro("max")
+#pragma pop_macro("min")

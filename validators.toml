@@ -46,6 +46,166 @@ cache_paths = [
   "terminal/tools/test_nvfp4_verify_gguf_ple.py",
 ]
 
+# Portable engine checks and resource estimates.
+[[validators]]
+id = "cuda-capability-matrix"
+track_id = "strata-engine"
+claim = "Live-parsed CUDA capability matrix satisfies all schema, citation, VMM, DMA, and PLE separation invariants."
+method = "contract"
+requires = ["cpu"]
+run_policy = "automatic"
+# The live matrix discovers engine targets and environment readers across the tree.
+cache_policy = "never"
+description = "Extract CapabilityMatrix_v1 from Strata sources and audit all invariants"
+command = "python3 tools/validators/cuda_capability_gate.py --repo . --audit"
+timeout_secs = 20
+watts = 45.0
+est_duration_s = 0.3
+resource_lock = "cpu:local"
+
+[[validators]]
+id = "cuda-capability-plan-sm120"
+track_id = "strata-engine"
+claim = "Default sm_120a CUDA 13.2.86 Q4_K exact launch plan has zero toolchain errors, wrong-engine flags, or precision leaks."
+method = "contract"
+requires = ["cpu"]
+depends_on = ["cuda-capability-matrix"]
+run_policy = "automatic"
+# The live matrix discovers engine targets and environment readers across the tree.
+cache_policy = "never"
+description = "Evaluate baseline sm_120a exact launch plan against live capability matrix"
+command = "python3 tools/validators/cuda_capability_gate.py --repo . --check-plan --engine strata --arch 120a-real --cuda 13.2.86 --driver 595.0 --quant q4_k --tier tier1_exact"
+timeout_secs = 20
+watts = 45.0
+est_duration_s = 0.3
+resource_lock = "cpu:local"
+
+[[validators]]
+id = "hc-soa128-contract"
+track_id = "strata-engine"
+claim = "In-place HC SoA128 repack kernels preserve locked 0-ULP FMA order, wide-kernel rejection guards, tc_mode guards, and gr_parity coverage."
+method = "contract"
+requires = ["cpu"]
+run_policy = "automatic"
+cache_policy = "content"
+description = "Audit engine/src/kernels/cuda/fused_gr.cu and engine/src/kernels/gr_parity.cpp for SoA128 contract invariants"
+command = "python3 tools/validators/hc_soa128_contract_gate.py --repo ."
+timeout_secs = 20
+watts = 45.0
+est_duration_s = 0.2
+resource_lock = "cpu:local"
+cache_paths = [
+  "tools/validators/hc_soa128_contract_gate.py",
+  "engine/src/kernels/cuda/fused_gr.cu",
+  "engine/src/kernels/gr_parity.cpp",
+]
+
+[[validators]]
+id = "msvc-wddm-portability-headers"
+track_id = "strata-engine"
+claim = "Shared portable engine headers and program orchestration sources have zero unguarded POSIX, GNU-extension, or 5090-only portability errors."
+method = "static_analysis"
+requires = ["cpu"]
+run_policy = "automatic"
+cache_policy = "content"
+description = "Scan shared portable engine headers and program orchestration files for MSVC/WDDM/CUDA portability errors"
+command = "python3 tools/validators/msvc_wddm_portability.py engine/include/strata/core engine/include/strata/prefill engine/include/strata/program engine/src/program"
+timeout_secs = 30
+watts = 45.0
+est_duration_s = 0.5
+resource_lock = "cpu:local"
+cache_paths = [
+  "tools/validators/msvc_wddm_portability.py",
+  "engine/include/strata/core",
+  "engine/include/strata/prefill",
+  "engine/include/strata/program",
+  "engine/src/program",
+]
+
+[[validators]]
+id = "low-vram-wddm-budget"
+track_id = "strata-engine"
+claim = "Baseline 18.6 GiB expert pack with 3.2 GiB fixed dense/KV budget satisfies 8/16/24 GB Windows WDDM and 32 GB Linux residency floors."
+method = "simulation"
+requires = ["cpu"]
+run_policy = "automatic"
+cache_policy = "content"
+description = "Simulate expert residency across 8/16/24 GB Windows WDDM and 32 GB Linux GPU profiles"
+command = "python3 tools/validators/low_vram_wddm_budget.py --pack-gib 18.6 --fixed-gib 3.2 --delta-mib 0"
+timeout_secs = 15
+watts = 45.0
+est_duration_s = 0.1
+resource_lock = "cpu:local"
+cache_paths = ["tools/validators/low_vram_wddm_budget.py"]
+
+[[validators]]
+id = "sim-vram-16-24gb-gate"
+track_id = "strata-engine"
+claim = "Multi-slot (1,2,4,8) KV pool growth with expert borrow/return fallback avoids OOM and meets resident expert floors on simulated 16 GB WDDM and 24 GB GPUs."
+method = "simulation"
+requires = ["cpu"]
+run_policy = "automatic"
+cache_policy = "content"
+description = "Simulate constrained 16 GB WDDM and 24 GB consumer multi-slot VRAM behavior"
+command = "python3 tools/validators/sim_vram_gate.py --host-vram-mib 32607 --slots 1,2,4,8 --kv-per-slot-mib 512 --expert-pack-gib 18.6 --fixed-dense-mib 2400 --has-expert-borrow-fallback"
+timeout_secs = 15
+watts = 45.0
+est_duration_s = 0.1
+resource_lock = "cpu:local"
+cache_paths = ["tools/validators/sim_vram_gate.py"]
+
+[[validators]]
+id = "portable-validator-tests"
+track_id = "strata-engine"
+claim = "All unit tests for the five standalone portable validators pass offline."
+method = "execution"
+requires = ["cpu"]
+run_policy = "automatic"
+# The live matrix discovers engine targets and environment readers across the tree.
+cache_policy = "never"
+description = "Run unit tests for the five standalone validator tools"
+command = "python3 -m unittest tools/test_cuda_capability_gate.py tools/test_msvc_wddm_portability.py tools/test_hc_soa128_contract_gate.py tools/test_low_vram_wddm_budget.py tools/test_sim_vram_gate.py"
+timeout_secs = 30
+watts = 45.0
+est_duration_s = 1.0
+resource_lock = "cpu:local"
+
+[[validators]]
+id = "msvc-wddm-portability-engine"
+track_id = "strata-engine"
+claim = "Full engine source tree audit for MSVC/WDDM/CUDA portability findings (explicit because platform-specific Metal/HIP files have baseline hits)."
+method = "static_analysis"
+requires = ["cpu"]
+run_policy = "explicit"
+cache_policy = "content"
+description = "Explicit full-tree portability audit across engine/src and engine/include"
+command = "python3 tools/validators/msvc_wddm_portability.py engine/src engine/include"
+timeout_secs = 60
+watts = 45.0
+est_duration_s = 2.0
+resource_lock = "cpu:local"
+cache_paths = [
+  "tools/validators/msvc_wddm_portability.py",
+  "engine/src",
+  "engine/include",
+]
+
+[[validators]]
+id = "numerical-tools-cpu"
+track_id = "qwen4-nvfp4"
+claim = "Offline logit and reproducibility fixtures check floating-point distance and token agreement."
+method = "contract"
+requires = ["cpu"]
+run_policy = "automatic"
+# The interpreter and NumPy installation affect the exercised comparison paths.
+cache_policy = "never"
+description = "Run each numerical suite separately and require pytest, NumPy and collected tests"
+command = "sh -c 'set -eu; python3 -B -c \"import numpy\"; for suite in terminal/tools/test_logits_dump.py terminal/tools/test_reproducibility.py; do python3 -B -m pytest -q -p no:cacheprovider \"$suite\"; done'"
+timeout_secs = 30
+watts = 45.0
+est_duration_s = 0.8
+resource_lock = "cpu:local"
+
 [[validators]]
 id = "cleanroom-no-ggml-vendored"
 track_id = "qwen4-nvfp4"
@@ -72,6 +232,22 @@ cache_paths = [
   "engine/include/strata/execution/window_width_contract.hpp",
   "engine/include/strata/spec/speculative_controller.hpp",
 ]
+
+[[validators]]
+id = "decision-replay-tools-cpu"
+track_id = "qwen4-nvfp4"
+claim = "Recorded routing and serving decision comparisons pass the offline replay fixtures."
+method = "contract"
+requires = ["cpu"]
+run_policy = "automatic"
+# The interpreter and NumPy installation affect the exercised comparison paths.
+cache_policy = "never"
+description = "Run the decision table, Flash-Next and serving comparator suites separately"
+command = "sh -c 'set -eu; python3 -B -c \"import numpy\"; for suite in tools/test_decision_replay.py tools/test_flash_replay.py tools/test_serve_decisions.py; do python3 -B -m pytest -q -p no:cacheprovider \"$suite\"; done'"
+timeout_secs = 30
+watts = 45.0
+est_duration_s = 0.8
+resource_lock = "cpu:local"
 
 [[validators]]
 id = "qwen4-cpp17-header-portability"
@@ -105,6 +281,23 @@ cache_paths = [
   "engine/src/backends/metal/provider.hpp",
   "engine/src/backends/sycl/provider.hpp",
 ]
+
+[[validators]]
+id = "execution-contracts-flash-next-cpu"
+track_id = "qwen4-nvfp4"
+claim = "The flash_next CPU build passes runtime policy, EngineBuilder, provider, window, spill, Qwen3.6 context, Inkling device, provider matrix and NemoChonk plan checks."
+method = "contract"
+requires = ["cpu"]
+depends_on = ["qwen4-cpp17-header-portability"]
+run_policy = "automatic"
+# Provider headers, CMake configuration and compiler selection affect these results.
+cache_policy = "never"
+description = "Build the shared CPU tests with flash_next and require each named CTest to run"
+command = "sh -c 'set -eu; build=$(mktemp -d); cleanup() { rm -rf -- \"$build\"; }; trap cleanup EXIT; set -- runtime_policy_test engine_builder_test backend_provider_test hip_provider_test metal_provider_test sycl_provider_test b16_t32_planner_test kqp_switches_test q36_context_fit_test ink_caps_test predictive_contract_matrix_test ncx_plan_test; cmake -S engine -B \"$build\" -G \"Unix Makefiles\" -DCMAKE_BUILD_TYPE=Release -DSTRATA_BUILD_TESTS=ON -DSTRATA_NATIVE_EXPERTS=OFF -DSTRATA_ENABLE_CUDA=OFF -DSTRATA_ENABLE_HIP=OFF -DSTRATA_GEOMETRY=flash_next; cmake --build \"$build\" -j4 --target \"$@\"; for name in \"$@\"; do ctest --test-dir \"$build\" --output-on-failure --no-tests=error -R \"^$name$\"; done'"
+timeout_secs = 120
+watts = 45.0
+est_duration_s = 3.0
+resource_lock = "cpu:local"
 
 [[validators]]
 id = "qwen4-nvfp4-e2e-cpu"
