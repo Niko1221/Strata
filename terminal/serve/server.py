@@ -2735,6 +2735,11 @@ class StrataEngine:
                     if colon and offered.isdigit() and accepted.isdigit():
                         self.last["drafts_offered"] = (self.last.get("drafts_offered") or 0) + int(offered)
                         self.last["drafts_accepted"] = (self.last.get("drafts_accepted") or 0) + int(accepted)
+                elif eq and key == "experts":                # experts=<hits>:<lookups>: the slot's own decode expert cache counters (#13141)
+                    ehits, colon, elookups = value.partition(":")
+                    if colon and ehits.isdigit() and elookups.isdigit():
+                        self.last["hits"] = (self.last.get("hits") or 0) + int(ehits)
+                        self.last["lookups"] = (self.last.get("lookups") or 0) + int(elookups)
             StrataEngine._apply_telemetry_kv(self.last, f[5:], accumulate=True)
 
     @staticmethod
