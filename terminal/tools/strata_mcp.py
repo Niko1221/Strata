@@ -595,6 +595,7 @@ class Strata:
         self.children: list[subprocess.Popen] = []      # reaped now and then (no zombies on POSIX)
         self._setup = None
         self._setup_tried = False
+        self._setup_lock = threading.Lock()             # setup.py import: one thread at a time
         self._hw_cache = None
         self._hw_lock = threading.Lock()                # hardware(): one background refresh at a time (#7183)
         self._hw_refreshing = False
@@ -608,30 +609,31 @@ class Strata:
     def setup_module(self):
         """setup.py imported as a module (its tables and its pure checks), or None.  Its command runner is replaced
         by one without console windows; nothing of its install path runs."""
-        if not self._setup_tried:
-            self._setup_tried = True
-            try:
-                if str(self.src) not in sys.path:
-                    sys.path.insert(0, str(self.src))   # setup.py imports strata_control
-                spec = importlib.util.spec_from_file_location("strata_setup_for_mcp", self.src / "setup.py")
-                mod = importlib.util.module_from_spec(spec)
-                real = sys.stdout
-                sys.stdout = sys.stderr                 # nothing it prints may reach the protocol stream
+        with self._setup_lock:
+            if not self._setup_tried:
+                self._setup_tried = True
                 try:
-                    spec.loader.exec_module(mod)
-                finally:
-                    sys.stdout = real
-                if all(hasattr(mod, a) for a in ("MODELS", "FAMILIES", "CONTEXTS")):
-                    mod.out = lambda cmd: run_quiet(cmd, 60)
-                    self._setup = mod
-                    if hasattr(mod, "feed_models_setup"):
-                        try:                            # the signed feed's models (the last verified list; nothing is fetched here), after the built-in ones
-                            mod.feed_models_setup(fetch=False)
-                        except Exception as e:          # noqa: BLE001
-                            log(f"the feed's model list was not added: {e}")
-            except (Exception, SystemExit) as e:        # noqa: BLE001 - any failure: the built-in tables
-                log(f"setup.py could not be imported ({e}); using the built-in model table")
-        return self._setup
+                    if str(self.src) not in sys.path:
+                        sys.path.insert(0, str(self.src))   # setup.py imports strata_control
+                    spec = importlib.util.spec_from_file_location("strata_setup_for_mcp", self.src / "setup.py")
+                    mod = importlib.util.module_from_spec(spec)
+                    real = sys.stdout
+                    sys.stdout = sys.stderr             # nothing it prints may reach the protocol stream
+                    try:
+                        spec.loader.exec_module(mod)
+                    finally:
+                        sys.stdout = real
+                    if all(hasattr(mod, a) for a in ("MODELS", "FAMILIES", "CONTEXTS")):
+                        mod.out = lambda cmd: run_quiet(cmd, 60)
+                        self._setup = mod
+                        if hasattr(mod, "feed_models_setup"):
+                            try:                        # the signed feed's models (the last verified list; nothing is fetched here), after the built-in ones
+                                mod.feed_models_setup(fetch=False)
+                            except Exception as e:      # noqa: BLE001
+                                log(f"the feed's model list was not added: {e}")
+                except (Exception, SystemExit) as e:    # noqa: BLE001 - any failure: the built-in tables
+                    log(f"setup.py could not be imported ({e}); using the built-in model table")
+            return self._setup
 
     def tables(self):
         s = self.setup_module()

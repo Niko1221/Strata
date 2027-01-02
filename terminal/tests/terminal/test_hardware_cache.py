@@ -9,7 +9,9 @@ from __future__ import annotations
 import json
 import sys
 import tempfile
+import threading
 import time
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -78,6 +80,47 @@ class HardwareCacheFile(unittest.TestCase):
             s._hardware = lambda: {"os": "Newer"}
             with mock.patch.object(s, "_refresh_hardware_later", return_value=None):
                 self.assertEqual(s.hardware(fresh=True)["os"], "Newer")
+
+    def test_concurrent_callers_wait_for_the_setup_import(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            s = self.make_strata(Path(tmp))
+            importing = threading.Event()
+            release = threading.Event()
+            second_done = threading.Event()
+            module = types.SimpleNamespace()
+
+            class Loader:
+                def exec_module(self, mod):
+                    importing.set()
+                    if not release.wait(5):
+                        raise RuntimeError("the test import was not released")
+                    mod.MODELS, mod.FAMILIES, mod.CONTEXTS = {}, {}, []
+
+            spec = types.SimpleNamespace(loader=Loader())
+            results = []
+            with mock.patch.object(M.importlib.util, "spec_from_file_location", return_value=spec), \
+                    mock.patch.object(M.importlib.util, "module_from_spec", return_value=module):
+                first = threading.Thread(target=lambda: results.append(s.setup_module()))
+                first.start()
+                self.assertTrue(importing.wait(5))
+
+                def second_call():
+                    results.append(s.setup_module())
+                    second_done.set()
+
+                second = threading.Thread(target=second_call)
+                second.start()
+                try:
+                    early_return = second_done.wait(0.5)
+                finally:
+                    release.set()
+                    first.join(5)
+                    second.join(5)
+                self.assertFalse(early_return, "a caller returned before setup.py finished importing")
+                self.assertFalse(first.is_alive() or second.is_alive())
+
+            self.assertEqual(len(results), 2)
+            self.assertTrue(all(item is module for item in results))
 
 
 if __name__ == "__main__":
