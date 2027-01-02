@@ -102,6 +102,13 @@ target_compile_options(cvec_metal_test PRIVATE -fobjc-arc)
 target_compile_definitions(cvec_metal_test PRIVATE STRATA_METAL_KERNELS_DEFAULT="${CMAKE_CURRENT_SOURCE_DIR}/kernels")
 target_link_libraries(cvec_metal_test PRIVATE "-framework Metal" "-framework Foundation")
 add_test(NAME cvec_metal COMMAND cvec_metal_test)
+
+# nemochonk Metal conv-cache autorelease regression test: [buf contents] via map::at under ARC
+add_executable(nemochonk_kv_park_autorelease_test tests/nemochonk_kv_park_autorelease_test.mm)
+target_compile_options(nemochonk_kv_park_autorelease_test PRIVATE -fobjc-arc)
+target_link_libraries(nemochonk_kv_park_autorelease_test PRIVATE "-framework Metal" "-framework Foundation")
+add_test(NAME nemochonk_kv_park_autorelease COMMAND nemochonk_kv_park_autorelease_test)
+set_tests_properties(nemochonk_kv_park_autorelease PROPERTIES SKIP_RETURN_CODE 77)
 set_tests_properties(cvec_metal PROPERTIES SKIP_RETURN_CODE 77)
 
 # tqp_parity: the TQP5/6/7 pair trellis against the agention fork's CPU reference, compiled straight out of

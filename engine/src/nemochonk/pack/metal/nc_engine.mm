@@ -5458,6 +5458,7 @@ static size_t metal_kv_bytes_per_tok(const Engine& eng) {
 }
 
 static void metal_ckpt_save(const Engine& eng, MetalCkpt& c, const ServeSpec& ss, bool save_mtp) {
+    @autoreleasepool {
     const size_t cbytes = size_t([eng.CONVALL length]);
     const size_t rbytes = size_t([eng.RECALL length]);
     c.conv.resize(cbytes);
@@ -5484,9 +5485,11 @@ static void metal_ckpt_save(const Engine& eng, MetalCkpt& c, const ServeSpec& ss
     } else {
         c.mtp_kc.clear(); c.mtp_vc.clear(); c.mtp_ks.clear(); c.mtp_vs.clear(); c.hrows.clear(); c.idsm.clear();
     }
+    }
 }
 
 static void metal_ckpt_restore(Engine& eng, const MetalCkpt& c, ServeSpec& ss) {
+    @autoreleasepool {
     eng.tok_slot = 0;
     eng.chain_ids = false;
     memcpy([eng.CONVALL contents], c.conv.data(), std::min(c.conv.size(), size_t([eng.CONVALL length])));
@@ -5503,11 +5506,14 @@ static void metal_ckpt_restore(Engine& eng, const MetalCkpt& c, ServeSpec& ss) {
     } else {
         ss.valid = false;
     }
+    }
 }
 
 static size_t metal_park_save(const Engine& eng, MetalParkedConv& p, const std::vector<int>& live,
                               const std::vector<MetalImgSig>& live_imgs,
                               const std::vector<MetalCkpt>& cks, const ServeSpec& ss) {
+    size_t saved_bytes = 0;
+    @autoreleasepool {
     const size_t len = live.size();
     p.toks = live;
     p.imgs = live_imgs;
@@ -5557,10 +5563,14 @@ static size_t metal_park_save(const Engine& eng, MetalParkedConv& p, const std::
             p.ckpts.push_back(c);
         }
     }
-    return p.total_bytes();
+    saved_bytes = p.total_bytes();
+    }
+    return saved_bytes;
 }
 
 static size_t metal_park_restore(Engine& eng, const MetalParkedConv& p, const MetalCkpt* ck, ServeSpec& ss) {
+    size_t copied = 0;
+    @autoreleasepool {
     const size_t total_len = p.toks.size();
     const size_t use_len = ck ? ck->toks.size() : total_len;
     if (!eng.kv_prepare_for_restore(uint32_t(use_len))) {
@@ -5573,7 +5583,7 @@ static size_t metal_park_restore(Engine& eng, const MetalParkedConv& p, const Me
     const size_t dst_k = use_len * size_t(eng.kv_row_bytes(256));
     const size_t dst_v = use_len * size_t(eng.kv_row_bytes(256));
     const size_t dst_ik = use_len * size_t(eng.kv_row_bytes(128));
-    size_t off = 0, copied = 0;
+    size_t off = 0;
     for (const auto& kv : eng.kc) {
         const int lid = kv.first;
         memcpy([kv.second contents], p.kv_blob.data() + off, dst_k); off += src_k; copied += dst_k;
@@ -5602,6 +5612,7 @@ static size_t metal_park_restore(Engine& eng, const MetalParkedConv& p, const Me
             ss.valid = false;
         }
         copied += p.live_conv.size() + p.live_rec.size();
+    }
     }
     return copied;
 }
@@ -5949,6 +5960,7 @@ static int run_serve_protocol(Engine& eng, uint32_t ctx, int eos_id, const std::
     };
     std::string line;
     while (lq.pop(line, true)) {
+        @autoreleasepool {
         if (line == "QUIT" || line == "EXIT") break;
         if (line == "STOP" || line.empty()) continue;
         if (line.rfind("GEN", 0) != 0) { printf("ERR unknown command\n"); fflush(stdout); continue; }
@@ -6711,6 +6723,7 @@ static int run_serve_protocol(Engine& eng, uint32_t ctx, int eos_id, const std::
         }
         printf("DONE %d %u %.1f %.1f %s %d %d %u\n", made, n, prompt_ms, decode_ms, finish.c_str(), mtp_acc, mtp_drafted, reused);
         fflush(stdout);
+        }
     }
     eng.stop_keepalive();
     return 0;
