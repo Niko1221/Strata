@@ -737,5 +737,28 @@ class RepackTypeSizes(unittest.TestCase):
             self.assertIn(type_id, metal_repack.TYPE_SIZE)
 
 
+class BuildEngineVersion(unittest.TestCase):
+    def test_build_engine_passes_strata_metal_version_to_cmake(self):
+        cmds = []
+        with tempfile.TemporaryDirectory() as td:
+            bdir = Path(td) / "build-metal"
+            mcpp = Path(td) / "metal-cpp"
+            mcpp.mkdir()
+            with mock.patch.object(M, "BUILD_DIR", bdir), \
+                    mock.patch.object(M, "EXE", bdir / "strata"), \
+                    mock.patch.object(M, "engine_current", lambda: False), \
+                    mock.patch.object(M, "metal_cpp", lambda: mcpp), \
+                    mock.patch.object(M, "tool", lambda name: name), \
+                    mock.patch.object(M, "source_digest", lambda: "abc"), \
+                    mock.patch.object(M.S, "ensure_build_tools", lambda: None), \
+                    mock.patch.object(M.S, "say", lambda *a, **k: None), \
+                    mock.patch.object(M.S, "ok", lambda *a, **k: None), \
+                    mock.patch.object(M.S, "source_version", lambda: "0.1.101"), \
+                    mock.patch.object(M.subprocess, "call", side_effect=lambda cmd, **k: (cmds.append(cmd), 0)[1]):
+                M.build_engine(Path(td) / "llama")
+        self.assertEqual(len(cmds), 2)
+        self.assertIn("-DSTRATA_METAL_VERSION=0.1.101-metal", cmds[0])
+
+
 if __name__ == "__main__":
     unittest.main()
