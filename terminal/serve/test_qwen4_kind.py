@@ -39,6 +39,26 @@ def with_info(info):
     return mock.patch.object(K, "probe", return_value=info)
 
 
+class PrefillDefault(unittest.TestCase):
+    def test_announce_retained_prefill_only_for_guarded_chunk(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+
+        for value, announce, expected in (("4096", True, True), ("4096", False, False), ("auto", True, False)):
+            with self.subTest(value=value, announce=announce):
+                args = ["--native", "m.gguf", "--draft", "dflash2", "--prefill", value]
+                cfg = dict(GGUF, backend="hip", args=args)
+                with redirect_stdout(StringIO()) as log:
+                    out = K._with_a2_prefill_default(
+                        cfg, list(args), engine_version="0.1.100", platform="linux", archs=["gfx1100"], announce=announce)
+                self.assertEqual(out, args)
+                if expected:
+                    self.assertIn("keeping --prefill 4096", log.getvalue())
+                    self.assertIn("args_written", log.getvalue())
+                else:
+                    self.assertEqual(log.getvalue(), "")
+
+
 class Which(unittest.TestCase):
     def test_only_a_qwen4_config_is_taken(self):
         self.assertTrue(K.is_qwen4(CFG))
