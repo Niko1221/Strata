@@ -15211,9 +15211,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     _cp_env = os.environ.get("STRATA_CALLER_PROC", "").strip().lower()
     svc.caller_proc = (a.caller_proc or cfg.get("caller_proc") is True
                        or (cfg.get("caller_proc") is not False and _cp_env in ("1", "true", "yes", "on")))
-    if svc.tool_turns is not None:
-        print("[strata] tool turn restore on (STRATA_TOOL_TURN_RESTORE=1): a history's merged tool calls are rendered as the "
-              "steps this server wrote, when it can prove them", flush=True)
+    tool_turns.configure(svc, {**os.environ, **{str(k): str(v) for k, v in (cfg.get("env") or {}).items()}},
+                         say=lambda m: print(m, flush=True))   # STRATA_TOOL_TURN_RESTORE (off by default)
     if svc.api_monitor:
         print("[strata] API request monitor on (/api-monitor): the last 100 requests' prompts and answers are kept in "
               "memory" + ("" if svc.api_key else "; anyone who can reach this server can read them (no API key)"),

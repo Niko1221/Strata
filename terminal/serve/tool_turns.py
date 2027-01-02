@@ -23,8 +23,21 @@ PAIRED = "_paired"      # on an assistant message: its calls and the results aft
 _FIELDS = {"role", "content", "tool_calls", "reasoning_content"}        # a turn with any other field is left alone
 
 
+_ON: bool | None = None                 # set by configure(); None: the process's own environment decides
+
+
 def enabled() -> bool:
-    return os.environ.get("STRATA_TOOL_TURN_RESTORE") == "1"
+    return os.environ.get("STRATA_TOOL_TURN_RESTORE") == "1" if _ON is None else _ON
+
+
+def configure(svc, environ, say=print) -> None:
+    """At start-up: `environ` is the server's switches, the run config's "env" included."""
+    global _ON
+    _ON = environ.get("STRATA_TOOL_TURN_RESTORE") == "1"
+    svc.tool_turns = ToolTurns(svc._digest_message, svc._answer_key) if _ON else None
+    if _ON:
+        say("[strata] tool turn restore on (STRATA_TOOL_TURN_RESTORE=1): a history's merged tool calls are rendered as the "
+            "steps this server wrote, when it can prove them")
 
 
 def mark_paired(turn: dict, results: list[dict]) -> None:

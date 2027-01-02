@@ -335,5 +335,21 @@ class Table(unittest.TestCase):
         self.assertEqual(failed, [])
 
 
+class Configure(unittest.TestCase):
+    def test_the_run_configs_env_switches_it_on_and_off(self):
+        svc = type("Svc", (), {"_digest_message": staticmethod(lambda h, m: None), "_answer_key": staticmethod(lambda c, t: c)})()
+        self.addCleanup(setattr, tool_turns, "_ON", None)
+        said = []
+        with mock.patch.dict(os.environ, {SWITCH: "0"}):        # the process's environment says off, the config on
+            tool_turns.configure(svc, {SWITCH: "1"}, say=said.append)
+            self.assertTrue(tool_turns.enabled())
+            self.assertIsInstance(svc.tool_turns, tool_turns.ToolTurns)
+            self.assertEqual(len(said), 1)
+            tool_turns.configure(svc, {}, say=said.append)
+            self.assertFalse(tool_turns.enabled())
+            self.assertIsNone(svc.tool_turns)
+            self.assertEqual(len(said), 1)
+
+
 if __name__ == "__main__":
     unittest.main()
