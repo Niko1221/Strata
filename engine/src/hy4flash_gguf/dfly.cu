@@ -2295,11 +2295,14 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
             int active_kv_stride = eff_kv_stride;
             int active_eff_n_kv = device_params ? active_kv_stride : (a + w);
             if (cache->resident_streaming) {
-                if (a + w <= cache->resident_cells) {
+                if ((a + w) > cache->resident_cells) cache->res_l1_wrapped = true;
+                bool dfly_bound = false;
+                if (!cache->res_l1_wrapped && a + w <= cache->resident_cells) {
                     int tmp_stride = active_kv_stride;
                     kv_cache_active_ptrs(*cache, blk, a + w, active_kv, active_pe, tmp_stride);
                     active_kv_stride = clamp_e0 ? std::min(dense_cap, tmp_stride) : tmp_stride;
                     active_eff_n_kv = device_params ? active_kv_stride : (a + w);
+                    dfly_bound = true;
                 } else if (ctx.engaged && !device_params && ctx.n_sel > 0 && ctx.n_sel + w <= cache->gather_cap) {
                     const void* s_lat = nullptr;
                     const void* s_pe = nullptr;
@@ -2315,7 +2318,13 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
                         active_eff_n_kv = s_n_kv;
                         active_sel = nullptr;
                         active_width = 0;
+                        dfly_bound = true;
                     }
+                }
+                if (cache->ssd_spill && !dfly_bound &&
+                    ((a + w) > cache->ssd_ram_cells || cache->ssd_has_evicted(blk))) {
+                    throw std::runtime_error("dfly: E12 SSD slab bind required beyond host RAM ring at block " +
+                                             std::to_string(blk));
                 }
             }
             if (pq_ok) {
@@ -2390,13 +2399,16 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
     const bool uses_peer_lm_in_body = (tw.peer_lm != nullptr) && (!has_lc || !can_shortlist);
     // W2-2: When --kv-resident overflows VRAM and DSA is engaged, run eager body so DFly2.1 binds
     // directly to the 6.8 MiB DFly-paired VRAM slab (0 PCIe bytes vs 32*w scattered PCIe reads!).
-    const bool kv_res_slab_mode = cache->resident_streaming && ctx.engaged && (a + w > cache->resident_cells) &&
+    const bool kv_res_slab_mode = cache->resident_streaming && ctx.engaged &&
+                                  (a + w > cache->resident_cells || cache->res_l1_wrapped || cache->ssd_spill) &&
                                   (ctx.n_sel > 0 && ctx.n_sel + w <= cache->gather_cap);
-    const bool want_graph = dfly_draft_graph_on() && pq_ok && !uses_peer_lm_in_body && !kv_res_slab_mode;
+    // E12 SSD spill synchronizes on host inside kv_cache_append_dev, so never capture a draft graph when active.
+    const bool want_graph = dfly_draft_graph_on() && pq_ok && !uses_peer_lm_in_body && !kv_res_slab_mode &&
+                            !cache->ssd_spill;
     const int s_idx = can_shortlist ? 1 : 0;
     if (want_graph) {
         DraftGraph& dg = graphs[k][ctx.engaged ? 1 : 0][s_idx];
-        const bool kv_res_vram = cache->resident_streaming && (a + w <= cache->resident_cells);
+        const bool kv_res_vram = cache->resident_streaming && !cache->res_l1_wrapped && (a + w <= cache->resident_cells);
         const int base_sel = ctx.engaged ? ctx.n_sel : (clamp_e0 ? -2 : 0);
         const int need_sel = kv_res_vram ? (base_sel + 1000000) : base_sel;
         if (dg.exec != nullptr && dg.n_sel != need_sel) {

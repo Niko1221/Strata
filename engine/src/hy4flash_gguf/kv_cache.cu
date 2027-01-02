@@ -232,6 +232,7 @@ struct KvCache::SsdSpillState {
             }
         }
         if (cudaHostAlloc(&host_at_buf, sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) { (void) cudaGetLastError(); return false; }
+        w_pool.reserve(16);
         miss_work.reserve(KvCache::kGatherBatchCap); miss_fslots.reserve(KvCache::kGatherBatchCap); read_runs.reserve(256);
         writer_thread = std::thread([this] { writer_loop(); });
 #if !defined(_WIN32)
@@ -374,7 +375,7 @@ struct KvCache::SsdSpillState {
                 std::lock_guard<std::mutex> lk(w_mu);
                 if (!ok) w_error = true;
                 w_queued_bytes = (w_queued_bytes >= job.charged_bytes) ? (w_queued_bytes - job.charged_bytes) : 0;
-                if (w_pool.size() < 16 && w_pool_bytes + job.buf.cap <= kMaxPoolBytes) {
+                if (w_pool.size() < w_pool.capacity() && w_pool.size() < 16 && w_pool_bytes + job.buf.cap <= kMaxPoolBytes) {
                     w_pool_bytes += job.buf.cap;
                     w_pool.push_back(std::move(job.buf));
                 }
@@ -2211,8 +2212,15 @@ bool kv_cache_swa_truncate(KvCache& c, int keep_len, void* stream) {
             c.dfly_slab_anchor_pos[i] = -1;
         }
     }
+    bool host_synced = false;
     if (c.ssd != nullptr) {
-        if (keep_len > 0 && keep_len <= c.ssd_ram_cells && cudaStreamSynchronize(st) != cudaSuccess) return false;
+        if (keep_len > 0 && keep_len <= c.ssd_ram_cells) {
+            // When called on stream 0 (e.g. ConversationCache::resume), sync device so non-blocking compute
+            // streams finish writing host_kv_cmpr before CPU prefix reconstruction.
+            const cudaError_t sync_rc = (st == nullptr) ? cudaDeviceSynchronize() : cudaStreamSynchronize(st);
+            if (sync_rc != cudaSuccess) return false;
+            host_synced = true;
+        }
         if (!c.ssd->rewind_all(keep_len)) return false;
         if (keep_len > 0 && keep_len <= c.ssd_ram_cells) {
             for (int b = 0; b < c.n_blocks; ++b) {
@@ -2226,6 +2234,7 @@ bool kv_cache_swa_truncate(KvCache& c, int keep_len, void* stream) {
     if (c.resident_streaming && c.res_l1_wrapped && keep_len <= c.resident_cells &&
         (!c.ssd_spill || keep_len <= c.ssd_ram_cells)) {
         if (keep_len > c.res_l0_cells && c.res_l1_cells > 0) {
+            if (!host_synced && st == nullptr && cudaDeviceSynchronize() != cudaSuccess) return false;
             const std::size_t lat_rb = kv_cache_lat_row_bytes(c.kv_lora, c.format, c.n_rot);
             const std::size_t pe_rb = kv_cache_pe_row_bytes(c.n_rot, c.format);
             const int cnt = keep_len - c.res_l0_cells;
@@ -2242,6 +2251,8 @@ bool kv_cache_swa_truncate(KvCache& c, int keep_len, void* stream) {
                     c.ssd_spill ? c.ssd_ram_cells : 0);
             }
         }
+        // Wait for truncation and any L1 re-mirror kernels before publishing res_l1_wrapped=false.
+        if (cudaStreamSynchronize(st) != cudaSuccess) return false;
         c.res_l1_wrapped = false;
     }
     return cudaGetLastError() == cudaSuccess;

@@ -1418,10 +1418,11 @@ constexpr int kMmaRot = 64;     ///< rope width the path serves
 /// One bit a cache slot, rounded up to a 32-bit word, a query row.
 __host__ __device__ inline int sel_mask_words(int n_kv) { return (n_kv + 31) / 32; }
 
-/// Encode selected absolute positions as a per-query mask over cache slots.
+/// Encode selected absolute positions (or pre-mapped local slot indices when `sel_is_slots` is true)
+/// as a per-query mask over cache slots.
 __global__ void sel_scatter_k(const int32_t* sel_, const int32_t* kv_pos_, uint32_t* mask_, int n_sel,
                               int n_tok, int n_kv_max, int words, const int32_t* d_n_kv_,
-                              const int32_t* d_n_kv_q_) {
+                              const int32_t* d_n_kv_q_, bool sel_is_slots) {
     const int32_t* STRATA_PDL_RESTRICT sel = sel_;
     const int32_t* STRATA_PDL_RESTRICT kv_pos = kv_pos_;
     uint32_t* STRATA_PDL_RESTRICT mask = mask_;
@@ -1438,12 +1439,17 @@ __global__ void sel_scatter_k(const int32_t* sel_, const int32_t* kv_pos_, uint3
     __syncthreads();
     // Read each query's selection from contiguous memory.
     for (int t = (int) threadIdx.x; t < n_sel; t += (int) blockDim.x) {
-        const int32_t pos = sel[(long long) i * n_sel + t];
-        if (pos < 0) continue;                           // a padding slot in a row shorter than n_sel
-        int slot = pos < n_kv && kv_pos[pos] == pos ? pos : -1;
-        if (slot < 0)
-            for (int j = 0; j < n_kv; ++j)
-                if (kv_pos[j] == pos) { slot = j; break; }
+        const int32_t val = sel[(long long) i * n_sel + t];
+        if (val < 0) continue;                           // a padding slot in a row shorter than n_sel
+        int slot = -1;
+        if (sel_is_slots) {
+            if (val < n_kv) slot = val;
+        } else {
+            slot = val < n_kv && kv_pos[val] == val ? val : -1;
+            if (slot < 0)
+                for (int j = 0; j < n_kv; ++j)
+                    if (kv_pos[j] == val) { slot = j; break; }
+        }
         if (slot >= 0) atomicOr(&row[slot >> 5], 1u << (slot & 31));
     }
 }
@@ -1489,9 +1495,9 @@ inline void sel_slots(const int32_t* sel, int n_sel, int n_tok, const int32_t* k
 
 inline void sel_scatter(const int32_t* sel, int n_sel, int n_tok, const int32_t* kv_pos, int n_kv,
                         uint32_t* mask, int words, void* stream, const int32_t* d_n_kv,
-                        const int32_t* d_n_kv_q = nullptr) {
+                        const int32_t* d_n_kv_q = nullptr, bool sel_is_slots = false) {
     launch_pdl(sel_scatter_k, dim3((unsigned) n_tok), kBlock, 0, static_cast<cudaStream_t>(stream),
-               sel, kv_pos, mask, n_sel, n_tok, n_kv, words, d_n_kv, d_n_kv_q);
+               sel, kv_pos, mask, n_sel, n_tok, n_kv, words, d_n_kv, d_n_kv_q, sel_is_slots);
 }
 
 #endif  // !HIP
@@ -2064,7 +2070,7 @@ void mla_attention_t(const float* q_absorbed, const float* q_pe, const KvT* kv_c
                 uint32_t* tmp = nullptr;
                 if (cudaMalloc(&tmp, (std::size_t) n_tok * mask_words * sizeof(uint32_t)) == cudaSuccess) {
                     sel_scatter(sel, n_sel, n_tok, kv_pos, n_kv, tmp, mask_words, stream, d_n_kv,
-                                d_n_kv_q);
+                                d_n_kv_q, sel_is_slots);
                     cudaStreamSynchronize(static_cast<cudaStream_t>(stream));
                     cudaMemcpy(mrow.data(), tmp + (long long) (n_tok - 1) * mask_words,
                                mrow.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost);
@@ -2092,7 +2098,8 @@ void mla_attention_t(const float* q_absorbed, const float* q_pe, const KvT* kv_c
             }
         }
         if (sel_mask != nullptr) {
-            sel_scatter(sel, n_sel, n_tok, kv_pos, n_kv_cap, sel_mask, mask_words, stream, d_n_kv, d_n_kv_q);
+            sel_scatter(sel, n_sel, n_tok, kv_pos, n_kv_cap, sel_mask, mask_words, stream, d_n_kv, d_n_kv_q,
+                        sel_is_slots);
             // Count the last query's selected slots when selection diagnostics are enabled.
             static const bool diag = [] {
                 const char* v = std::getenv("STRATA_HY4_FLASH_SEL_DIAG");
