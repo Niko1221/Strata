@@ -111,6 +111,35 @@ int main() {
         expect(res_24 == (size_t)(1.15 * (double)GiB) + 1280 * MiB, "#12873 >16 GB card keeps full kv_headroom + 1280 MiB (#11895)");
     }
 
+    // 8. Empty-KV restore hysteresis avoids shrink/restore VMM ping-pong with ensure_kv_for()
+    {
+        constexpr size_t GiB = 1024ull * 1024ull * 1024ull;
+        constexpr size_t MiB = 1024ull * 1024ull;
+        constexpr size_t gran = 2ull * MiB;
+        // Tight 12 GB GPU after a short-request shrink: raw_free = 432 MiB, kv_headroom = 384 MiB.
+        // Restoring past kv_headroom + 64 MiB (= 448 MiB) would immediately re-trigger shrink on the next prompt.
+        const size_t clamped_tight = ncx::clamp_elastic_pool_restore_free(
+            340 * MiB, 432 * MiB, 384 * MiB, 64 * MiB, 0, true);
+        expect(clamped_tight == 64 * MiB, "empty-KV restore blocks growth when raw_free <= kv_headroom + 64 MiB");
+        const size_t t_no_pingpong = ncx::compute_elastic_pool_restore_target(
+            0, 6 * GiB, 6 * GiB - 108 * MiB, 0, clamped_tight, 64 * MiB, gran);
+        expect(t_no_pingpong == 6 * GiB - 108 * MiB, "compute_elastic_pool_restore_target holds steady-state slots with zero ping-pong");
+
+        // After a long-context shrink (raw_free = 1024 MiB, kv_headroom = 384 MiB), restore reclaims up to the stable floor (576 MiB).
+        const size_t clamped_reclaim = ncx::clamp_elastic_pool_restore_free(
+            900 * MiB, 1024 * MiB, 384 * MiB, 64 * MiB, 0, true);
+        expect(clamped_reclaim == 576 * MiB + 64 * MiB, "long-context reset reclaims experts while keeping kv_headroom + 64 MiB free");
+        const size_t t_reclaim = ncx::compute_elastic_pool_restore_target(
+            0, 6 * GiB, 5 * GiB, 0, clamped_reclaim, 64 * MiB, gran);
+        expect(t_reclaim == 5 * GiB + 576 * MiB, "long-context reset grows pool by 576 MiB up to stable floor");
+
+        // Partial trim (total_kv_mapped > 0) and non-elastic KV leave eff_free unchanged.
+        expect(ncx::clamp_elastic_pool_restore_free(340 * MiB, 432 * MiB, 384 * MiB, 64 * MiB, 1280 * MiB, true) == 340 * MiB,
+               "partial trim (total_kv_mapped > 0) preserves #12868 budget calculation unchanged");
+        expect(ncx::clamp_elastic_pool_restore_free(340 * MiB, 432 * MiB, 384 * MiB, 64 * MiB, 0, false) == 340 * MiB,
+               "non-elastic KV leaves eff_free unchanged");
+    }
+
     std::printf("ncx_ram_policy_test: %s (%d failures)\n", fail ? "FAIL" : "PASS", fail);
     return fail ? 1 : 0;
 }

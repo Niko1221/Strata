@@ -142,4 +142,22 @@ inline size_t compute_elastic_pool_restore_target(size_t requested_target,
     return std::max(pool_mapped, std::min(target, vram_cap_target));
 }
 
+// Cap effective free VRAM for restore_hot_pool_after_kv() on empty-KV resets so restoring the hot pool never
+// crosses back into ensure_kv_for()'s kv_headroom + initial-KV hysteresis band (which would otherwise trigger
+// a VMM shrink/restore cycle on every short request on tight-VRAM GPUs).
+inline size_t clamp_elastic_pool_restore_free(size_t eff_free_vram,
+                                              size_t raw_free_vram,
+                                              size_t kv_headroom,
+                                              size_t restore_headroom,
+                                              size_t total_kv_mapped,
+                                              bool kv_elastic) {
+    if (!kv_elastic || total_kv_mapped > 0 || kv_headroom == 0) return eff_free_vram;
+    // Leave kv_headroom + 64 MiB of raw free VRAM so the next short prompt (~48 MiB initial elastic KV)
+    // does not immediately re-trigger shrink_hot_pool_for_kv() in ensure_kv_for().
+    constexpr size_t kInitialKvHysteresis = 64ull << 20;
+    const size_t min_free = kv_headroom + kInitialKvHysteresis;
+    const size_t raw_avail = (raw_free_vram > min_free) ? (raw_free_vram - min_free) : 0;
+    return std::min(eff_free_vram, raw_avail + restore_headroom);
+}
+
 }  // namespace ncx

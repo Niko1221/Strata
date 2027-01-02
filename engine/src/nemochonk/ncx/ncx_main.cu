@@ -6035,7 +6035,8 @@ void Engine::restore_hot_pool_after_kv(size_t target_bytes) {
         for (int s = 0; s < batch_slots; ++s) total_kv_mapped += slot_kv(s).mapped_bytes();
     }
     const size_t gran = pool_arena.granule();
-    const size_t eff_fb = budget_free_vram();
+    size_t raw_fb = 0;
+    const size_t eff_fb = budget_free_vram(&raw_fb);
     // Respect --vram-gib / --vram-reserve-mib (budget_free_vram) and subtract live mapped KV for BOTH
     // batch_slots == 1 and > 1 so partial trims never overshoot the reserve (#12868).
     size_t eff_free = eff_fb;
@@ -6050,6 +6051,7 @@ void Engine::restore_hot_pool_after_kv(size_t target_bytes) {
     }
 #endif
     const size_t headroom = (batch_slots > 1 || vram_cap_gib > 0.0) ? (64ull << 20) : 0ull;
+    eff_free = ncx::clamp_elastic_pool_restore_free(eff_free, raw_fb, kv_headroom, headroom, total_kv_mapped, kv_elastic);
     const size_t target = ncx::compute_elastic_pool_restore_target(
         target_bytes, pool_arena.reserved_bytes(), pool_arena.mapped_bytes(),
         total_kv_mapped, eff_free, headroom, gran);
