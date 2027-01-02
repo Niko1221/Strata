@@ -340,17 +340,35 @@ class Calibrate(unittest.TestCase):
         # +2% is noise -> default kept
         flat, _ = self.run_with(lambda f, p, w: 50.0, adapt={"160": 1.02}, hit_pct=60.0)
         self.assertFalse(any(f in flat["settings"] for f in CAL.ADAPT_FLAGS))
-        # High coverage (90%): reuses Start 1 adapt=0, only 1 extra restart for default (2 total starts when flat!)
+        # High coverage (90%): reuses Start 1 adapt=0 as a screen, only 1 extra restart for default (2 total starts when flat!)
         hi_flat, hi_starts = self.run_with(lambda f, p, w: 50.0, adapt={"0": 1.00}, hit_pct=90.0)
         self.assertEqual(len(hi_starts), 2)
         self.assertNotIn("--adapt-every", hi_flat["settings"])
-        # High coverage where adapt=0 is +10% faster -> ABBA confirms --adapt-every 0
-        hi_win, _ = self.run_with(lambda f, p, w: 50.0, adapt={"0": 1.10}, hit_pct=90.0)
+        # High coverage where adapt=0 is +10% faster -> remeasures adapt=0 between defaults (true A1 -> B -> A2 bracket)
+        hi_win, hi_win_starts = self.run_with(lambda f, p, w: 50.0, adapt={"0": 1.10}, hit_pct=90.0)
         self.assertEqual(hi_win["settings"].get("--adapt-every"), "0")
+        self.assertIn("0_screen", hi_win["report"]["adapt"])
+        self.assertEqual([CAL.arg_value(a, "--adapt-every") for a in hi_win_starts[-3:]], [None, "0", None])
         # >=97% hit: skips adapt completely (1 start total)
         skip_res, skip_starts = self.run_with(lambda f, p, w: 50.0, adapt={"0": 1.20}, hit_pct=97.5)
         self.assertEqual(len(skip_starts), 1)
         self.assertIn("adapt_skipped", skip_res["report"])
+
+    def test_high_coverage_fast_first_start_does_not_select_adapt_zero(self):
+        # One-off fast first launch (105 on launch 1, 100 on all later launches) at 90% hit rate:
+        # Start 1 screens > default, triggers a fresh bracketed adapt=0 restart (100), which fails against default -> rejected
+        starts = []
+
+        def start(args):
+            spd = 105.0 if len(starts) == 0 else 100.0
+            return FakeEngine(args, lambda f, p, w, _s=spd: _s, 6, starts=starts, hit_pct=90.0)
+        res = CAL.measure(BASE, [[1, 2, 3]] * 2, start, say=lambda *_: None)
+        self.assertNotIn("--adapt-every", res["settings"])
+        self.assertIn("0_screen", res["report"]["adapt"])
+        self.assertEqual(res["report"]["adapt"]["0_screen"], [105.0, 105.0, 105.0])
+        self.assertEqual(res["report"]["adapt"]["default"], [100.0, 100.0, 100.0])
+        self.assertEqual(res["report"]["adapt"]["0"], [100.0, 100.0, 100.0])
+        self.assertEqual([CAL.arg_value(a, "--adapt-every") for a in starts], ["0", None, "0"])
 
     def test_engine_death_during_tier_measurement_falls_back_to_80(self):
         # 160-swap candidate dies mid-measurement (#267): falls back to 80 (+10%) which ABBA confirms

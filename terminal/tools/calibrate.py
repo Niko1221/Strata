@@ -12,9 +12,10 @@ Hardware-dependent settings measured on this machine (instead of relying on defa
                   (hit rate < 95%, pcie_frac < 0.90), candidates are gated by non-overlapping ABBA confirmation.
   --adapt-every / --adapt-swaps / --adapt-decay
                   how the VRAM expert tier follows the conversation.  Skipped when hit rate >= 97% or pcie_frac >= 0.90.
-                  At high coverage (85-97%), Start 1 (`--adapt-every 0`) is reused to compare against the default tier
-                  at zero extra reload cost; below 85%, compares against 1/160/0.97 (falling back to 1/80/0.97 only if
-                  160 fails) with strict non-overlapping ABBA confirmation.
+                  At high coverage (85-97%), Start 1 (`--adapt-every 0`) is reused as a zero-reload screen against the
+                  default tier (keeping 2 starts total when flat/slower, and remeasuring `--adapt-every 0` between two
+                  defaults only if it clears MIN_GAIN); below 85%, compares against 1/160/0.97 (falling back to
+                  1/80/0.97 only if 160 fails) with strict non-overlapping ABBA confirmation.
   --prefill-pipe  a layer split only: the prompt chunks that keep the stages reading at once.  Measured at realistic
                   (3072, 8192) prompt lengths; prefers 0 or the smallest chunk size within 1.5% of peak so small noise
                   never pins 6144 and disables pipelining on ~3k coding turns.
@@ -604,9 +605,9 @@ def measure(base_args: list[str], ids_list, start_engine, say=print, extra_worke
 
         report["default"] = {"pcie_frac": d_pcie, "spec_min_p": d_minp, "pool_workers": d_workers}
 
-        # Reuse Start 1 (--adapt-every 0) for high-coverage (85%..97%) adapt=0 baseline (saves 1 engine reload)
+        # Reuse Start 1 (--adapt-every 0) as a zero-reload screen for high-coverage (85%..97%) adapt=0
         if unadapted_hit is not None and 85.0 <= unadapted_hit < 97.0 and chosen_pcie < 0.90:
-            say("  Reusing Start 1 (--adapt-every 0) for 512-tok adapt=0 baseline ...")
+            say("  Reusing Start 1 (--adapt-every 0) for 512-tok adapt=0 screen ...")
             tune = {"pcie_frac": chosen_pcie, "spec_min_p": chosen_minp}
             s1_adapt0_vals = [round(s.rate(tune=tune, max_new=TIER_MAX_NEW), 2) for _ in range(RESTART_SAMPLES)]
     finally:
@@ -682,11 +683,24 @@ def measure(base_args: list[str], ids_list, start_engine, say=print, extra_worke
                           tune=tune_final, samples=RESTART_SAMPLES)
         _progress(progress, "expert_tier", 1, total_adapt)
 
+        a1 = by_adapt.get("default")
         cand_label: str | None = None
         if high_cov:
             cand_label = "0"
             if reuse_s1:
-                by_adapt["0"] = list(s1_adapt0_vals)
+                # Start 1 ran before `default` (a1), so use it only as a zero-reload screen.
+                # Only if it clears a1 do we remeasure `--adapt-every 0` after a1 so the bracket is true A1 -> B -> A2.
+                if (a1 and min(s1_adapt0_vals) > max(a1)
+                        and statistics.median(s1_adapt0_vals) > statistics.median(a1) * (1.0 + MIN_GAIN)):
+                    by_adapt["0_screen"] = list(s1_adapt0_vals)
+                    _check_cancel(cancel_event)
+                    say("  Start 1 adapt=0 cleared default; remeasuring --adapt-every 0 between defaults (restarts the engine) ...")
+                    measure_candidate(start_engine, with_arg(tuned, "--adapt-every", "0"),
+                                      "the expert tier 0", say, report, by_adapt, "0",
+                                      ids_list, max_new=TIER_MAX_NEW, cancel_event=cancel_event, warm_ids=warm_ids,
+                                      tune=tune_final, samples=RESTART_SAMPLES)
+                else:
+                    by_adapt["0"] = list(s1_adapt0_vals)
             else:
                 _check_cancel(cancel_event)
                 say("  Measuring the expert tier off (--adapt-every 0) (restarts the engine) ...")
@@ -712,7 +726,6 @@ def measure(base_args: list[str], ids_list, start_engine, say=print, extra_worke
                     break
             _progress(progress, "expert_tier", total_adapt, total_adapt)
 
-        a1 = by_adapt.get("default")
         b1 = by_adapt.get(cand_label) if cand_label else None
         if a1 and b1 and min(b1) > max(a1) and statistics.median(b1) > statistics.median(a1) * (1.0 + MIN_GAIN):
             say(f"  Confirming the expert tier {cand_label} vs default (ABBA bracket, restarts the engine) ...")
