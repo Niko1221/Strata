@@ -164,6 +164,24 @@ bool conversation_snapshot_sources(SavedConversation& meta, std::vector<SessionK
 bool conversation_snapshot_sources(SavedConversation& meta, std::vector<SessionKvSource>& sources,
                                    const ConversationView& view, const SessionState& session,
                                    const ModelGeometry& g, const QsaState* draft, std::string& error);
+// The layer-split siblings (this view: the #11316 staged session-file form - SavedConversation::stage_images /
+// SessionReadLimits::stage_limits; the split-era stage table is retired, adjudicate-split-overlap-0248): the same
+// capture, sizes and read limits for a main session plus its later stages, each owning its own carve.
+// `sessions[0]` is the main session; `sessions[k]` (k >= 1) is a later stage.  `draft` may be null when no drafter
+// runs (#1492's rule); then `draft_of` marks no stage.  Otherwise `draft_of` marks - exactly once - which stage's
+// K/V group ends with the draft layer's source; the sources are flat in stage-group order.  `devices` is parallel
+// to `sessions`: each carve's own device - the capture quiesces and captures each stage on it (park's per-stage
+// capture does the same), and the streamed K/V reads run on that device's stream.
+bool conversation_session_sizes_split(const ModelGeometry& g, const std::vector<const SessionState*>& sessions,
+                                      std::vector<ConversationStateSizes>& per_stage, std::string& error);
+bool conversation_snapshot_sources_split(SavedConversation& meta, std::vector<SessionKvSource>& sources,
+                                         const ConversationView& view, const std::vector<const SessionState*>& sessions,
+                                         const std::vector<bool>& draft_of, const std::vector<int>& devices,
+                                         const QsaState* draft, const ModelGeometry& g, std::string& error);
+bool conversation_session_read_limits_split(SessionReadLimits& limits, const std::vector<const SessionState*>& sessions,
+                                            const ModelGeometry& g, const std::vector<bool>& draft_of,
+                                            const QsaState* draft, uint64_t max_tokens, uint64_t max_checkpoints,
+                                            std::string& error);
 bool conversation_snapshot_validate(const SavedConversation& image, const SessionState& session,
                                     const ModelGeometry& g, const QsaState& draft, std::string& error);
 /// #2409: true when a restore (or a copy) on CUDA device `device` from the calling thread creates no copy stream: this
@@ -221,6 +239,29 @@ void conversation_kv_swap_publish(ConversationSwapPlan& plan, SavedConversation&
                                  SavedConversation& outgoing, const ModelGeometry& g);
 
 enum class ConversationRestore { restored, invalid, transfer_failed };
+// The split siblings of validate and restore, for an image read back from a staged (#11316) session file - each
+// later stage arrives as its own image under `image.stage_images`, in stage order: the K/V groups are sliced per
+// stage / draft_of, every stage is validated over its own carve before anything is transferred (the same
+// validate-then-transfer-once envelope as the single-session functions), and the main stage restores first,
+// mirroring the park loop.  A `draft` of nullptr means no stage owns the draft layer; exactly one stage's group
+// ends with it when a draft exists.  The `devices` table here (restore; the capture sibling above takes its own)
+// is parallel to `sessions`: each transfer quiesces and writes the carve's own device, where the residency
+// refresh kernels launch (park's per-stage rule).
+// The small parts of the split validation above — everything before the K/V groups (the stage images' count and
+// per-stage layer ranges, geometry, the main layer range, draft placement, the running-state view over the
+// carves).  The streaming session-file restore runs this over the file's small parts BEFORE the first pool write;
+// the layers themselves validate individually through conversation_kv_restore.
+bool conversation_snapshot_validate_split_meta(const SavedConversation& image,
+                                               const std::vector<SessionState*>& sessions,
+                                               const std::vector<bool>& draft_of, const QsaState* draft,
+                                               const ModelGeometry& g, std::string& error);
+bool conversation_snapshot_validate_split(const SavedConversation& image, const std::vector<SessionState*>& sessions,
+                                          const std::vector<bool>& draft_of, const QsaState* draft,
+                                          const ModelGeometry& g, std::string& error);
+ConversationRestore conversation_snapshot_restore_split(const SavedConversation& image,
+                                                        const std::vector<SessionState*>& sessions,
+                                                        const std::vector<bool>& draft_of, const std::vector<int>& devices,
+                                                        const QsaState* draft, const ModelGeometry& g, std::string& error);
 // Invalid images are rejected before any CUDA call/write. Transfer failure may
 // leave partial state: caller MUST NOT continue inference from that session.
 ConversationRestore conversation_snapshot_restore(const SavedConversation& image, SessionState& session,

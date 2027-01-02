@@ -183,7 +183,7 @@ void header_v3_tests() {
     uint32_t ver, size;
     std::memcpy(&ver, h + 8, 4);
     std::memcpy(&size, h + 12, 4);
-    check(ver == 3, "v3 header version 3");
+    check(ver == 4, "v3 header version 4 (0248 renumbering: the chain log rides 4, clear of upstream's staged version 3)");
     check(size == 64, "v3 header size 64");
     uint64_t root;
     std::memcpy(&root, h + 32, 8);
@@ -262,7 +262,7 @@ struct SynthFile {
 };
 
 SynthFile build_v3(const SessionFileIdentity& id, const std::vector<int>& region_sizes,
-                   const SessionHeaderV3* header_override = nullptr, uint8_t version = 3) {
+                   const SessionHeaderV3* header_override = nullptr, uint8_t version = 4) {  // 4: the chain header's number in this view (0248 renumbering)
     SynthFile f;
     SessionHasher h(0);
     uint64_t chain = trailer_genesis_chain(id);
@@ -465,9 +465,9 @@ void validator_tests() {
 
     // Not a session file / v2 header: refused.
     {
-        SynthFile v2ish = build_v3(id, {900}, nullptr, 2);
+        SynthFile v2ish = build_v3(id, {900}, nullptr, 2);  // a foreign header number: 2 is nobody's format in this view (1=v1, 3=staged, 4=chain)
         current_bytes = v2ish.bytes;
-        check(!read_checks(uniq("v2"), id, out, error), "the v3 validator refuses a v2 header");
+        check(!read_checks(uniq("v2"), id, out, error), "the v3 validator refuses a foreign header version");
     }
     {
         current_bytes.assign(1024, 0x5A);
@@ -568,7 +568,7 @@ void v3_write_tests() {
         check(session_file_write(p.string(), conv, id, bytes, error, opt), "full v3 write (captured image)");
         const auto f = slurp_bin(p);
         check(bytes == f.size(), "v3 write reports the file size");
-        check(f[8] == 3 && f[9] == 0, "v3 file carries version 3");
+        check(f[8] == 4 && f[9] == 0, "v3 file carries version 4 (0248 renumbering: the chain header number)");
         check(f.size() % 512 == 64, "v3 group+trailer is padded to 512");
 
         std::vector<SessionCheckpoint> cps;
@@ -613,14 +613,15 @@ void v3_write_tests() {
         if (seed == 1) first_file = f;  // keep one fixture for the truncation checks
     }
 
-    // Same fixture with the flag off: exact v2 output, which the v3 validator refuses.
+    // Same fixture with the flag off: the plain v1 output (this view's kVersion=1, v0.2.48's number; the fork
+    // chain's flag-off number 2 never lands here), which the v3 validator refuses.
     {
         const SavedConversation conv = make_conv(1);
         const fs::path p = uniq("v2mode");
         size_t bytes = 0;
-        check(session_file_write(p.string(), conv, id, bytes, error), "flag-off write stays v2");
+        check(session_file_write(p.string(), conv, id, bytes, error), "flag-off write stays the plain format");
         const auto f = slurp_bin(p);
-        check(f[8] == 2, "flag-off file carries version 2");
+        check(f[8] == 1 && f[9] == 0, "flag-off file carries version 1 (v0.2.48's kVersion)");
         std::vector<SessionCheckpoint> cps;
         check(!session_file_checkpoints(p.string(), id, cps, error), "the v3 validator refuses the v2 file");
     }
@@ -896,7 +897,6 @@ bool same_ckpt(const ConversationCheckpoint& a, const ConversationCheckpoint& b)
 bool same_conv(const SavedConversation& a, const SavedConversation& b) {
     if (a.geometry != b.geometry || a.layer_hi != b.layer_hi || a.layer_lo != b.layer_lo || a.cvec != b.cvec)
         return false;
-    if (a.stage_table.size() != b.stage_table.size()) return false;
     if (!same_ckpt(a.live, b.live)) return false;
     if (a.checkpoints.size() != b.checkpoints.size()) return false;
     for (size_t i = 0; i < a.checkpoints.size(); ++i)
@@ -1187,68 +1187,13 @@ void append_chain_test(uint8_t seed) {
     check(session_file_append_plan(p.string(), id, plan2, error), "append chain: the file still plans after a refusal");
 }
 
-// Split-session append chain (finding B2's guardian): the stage table and per-record stage parts must
-// survive every generation.  Each group re-emits the part records' mutable half and appends only their
-// id/img suffixes; a read of a multi-generation split file must return the NEWEST generation's parts -
-// never a mixture of the generations' records.
-void chain_stage_test(uint8_t seed) {
-    const SessionFileIdentity id{0x1234567890ABCDEFull, 0x0F0F0F0F0F0F0F0Full};
-    std::string error;
-    SessionWriteOptions opt;
-    opt.use_v3 = true;
-    const int64_t idx = 128, page = 64, hd = 256;
-    const std::vector<int64_t> idxb{idx, idx, idx};
-
-    SavedConversation c1 = chain_c1(seed, 1024, idx, page, hd);
-    c1.stage_table = {{48, 64, 1 << 20, 1 << 16, true}};  // one later stage, draft-carrying like the engine's
-    c1.live.stage_parts = {mk_ckpt(600, uint8_t(seed + 50))};
-    for (auto& c : c1.checkpoints) c.stage_parts = {mk_ckpt(560, uint8_t(seed + 60))};  // every record mirrors the table
-    const Bounds b1 = gen_bounds(c1, idxb);
-
-    const fs::path p = uniq("app-stage");
-    size_t bytes = 0;
-    check(session_file_write(p.string(), chain_meta(c1), chain_sources(c1, idx), id, bytes, error, opt),
-          "stage chain: staged gen 1 written");
-    SavedConversation parsed;
-    check(session_file_read(p.string(), id, parsed, bytes, error) && same_conv(parsed, c1),
-          "stage chain: the staged gen-1 file reads");
-
-    SessionAppendPlan plan1;
-    check(session_file_append_plan(p.string(), id, plan1, error), "stage chain: the staged file plans");
-    check(plan1.prev_parts.size() == 1 && plan1.prev_parts[0][0] == c1.live.stage_parts[0].ids.size() &&
-              plan1.prev_parts[0][1] == c1.live.stage_parts[0].imgs.size(),
-          "stage chain: the plan carries the stage part's record counts");
-
-    SavedConversation c2 = chain_next(c1, b1, 1100, 1100, 1100 / idx + 1, uint8_t(seed + 11), idxb);
-    check(c2.live.stage_parts.size() == 1 && c2.live.stage_parts[0].ids.size() == 600 + 76 &&
-              c2.checkpoints[0].stage_parts.size() == 1,
-          "stage chain: the staged next generation mirrors the parts");
-    const auto gen1_file = slurp_bin(p);
-    size_t delta2 = 0;
-    check(session_file_append(p.string(), chain_meta(c2), chain_sources(c2, idx), id, plan1, delta2, error, opt),
-          "stage chain: staged gen 2 appended");
-    auto hand = gen1_file;
-    uint64_t hand_committed = 0;
-    append_group2(hand, c2, plan1.checkpoint, b1, c1.live.ids.size(), c1.live.imgs.size(), idx, hand_committed,
-                  {{c1.live.stage_parts[0].ids.size(), c1.live.stage_parts[0].imgs.size()}});
-    check(slurp_bin(p) == hand, "stage chain: the appended group is byte-identical to the hand-built one");
-
-    check(session_file_read(p.string(), id, parsed, bytes, error), "stage chain: the staged two-generation file reads");
-    check(same_conv(parsed, c2), "stage chain: the staged read equals gen 2 (newest parts, not a mixture)");
-
-    // a third generation: the parts chain must keep working across generations
-    const Bounds b2 = gen_bounds(c2, idxb);
-    SavedConversation c3 = chain_next(c2, b2, 1200, 1200, 1200 / idx + 1, uint8_t(seed + 23), idxb);
-    SessionAppendPlan plan2;
-    check(session_file_append_plan(p.string(), id, plan2, error) && plan2.checkpoint.trailer.gen == 2 &&
-              plan2.prev_parts.size() == 1 && plan2.prev_parts[0][0] == c2.live.stage_parts[0].ids.size(),
-          "stage chain: the plan re-derives from the staged gen 2");
-    size_t delta3 = 0;
-    check(session_file_append(p.string(), chain_meta(c3), chain_sources(c3, idx), id, plan2, delta3, error, opt),
-          "stage chain: staged gen 3 appended");
-    check(session_file_read(p.string(), id, parsed, bytes, error) && same_conv(parsed, c3),
-          "stage chain: the three-generation staged file reads as gen 3");
-}
+// chain_stage_test retired for this view (adjudicate-split-overlap-0248; adjudicate-append-0248
+// ADAPTATION-NOTE a): the fixture drove the split-era chain format - a SavedConversation stage table carried
+// through every generation of a multi-stage chain file.  This view's writer refuses those saves outright: the
+// chain preamble always records the empty stage table, a chain write carrying stage parts refuses, and a
+// multi-stage save rides #11316's staged format instead - refused, not guessed.  The single-device append
+// chain's parts plumbing (put_live_v3, the plan's prev_parts, the fresh.prev_parts refusals) stays guarded by
+// append_chain_test and the refusal tests below; the staged multi-stage format is the HIP-side suite's ground.
 
 // A planted trailer-only "generation" (drill F2a geometry): the record is framing-valid (committed ==
 // its own position) and chain-valid (its chain IS the real trailer's self_hash) but NO generation
@@ -1470,13 +1415,9 @@ void append_refusal_tests() {
         check(!session_file_append(p.string(), chain_meta(s), chain_sources(s, idx), id, plan, dummy, error, opt),
               "changed K/V geometry refuses the append");
     }
-    // a different stage table
-    {
-        SavedConversation m = chain_meta(c2);
-        m.stage_table.push_back(SessionStageGeom{});
-        check(!session_file_append(p.string(), m, chain_sources(c2, idx), id, plan, dummy, error, opt),
-              "a changed stage table refuses the append");
-    }
+    // (The fork-era "changed stage table refuses the append" fixture is retired with the SavedConversation stage
+    // table: a meta's records are pinned to the file's plan table by stage_parts_consistent + fresh.prev_parts -
+    // a meta that changed the split cannot pass them, and only a full write records a new table.)
     check(slurp_bin(p) == before, "all refusals left the file byte-identical");
 
     // a v2 file cannot be appended to at all
@@ -1534,7 +1475,8 @@ void append_refusal_tests() {
         real.max_kv_bytes = {{1u << 30, 1u << 30, 1u << 30, 1u << 30, 1u << 30},
                              {1u << 30, 1u << 30, 1u << 30, 1u << 30, 1u << 30},
                              {1u << 30, 1u << 30, 1u << 30, 1u << 30, 1u << 30}};
-        real.stages = std::vector<SessionStageGeom>{};  // a single-device runtime, like the fixture
+        // (real.stages retired with SessionReadLimits::stages: this view compares a staged file's blocks against
+        // stage_limits; a chain file's empty preamble table needs no runtime table to check it against.)
         check(session_file_append_plan(p.string(), id, pl, error, real) && pl.checkpoint.trailer.gen == 1 &&
                   !pl.prev_bounds.empty(),
               "a real limits set that fits the file still plans the append");
@@ -1939,7 +1881,7 @@ void append_pipeline_test(uint8_t seed) {
 
 void append_writer_tests() {
     append_chain_test(7);
-    chain_stage_test(9);
+    // chain_stage_test(9) retired with the fixture (see the note above the plant test).
     chain_plant_test(11);
     hostile_trailer_tests(13);
     append_refusal_tests();

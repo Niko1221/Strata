@@ -31791,6 +31791,25 @@ int main(int argc, char** argv) {
                 const size_t n_st = stages.size();
                 const strata::core::QsaState* draft0 = (use_mtp && (n_st == 0 || mtp_first)) ? &mtp.kv_state() : nullptr;
                 auto draft_of = [&](size_t k) -> const strata::core::QsaState* { return draft_stage_kv(k, n_st, mtp_first, use_mtp, mtp.kv_state()); };
+                // The carves a save/restore addresses: the main session, then every later stage's own
+                // session in park's order (the shape park's per-stage capture and restore use), and each carve's
+                // own device (main is the engine's primary device: 0 unless STRATA_PRIMARY_DEVICE
+                // moved it, which only a no-split engine can do; the batch-slot restore's convention).  The draft
+                // layer follows park's own rule (park_current_body's draft0/draft_of): an engine without --mtp has
+                // no draft group, and with one it sits in stage 0's group when there is no split or the drafter
+                // sits on the first card, else in the last stage's.
+                // Replay wiring (ADAPTATION-NOTE 0248): upstream #11316 owns the name `draft_of` in this scope for
+                // its per-stage draft accessor (the draft0 / draft_of(k) pair above, kept exactly as upstream
+                // wrote it); this chain's carve table carries the same placement rule as a vector<bool>
+                // `stage_draft` — the very argument the split session APIs name `draft_of`.
+                const auto* session_draft = use_mtp ? &mtp.kv_state() : nullptr;
+                std::vector<strata::core::SessionState*> sessions{&ss};
+                for (const auto& st : stages) sessions.push_back(&st->ss);
+                std::vector<int> devices{strata::core::primary_device()};
+                for (const auto& st : stages) devices.push_back(st->dev);
+                std::vector<bool> stage_draft(sessions.size(), false);
+                if (session_draft) stage_draft[mtp_first || stages.empty() ? 0 : sessions.size() - 1] = true;
+                std::vector<const strata::core::SessionState*> carves(sessions.begin(), sessions.end());
                 if (save) {
                     if (!live_ok || live.empty()) { refuse("no complete session to save"); continue; }
                     size_t bytes = 0, kept = 0;
@@ -31941,7 +31960,7 @@ int main(int argc, char** argv) {
                             // nothing past them.
                             strata::core::SessionReadLimits plan_limits;
                             const bool limits_ok = strata::core::conversation_session_read_limits_split(
-                                plan_limits, carves, g, draft_of, session_draft, (uint64_t) o.max_context,
+                                plan_limits, carves, g, stage_draft, session_draft, (uint64_t) o.max_context,
                                 (uint64_t) std::max(o.prompt_cache, 1), perr);
                             const bool have_plan =
                                 limits_ok && strata::core::session_file_append_plan(path, id, plan, perr, plan_limits);

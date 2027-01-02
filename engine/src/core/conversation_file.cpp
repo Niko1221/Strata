@@ -958,6 +958,16 @@ void put_checkpoint(Out& o, const ConversationCheckpoint& c) {
     o.u64(c.used);
 }
 
+// The chain framing's full checkpoint record: the same fields plus the stage-parts tail (adjudicate-append-0248
+// §7 note b: the cross-format asymmetry - upstream's v1/v3 records have no stage-parts tail and are read by the
+// plain get_checkpoint; a chain record always carries the count, even 0, and is read by the chain-framing
+// get_checkpoint below.  A part's own tail is 0: the framing is one level deep, by format).
+void put_checkpoint_v3(Out& o, const ConversationCheckpoint& c) {
+    put_checkpoint(o, c);
+    o.u64(c.stage_parts.size());
+    for (const auto& p : c.stage_parts) put_checkpoint_v3(o, p);
+}
+
 // One stage block: geometry, layer range, cvec, the live state, the checkpoint chain, and the K/V.  `sources`
 // supplies this stage's K/V as streamed sources; when null the K/V is taken from s.kv (the captured image).
 void put_stage(Out& o, const SavedConversation& s, const std::vector<SessionKvSource>* sources = nullptr) {
@@ -1046,15 +1056,16 @@ void put_group_v3(Out& o, const SavedConversation& s, const std::vector<SessionK
     if (with_preamble) {   // an append group is framed by generation 1's preamble: only a full write re-emits it
         for (int64_t g : s.geometry) o.i64(g);
         o.i64(s.layer_lo); o.i64(s.layer_hi); o.u64(s.cvec ? 1 : 0);
-        o.u64(s.stage_table.size());
-        for (const auto& g : s.stage_table) {
-            o.i64(g.layer_lo); o.i64(g.layer_hi); o.i64(g.qsa_alloc); o.i64(g.gdn_alloc); o.u64(g.draft ? 1 : 0);
-        }
+        // A full v4 write in this view always records an EMPTY stage table: a single-device save never
+        // carried one, and a multi-stage save rides #11316's staged format instead - the write gate below
+        // refuses a chain write with stage parts or stage images rather than guessing a table
+        // (adjudicate-append-0248, ADAPTATION-NOTE a).  V3Walk still PARSES a split-era chain file's table.
+        o.u64(0);
         o.u64(sources ? sources->size() : s.kv.size());
     }
     put_live_v3(o, s.live);
     o.u64(s.checkpoints.size());
-    for (const auto& c : s.checkpoints) put_checkpoint(o, c);  // whole record: counts AND data (identity can switch)
+    for (const auto& c : s.checkpoints) put_checkpoint_v3(o, c);  // whole record: counts AND data (identity can switch)
     if (sources) {
         for (size_t j = 0; j < sources->size(); ++j) {
             const auto& k = (*sources)[j];
@@ -1202,7 +1213,6 @@ bool get_checkpoint(In& in, ConversationCheckpoint& c, uint64_t expected_parts,
     }
     return true;
 }
-}
 
 // Reads one stage block.  The caller has set in.state_bytes / in.kv_bytes to this stage's bounds (null = stage 0's
 // top-level limits).  `want_range` (if non-null) is this stage's expected [lo, hi); `kv_layers` bounds its K/V count.
@@ -1280,6 +1290,28 @@ bool has_stage_parts(const SavedConversation& s) {
     for (const auto& c : s.checkpoints) if (!c.stage_parts.empty()) return true;
     for (const auto& st : s.stage_images) if (has_stage_parts(st)) return true;
     return false;
+}
+
+// chain-framing stage consistency (checked before any disk access): every checkpoint carries exactly one stage
+// part per entry of the FILE's stage table (`expected_parts` - the append plan carries it out of the preamble
+// walk; a single-device chain file's table is empty), and a part has no parts of its own.  `why` names the first
+// violation.  The chain framing's writer emits these tails (put_checkpoint_v3) and its reader (the framing walk
+// and the chain get_checkpoint) verifies them; the upstream staged v1/v3 formats refuse stage parts outright
+// (has_stage_parts above) - the per-format duality of adjudicate-append-0248 §7 note b.
+bool stage_parts_consistent(const SavedConversation& s, uint64_t expected_parts, std::string& why) {
+    auto one = [&](const ConversationCheckpoint& c, const char* what) -> bool {
+        if (c.stage_parts.size() != expected_parts) {
+            why = std::string("a ") + what + " checkpoint whose stage parts count does not match the file's stage table";
+            return false;
+        }
+        for (const auto& p : c.stage_parts)
+            if (!p.stage_parts.empty()) { why = "nested stage parts"; return false; }
+        return true;
+    };
+    if (!one(s.live, "live")) return false;
+    for (const auto& c : s.checkpoints)
+        if (!one(c, "saved")) return false;
+    return true;
 }
 
 // header v1/v3, little-endian: magic[8] version:u32 header_size:u32 model:u64 config:u64 payload:u64 reserved:u64[2]
@@ -2038,6 +2070,9 @@ struct V3Walk {
         uint64_t have_ids = 0, have_imgs = 0;   // framing mode: records the chain has already accumulated
     };
     Acc live;
+    // The file's chain-preamble stage table, owned by the walk: this view's SavedConversation carries no
+    // stage_table member (adjudicate-split-overlap-0248), and the plan hands the parsed table to an append.
+    std::vector<SessionStageGeom> table;
     std::vector<Acc> parts;   // one per stage-table entry (a part never has parts of its own)
     std::vector<std::array<ConversationBuffer, 5>> kv;   // per-layer K/V parts, grown by recorded suffixes
     struct Geom {
@@ -2096,8 +2131,8 @@ struct V3Walk {
         s.cvec = cvec == 1;
         uint64_t stages = 0;
         if (!in.count(stages, 40, in.limits.max_stages)) return false;
-        s.stage_table.resize((size_t) stages);
-        for (auto& g : s.stage_table) {
+        table.resize((size_t) stages);
+        for (auto& g : table) {
             uint64_t draft = 0;
             if (!in.i64(g.layer_lo) || !in.i64(g.layer_hi) || !in.i64(g.qsa_alloc) || !in.i64(g.gdn_alloc) ||
                 !in.u64(draft))
@@ -2105,15 +2140,16 @@ struct V3Walk {
             if (draft > 1) return in.fail("invalid stage draft flag");
             g.draft = draft == 1;
         }
-        if (in.limits.stages && *in.limits.stages != s.stage_table)
-            return in.fail("saved with a different layer split than this runtime's");
+        // No runtime stage-table comparison here: this view's SessionReadLimits carries #11316's stage_limits
+        // instead (the staged read bounds each stage block with them), and the runtime-vs-file split check
+        // lives in the engine-side staged validation (conversation_snapshot_validate_split_meta).
         if (!in.count(layers, 144, in.limits.max_kv_layers)) return false;  // one generation-layer is >= 8 i64 + 5 (from,to) u64 pairs
         if (!framing_only) kv.assign(layers, {});
         have_bytes.assign(layers, {});
         last_to.assign(layers, {});
         geom.assign(layers, {});
         seen.assign(layers, false);
-        parts.resize(s.stage_table.size());
+        parts.resize(table.size());
         return true;
     }
 
@@ -2141,8 +2177,8 @@ struct V3Walk {
         for (uint64_t k = 0; k < nparts; ++k) {
             static constexpr std::array<uint64_t, 5> kOpen{UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX,
                                                            UINT64_MAX};
-            const auto& kmax = k < in.limits.max_stage_state_bytes.size()
-                                   ? in.limits.max_stage_state_bytes[(size_t) k]
+            const auto& kmax = k < in.limits.stage_limits.size()
+                                   ? in.limits.stage_limits[(size_t) k].max_state_bytes
                                    : kOpen;
             ConversationCheckpoint part;
             if (!live_mutable(part, parts[(size_t) k], 0, kmax, true)) return false;  // parts hold no parts
@@ -2178,7 +2214,7 @@ struct V3Walk {
         // never a mixture of the chain's generations (the same fresh-per-group discipline as
         // s.checkpoints below; ids/imgs arrive separately through the segment accumulators).
         s.live.stage_parts.clear();
-        if (!live_mutable(s.live, live, (uint64_t) s.stage_table.size(), in.limits.max_state_bytes, false))
+        if (!live_mutable(s.live, live, (uint64_t) table.size(), in.limits.max_state_bytes, false))
             return false;
         uint64_t n = 0;
         if (!in.count(n, 72, in.limits.max_checkpoints)) return false;  // a checkpoint is >= 72 bytes
@@ -2189,7 +2225,7 @@ struct V3Walk {
         }
         for (uint64_t ci = 0; ci < n; ++ci) {
             ConversationCheckpoint scratch;
-            if (!get_checkpoint(in, framing_only ? scratch : s.checkpoints[(size_t) ci], s.stage_table.size(),
+            if (!get_checkpoint(in, framing_only ? scratch : s.checkpoints[(size_t) ci], table.size(),
                                 in.limits.max_state_bytes, framing_only))
                 return false;
         }
@@ -2433,8 +2469,8 @@ bool read_impl(const std::string& path, const SessionFileIdentity& id, SavedConv
     if (version == kVersion3) {
         uint64_t root32 = 0;
         std::memcpy(&root32, h + 32, 8);
-        if (root32 == session_hash64(h, 32, 0))  // a genuine v4 header never reaches the v2 parse
-            return read_v3(path, id, image, bytes, error, limits, st);
+        if (root32 == session_hash64(h, 32, 0))
+            return read_v3(path, id, image, bytes, error, limits, st);  // a genuine v4 header never reaches the v2 parse
         // this chain's version 4 riding a malformed header: falls through to the "unsupported version" refusal below
     }
     if (hh != session_hash64(h, 56, 0)) { error = "session file: header checksum mismatch"; return false; }
@@ -2567,7 +2603,7 @@ bool append_plan_impl(const std::string& path, const SessionFileIdentity& id, Se
         out.prev_imgs = w.live.want_imgs;
         out.prev_parts.clear();
         for (const auto& pa : w.parts) out.prev_parts.push_back({pa.want_ids, pa.want_imgs});
-        out.stage_table = probe.stage_table;
+        out.stage_table = w.table;
         out.geometry = probe.geometry;
         out.layer_lo = probe.layer_lo;
         out.layer_hi = probe.layer_hi;
@@ -2594,7 +2630,7 @@ bool append_impl(const std::string& path, const SavedConversation& meta, const s
     st = {};
     st.error = SessionError::invalid;   // every refusal below happens before any disk access
     std::string bad;
-    if (!stage_parts_consistent(meta, bad)) { error = "session file: " + bad; return false; }
+    if (!stage_parts_consistent(meta, plan.stage_table.size(), bad)) { error = "session file: " + bad; return false; }
     if (!meta.kv.empty()) { error = "session file: append takes the K/V as sources only"; return false; }
     if (!meta.stage_images.empty()) { error = "session file: append cannot write a staged multi-image session"; return false; }
 
@@ -2644,7 +2680,11 @@ bool append_impl(const std::string& path, const SavedConversation& meta, const s
     const SessionAppendPlan& fresh = plan;  // re-verified against the file by the anchored trailer above
     if (meta.geometry != fresh.geometry) { error = "session file: append with a different model geometry than this file's"; return false; }
     if (meta.layer_lo != fresh.layer_lo || meta.layer_hi != fresh.layer_hi) { error = "session file: append with a different layer range than this file's"; return false; }
-    if (meta.stage_table != fresh.stage_table) { error = "session file: append with a different stage table (only a full write records that)"; return false; }
+    // The fork era compared meta.stage_table to the file's table here.  In this view a save meta carries no
+    // stage table of its own: the file's table reaches the append through the plan (session_file_append_plan
+    // copies it out of the preamble walk), and stage_parts_consistent(meta, plan.stage_table.size()) above plus
+    // the fresh.prev_parts cross-check below pin the incoming records to it.  A save that changed the split
+    // cannot produce records that pass both, and only a full write records a new table.
     if (meta.live.ids.size() < fresh.prev_ids || meta.live.imgs.size() < fresh.prev_imgs) {
         error = "session file: the live state shrank below what this file committed (an append only extends it)";
         return false;
