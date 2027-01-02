@@ -161,6 +161,8 @@ struct SessionWriteOptions {
     SessionPhase phase;
     // tests: return an errno value to make a step fail ("write", "file_flush", "rename", "dir_flush"), 0 to go on
     std::function<int(const char* step)> fault;
+    // asked before every block and before the flush: true ends the write as a failed one (SessionError::io, nothing published)
+    std::function<bool()> cancel;
 #if defined(STRATA_Q4_LITE)
     // tests: replaces the free-space query of the preflight (false: the query failed)
     std::function<bool(const std::string& path, uint64_t& available)> free_space;

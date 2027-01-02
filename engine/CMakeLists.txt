@@ -241,6 +241,19 @@ if(STRATA_BUILD_CONVERSATION_TESTS)
   target_compile_features(conversation_spill_test PRIVATE cxx_std_17)
   target_link_libraries(conversation_spill_test PRIVATE Threads::Threads)   # (P2 step 2c: the background writer)
   add_test(NAME conversation_spill_test COMMAND conversation_spill_test)
+  # a request takes its conversation back from the background SSD writer: the serve loop's own block, cut out of generate.cpp
+  add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/held_match/held_match_block.inc
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_CURRENT_BINARY_DIR}/held_match
+    COMMAND ${CMAKE_COMMAND} -DIN=${CMAKE_CURRENT_SOURCE_DIR}/src/program/generate.cpp
+            -DOUT=${CMAKE_CURRENT_BINARY_DIR}/held_match/held_match_block.inc
+            "-DFROM=if (spill_writer && stages.empty()) {" -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/cut_source_block.cmake
+    DEPENDS src/program/generate.cpp tests/cut_source_block.cmake VERBATIM)
+  add_executable(held_match_wait_test tests/core/held_match_wait_test.cpp src/core/conversation_file.cpp
+    ${CMAKE_CURRENT_BINARY_DIR}/held_match/held_match_block.inc)
+  target_include_directories(held_match_wait_test PRIVATE include ${CMAKE_CURRENT_BINARY_DIR}/held_match)
+  target_compile_features(held_match_wait_test PRIVATE cxx_std_17)
+  target_link_libraries(held_match_wait_test PRIVATE Threads::Threads)
+  add_test(NAME held_match_wait_test COMMAND held_match_wait_test)
   # #6052: the periodic conversation checkpoints (--prompt-cache-every) on the resumed request's grid (header-only)
   add_executable(prompt_checkpoint_grid_test src/core/prompt_checkpoint_grid_test.cpp)
   target_include_directories(prompt_checkpoint_grid_test PRIVATE include)
