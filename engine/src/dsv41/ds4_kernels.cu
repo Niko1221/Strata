@@ -4,6 +4,7 @@
 // angles, the softmaxes and the roundings follow the reference's F32 arithmetic.  A window's token is blockIdx.y.
 #include "ds4_launch.h"   // strata_ds4_launch: <<<>>> on CUDA and HIP, a dispatch on Metal
 #include "ds4_kernels.cuh"
+#include "ds4_vec_router.hpp"
 #if defined(STRATA_METAL)
 #include <ds4_metal_host.h>
 #endif
@@ -496,6 +497,38 @@ __global__ void hc_post_kernel(const float* __restrict__ y, const float* __restr
     out[(size_t) t * hc * dim + i] = a;
 }
 
+// Single-read 128-bit float4 hc_post for hc==4 (reads y & 4 residual streams once instead of 4x; 0-ULP exact).
+__global__ void __launch_bounds__(kThreads) hc_post_f4_hc4_kernel(
+    const float* __restrict__ y, const float* __restrict__ res,
+    const float* __restrict__ post, const float* __restrict__ comb, int dim4, float* __restrict__ out) {
+    const int e4 = (int) blockIdx.x * blockDim.x + (int) threadIdx.x;
+    const int t = (int) blockIdx.y;
+    if (e4 >= dim4) return;
+    const float4 y4 = __ldg(reinterpret_cast<const float4*>(y) + (size_t) t * dim4 + e4);
+    const float4* r4 = reinterpret_cast<const float4*>(res) + (size_t) t * 4 * dim4 + e4;
+    const float4 r0 = __ldg(r4);
+    const float4 r1 = __ldg(r4 + dim4);
+    const float4 r2 = __ldg(r4 + 2 * dim4);
+    const float4 r3 = __ldg(r4 + 3 * dim4);
+    const float* pp = post + (size_t) t * 8;
+    const float* cc = comb + (size_t) t * 64;
+    float4* o4 = reinterpret_cast<float4*>(out) + (size_t) t * 4 * dim4 + e4;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const float pk = __ldg(pp + k);
+        const float c0 = __ldg(cc + 0 * 4 + k);
+        const float c1 = __ldg(cc + 1 * 4 + k);
+        const float c2 = __ldg(cc + 2 * 4 + k);
+        const float c3 = __ldg(cc + 3 * 4 + k);
+        float4 a = make_float4(pk * y4.x, pk * y4.y, pk * y4.z, pk * y4.w);
+        a.x += c0 * r0.x; a.y += c0 * r0.y; a.z += c0 * r0.z; a.w += c0 * r0.w;
+        a.x += c1 * r1.x; a.y += c1 * r1.y; a.z += c1 * r1.z; a.w += c1 * r1.w;
+        a.x += c2 * r2.x; a.y += c2 * r2.y; a.z += c2 * r2.z; a.w += c2 * r2.w;
+        a.x += c3 * r3.x; a.y += c3 * r3.y; a.z += c3 * r3.z; a.w += c3 * r3.w;
+        o4[(size_t) k * dim4] = a;
+    }
+}
+
 // ---------------------------------------------------------------- gemv over F16 weights, a warp a row
 __global__ void __launch_bounds__(kThreads) gemv_f16_kernel(const uint16_t* __restrict__ W, const float* __restrict__ x,
                                                             int n, int k, float alpha, float* __restrict__ y) {
@@ -655,6 +688,97 @@ __global__ void __launch_bounds__(512) route_kernel(const float* __restrict__ lo
     }
 }
 
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+// 1-warp (32-lane), 0-SMEM, 0-barrier, 0B-stack MoE top-k router for n<=384, k<=8 (0-ULP exact to route_kernel).
+__global__ void __launch_bounds__(128) route_warp384_kernel(
+    const float* __restrict__ logits, const float* __restrict__ bias,
+    int n, int k, int T, float route_scale, int* __restrict__ idx, float* __restrict__ w,
+    const float* __restrict__ bias_vl, const VlBits vl) {
+    const int warp_in_cta = (int) threadIdx.x >> 5;
+    const int lane = (int) threadIdx.x & 31;
+    const int t = (int) blockIdx.x * 4 + warp_in_cta;
+    if (t >= T) return;
+    const float* row_l = logits + (size_t) t * 1024;
+    if (bias_vl != nullptr && ((vl.w[t >> 5] >> (t & 31)) & 1u)) bias = bias_vl;
+
+    constexpr int kRegs = 12;  // 12 * 32 = 384 experts/warp in registers (0 SMEM, 0 barriers, 0 stack spills)
+    float sc[kRegs];
+    float bs[kRegs];
+#pragma unroll
+    for (int j = 0; j < kRegs; ++j) {
+        const int e = j * 32 + lane;
+        if (e < n) {
+            const float l = __ldg(row_l + e);
+            const float sp = l > 20.0f ? l : log1pf(expf(l));
+            const float s_val = sqrtf(sp);
+            sc[j] = s_val;
+            bs[j] = s_val + __ldg(bias + e);
+        } else {
+            sc[j] = 0.0f;
+            bs[j] = -FLT_MAX;
+        }
+    }
+
+    int lane_pick = -1;
+    float lane_pick_sc = 0.0f;
+    for (int r = 0; r < k; ++r) {
+        float best = -FLT_MAX;
+        int bix = 0x7fffffff;
+#pragma unroll
+        for (int j = 0; j < kRegs; ++j) {
+            const int e = j * 32 + lane;
+            const float v = bs[j];
+            if (v > best || (v == best && e < bix)) {
+                best = v;
+                bix = e;
+            }
+        }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, best, o);
+            const int oi = __shfl_xor_sync(0xffffffffu, bix, o);
+            if (ov > best || (ov == best && oi < bix)) {
+                best = ov;
+                bix = oi;
+            }
+        }
+        int ix = bix;
+        if (ix >= n) {
+            int fb = 0;
+            for (int c = 0; c < n; ++c) {
+                const bool taken = (__ballot_sync(0xffffffffu, lane < r && lane_pick == c) != 0u);
+                if (!taken) { fb = c; break; }
+            }
+            ix = fb;
+        }
+        const int win_lane = ix & 31;
+        const int win_j = ix >> 5;
+        float my_sc = 0.0f;
+        if (lane == win_lane) {
+#pragma unroll
+            for (int j = 0; j < kRegs; ++j) {
+                if (j == win_j) {
+                    my_sc = sc[j];
+                    bs[j] = -FLT_MAX;
+                }
+            }
+        }
+        const float win_sc = __shfl_sync(0xffffffffu, my_sc, win_lane);
+        if (lane == r) {
+            lane_pick = ix;
+            lane_pick_sc = win_sc;
+        }
+    }
+    // Exact left-to-right sum order matching route_kernel (0-ULP identical).
+    float s = 0.0f;
+    for (int r = 0; r < k; ++r) s += __shfl_sync(0xffffffffu, lane_pick_sc, r);
+    if (lane < k) {
+        idx[(size_t) t * kPicks + lane] = lane_pick;
+        w[(size_t) t * kPicks + lane] = lane_pick_sc / (s + 1e-20f) * route_scale;
+    }
+}
+#endif
+
 __global__ void swiglu_kernel(const float* __restrict__ g, const float* __restrict__ u, int n, float lim,
                               float* __restrict__ h) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -665,6 +789,25 @@ __global__ void swiglu_kernel(const float* __restrict__ g, const float* __restri
         uv = fminf(fmaxf(uv, -lim), lim);
     }
     h[i] = gv / (1.0f + expf(-gv)) * uv;
+}
+
+__global__ void __launch_bounds__(kThreads) swiglu_f4_kernel(
+    const float* __restrict__ g, const float* __restrict__ u, int n4, float lim, float* __restrict__ h) {
+    const int i = (int) blockIdx.x * blockDim.x + (int) threadIdx.x;
+    if (i >= n4) return;
+    float4 gv = __ldg(reinterpret_cast<const float4*>(g) + i);
+    float4 uv = __ldg(reinterpret_cast<const float4*>(u) + i);
+    if (lim > 0.0f) {
+        gv.x = fminf(gv.x, lim); gv.y = fminf(gv.y, lim); gv.z = fminf(gv.z, lim); gv.w = fminf(gv.w, lim);
+        uv.x = fminf(fmaxf(uv.x, -lim), lim); uv.y = fminf(fmaxf(uv.y, -lim), lim);
+        uv.z = fminf(fmaxf(uv.z, -lim), lim); uv.w = fminf(fmaxf(uv.w, -lim), lim);
+    }
+    const float4 o = make_float4(
+        gv.x / (1.0f + expf(-gv.x)) * uv.x,
+        gv.y / (1.0f + expf(-gv.y)) * uv.y,
+        gv.z / (1.0f + expf(-gv.z)) * uv.z,
+        gv.w / (1.0f + expf(-gv.w)) * uv.w);
+    reinterpret_cast<float4*>(h)[i] = o;
 }
 
 // ---------------------------------------------------------------- the compressor (ratio > 1), a window in order
@@ -1759,6 +1902,23 @@ __global__ void hc_mean_kernel(const float* __restrict__ h, int hc, int dim, flo
     out[(long long) t * out_stride + e] = a / (float) hc;
 }
 
+__global__ void __launch_bounds__(kThreads) hc_mean_f4_hc4_kernel(
+    const float* __restrict__ h, int dim, float* __restrict__ out, long long out_stride) {
+    const int e4 = ((int) blockIdx.x * blockDim.x + (int) threadIdx.x) * 4;
+    if (e4 >= dim) return;
+    const size_t base = (size_t) blockIdx.y * 4u * (size_t) dim + (size_t) e4;
+    const float4 s0 = __ldg(reinterpret_cast<const float4*>(h + base));
+    const float4 s1 = __ldg(reinterpret_cast<const float4*>(h + base + (size_t) dim));
+    const float4 s2 = __ldg(reinterpret_cast<const float4*>(h + base + (size_t) dim * 2u));
+    const float4 s3 = __ldg(reinterpret_cast<const float4*>(h + base + (size_t) dim * 3u));
+    float4 o;
+    o.x = (((s0.x + s1.x) + s2.x) + s3.x) * 0.25f;
+    o.y = (((s0.y + s1.y) + s2.y) + s3.y) * 0.25f;
+    o.z = (((s0.z + s1.z) + s2.z) + s3.z) * 0.25f;
+    o.w = (((s0.w + s1.w) + s2.w) + s3.w) * 0.25f;
+    *reinterpret_cast<float4*>(out + (long long) blockIdx.y * out_stride + e4) = o;
+}
+
 __global__ void iota_rows_kernel(int* out, int n, int stride) {
     const int t = blockIdx.x;
     for (int i = threadIdx.x; i < n; i += blockDim.x) out[(size_t) t * stride + i] = i;
@@ -2004,6 +2164,31 @@ __global__ void combine_kernel(const float* __restrict__ ed, const float* __rest
     if (cpu != nullptr && cm.cpu[t]) a += cpu[(size_t) t * dim + e];
     if (sh != nullptr) a += sh[(size_t) t * dim + e];
     out[(size_t) t * dim + e] = a;
+}
+
+__global__ void __launch_bounds__(kThreads) combine_f4_kernel(
+    const float* __restrict__ ed, const float* __restrict__ cpu,
+    const float* __restrict__ sh, Combine cm, int dim4, float* __restrict__ out) {
+    const int e4 = (int) blockIdx.x * blockDim.x + (int) threadIdx.x;
+    const int t = (int) blockIdx.y;
+    if (e4 >= dim4) return;
+    const float4* ed4 = reinterpret_cast<const float4*>(ed);
+    float4 a = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    const int nj = cm.n[t];
+    for (int j = 0; j < nj; ++j) {
+        const float wj = cm.w[t][j];
+        const float4 v = __ldg(ed4 + (size_t) cm.row[t][j] * dim4 + e4);
+        a.x += wj * v.x; a.y += wj * v.y; a.z += wj * v.z; a.w += wj * v.w;
+    }
+    if (cpu != nullptr && cm.cpu[t]) {
+        const float4 c = __ldg(reinterpret_cast<const float4*>(cpu) + (size_t) t * dim4 + e4);
+        a.x += c.x; a.y += c.y; a.z += c.z; a.w += c.w;
+    }
+    if (sh != nullptr) {
+        const float4 s = __ldg(reinterpret_cast<const float4*>(sh) + (size_t) t * dim4 + e4);
+        a.x += s.x; a.y += s.y; a.z += s.z; a.w += s.w;
+    }
+    reinterpret_cast<float4*>(out)[(size_t) t * dim4 + e4] = a;
 }
 
 __global__ void __launch_bounds__(512) route_publish_kernel(const float* __restrict__ logits,
@@ -2825,7 +3010,12 @@ void hc_post(const float* y, const float* res, const float* post, const float* c
 #if defined(STRATA_METAL)
     if (strata::dsv41::metal_host::hc_post_v(y, res, post, comb, dim, hc, T, out)) return;
 #endif
-    strata_ds4_launch(hc_post_kernel, dim3(cdiv(dim * hc, kThreads), T), kThreads, 0, s, y, res, post, comb, dim, hc, out);
+    if (strata::ds4::vec::can_use_hc_post_f4(hc, dim, y, res, out)) {
+        const int dim4 = dim / 4;
+        strata_ds4_launch(hc_post_f4_hc4_kernel, dim3(cdiv(dim4, kThreads), T), kThreads, 0, s, y, res, post, comb, dim4, out);
+    } else {
+        strata_ds4_launch(hc_post_kernel, dim3(cdiv(dim * hc, kThreads), T), kThreads, 0, s, y, res, post, comb, dim, hc, out);
+    }
 }
 
 void hc_post_inplace(const float* y, float* h, const float* post, const float* comb, int dim, int hc, int T,
@@ -2896,6 +3086,13 @@ void route(const float* logits, const float* bias, int n, int k, int T, float ro
     // route_kernel on the Metal dispatch; the launch below is the fallback
     if (strata::dsv41::metal_host::route(logits, bias, n, k, T, route_scale, idx, w, bias_vl, vl)) return;
 #endif
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+    if (strata::ds4::vec::can_use_route_warp384(n, k, T)) {
+        strata_ds4_launch(route_warp384_kernel, cdiv(T, 4), 128, 0, s, logits, bias, n, k, T, route_scale, idx, w,
+                          vl != nullptr ? bias_vl : nullptr, vl != nullptr ? *vl : none);
+        return;
+    }
+#endif
     strata_ds4_launch(route_kernel, T, 512, 0, s, logits, bias, n, k, route_scale, idx, w, vl != nullptr ? bias_vl : nullptr,
                                    vl != nullptr ? *vl : none);
 }
@@ -2906,7 +3103,13 @@ void swiglu(const float* g, const float* u, int n, float lim, float* h, cudaStre
     namespace mh = strata::dsv41::metal_host;
     if (n > 0 && mh::swiglu(g, u, n, lim, h)) return;
 #endif
-    if (n > 0) strata_ds4_launch(swiglu_kernel, cdiv(n, kThreads), kThreads, 0, s, g, u, n, lim, h);
+    if (n <= 0) return;
+    if (strata::ds4::vec::can_use_f4_1d(n, g, u, h)) {
+        const int n4 = n / 4;
+        strata_ds4_launch(swiglu_f4_kernel, cdiv(n4, kThreads), kThreads, 0, s, g, u, n4, lim, h);
+    } else {
+        strata_ds4_launch(swiglu_kernel, cdiv(n, kThreads), kThreads, 0, s, g, u, n, lim, h);
+    }
 }
 
 void compress_win(const float* kv, const float* score, float* kv_state, float* score_state, int ratio, int p0, int T,
@@ -3121,7 +3324,11 @@ void hc_mean(const float* h, int T, int hc, int dim, float* out, long long out_s
     // hc_mean_kernel on the Metal dispatch; the launch below is the fallback
     if (strata::dsv41::metal_host::hc_mean(h, T, hc, dim, out, out_stride)) return;
 #endif
-    strata_ds4_launch(hc_mean_kernel, dim3(cdiv(dim, kThreads), T), kThreads, 0, s, h, hc, dim, out, out_stride);
+    if (strata::ds4::vec::can_use_hc_mean_f4(hc, dim, out_stride, h, out)) {
+        strata_ds4_launch(hc_mean_f4_hc4_kernel, dim3(cdiv(dim / 4, kThreads), T), kThreads, 0, s, h, dim, out, out_stride);
+    } else {
+        strata_ds4_launch(hc_mean_kernel, dim3(cdiv(dim, kThreads), T), kThreads, 0, s, h, hc, dim, out, out_stride);
+    }
 }
 void iota_rows(int* out, int T, int n, int stride, cudaStream_t s) {
 #if defined(STRATA_METAL)
@@ -3193,7 +3400,15 @@ void combine(const float* ed, const float* cpu, const float* sh, const Combine& 
     // combine_kernel on the Metal dispatch; the launch below is the fallback
     if (strata::dsv41::metal_host::combine(ed, cpu, sh, &c, T, dim, out)) return;
 #endif
-    strata_ds4_launch(combine_kernel, dim3(cdiv(dim, kThreads), T), kThreads, 0, s, ed, cpu, sh, c, dim, out);
+    if (dim > 0 && (dim % 4 == 0) &&
+        strata::ds4::vec::ptr_aligned_16(ed) && strata::ds4::vec::ptr_aligned_16(out) &&
+        (cpu == nullptr || strata::ds4::vec::ptr_aligned_16(cpu)) &&
+        (sh == nullptr || strata::ds4::vec::ptr_aligned_16(sh))) {
+        const int dim4 = dim / 4;
+        strata_ds4_launch(combine_f4_kernel, dim3(cdiv(dim4, kThreads), T), kThreads, 0, s, ed, cpu, sh, c, dim4, out);
+    } else {
+        strata_ds4_launch(combine_kernel, dim3(cdiv(dim, kThreads), T), kThreads, 0, s, ed, cpu, sh, c, dim, out);
+    }
 }
 
 void xfer_put(const Xfer& x, unsigned* flag, unsigned seq, unsigned* cnt, cudaStream_t s) {

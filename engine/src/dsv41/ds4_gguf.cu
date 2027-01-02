@@ -3,6 +3,7 @@
 // src/ds4/ds4_gguf.cu - a GGUF's BF16 matrices and MXFP4 experts on the device (see ds4_gguf.cuh).
 #include "ds4_launch.h"   // strata_ds4_launch: <<<>>> on CUDA and HIP, a dispatch on Metal
 #include "ds4_gguf.cuh"
+#include "ds4_vec_router.hpp"
 #if defined(STRATA_METAL)
 #include <ds4_metal_host.h>
 #endif
@@ -1138,6 +1139,57 @@ __global__ void __launch_bounds__(128) mx_combine_kernel(const CombArgs a) {
     a.out[(size_t) t * a.out_stride + r] = __fadd_rn(m, sh);
 }
 
+// 128-bit float4 vectorized MoE combine (4x fewer CTAs, LDG.E.128/STG.E.128, 0-ULP bit-identical to combine()).
+__global__ void __launch_bounds__(128) mx_combine_f4_kernel(const CombArgs a) {
+    const int t = blockIdx.y;
+    const int r4 = (blockIdx.x * 128 + threadIdx.x) * 4;
+    if (r4 >= a.n_embd) return;
+    float4 m = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    const int base = t * 8;
+    const int k = a.k;
+    for (int i = 0; i < k; ++i) {
+        const int e = base + i;
+        const float w = __ldg(&a.plan_w[e]);
+        if (__ldg(&a.plan_ptr[e]) != 0ull) {
+            const float4 p = *reinterpret_cast<const float4*>(a.part + (size_t) e * a.n_embd + r4);
+            m.x = __fmaf_rn(w, p.x, m.x);
+            m.y = __fmaf_rn(w, p.y, m.y);
+            m.z = __fmaf_rn(w, p.z, m.z);
+            m.w = __fmaf_rn(w, p.w, m.w);
+        } else {
+            m.x = __fmaf_rn(w, 0.0f, m.x);
+            m.y = __fmaf_rn(w, 0.0f, m.y);
+            m.z = __fmaf_rn(w, 0.0f, m.z);
+            m.w = __fmaf_rn(w, 0.0f, m.w);
+        }
+    }
+    if (a.cpu_flag != nullptr && __ldg(&a.cpu_flag[t])) {
+        const float4 cp = *reinterpret_cast<const float4*>(a.cpu_part + (size_t) t * a.cpu_stride + r4);
+        m.x = __fadd_rn(m.x, cp.x);
+        m.y = __fadd_rn(m.y, cp.y);
+        m.z = __fadd_rn(m.z, cp.z);
+        m.w = __fadd_rn(m.w, cp.w);
+    }
+    const float4 sh = a.sh_out != nullptr
+        ? *reinterpret_cast<const float4*>(a.sh_out + (size_t) t * a.n_embd + r4)
+        : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    m.x = __fadd_rn(m.x, sh.x);
+    m.y = __fadd_rn(m.y, sh.y);
+    m.z = __fadd_rn(m.z, sh.z);
+    m.w = __fadd_rn(m.w, sh.w);
+    *reinterpret_cast<float4*>(a.out + (size_t) t * a.out_stride + r4) = m;
+}
+
+static inline void launch_mx_combine(const CombArgs& c, int T, cudaStream_t s) {
+    if (strata::ds4::vec::can_use_mx_combine_f4(c.n_embd, c.out_stride, c.cpu_stride,
+                                                c.part, c.out, c.cpu_part, c.sh_out)) {
+        const unsigned gx = (unsigned) (((c.n_embd / 4) + 127) / 128);
+        strata_ds4_launch(mx_combine_f4_kernel, dim3(gx, (unsigned) T), 128, 0, s, c);
+    } else {
+        strata_ds4_launch(mx_combine_kernel, dim3((unsigned) ((c.n_embd + 127) / 128), (unsigned) T), 128, 0, s, c);
+    }
+}
+
 __global__ void mx_wait_kernel(const unsigned* p, unsigned v) {
     if (threadIdx.x != 0) return;
     while (*(volatile const unsigned*) p != v) {
@@ -2032,7 +2084,7 @@ void moe_down(const x3::MoeArgs& a, const float* h, const float* sh_out, float* 
     if (!::strata::dsv41::metal_host::mx_combine(c.plan_ptr, c.plan_w, c.part, c.cpu_part, c.cpu_stride,
                                                  c.cpu_flag, c.sh_out, c.out, c.out_stride, 1, c.k, c.n_embd))
 #endif
-    strata_ds4_launch(mx_combine_kernel, dim3((unsigned) ((a.n_embd + 127) / 128), 1), 128, 0, s, c);
+    launch_mx_combine(c, 1, s);
     check("moe_down");
 }
 
@@ -2122,7 +2174,7 @@ void win_experts_finish(const x3::WinArgs& a, cudaStream_t s) {
     if (!::strata::dsv41::metal_host::mx_combine(c.plan_ptr, c.plan_w, c.part, c.cpu_part, c.cpu_stride,
                                                  c.cpu_flag, c.sh_out, c.out, c.out_stride, a.T, c.k, c.n_embd))
 #endif
-    strata_ds4_launch(mx_combine_kernel, dim3((unsigned) ((a.n_embd + 127) / 128), (unsigned) a.T), 128, 0, s, c);
+    launch_mx_combine(c, a.T, s);
     check("win_experts_finish");
 }
 
