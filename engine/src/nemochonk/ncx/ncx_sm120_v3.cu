@@ -416,6 +416,18 @@ bool v3_init(int device) {
         cudaMalloc(&g_v3.d_sg_meta,  8u * (12288u / 32u) * sizeof(v3::Q81Meta)) != cudaSuccess ||
         cudaMalloc(&g_v3.d_sg_y_f32, 8u * 12288u * sizeof(float)) != cudaSuccess) {
         (void)cudaGetLastError();
+        if (g_v3.d_lat_q16) { (void)cudaFree(g_v3.d_lat_q16); g_v3.d_lat_q16 = nullptr; }
+        if (g_v3.d_lat_meta) { (void)cudaFree(g_v3.d_lat_meta); g_v3.d_lat_meta = nullptr; }
+        if (g_v3.d_up_f32) { (void)cudaFree(g_v3.d_up_f32); g_v3.d_up_f32 = nullptr; }
+        if (g_v3.d_act_q16) { (void)cudaFree(g_v3.d_act_q16); g_v3.d_act_q16 = nullptr; }
+        if (g_v3.d_act_meta) { (void)cudaFree(g_v3.d_act_meta); g_v3.d_act_meta = nullptr; }
+        if (g_v3.d_out_f32) { (void)cudaFree(g_v3.d_out_f32); g_v3.d_out_f32 = nullptr; }
+        if (g_v3.d_xl_work[0]) { (void)cudaFree(g_v3.d_xl_work[0]); g_v3.d_xl_work[0] = nullptr; }
+        if (g_v3.d_xl_work[1]) { (void)cudaFree(g_v3.d_xl_work[1]); g_v3.d_xl_work[1] = nullptr; }
+        if (g_v3.d_sg_q16) { (void)cudaFree(g_v3.d_sg_q16); g_v3.d_sg_q16 = nullptr; }
+        if (g_v3.d_sg_meta) { (void)cudaFree(g_v3.d_sg_meta); g_v3.d_sg_meta = nullptr; }
+        if (g_v3.d_sg_y_f32) { (void)cudaFree(g_v3.d_sg_y_f32); g_v3.d_sg_y_f32 = nullptr; }
+        g_v3.xl_work_bytes = 0;
         return false;
     }
     (void)cudaMemset(g_v3.d_xl_work[0], 0, g_v3.xl_work_bytes);
