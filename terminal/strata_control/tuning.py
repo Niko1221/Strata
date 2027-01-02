@@ -249,7 +249,7 @@ def engine_flag_inventory(engine: Path, wanted: Iterable[str] | None = None) -> 
         return None
     known = set(flags)
     probe_wanted = set(wanted or ())
-    # #12784: probe engine-accepted flags omitted from `--help` (or only mentioned inline) on engines that expose the parent subsystem.
+    # #12784 / #13338: probe engine-accepted flags omitted from `--help` (or only mentioned inline) on engines that expose the parent subsystem.
     if "--vram-elastic" in known:
         probe_wanted.update(("--vram-reserve-mib", "--vram-reserve-later-mib", "--vram-segment-mib"))
     if "--conversation-cache-mib" in known:
@@ -257,6 +257,8 @@ def engine_flag_inventory(engine: Path, wanted: Iterable[str] | None = None) -> 
             "--conversation-cache-slots", "--conversation-spill-dir", "--conversation-spill-persist",
             "--conversation-spill-mib", "--conversation-spill-idle-s",
         ))
+    if "--draft" in known:
+        probe_wanted.add("--draft-model")
     for flag in sorted(probe_wanted - known):
         if engine_accepts_flag(engine, flag):
             known.add(flag)
@@ -277,7 +279,8 @@ def engine_accepts_flag(engine: Path, flag: str, timeout: float = 15.0) -> bool:
     except (OSError, subprocess.SubprocessError):
         return False
     answer = f"{proc.stdout or ''}\n{proc.stderr or ''}"
-    return f"unknown argument: {flag}" not in answer
+    # Inkling reports "unknown option" on a rejected flag (ink_main.cpp).
+    return all(f"unknown {kind}: {flag}" not in answer for kind in ("argument", "option"))
 
 
 # --------------------------------------------------------------------------- the job
