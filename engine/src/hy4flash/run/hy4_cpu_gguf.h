@@ -839,7 +839,7 @@ static inline void row_dot_q6k_avx2(const uint8_t* row, const GgufActRow* const*
                 }
             }
         }
-        for (int t = 0; t < M; ++t) acc[t] += wd * X[t]->blk[s].d * (float)isum[t];
+        for (int t = 0; t < M; ++t) acc[t] = std::fmaf(wd * X[t]->blk[s].d, (float)isum[t], acc[t]);
     }
     for (int t = 0; t < M; ++t) out[t] = acc[t];
 }
@@ -879,7 +879,7 @@ static inline void row_dot_q3k_avx2(const uint8_t* row, const GgufActRow* const*
                 }
             }
         }
-        for (int t = 0; t < M; ++t) acc[t] += wd * X[t]->blk[s].d * (float)isum[t];
+        for (int t = 0; t < M; ++t) acc[t] = std::fmaf(wd * X[t]->blk[s].d, (float)isum[t], acc[t]);
     }
     for (int t = 0; t < M; ++t) out[t] = acc[t];
 }
@@ -1191,7 +1191,7 @@ static inline void row_dot_iq3s_avx2(const uint8_t* row, const GgufActRow* const
                 isum[t] += sc * hsum_epi32_256(dot_u8_s8_32_avx2(mag, xs, ones));
             }
         }
-        for (int t = 0; t < M; ++t) acc[t] += wd * X[t]->blk[s].d * (float)isum[t];
+        for (int t = 0; t < M; ++t) acc[t] = std::fmaf(wd * X[t]->blk[s].d, (float)isum[t], acc[t]);
     }
     for (int t = 0; t < M; ++t) out[t] = acc[t];
 }
@@ -1219,7 +1219,7 @@ static inline void row_dot_iq4xs_avx2(const uint8_t* row, const GgufActRow* cons
                 isum[t] += ls * hsum_epi32_256(p);
             }
         }
-        for (int t = 0; t < M; ++t) acc[t] += wd * X[t]->blk[s].d * (float)isum[t];
+        for (int t = 0; t < M; ++t) acc[t] = std::fmaf(wd * X[t]->blk[s].d, (float)isum[t], acc[t]);
     }
     for (int t = 0; t < M; ++t) out[t] = acc[t];
 }
