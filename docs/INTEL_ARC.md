@@ -180,11 +180,16 @@ Things that matter on an Arc (details in [INTEL.md](INTEL.md)):
 Two cards on `xe` (2x Arc Pro B70, IQ3_S, 0.1.44): `--layer-split auto` picked a split at about 11 tok/s where
 `--layer-split 30` ran about 54. The auto choice now prefers the split with the most VRAM headroom (above).
 
-**Not tested by anyone:** `engine/sycl` (`strata` Qwen engine) natively on Windows, Arc on WSL2 with the current engine, integrated Intel GPUs other than
-the Arc B390 (see [Integrated Arc GPUs](#integrated-arc-gpus-lunar-lake-xe2-and-panther-lake-xe3)), and pictures on a Battlemage card with a GPU
-reader. Pictures work on the A750 (on by default, read on the CPU). See [INTEL.md](INTEL.md#pictures-on-an-arc).
+This guide has no test results for Qwen3.8-Flash-Next running natively on Windows, Arc on WSL2 with the current engine,
+or pictures on a Battlemage card with a GPU reader. Pictures work on the A750 (on by default, read on the CPU).
+See [INTEL.md](INTEL.md#pictures-on-an-arc).
 
 ## Integrated Arc GPUs: Lunar Lake (Xe2) and Panther Lake (Xe3)
+
+In [issue #12930](https://github.com/Niko1221/Strata/issues/12930), a community member reported running Qwen4-35B-A3B
+on a Windows 11 laptop with an Arc 140V and 32 GB of RAM. They used the Windows SYCL package from Strata v0.2.48
+and wrote the run config by hand.
+The report does not cover the Arc 130V or Linux.
 
 A GPU built into the processor, such as Lunar Lake's Arc 140V / 130V (Xe2) or Panther Lake's Arc B390 (Xe3), has no memory of its own: what the engine calls VRAM is the PC's
 RAM. On both Linux (#6448) and Windows (#4712) the engine plans such a GPU as one pool of memory with the system. Discrete cards are not affected.
