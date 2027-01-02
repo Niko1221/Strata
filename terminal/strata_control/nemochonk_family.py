@@ -214,8 +214,8 @@ GDP_STATE_MIB_PER_SLOT = 15.09
 DEFAULT_CONTEXT = 131_072
 MAX_CONTEXT = 1_048_576
 CONTEXTS = (4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576)
-PARALLEL_CHOICES = (1,)
-PARALLEL_MAX = 1                # the PR engine has no slot flag: one request at a time until the engine batches (then raise this and fit.ENGINE_FLAGS["slots"])
+PARALLEL_CHOICES = (1, 2, 3, 4)  # one CUDA card, ncx text decode only
+PARALLEL_MAX = max(PARALLEL_CHOICES)
 DEFAULT_PARALLEL = 1
 
 # ---- Tekken v15 control tokens, from the model's own tekken.json ----
@@ -371,21 +371,14 @@ def not_shipped_words(backend: str | None, platform: str | None = None, machine:
         return f"NemoChonk-Nano-95B-A7B on Apple Silicon requires macOS {METAL_MIN_MACOS}+ (Metal 4)."
     names = {"cuda": "an NVIDIA card", "hip": "an AMD card", "sycl": "an Intel Arc card", "metal": "a Mac"}
     return NOT_SHIPPED_WORDS.format(backend=names.get(str(backend or "cuda"), str(backend)), platform=platform_key(platform, machine))
-#: DMTP-5 drafting (the 1.00 GiB DMTP5 shard) is OFF by default: the release decision of 2026-12-18 21:15 (coordinator): drafting is net slower on every measured device (RTX PRO 6000 131.6 -> 109.6 tok/s,
-#: RTX 3060 27.1 -> 14.0).  So the shard is not downloaded, not counted in the memory plan and no `--mtp` flag is written, until the person opts in (`--mtp on`, the launcher / app setting); then setup fetches the
-#: shard and ncx gets `--dmtp5 FILE` (nemochonk_fit.PACK_ENGINE_FLAGS; a community GGUF takes the PR engine's `--mtp 1 --mtp-dir FILE`).  Since 0.2.35.1 the rule below (default_dmtp5: the drafting cards, draft_arch) turns it on where it helps.
+
+
+# When the card is unknown, leave drafting off. Metal has its own default.
+# For one request, default_dmtp5 checks the selected architecture and memory
+# thresholds below. Multi-slot ncx runs keep the saved choice for future
+# single-slot starts and omit the drafting shard for the current session.
 DEFAULT_DMTP5 = False
-#: The Mac (Metal engine) is the exception, ON by default (rc0235 lead, 12-19): sp/metal's DMTP5 drafting inside --serve is net positive on the M5 Max (serve Compact 66-68 -> 73-79.5 tok/s, Ultra +11-17 %),
-#: greedy and lossless, and it backs off to plain decoding when it loses.  A Mac install fetches the shard and the start gets `--spec-pack FILE` (nemochonk_fit.METAL_ENGINE_FLAGS); `--mtp off` leaves it out.
 DEFAULT_DMTP5_METAL = True
-#: 0.2.35.1 (owner, 12-19 after the 0.2.35 publish; rule narrowed by the coordinator 15:3x from live-qa-lin's runs on the live engines): drafting is ON by default only on the cards whose engine
-#: arch table drafts with the DMTP-5 chain (ncx_arch.hpp `spec_mtp = true`): BW_BIG (sm_120 with 160 SMs or more: RTX 5090, RTX PRO 6000 Blackwell) and RDNA4 (gfx1200 / gfx1201: R9700, RX 9070 /
-#: 9060), discrete, and only when the plan keeps DRAFT_MIN_RESIDENT (40 %) of the experts in video memory (ncx serve turns speculative decoding off below that, ncx_main.cu g_serve_spec).  Measured
-#: there on the final 0.2.35 engines, greedy and lossless (the same tokens at temperature 0): RTX PRO 6000 +16 %, RTX 5090 +11-18 %, R9700 +15-20 %.  Everywhere else a loaded DMTP-5 never drafts
-#: (Ampere / Ada / BW_SMALL / GB10 / RDNA3 / RDNA3.5 / RDNA2: spec_mtp false; the 3090 OOMed with it) - so OFF, and an explicit `--mtp on` there is said plainly and the shard is not loaded
-#: (DRAFT_NOT_ON_THIS_CARD_WORDS): no download, no video memory, no crash.  Strix Halo (RDNA3.5, measured +4 %) and DGX Spark (GB10) are off; Intel Arc (sycl, no drafter) is off and never
-#: downloads the shard; the Mac is unchanged (on).  `--mtp off` and the person's saved Off always win.  DEFAULT_DMTP5 above stays False: it is the answer when the card is not known, and the
-#: app's mirror of it (app/host NEMOCHONK_DEFAULT_DMTP5) shows a config without the key as off, which is what it runs (serve makes --dmtp5 from the key only).
 DRAFT_DEFAULT_BACKENDS = ("cuda", "hip", "sycl")
 DRAFT_ARCHES = ("bw_big", "bw_small", "ada", "ampere", "volta", "gb10", "rdna4", "rdna3", "rdna35", "sycl")     # classes with Fast Partial-MTP DMTP-5 support
 #: 0.2.36: Fast Partial-MTP (0.31-0.34 GiB VRAM) is ON by default across all verified winning classes (BW_BIG, BW_SMALL 16 GB+, Ada 24 GB+, Ampere 24 GB+, Volta 16 GB+, GB10 DGX Spark, RDNA4, RDNA3 20 GB+, RDNA3.5 Strix Halo, Intel Arc B70 SYCL, and Metal Mac); explicit --mtp off/on always wins.
@@ -525,6 +518,7 @@ RAM_KEEP_MIN_GIB = 5
 RAM_KEEP_MAX_GIB = 8
 VRAM_RESERVE_WORK_MIB = 1536
 VRAM_RESERVE_WORK_LARGE_MIB = 1024
+VRAM_RESERVE_PERF_DISPLAY_MIB = 512                    # NC-02 (#11611): Linux/CUDA display-card floor in Full performance (0 when headless)
 RAM_KEEP_ENV = "STRATA_RAM_KEEP_GIB"                   # the person's own RAM reserve (GiB; the app's work profile writes its number here too)
 RESOURCE_PROFILE_KEY = "ui_resource_profile"           # the run config's Computer use choice: "work" | "performance"
 RAM_PROFILES = ("performance", "work")
@@ -541,9 +535,10 @@ def resource_profile(value) -> str:
 
 
 def vram_reserve_mib(profile=None, vram_gib: float | None = None, user_mib: float | None = None, *,
-                     headless: bool = False, unified: bool = False) -> int:
-    """Display-aware VRAM reserve (MiB) for NemoChonk (#10666): explicit user_mib wins; 'work' holds back
-    1536 MiB on <= 16 GB display GPUs (1024 MiB above 16 GB); 'performance', headless, and unified hold 0."""
+                     headless: bool = False, unified: bool = False, display_floor: bool = False) -> int:
+    """Display-aware VRAM reserve (MiB) for NemoChonk (#10666, #11611): explicit user_mib wins; 'work' holds back
+    1536 MiB on <= 16 GB display GPUs (1024 MiB above 16 GB); 'performance' holds VRAM_RESERVE_PERF_DISPLAY_MIB (512 MiB)
+    when `display_floor=True` and not headless/unified, else 0."""
     if user_mib is not None:
         try:
             u = float(user_mib)
@@ -551,8 +546,10 @@ def vram_reserve_mib(profile=None, vram_gib: float | None = None, user_mib: floa
                 return int(round(u))
         except (TypeError, ValueError):
             pass
-    if resource_profile(profile) != "work" or headless or unified:
+    if headless or unified:
         return 0
+    if resource_profile(profile) != "work":
+        return VRAM_RESERVE_PERF_DISPLAY_MIB if display_floor else 0
     if vram_gib is not None and float(vram_gib) > 16.5:
         return VRAM_RESERVE_WORK_LARGE_MIB
     return VRAM_RESERVE_WORK_MIB
@@ -684,13 +681,39 @@ def is_gsqrco_build(build: str | None) -> bool:
 
 
 def is_gsqrco_path(path) -> bool:
-    """True when `path` names one of the GSQ-RCO GGUF builds that run on the unified `ncx` runtime."""
+    """True when `path` names a GSQ-RCO NemoChonk GGUF that runs on the unified `ncx` runtime
+    (official ISTA-DASLab builds or local GSQ-RCO fine-tunes such as DavidAU's Heretic/Uncensored GSQ-RCO, #12696)."""
     name = _base(path)
     if not name.endswith(".gguf") or name.startswith(("mtp-", "mmproj-")):
         return False
     if name in {f.lower() for f in GSQRCO_MODEL_FILES.values()}:
         return True
-    return name.startswith("nemochonk") and "gsq-rco" in name
+    return "nemochonk" in name and ("gsq-rco" in name or "gsq_rco" in name)
+
+
+def local_gsqrco_build(path, size_bytes: int | None = None) -> str | None:
+    """Layout-only sizing profile for a local NemoChonk GSQ-RCO GGUF (including DavidAU's Uncensored GSQ-RCO
+    variants like IQ2_M/IQ2_XS/IQ2_XXS/IQ3_XXS, #12696) without adding any catalog download rows."""
+    exact = build_of_file(path)
+    if exact in GSQRCO_BUILDS:
+        return exact
+    if not is_gsqrco_path(path):
+        return None
+    name = _base(path)
+    for token, target in (
+        ("iq3_s", "GSQ-RCO-IQ3_S"),
+        ("iq3_xxs", "GSQ-RCO-IQ3_XXS"),
+        ("iq2_m", "GSQ-RCO-IQ3_XXS"),       # DavidAU IQ2_M (~37.03 GB) matches GSQ-RCO-IQ3_XXS (37.01 GB)
+        ("iq2_s", "GSQ-RCO-IQ2_S"),
+        ("iq2_xs", "GSQ-RCO-IQ2_XS"),
+        ("iq2_xxs", "GSQ-RCO-IQ2_XXS"),
+    ):
+        if token in name:
+            return target
+    if size_bytes is not None and int(size_bytes) > 0:
+        sz = int(size_bytes)
+        return min(GSQRCO_BUILDS, key=lambda b: abs(GSQRCO_FILES[GSQRCO_MODEL_FILES[b]][0] - sz))
+    return GSQRCO_SMARTEST_BUILD
 
 
 def is_ncx_model_path(path) -> bool:

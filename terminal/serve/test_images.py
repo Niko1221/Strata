@@ -424,6 +424,16 @@ class Policy(unittest.TestCase):
             self.assertEqual(eng.calls[-1], ("vram", 512))
             self.assertTrue(eng.up)
 
+    def test_shrink_short_of_vram_unloads(self):
+        with tempfile.TemporaryDirectory() as d:
+            gen = images_api.ImageGen(image_cfg(d, gpu_policy="shrink", need_mib=15000))   # FakeEngine frees 9000
+            eng = FakeEngine(elastic=True)
+            svc = self.svc(eng)
+            with images_api.gpu_turn(svc, gen, {"width": 512, "height": 512}):
+                self.assertFalse(eng.up)
+            self.assertEqual([c if isinstance(c, str) else c[0] for c in eng.calls], ["vram", "save", "unload"])
+            self.assertTrue(svc.restore_after_load)
+
     def test_keep_touches_nothing(self):
         with tempfile.TemporaryDirectory() as d:
             gen = images_api.ImageGen(image_cfg(d, gpu_policy="keep"))
@@ -688,6 +698,64 @@ class VaeDecoderSwitch(unittest.TestCase):
             self.assertEqual(str(cm.exception), images_api.VAE_MISSING)
             self.assertEqual(sorted(p.name for p in g.dir.iterdir()), before)
             self.assertEqual(g.totals["failed"], 1)
+
+
+class PreloadBeforeOwnerGuard(unittest.TestCase):
+    """#8967: on Windows, a managed server with image generation preloads numpy and Pillow before owner_guard
+    starts its blocking stdin pipe read so the first image job never deadlocks inside DLL load under the GIL."""
+
+    def test_preload_png_deps_tolerates_missing_packages(self):
+        real_import = __import__
+
+        def missing(name, *args, **kwargs):
+            if name in ("numpy", "PIL") or name.startswith(("numpy.", "PIL.")):
+                raise ImportError(name)
+            return real_import(name, *args, **kwargs)
+
+        with mock.patch("builtins.__import__", side_effect=missing):
+            images_api.preload_png_deps()
+
+    def test_managed_windows_with_images_preloads_before_owner_guard(self):
+        from serve import server as server_mod
+        with tempfile.TemporaryDirectory() as d:
+            cfg = Path(d) / "strata-test.json"
+            cfg.write_text(json.dumps({"images": {"exe": "sd-cli"}}), encoding="utf-8")
+            order = []
+
+            def stop_after_guard(*_a, **_kw):
+                order.append("owner_guard")
+                raise RuntimeError("stop-before-engine")
+
+            with mock.patch.object(server_mod.os, "name", "nt"), \
+                    mock.patch.object(server_mod.lifeline, "install_stop_handlers"), \
+                    mock.patch.object(server_mod.images_api, "preload_png_deps", side_effect=lambda: order.append("preload")), \
+                    mock.patch.object(server_mod.owner_guard, "start", side_effect=stop_after_guard):
+                with self.assertRaisesRegex(RuntimeError, "stop-before-engine"):
+                    server_mod.main(["--config", str(cfg), "--owner-fd", "0"])
+            self.assertEqual(order, ["preload", "owner_guard"])
+
+    def test_without_images_or_non_windows_skips_preload(self):
+        from serve import server as server_mod
+        with tempfile.TemporaryDirectory() as d:
+            no_img = Path(d) / "no-img.json"
+            no_img.write_text(json.dumps({"model_name": "m"}), encoding="utf-8")
+            with_img = Path(d) / "with-img.json"
+            with_img.write_text(json.dumps({"images": {"exe": "sd-cli"}}), encoding="utf-8")
+            for os_name, cfg_path in (("nt", no_img), ("posix", with_img)):
+                with self.subTest(os_name=os_name, cfg=cfg_path.name):
+                    order = []
+
+                    def stop_after_guard(*_a, **_kw):
+                        order.append("owner_guard")
+                        raise RuntimeError("stop-before-engine")
+
+                    with mock.patch.object(server_mod.os, "name", os_name), \
+                            mock.patch.object(server_mod.lifeline, "install_stop_handlers"), \
+                            mock.patch.object(server_mod.images_api, "preload_png_deps", side_effect=lambda: order.append("preload")), \
+                            mock.patch.object(server_mod.owner_guard, "start", side_effect=stop_after_guard):
+                        with self.assertRaisesRegex(RuntimeError, "stop-before-engine"):
+                            server_mod.main(["--config", str(cfg_path), "--owner-fd", "0"])
+                    self.assertEqual(order, ["owner_guard"])
 
 
 if __name__ == "__main__":

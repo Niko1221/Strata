@@ -1,12 +1,11 @@
 import { useSyncExternalStore } from 'react';
 import { ApiError, api } from './client';
 
-/**
- * Picking a folder when the system has no working chooser (Linux without zenity, kdialog or a desktop portal, or one that fails).
- * The host answers 501 with code `folder-chooser-unavailable` and a plain sentence; the app then asks for the path in a small dialog
- * and sends it back as `{ path }`, which the host checks the same way as a picked folder. Closing the dialog is a cancel.
- */
-export interface FolderPrompt { message: string; resolve: (path: string | null) => void }
+export interface FolderPrompt {
+  message: string;
+  browse?: () => Promise<string | null>;
+  resolve: (path: string | null) => void;
+}
 
 let current: FolderPrompt | null = null;
 const listeners = new Set<() => void>();
@@ -15,13 +14,13 @@ const emit = () => listeners.forEach(fn => fn());
 
 export function useFolderPrompt() { return useSyncExternalStore(subscribe, () => current, () => null); }
 
-/** Ask for a folder path in words; resolves with the typed text, or null when the person cancels. */
-export function askForFolderPath(message: string, signal?: AbortSignal): Promise<string | null> {
+/** Ask for a folder path; resolves with a path, or null when the person cancels. */
+export function askForFolderPath(message: string, signal?: AbortSignal, browse?: FolderPrompt['browse']): Promise<string | null> {
   return new Promise(resolve => {
     if (signal?.aborted) return resolve(null);
     current?.resolve(null);
     const cancel = () => prompt.resolve(null);
-    const prompt: FolderPrompt = { message, resolve: path => {
+    const prompt: FolderPrompt = { message, browse, resolve: path => {
       if (current !== prompt) return;
       signal?.removeEventListener('abort', cancel);
       current = null;
@@ -36,22 +35,36 @@ export function askForFolderPath(message: string, signal?: AbortSignal): Promise
 
 export const isChooserUnavailable = (e: unknown) => e instanceof ApiError && (e.body as { code?: string } | undefined)?.code === 'folder-chooser-unavailable';
 
-/** POST to a host route that opens the system folder chooser; if there is none, ask for the path and POST it instead. */
-export async function postWithFolderFallback<T>(url: string, signal?: AbortSignal): Promise<T | { cancelled: true }> {
-  try { return await api.post<T>(url, {}, signal); }
-  catch (e) {
-    if (!isChooserUnavailable(e)) throw e;
-    for (;;) {
-      const typed = await askForFolderPath((e as ApiError).message, signal);
-      if (!typed) return { cancelled: true };
-      try { return await api.post<T>(url, { path: typed }, signal); }
-      catch (again) {
-        // A path the host refuses ("That folder does not exist.") is shown and asked for again; anything else is a real failure.
-        if (!(again instanceof ApiError) || again.status !== 400) throw again;
-        e = Object.assign(new ApiError(again.message, 501, { code: 'folder-chooser-unavailable' }));
-      }
+/** Open the system chooser, falling back to path entry, or offer both immediately when browse is supplied. */
+export async function postWithFolderFallback<T>(url: string, signal?: AbortSignal, browse?: FolderPrompt['browse']): Promise<T | { cancelled: true }> {
+  let message = '';
+  if (!browse) {
+    try { return await api.post<T>(url, {}, signal); }
+    catch (error) {
+      if (!isChooserUnavailable(error)) throw error;
+      message = (error as ApiError).message;
     }
   }
+  for (;;) {
+    const path = await askForFolderPath(message, signal, browse);
+    if (!path) return { cancelled: true };
+    try { return await api.post<T>(url, { path }, signal); }
+    catch (error) {
+      if (!(error instanceof ApiError) || error.status !== 400) throw error;
+      message = error.message;
+    }
+  }
+}
+
+/** Use the same picker when adding a workspace or assigning a folder to a chat. */
+export async function pickWorkspaceFolder(): Promise<string | null> {
+  const url = '/api/workspaces/pick';
+  type PickedFolder = { path?: string; cancelled?: boolean };
+  const localWindows = typeof window !== 'undefined' && pageIsOnThisComputer(window.location.hostname)
+    && /\bWindows\b/i.test(window.navigator.userAgent);
+  const browse = async () => (await api.post<PickedFolder>(url, {})).path ?? null;
+  const result = await postWithFolderFallback<PickedFolder>(url, undefined, localWindows ? browse : undefined);
+  return 'path' in result ? result.path ?? null : null;
 }
 
 /** Is this page open on the computer that runs Strata? A folder window opens on that computer's screen, so a page opened from another one cannot use it. */

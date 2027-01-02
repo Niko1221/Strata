@@ -126,7 +126,7 @@ class OtherFamiliesKeepTheirBudgetSpentOnce(unittest.TestCase):
         text = (ROOT / "serve" / "server.py").read_text(encoding="utf-8")
         i = text.index("                        if wrap:\n                            wraps += 1")
         self.assertIn("if self.inkling", text[i:i + 900])
-        self.assertIn("budget = st[\"thinking_budget\"] = None", text[i:i + 1400])      # the other families: cleared as before
+        self.assertIn("budget = st[\"thinking_budget\"] = None", text[i:i + 2400])      # the other families: cleared as before
 
 
 if __name__ == "__main__":

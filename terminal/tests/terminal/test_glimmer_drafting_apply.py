@@ -94,3 +94,37 @@ def test_launch_derive_config_vision_off_clears_mmproj(tmp_path):
     assert "--vision-mode" not in out["args"]
     assert GF.VISION_CONFIG_KEY not in out
     assert GF.VISION_DEVICE_KEY not in out
+
+
+
+def test_launch_derive_config_keeps_extra_draft_path(tmp_path):
+    from serve.muse_kind import engine_args
+
+    draft = tmp_path / "My DFlash.gguf"
+    draft.write_bytes(b"x")
+    cfg = _cfg(tmp_path)
+    cfg.pop("drafting")
+    settings = LaunchSettings(family="glimmer", extra={"--draft": str(draft)})
+    out = derive_config(cfg, settings, bool_flags=frozenset())
+    args = engine_args(out, announce=False)
+    assert args[args.index("--draft") + 1] == str(draft)
+    assert out["user_args"][out["user_args"].index("--draft") + 1] == str(draft)
+
+
+def test_launch_derive_config_manual_path_with_automatic_drafting_off(tmp_path):
+    from serve.muse_kind import engine_args
+
+    cfg = _cfg(tmp_path)
+    settings = LaunchSettings(family="glimmer", drafting="off", extra={"--draft": str(tmp_path / DFLASH)})
+    out = derive_config(cfg, settings, bool_flags=frozenset())
+    args = engine_args(out, announce=False)
+    assert args[args.index("--draft") + 1] == str(tmp_path / DFLASH)
+    assert out["args"][out["args"].index("--draft") + 1] == str(tmp_path / DFLASH)
+    assert out[GF.DRAFT_CONFIG_KEY] == str(tmp_path / DFLASH)
+
+
+def test_launch_derive_config_does_not_pass_on_as_draft_filename(tmp_path):
+    cfg = _cfg(tmp_path)
+    cfg.pop("drafting")
+    settings = LaunchSettings(family="glimmer", extra={"--draft": "on"})
+    assert "--draft" not in derive_config(cfg, settings, bool_flags=frozenset())["args"]

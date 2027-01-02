@@ -133,6 +133,233 @@ class DeleteVersion(unittest.TestCase):
         self.assertNotIn(model.name, self.removed(plan))
         self.assertTrue(any(Path(k["path"]) == model for k in plan["keep"]), plan["keep"])
 
+    def test_qwen4_compact_main_route_deletes_conversion_dir_strata_files_and_prunes_parents(self):
+        """Gate #11: Deleting a converted Qwen4 Compact.strata build leaves 0 orphaned bytes (no 21.05 GB leftover)."""
+        strata = self.file("Qwen4-35B-A3B-Compact.strata", 500)
+        ple = self.file("Qwen4-35B-A3B-PLE-Q4.gguf", 200)
+        mtp = self.file("Qwen4-35B-A3B-MTP.strata", 100)
+        vision = self.file("Qwen4-35B-A3B-Vision.strata", 100)
+        conv = self.models / "main" / "compact"
+        for sub in ("hf", "pack/tokenizer", "mtp/rt", "vision"):
+            (conv / sub).mkdir(parents=True)
+        gguf = conv / "Compact.gguf"
+        gguf.write_bytes(b"g" * 400)
+        (conv / "Compact.gguf.prepared.json").write_text('{"tool":"qwen4_main_gguf","version":1}', encoding="utf-8")
+        (conv / "hf" / "tokenizer.json").write_text("{}", encoding="utf-8")
+        (conv / "pack" / ".strata-q4s-pack-fixed").write_text("q4s-v6", encoding="utf-8")
+        (conv / "pack" / "tokenizer" / "vocab.json").write_text("{}", encoding="utf-8")
+        profile = conv / "profile.bin"
+        profile.write_bytes(b"p" * 80)
+        (conv / "mtp" / "rt" / "dense.bin").write_bytes(b"m" * 50)
+        mmproj = conv / "vision" / "mmproj-Qwen4-35B-A3B-Vision.gguf"
+        mmproj.write_bytes(b"v" * 60)
+        cfg = {
+            "exe": "component:strata-engine",
+            "arch": F.ARCH,
+            "model_name": "qwen4-35b-a3b-compact",
+            "tokenizer": str(conv / "pack" / "tokenizer"),
+            "args": [
+                "--pack", str(conv / "pack"),
+                "--native", str(gguf),
+                "--native-dense-gguf", str(gguf),
+                "--ple-gguf", str(ple),
+                "--expert-profile", str(profile),
+                "--vision",
+            ],
+            F.MTP_CONFIG_KEY: str(conv / "mtp" / "rt"),
+            "vision": {"exe": "strata-vision", "mmproj": str(mmproj), "model": str(gguf)},
+        }
+        config = self.root / "strata-qwen4-35b-a3b-compact.json"
+        config.write_text(json.dumps(cfg), encoding="utf-8")
+
+        s = mcp.Strata(self.root)
+        plan = s.removal_plan(config)
+        self.assertEqual(plan["keep"], [], plan)
+        res = mcp.Tools(s).strata_remove(model="qwen4-35b-a3b-compact", confirm=True)
+        self.assertEqual(res["failed"], [], res)
+        self.assertFalse(self.models.exists(), f"orphans left: {list(self.models.rglob('*')) if self.models.exists() else []}")
+        self.assertFalse(config.exists())
+
+    def test_qwen4_compact_main_route_keeps_shared_strata_files_when_balanced_installed(self):
+        strata_c = self.file("Qwen4-35B-A3B-Compact.strata", 500)
+        strata_b = self.file("Qwen4-35B-A3B-Balanced.strata", 600)
+        ple = self.file("Qwen4-35B-A3B-PLE-Q4.gguf", 200)
+        mtp = self.file("Qwen4-35B-A3B-MTP.strata", 100)
+        vision = self.file("Qwen4-35B-A3B-Vision.strata", 100)
+        configs = {}
+        for tier, tag in (("Compact", "compact"), ("Balanced", "balanced")):
+            conv = self.models / "main" / tag
+            (conv / "pack" / "tokenizer").mkdir(parents=True)
+            (conv / "mtp" / "rt").mkdir(parents=True)
+            (conv / "vision").mkdir(parents=True)
+            gguf = conv / f"{tier}.gguf"
+            gguf.write_bytes(b"g" * 100)
+            mmproj = conv / "vision" / "mmproj-Qwen4-35B-A3B-Vision.gguf"
+            mmproj.write_bytes(b"v" * 20)
+            cfg = {
+                "arch": F.ARCH, "model_name": f"qwen4-35b-a3b-{tag}",
+                "tokenizer": str(conv / "pack" / "tokenizer"),
+                "args": ["--pack", str(conv / "pack"), "--native", str(gguf), "--ple-gguf", str(ple), "--vision"],
+                F.MTP_CONFIG_KEY: str(conv / "mtp" / "rt"),
+                "vision": {"mmproj": str(mmproj)},
+            }
+            p = self.root / f"strata-qwen4-35b-a3b-{tag}.json"
+            p.write_text(json.dumps(cfg), encoding="utf-8")
+            configs[tag] = p
+        s = mcp.Strata(self.root)
+        res = mcp.Tools(s).strata_remove(model="qwen4-35b-a3b-compact", confirm=True)
+        self.assertEqual(res["failed"], [])
+        self.assertFalse(strata_c.exists())
+        self.assertFalse((self.models / "main" / "compact").exists())
+        for kept in (strata_b, ple, mtp, vision, self.models / "main" / "balanced"):
+            self.assertTrue(kept.exists(), f"{kept} should have been kept for Balanced")
+
+    def test_qwen4_unsloth_gguf_deletes_trunk_view_prepared_json_and_expert_profile(self):
+        """Gate #11: Deleting UD-IQ3_XXS / Q8_0 removes trunk40-*.gguf + .prepared.json + expert-profile-40x256.bin."""
+        for build, shard1_name in (
+            ("UD-IQ3_XXS", "Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf"),
+            ("Q8_0", "Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf"),
+        ):
+            sub_root = Path(self.tmp.name) / f"strata-{build}"
+            models = sub_root / "models" / "qwen4-35b-a3b"
+            models.mkdir(parents=True)
+            shard1 = models / shard1_name
+            shard1.write_bytes(b"1" * 200)
+            provenance.record_download(shard1, what="test")
+            shard2 = models / "Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf"
+            shard2.write_bytes(b"2" * 200)
+            provenance.record_download(shard2, what="test")
+            trunk = models / f"trunk40-{build}.gguf"
+            trunk.write_bytes(b"t" * 300)
+            # No .done and NOT in provenance ledger: recognized solely by .prepared.json sidecar.
+            trunk_stamp = models / f"trunk40-{build}.gguf.prepared.json"
+            trunk_stamp.write_text('{"tool":"qwen4_split_gguf","version":1}', encoding="utf-8")
+            profile = models / "expert-profile-40x256.bin"
+            profile.write_bytes(b"e" * 80)
+            pack = sub_root / "packs" / f"qwen4-{build.lower()}"
+            (pack / "tokenizer").mkdir(parents=True)
+            (pack / "native_experts.txt").write_text("v6", encoding="utf-8")
+            cfg = {
+                "arch": F.ARCH,
+                "model_name": f"qwen4-35b-a3b-{build.lower()}",
+                "tokenizer": str(pack / "tokenizer"),
+                "args": [
+                    "--pack", str(pack),
+                    "--native", str(trunk),
+                    "--native-dense-gguf", str(trunk),
+                    "--ple-gguf", str(shard2),
+                    "--expert-profile", str(profile),
+                ],
+            }
+            tag = f"qwen4-35b-a3b-{build.lower()}"
+            config = sub_root / f"strata-{tag}.json"
+            config.write_text(json.dumps(cfg), encoding="utf-8")
+            s = mcp.Strata(sub_root)
+            plan = s.removal_plan(config)
+            self.assertEqual(plan["keep"], [], (build, plan))
+            res = mcp.Tools(s).strata_remove(model=tag, confirm=True)
+            self.assertEqual(res["failed"], [], (build, res))
+            self.assertFalse(models.exists(), f"{build} orphans: {list(models.rglob('*')) if models.exists() else []}")
+            self.assertFalse(pack.exists())
+
+    def test_nemochonk_delete_removes_tokenizer_and_tokenizer_serve_and_respects_shared(self):
+        nemo_dir = self.root / "models" / "nemochonk"
+        (nemo_dir / "tokenizer").mkdir(parents=True)
+        (nemo_dir / "tokenizer-serve").mkdir(parents=True)
+        (nemo_dir / "tokenizer" / "tekken.json").write_text("{}", encoding="utf-8")
+        (nemo_dir / "tokenizer-serve" / "tokenizer.json").write_text("{}", encoding="utf-8")
+        ultra = nemo_dir / "NemoChonk-Nano-95B-A7B-Ultra.strata"
+        compact = nemo_dir / "NemoChonk-Nano-95B-A7B-Compact.strata"
+        vis = nemo_dir / "NemoChonk-Nano-95B-A7B-Vision.strata"
+        dmtp = nemo_dir / "NemoChonk-Nano-95B-A7B-DMTP5.strata"
+        for f in (ultra, compact, vis, dmtp):
+            f.write_bytes(b"n" * 100)
+            provenance.record_download(f, what="test")
+        for tag, m in (("nemochonk-ultra", ultra), ("nemochonk-compact", compact)):
+            cfg = {
+                "arch": "nemochonk", "model_name": tag,
+                "tokenizer": str(nemo_dir / "tokenizer-serve"),
+                "args": ["--model", str(m), "--dmtp5", str(dmtp), "--mmproj", str(vis)],
+                "nemochonk_dmtp5": str(dmtp), "nemochonk_vision": str(vis),
+            }
+            (self.root / f"strata-{tag}.json").write_text(json.dumps(cfg), encoding="utf-8")
+        s = mcp.Strata(self.root)
+        # First delete keeps shared tokenizer, tokenizer-serve, vision, and dmtp5
+        res1 = mcp.Tools(s).strata_remove(model="nemochonk-ultra", confirm=True)
+        self.assertEqual(res1["failed"], [])
+        self.assertFalse(ultra.exists())
+        for kept in (compact, vis, dmtp, nemo_dir / "tokenizer", nemo_dir / "tokenizer-serve"):
+            self.assertTrue(kept.exists(), f"{kept} should stay for Compact")
+        # Second delete removes everything and prunes models/nemochonk/
+        res2 = mcp.Tools(s).strata_remove(model="nemochonk-compact", confirm=True)
+        self.assertEqual(res2["failed"], [])
+        self.assertFalse(nemo_dir.exists(), f"orphans: {list(nemo_dir.rglob('*')) if nemo_dir.exists() else []}")
+
+    def test_glimmer_delete_removes_model_companions_and_tokenizer_pack(self):
+        gdir = self.root / "models" / "glimmer"
+        gdir.mkdir(parents=True)
+        tok = self.root / "packs" / "muse-glimmer-1.5-30b-gsq-rco-iq3_xxs" / "tokenizer"
+        tok.mkdir(parents=True)
+        (tok / "tokenizer.json").write_text("{}", encoding="utf-8")
+        model = gdir / "Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf"
+        mmproj = gdir / "mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf"
+        dflash = gdir / "dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf"
+        for f in (model, mmproj, dflash):
+            f.write_bytes(b"g" * 100)
+            provenance.record_download(f, what="test")
+        cfg = {
+            "arch": "muse-glimmer", "model_name": "muse-glimmer-1.5-30b-gsq-rco-iq3_xxs",
+            "tokenizer": str(tok),
+            "args": ["--model", str(model), "--mmproj", str(mmproj), "--draft", str(dflash)],
+            "glimmer_mmproj": str(mmproj), "glimmer_draft": str(dflash),
+        }
+        tag = "muse-glimmer-1.5-30b-gsq-rco-iq3_xxs"
+        (self.root / f"strata-{tag}.json").write_text(json.dumps(cfg), encoding="utf-8")
+        s = mcp.Strata(self.root)
+        res = mcp.Tools(s).strata_remove(model=tag, confirm=True)
+        self.assertEqual(res["failed"], [])
+        self.assertFalse(gdir.exists(), f"glimmer orphans: {list(gdir.rglob('*')) if gdir.exists() else []}")
+        self.assertFalse(tok.parent.exists(), "empty packs/<tag> dir should be pruned")
+
+    def test_inkling_delete_removes_model_vision_dflash2_and_tokenizer_pack(self):
+        idir = self.root / "models" / "inkling-2-mini"
+        idir.mkdir(parents=True)
+        tok = self.root / "packs" / "inkling-2-mini-sq-10" / "tokenizer"
+        tok.mkdir(parents=True)
+        (tok / "tokenizer.json").write_text("{}", encoding="utf-8")
+        sq10 = idir / "Inkling-2-Mini-SQ-10.strata"
+        sq20 = idir / "Inkling-2-Mini-SQ-20.strata"
+        vis = idir / "Inkling-2-Mini-Vision-v2.strata"
+        dflash2 = idir / "dflash2.safetensors"
+        for f in (sq10, sq20, vis, dflash2):
+            f.write_bytes(b"i" * 100)
+            provenance.record_download(f, what="test")
+        for tag, m, t in (
+            ("inkling-2-mini-sq-10", sq10, tok),
+            ("inkling-2-mini-sq-20", sq20, self.root / "packs" / "inkling-2-mini-sq-20" / "tokenizer"),
+        ):
+            t.mkdir(parents=True, exist_ok=True)
+            (t / "tokenizer.json").write_text("{}", encoding="utf-8")
+            cfg = {
+                "arch": "inkling2_loop", "model_name": tag, "tokenizer": str(t),
+                "args": ["--native", str(m), "--vision", str(vis), "--max-context", "131072"],
+                "drafting": "auto",
+            }
+            (self.root / f"strata-{tag}.json").write_text(json.dumps(cfg), encoding="utf-8")
+        s = mcp.Strata(self.root)
+        # Delete SQ-10 first: dflash2.safetensors and Vision-v2.strata stay for SQ-20
+        res1 = mcp.Tools(s).strata_remove(model="inkling-2-mini-sq-10", confirm=True)
+        self.assertEqual(res1["failed"], [])
+        self.assertFalse(sq10.exists())
+        self.assertFalse(tok.parent.exists())
+        self.assertTrue(dflash2.exists())
+        self.assertTrue(vis.exists())
+        # Delete SQ-20 next: zero orphans left
+        res2 = mcp.Tools(s).strata_remove(model="inkling-2-mini-sq-20", confirm=True)
+        self.assertEqual(res2["failed"], [])
+        self.assertFalse(idir.exists(), f"inkling orphans: {list(idir.rglob('*')) if idir.exists() else []}")
+        self.assertFalse((self.root / "packs" / "inkling-2-mini-sq-20").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

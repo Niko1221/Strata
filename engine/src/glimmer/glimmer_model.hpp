@@ -20,6 +20,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <stdexcept>
@@ -113,6 +114,9 @@ struct HostFfnLayer {
     size_t gate_row_stride = 0; // bytes per intermediate channel in gate (n_embd cols)
     size_t up_row_stride = 0;   // bytes per intermediate channel in up (n_embd cols)
     size_t down_row_stride = 0; // bytes per output row in down (cpu_ff cols)
+    float gate_nvfp4_scale = 1.0f;
+    float up_nvfp4_scale = 1.0f;
+    float down_nvfp4_scale = 1.0f;
     std::vector<uint8_t> gate;  // [cpu_ff, n_embd] packed
     std::vector<uint8_t> up;    // [cpu_ff, n_embd] packed
     std::vector<uint8_t> down;  // [n_embd, cpu_ff] packed
@@ -145,11 +149,20 @@ struct HostEmbedding {
 };
 
 struct GlimmerLoadOptions {
+    std::vector<int> layer_dev;   // 3..8 cards (or an explicit split): the card of each layer
     bool host_selector = false;     // keep DFlash-2 pred/succ tables in pinned host RAM
     int cpu_ffn_groups[52] = {};    // per-layer FFN intermediate groups (x256) kept on CPU before upload
     bool pack_q4k_sm70 = true;      // GLIMMER_PACK_Q4K (read in GlimmerEngine::Impl init list)
     bool tiles70_sm70 = true;       // GLIMMER_TILES70 (read in GlimmerEngine::Impl init list)
     bool tp_mode = false;           // 2-GPU Tensor Parallelism (shard all 52 layers 50/50 across GPU 0 & GPU 1)
+#if defined(__HIP_PLATFORM_AMD__) || defined(STRATA_GLIMMER_HIP)
+    // Optional load-time direct GPU repack callback (#11065: IQ* -> RP_Q* via a single staging buffer,
+    // avoiding hundreds of post-load hipMalloc+hipFree cycles and WDDM suballocator heap retention).
+    using DirectRepackFn = std::function<bool(int dev, const std::string& name, int src_qt,
+                                              int n_in, int n_out, const uint8_t* raw_data, size_t raw_bytes,
+                                              void*& out_d_ptr, int& out_qt, size_t& out_bytes)>;
+    DirectRepackFn direct_repack_fn;
+#endif
 };
 
 struct CudaError : std::runtime_error {
@@ -212,26 +225,26 @@ public:
     int num_gpus = 1;
     bool tp_mode = false;
     int split_layer = 52; // layers [0..split_layer) on GPU 0, [split_layer..n_layers) on GPU 1
-    size_t vram_bytes[2] = {0, 0};
+    static constexpr int kMaxGpus = 8;
+    size_t vram_bytes[kMaxGpus] = {};
 
     ~GlimmerModelData() { free_all(); }
 
     void free_all() {
-        for (void* p : allocs_dev0_) { cudaSetDevice(0); cudaFree(p); }
-        for (void* p : allocs_dev1_) { cudaSetDevice(1); cudaFree(p); }
-        allocs_dev0_.clear();
-        allocs_dev1_.clear();
+        for (int d = 0; d < kMaxGpus; ++d) {
+            for (void* p : allocs_[d]) { cudaSetDevice(d); cudaFree(p); }
+            allocs_[d].clear();
+        }
         if (h_sel_pred) { cudaFreeHost(h_sel_pred); h_sel_pred = nullptr; }
         if (h_sel_succ) { cudaFreeHost(h_sel_succ); h_sel_succ = nullptr; }
         h_sel_pred_bytes = 0;
         h_sel_succ_bytes = 0;
         selector_on_host = false;
-        vram_bytes[0] = 0;
-        vram_bytes[1] = 0;
+        for (size_t& b : vram_bytes) b = 0;
     }
 
     void* gpu_alloc_upload(int dev, const void* host_ptr, size_t bytes) {
-        auto& vec = (dev == 0) ? allocs_dev0_ : allocs_dev1_;
+        auto& vec = allocs_[dev];
         vec.reserve(vec.size() + 1);
         GLIMMER_CUDA_CHECK(cudaSetDevice(dev));
         void* d = nullptr;
@@ -245,7 +258,7 @@ public:
     }
 
     void replace_gpu_alloc(int dev, void* old_ptr, void* new_ptr, size_t old_bytes, size_t new_bytes) {
-        auto& vec = (dev == 0) ? allocs_dev0_ : allocs_dev1_;
+        auto& vec = allocs_[dev];
         GLIMMER_CUDA_CHECK(cudaSetDevice(dev));
         bool replaced = false;
         for (void*& p : vec) {
@@ -368,6 +381,23 @@ public:
         (void)max_pack_elems;
         (void)pack_q4k_on;
         (void)tiles70_on;
+#endif
+#if defined(__HIP_PLATFORM_AMD__) || defined(STRATA_GLIMMER_HIP)
+        if (active_direct_repack_ && qt != 40) {
+            void* rep_ptr = nullptr;
+            int rep_qt = 0;
+            size_t rep_bytes = 0;
+            if (active_direct_repack_(dev, name, qt, n_in, n_out, raw.data(), raw.size(),
+                                      rep_ptr, rep_qt, rep_bytes) &&
+                rep_ptr != nullptr && rep_qt != 0 && rep_bytes > 0) {
+                allocs_[dev].push_back(rep_ptr);
+                vram_bytes[dev] += rep_bytes;
+                m.d_ptr = rep_ptr;
+                m.qtype = rep_qt;
+                m.bytes = rep_bytes;
+                return m;
+            }
+        }
 #endif
         m.bytes = raw.size();
         m.d_ptr = gpu_alloc_upload(dev, raw.data(), raw.size());
@@ -617,6 +647,9 @@ public:
         hf.gate_row_stride = g_row;
         hf.up_row_stride = u_row;
         hf.down_row_stride = d_cpu_row;
+        hf.gate_nvfp4_scale = (g_ti->qtype == 40) ? probe_nvfp4_scale(gm, g_name) : 1.0f;
+        hf.up_nvfp4_scale   = (u_ti->qtype == 40) ? probe_nvfp4_scale(gm, u_name) : 1.0f;
+        hf.down_nvfp4_scale = (d_ti->qtype == 40) ? probe_nvfp4_scale(gm, d_name) : 1.0f;
 
         // Read CPU slices directly into host_ffn buffers.
         hf.gate.resize(static_cast<size_t>(cpu_ff) * g_row);
@@ -811,7 +844,7 @@ public:
 
     void load(const std::string& target_gguf, const std::string& draft_gguf, int gpus,
               int split_override = 0, const GlimmerLoadOptions& opts = {}) {
-        if (gpus != 1 && gpus != 2) throw std::runtime_error("Supported --gpus: 1 or 2");
+        if (gpus < 1 || gpus > kMaxGpus) throw std::runtime_error("Supported --gpus: 1 to 8");
         num_gpus = gpus;
 
         auto gm = GgufReader::open(target_gguf);
@@ -890,6 +923,22 @@ public:
 
         if (num_gpus == 1 || tp_mode) {
             split_layer = cfg.n_layers;
+        } else if (!opts.layer_dev.empty()) {
+            if (static_cast<int>(opts.layer_dev.size()) != cfg.n_layers || opts.layer_dev.front() != 0 ||
+                opts.layer_dev.back() != num_gpus - 1) {
+                throw std::runtime_error("layer split does not cover all layers and cards");
+            }
+            for (int l = 1; l < cfg.n_layers; ++l) {
+                const int step = opts.layer_dev[static_cast<size_t>(l)] - opts.layer_dev[static_cast<size_t>(l - 1)];
+                if (step != 0 && step != 1) throw std::runtime_error("layer split must give every card consecutive layers");
+            }
+            split_layer = 0;
+            while (opts.layer_dev[static_cast<size_t>(split_layer)] == 0) ++split_layer;
+            std::string cuts;
+            for (int d = 0; d < num_gpus; ++d) {
+                cuts += (d ? "," : "") + std::to_string(std::count(opts.layer_dev.begin(), opts.layer_dev.end(), d));
+            }
+            std::fprintf(stderr, "[glimmer] layers per card: %s\n", cuts.c_str());
         } else if (split_override > 0 && split_override < cfg.n_layers) {
             split_layer = split_override;
         } else {
@@ -905,8 +954,15 @@ public:
             std::fprintf(stderr, "[glimmer] auto asymmetric split_layer=%d/%d (bw0=%.0f bw1=%.0f)\n",
                          split_layer, cfg.n_layers, bw0, bw1);
         }
-        const int tail_dev = (num_gpus == 1 || tp_mode) ? 0 : 1;
+        const int tail_dev = tp_mode ? 0 : num_gpus - 1;
 
+#if defined(__HIP_PLATFORM_AMD__) || defined(STRATA_GLIMMER_HIP)
+        active_direct_repack_ = opts.direct_repack_fn;
+        struct DirectRepackGuard {
+            GlimmerLoadOptions::DirectRepackFn& fn;
+            ~DirectRepackGuard() { fn = nullptr; }
+        } repack_guard{active_direct_repack_};
+#endif
         layers.resize(static_cast<size_t>(cfg.n_layers));
         tp_peer_layers.clear();
         const size_t max_pack_elems = static_cast<size_t>(cfg.n_ff) * static_cast<size_t>(cfg.n_embd);
@@ -942,7 +998,7 @@ public:
                          q_half, kv_half, ff_half);
         } else {
             for (int l = 0; l < cfg.n_layers; ++l) {
-                const int dev = (l < split_layer) ? 0 : 1;
+                const int dev = opts.layer_dev.empty() ? ((l < split_layer) ? 0 : 1) : opts.layer_dev[static_cast<size_t>(l)];
                 auto& lw = layers[l];
                 lw.device = dev;
                 const std::string p = "blk." + std::to_string(l) + ".";
@@ -971,6 +1027,9 @@ public:
         const char* out_name = gm.find_tensor("output.weight") ? "output.weight" : "token_embd.weight";
         output_weight = load_mat(gm, out_name, tail_dev, cfg.n_embd, cfg.vocab_size, true, max_pack_elems,
                                  opts.pack_q4k_sm70, opts.tiles70_sm70);
+#if defined(__HIP_PLATFORM_AMD__) || defined(STRATA_GLIMMER_HIP)
+        active_direct_repack_ = nullptr;
+#endif
 
         if (!draft_gguf.empty()) {
             const int chosen_draft_dev = pick_draft_device(draft_gguf, gm, tail_dev, opts.host_selector);
@@ -988,7 +1047,7 @@ public:
 
     int pick_draft_device(const std::string& draft_gguf, const GgufReader& gm, int tail_dev,
                           bool host_selector = false) const {
-        if (num_gpus < 2 || tail_dev == 0) return tail_dev;
+        if (num_gpus != 2 || tail_dev == 0) return tail_dev;
         const char* env = std::getenv("GLIMMER_DRAFT_DEVICE");
         if (env && std::strcmp(env, "tail") == 0) return tail_dev;
         if (env && std::strcmp(env, "0") == 0) return 0;
@@ -1119,8 +1178,10 @@ public:
     }
 
 private:
-    std::vector<void*> allocs_dev0_;
-    std::vector<void*> allocs_dev1_;
+    std::vector<void*> allocs_[kMaxGpus];
+#if defined(__HIP_PLATFORM_AMD__) || defined(STRATA_GLIMMER_HIP)
+    GlimmerLoadOptions::DirectRepackFn active_direct_repack_;
+#endif
 };
 
 } // namespace strata::glimmer

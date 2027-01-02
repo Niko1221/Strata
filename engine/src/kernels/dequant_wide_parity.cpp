@@ -56,6 +56,63 @@ static std::vector<uint8_t> make_blocks(const Type& t, int64_t rows, int64_t col
     return b;
 }
 
+#if defined(STRATA_Q4_LITE) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_USE_HIP)
+// One row per FP16 scale bit pattern and every possible signed byte in the row.
+// Start one row into a two-byte-aligned table and keep guards around the output.
+static bool check_q8_pairs(cudaStream_t s, bool bench) {
+    constexpr int rows = 65536, cols = 256, guard = 8;
+    std::vector<uint16_t> blocks(1 + (rows + 1) * 8 * 17);
+    for (int r = 0; r < rows; ++r) {
+        for (int b = 0; b < 8; ++b) {
+            uint16_t* p = blocks.data() + 1 + ((r + 1) * 8 + b) * 17;
+            p[0] = uint16_t(r);
+            for (int i = 0; i < 16; ++i) {
+                const int q = b * 32 + i * 2;
+                p[i + 1] = uint16_t(q | ((q + 1) << 8));
+            }
+        }
+    }
+    std::vector<uint16_t> ref(rows * cols + 2 * guard), got(ref.size());
+    uint16_t *src = nullptr, *out = nullptr;
+    ck(cudaMalloc((void**) &src, blocks.size() * 2), "Q8_0 blocks");
+    ck(cudaMalloc((void**) &out, ref.size() * 2), "Q8_0 output");
+    ck(cudaMemcpyAsync(src, blocks.data(), blocks.size() * 2, cudaMemcpyHostToDevice, s), "Q8_0 upload");
+    bool ok = true;
+    for (int mode : {1, 2}) {
+        K::dequant_set_fast(mode);
+        const auto before = K::dequant_fast_launches();
+        auto convert = [&] { K::dequant_f16(8, src + 1, 1, rows, cols, out + guard, s); };
+        ck(cudaMemsetAsync(out, 0xa5, ref.size() * 2, s), "Q8_0 fill");
+        convert();
+        ok &= K::dequant_fast_launches() - before == (mode == 2 ? 1u : 0u);
+        auto& host = mode == 1 ? ref : got;
+        ck(cudaMemcpyAsync(host.data(), out, host.size() * 2, cudaMemcpyDeviceToHost, s), "Q8_0 download");
+        ck(cudaStreamSynchronize(s), "Q8_0 sync");
+        for (int i = 0; i < guard; ++i) ok &= host[i] == 0xa5a5 && host[host.size() - 1 - i] == 0xa5a5;
+        if (bench) {
+            cudaEvent_t a, b;
+            ck(cudaEventCreate(&a), "Q8_0 start");
+            ck(cudaEventCreate(&b), "Q8_0 end");
+            ck(cudaEventRecord(a, s), "Q8_0 begin");
+            for (int i = 0; i < 100; ++i) convert();
+            ck(cudaEventRecord(b, s), "Q8_0 finish");
+            ck(cudaEventSynchronize(b), "Q8_0 timing sync");
+            float ms;
+            ck(cudaEventElapsedTime(&ms, a, b), "Q8_0 timing");
+            std::printf("BENCH Q8_0 %dx%d mode %d %.3f us\n", rows, cols, mode, ms * 10);
+            cudaEventDestroy(a);
+            cudaEventDestroy(b);
+        }
+    }
+    K::dequant_set_fast(-1);
+    cudaFree(src);
+    cudaFree(out);
+    ok &= ref == got;
+    std::printf("Q8_0 FP16 scale x byte, offset and guards: %s\n", ok ? "OK (bitwise)" : "FAILED");
+    return ok;
+}
+#endif
+
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     const bool bench = argc > 1 && std::string(argv[1]) == "--bench";
@@ -64,6 +121,10 @@ int main(int argc, char** argv) {
     struct Shape { int64_t rows, cols; };
     const Shape shapes[] = {{10240, 2560}, {6144, 2560}, {2560, 6144}, {12288, 2560}, {512, 2560}, {2560, 4096}, {320, 10240}, {7, 256}, {33, 768}};
     int cases = 0, failures = 0;
+#if defined(STRATA_Q4_LITE) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_USE_HIP)
+    ++cases;
+    if (!check_q8_pairs(s, bench)) ++failures;
+#endif
     for (const Type& t : kTypes) {
         for (const Shape& sh : shapes) {
             for (int sane = 1; sane >= 0; --sane) {

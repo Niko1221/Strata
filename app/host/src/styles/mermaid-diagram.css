@@ -1,0 +1,61 @@
+/* Lazy-loaded Mermaid diagram block (#12477 / G-25). */
+.st-mermaid__tabs {
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid var(--ui-rule);
+  border-radius: var(--st-r-sm, 6px);
+  overflow: hidden;
+  background: var(--ui-field);
+}
+.st-mermaid__tab {
+  height: 24px;
+  padding: 0 8px;
+  font-size: 12px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--st-ink-muted);
+}
+.st-mermaid__tab[aria-pressed='true'] {
+  background: var(--st-surface-elevated, var(--ui-card));
+  color: var(--st-ink);
+  font-weight: 500;
+}
+.st-mermaid__btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 8px;
+  font-size: 12px;
+}
+.st-mermaid__canvas {
+  padding: 16px;
+  overflow-x: auto;
+  display: flex;
+  justify-content: center;
+  align-items: flex-start;
+  background: var(--st-surface, var(--ui-card));
+}
+.st-mermaid__canvas svg {
+  max-width: 100%;
+  height: auto;
+  display: block;
+}
+.st-mermaid__canvas--expanded {
+  min-height: 55vh;
+  align-items: center;
+}
+.st-mermaid__canvas--expanded svg {
+  max-width: none;
+}
+.st-mermaid__notice {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 14px;
+  font-size: 12.5px;
+  color: var(--st-ink-muted);
+  border-bottom: 1px solid var(--ui-rule);
+  background: var(--ui-field);
+}

@@ -434,3 +434,59 @@ html[data-motion='reduced'] .model-state-dot[data-busy='true'] { animation: none
 .unsent-message summary { cursor: pointer; color: var(--st-ink-muted); padding: 5px; }
 .unsent-message .st-code__copy { color: inherit; }
 body:has(.unsent-message[data-unsaved]) .st-toast[data-local-recovery] { display: none; }
+
+/* G-39 (#12470): Live MCP 2.0 progress bar, log lines, and cancellable task badge inside ToolCard. */
+.tool-mcp-progress {
+  margin: 8px 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.tool-mcp-progress__bar {
+  height: 5px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: color-mix(in srgb, var(--st-ink) 12%, transparent);
+}
+.tool-mcp-progress__bar > i {
+  display: block;
+  height: 100%;
+  background: var(--st-info, var(--st-accent));
+  transition: width 160ms ease;
+}
+.tool-mcp-progress__bar[data-indeterminate='true'] > i {
+  width: 35% !important;
+  animation: st-pulse 1.4s ease-in-out infinite;
+}
+.tool-mcp-progress__meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 12.5px;
+  color: var(--st-ink-muted);
+}
+.tool-mcp-progress__log {
+  margin: 4px 0 0;
+  padding: 6px 8px;
+  max-height: 140px;
+  overflow: auto;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--st-ink) 4%, transparent);
+  font-family: var(--st-font-mono);
+  font-size: 11.5px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+}
+.tool-mcp-task {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 6px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--ui-rule);
+  background: color-mix(in srgb, var(--st-ink) 3%, transparent);
+  font-size: 12.5px;
+}

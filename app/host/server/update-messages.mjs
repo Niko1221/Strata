@@ -7,11 +7,73 @@
 export const PHASE_TEXT = {
   feed: 'Looking for updates…',
   download: 'Downloading…',
-  verify: 'Checking the download…',
-  test: 'Making sure it works…',
+  verify: 'Verifying download…',
+  extract: 'Extracting files…',
+  unpack: 'Extracting files…',
+  install: 'Installing engine files…',
+  place: 'Installing engine files…',
+  move: 'Installing engine files…',
+  test: 'Testing new engine…',
+  'test-start': 'Testing new engine…',
+  probe: 'Making sure it works…',
   switch: 'Finishing up…',
   done: 'Done.',
 };
+
+const TEST_STAGE_LABEL = {
+  loading: 'loading',
+  ready_file_not_matched: 'waiting for ready',
+  verifying_generation: 'verifying reply',
+  passed: 'passed',
+};
+
+/** Resolve an integer 0..100 percent from an updater event (`percent`, or derived from `done`/`total`). */
+export function resolveUpdatePercent(event) {
+  if (!event || typeof event !== 'object') return null;
+  if (typeof event.percent === 'number' && Number.isFinite(event.percent)) {
+    return Math.max(0, Math.min(100, Math.round(event.percent)));
+  }
+  if (typeof event.done === 'number' && typeof event.total === 'number' && Number.isFinite(event.done) && Number.isFinite(event.total) && event.total > 0) {
+    return Math.max(0, Math.min(100, Math.round((event.done / event.total) * 100)));
+  }
+  return null;
+}
+
+/** Format a live post-download or update phase label, keeping stage progress moving instead of freezing at 99-100% (#12397). */
+export function formatUpdatePhase(phase, event = null) {
+  const key = typeof phase === 'string' ? phase.trim().toLowerCase() : '';
+  const base = PHASE_TEXT[key];
+  const rawMsg = typeof event?.message === 'string' ? event.message.trim() : '';
+  if (!base) return rawMsg;
+  const model = typeof event?.model === 'string' ? event.model.trim() : '';
+  const pct = resolveUpdatePercent(event);
+  const stage = typeof event?.stage === 'string' ? event.stage.trim().toLowerCase() : '';
+  const elapsedS = typeof event?.elapsed_s === 'number' && Number.isFinite(event.elapsed_s) && event.elapsed_s > 0
+    ? Math.round(event.elapsed_s)
+    : null;
+  if (key === 'test' || key === 'test-start' || key === 'probe') {
+    if (stage === 'passed' && !model) return 'New engine test passed.';
+    const stageWord = TEST_STAGE_LABEL[stage] ?? '';
+    const detail = [
+      stageWord,
+      elapsedS !== null ? `${elapsedS} s` : '',
+      !stageWord && pct !== null && pct > 0 && pct < 100 ? `${pct}%` : '',
+    ].filter(Boolean).join(', ');
+    if (model) {
+      return detail ? `Testing new engine with ${model} (${detail})…` : `Testing new engine with ${model}…`;
+    }
+    return detail ? `Testing new engine (${detail})…` : base;
+  }
+  if ((key === 'install' || key === 'place' || key === 'move') && /file lock/i.test(rawMsg)) {
+    const waitDetail = elapsedS !== null ? `waiting for file lock, ${elapsedS} s` : 'waiting for file lock';
+    return `Installing engine files (${waitDetail})…`;
+  }
+  if (key !== 'download' && key !== 'done') {
+    if (pct !== null) return `${base.replace(/…$/, '')} (${pct}%)…`;
+    if (elapsedS !== null) return `${base.replace(/…$/, '')} (${elapsedS} s)…`;
+  }
+  return base;
+}
 
 /** The job line while an update waits for Control's update lock (another update or the app's own check holds it). Wording awaits the owner (lane APP-LIN item 4). */
 export const UPDATE_WAITING_FOR_LOCK = 'Waiting for the update check to finish…';
