@@ -4777,6 +4777,10 @@ struct GlimmerEngine::Impl {
         int cnt[16] = {};
         size_t total_bytes = 0;
         const void* old_out_ptr = model.output_weight.d_ptr;
+        constexpr size_t kTileScratchBytes = size_t{32} << 20;   // one band of tiles
+        constexpr size_t kTileRoomBytes = size_t{256} << 20;     // free VRAM that must stay beside a copy
+        std::vector<void*> d_tile_scratch(static_cast<size_t>(model.num_gpus), nullptr);
+        int n_banded = 0;
 
         auto repack_one = [&](GpuMatrix& mat) {
             if (mat.d_ptr == nullptr || !mat.owns_mem || mat.packed || mat.nvfp4_prepacked) return;
@@ -4796,23 +4800,55 @@ struct GlimmerEngine::Impl {
             if (new_bytes != mat.bytes) return; // exact 0-byte overhead invariant
 
             GLIMMER_CUDA_CHECK(cudaSetDevice(d));
+            auto to_tiled = [&](const void* src, void* dst, int n_rows) {
+                const bool ok = tiled86::is_inplace_tiled(kind)
+                    ? tiled86::launch_repack_to_tiled(kind, src, dst, K, n_rows, w.stream)
+                    : tiled_ext::repack_ext_to_tiled(kind, src, dst, K, n_rows, w.stream);
+                return ok && cudaStreamSynchronize(w.stream) == cudaSuccess;
+            };
+            // A copy needs the matrix twice for a moment.  On a full card WDDM puts that copy in system memory and leaves it
+            // there, so it is then read over PCIe in every round.  Without room, rewrite the matrix where it lies instead, a
+            // band of 16-row tiles at a time.
+            size_t free_b = 0, total_b = 0;
+            const bool roomy = cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b >= new_bytes + kTileRoomBytes;
             void* new_buf = nullptr;
-            if (cudaMalloc(&new_buf, new_bytes) != cudaSuccess || new_buf == nullptr) {
+            if (roomy && cudaMalloc(&new_buf, new_bytes) == cudaSuccess && new_buf != nullptr) {
+                if (!to_tiled(mat.d_ptr, new_buf, N)) {
+                    (void)cudaGetLastError();
+                    (void)cudaFree(new_buf);
+                    return;
+                }
+                void* old_ptr = mat.d_ptr;
+                model.replace_gpu_alloc(d, old_ptr, new_buf, mat.bytes, new_bytes);
+                mat.d_ptr = new_buf;
+            } else {
                 (void)cudaGetLastError();
-                return;
+                const size_t tile_bytes = static_cast<size_t>(K >> 8) * chunk_sz;
+                const int total_tiles = N >> 4;
+                const int band = static_cast<int>(std::min<size_t>(kTileScratchBytes / tile_bytes, static_cast<size_t>(total_tiles)));
+                if (band < 1) return;
+                if (d_tile_scratch[d] == nullptr &&
+                    (cudaMalloc(&d_tile_scratch[d], kTileScratchBytes) != cudaSuccess || d_tile_scratch[d] == nullptr)) {
+                    (void)cudaGetLastError();
+                    d_tile_scratch[d] = nullptr;
+                    return;
+                }
+                auto* base = static_cast<uint8_t*>(mat.d_ptr);
+                for (int t = 0; t < total_tiles; t += band) {
+                    const int n_tiles = std::min(total_tiles - t, band);
+                    uint8_t* at = base + static_cast<size_t>(t) * tile_bytes;
+                    if (!to_tiled(at, d_tile_scratch[d], n_tiles * 16)) {
+                        // The first band has changed nothing yet; a later one would leave the matrix in two layouts.
+                        if (t != 0) throw std::runtime_error("glimmer: in-place tile repack failed half way through a matrix");
+                        (void)cudaGetLastError();
+                        return;
+                    }
+                    GLIMMER_CUDA_CHECK(cudaMemcpyAsync(at, d_tile_scratch[d], static_cast<size_t>(n_tiles) * tile_bytes,
+                                                       cudaMemcpyDeviceToDevice, w.stream));
+                    GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
+                }
+                ++n_banded;
             }
-            const bool ok = tiled86::is_inplace_tiled(kind)
-                ? tiled86::launch_repack_to_tiled(kind, mat.d_ptr, new_buf, K, N, w.stream)
-                : tiled_ext::repack_ext_to_tiled(kind, mat.d_ptr, new_buf, K, N, w.stream);
-            if (!ok || cudaStreamSynchronize(w.stream) != cudaSuccess) {
-                (void)cudaGetLastError();
-                (void)cudaFree(new_buf);
-                return;
-            }
-
-            void* old_ptr = mat.d_ptr;
-            model.replace_gpu_alloc(d, old_ptr, new_buf, mat.bytes, new_bytes);
-            mat.d_ptr = new_buf;
             mat.sm86_tiled_kind = kind;
             if (kind >= 0 && kind < 16) ++cnt[kind];
             total_bytes += new_bytes;
@@ -4867,6 +4903,13 @@ struct GlimmerEngine::Impl {
                 repack_one(dl.ffn_conv_proj);
             }
         }
+
+        for (int d = 0; d < model.num_gpus; ++d) {
+            if (d_tile_scratch[d] == nullptr) continue;
+            GLIMMER_CUDA_CHECK(cudaSetDevice(d));
+            GLIMMER_CUDA_CHECK(cudaFree(d_tile_scratch[d]));
+        }
+        if (n_banded > 0) std::fprintf(stderr, "[glimmer] inplace_tiled: %d matrices rewritten where they lie (card nearly full)\n", n_banded);
 
         const int ntot = cnt[tiled86::kQ4K] + cnt[tiled86::kQ6K] + cnt[tiled86::kQ3K] + cnt[tiled86::kQ2K] + cnt[tiled86::kIQ4XS] +
                          cnt[tiled_ext::kQ5K] + cnt[tiled_ext::kIQ3S] + cnt[tiled_ext::kIQ3XXS] +
