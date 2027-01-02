@@ -8,6 +8,7 @@ using strata::nemochonk::nc_gfx90a_q5k_r2_wpb2_policy;
 using strata::nemochonk::nc_gfx90a_q5k_r3_wpb2_policy;
 using strata::nemochonk::nc_gfx90a_q6k_r1_wpb2_policy;
 using strata::nemochonk::nc_gfx90a_q8_r1_wpb6_policy;
+using strata::nemochonk::nc_gfx90a_cuda_graph_default_policy;
 using strata::nemochonk::nc_gfx90a_wide_rmsnorm_b1024_policy;
 using strata::nemochonk::nc_is_gfx90a_arch;
 
@@ -95,6 +96,13 @@ int main() {
                 "other architectures retain the baseline");
     ok &= check(!nc_gfx90a_wide_rmsnorm_b1024_policy(nullptr, 1, 3072, 3, true, true),
                 "unknown architecture fails closed");
+
+    ok &= check(nc_gfx90a_cuda_graph_default_policy("gfx90a:sramecc+:xnack-"),
+                "gfx90a defaults decode segment graphs on");
+    ok &= check(!nc_gfx90a_cuda_graph_default_policy("gfx942"),
+                "other architectures retain the existing graph default");
+    ok &= check(!nc_gfx90a_cuda_graph_default_policy(nullptr),
+                "unknown architecture retains the existing graph default");
 
     std::printf("gfx90a K-quant GEMV policy: %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;

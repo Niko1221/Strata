@@ -3,6 +3,7 @@
 // MXFP4 + Strata S4_K/S3_K/S2_K routed experts, GDP, DSA MQA, Wide Residual, MTP).
 #include "nc_engine.hpp"
 #include "nc_elastic.hpp"
+#include "nc_kquant_policy.hpp"
 #define NC_MMPROJ_STB_IMPL
 #include "nc_mmproj.hpp"
 #include "strata/spec/suffix_drafter.hpp"
@@ -3196,7 +3197,21 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
     opts_ = opts;
     {
         const char* eg = std::getenv("STRATA_NC_CUDA_GRAPH");   // used only when --cuda-graph is not given
-        impl_->seg_graphs_on = opts.cuda_graph >= 0 ? opts.cuda_graph != 0 : (eg != nullptr && std::atoi(eg) != 0);
+        if (opts.cuda_graph >= 0) {
+            impl_->seg_graphs_on = opts.cuda_graph != 0;
+        } else if (eg != nullptr) {
+            impl_->seg_graphs_on = std::atoi(eg) != 0;
+        } else {
+            impl_->seg_graphs_on = false;
+#if defined(STRATA_USE_HIP)
+            const int dev = opts.gpu_ids.empty() ? 0 : opts.gpu_ids.front();
+            cudaDeviceProp prop{};
+            if (cudaGetDeviceProperties(&prop, dev) == cudaSuccess)
+                impl_->seg_graphs_on = nc_gfx90a_cuda_graph_default_policy(prop.gcnArchName);
+            else
+                (void)cudaGetLastError();
+#endif
+        }
 #if defined(STRATA_USE_HIP) && !defined(cudaEventRecordExternal)
         if (impl_->seg_graphs_on) {
             std::fprintf(stderr, "[nc] --cuda-graph requires ROCm 6.2+ (hipEventRecordExternal); disabled on this HIP build\n");
