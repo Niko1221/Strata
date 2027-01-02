@@ -1203,7 +1203,12 @@ int main() {
         lim.max_kv_layers = 3;
         lim.max_stages = 1;
         lim.max_state_bytes = {4099, 77, 301, 64, 8};
-        lim.max_stage_state_bytes = {{999, 7, 11, 3, 2}};
+        // The chain stage-part record's per-state-array bound (the split chain's max_stage_state_bytes) IS
+        // v0.2.48's stage_limits[k].max_state_bytes (the replay's wiring): the sample is single-device, so the
+        // bound only participates in the bounded-peak math here.
+        SessionReadLimits::SessionStageLimits streaming_stage1;
+        streaming_stage1.max_state_bytes = {999, 7, 11, 3, 2};
+        lim.stage_limits.push_back(streaming_stage1);
         lim.max_kv_bytes.assign(3, {18ull << 20, 8192, 1024, 1024, 8192});
         struct FakeAdmit {
             int calls = 0;
@@ -1423,7 +1428,7 @@ int main() {
             const fs::path v3 = dir / "v3-shaped.bin";
             std::vector<char> b(64 + 4096 + 16, 0);
             std::memcpy(b.data(), "STRSESS\x01", 8);   // the magic carries the format generation byte
-            const uint32_t version = 3;
+            const uint32_t version = 4;  // 0248 renumbering: the chain header rides 4 in this view (3 is upstream's staged format)
             std::memcpy(b.data() + 8, &version, 4);
             const uint32_t hsize = 64;
             std::memcpy(b.data() + 12, &hsize, 4);

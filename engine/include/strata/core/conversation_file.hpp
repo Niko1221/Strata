@@ -320,6 +320,18 @@ bool session_file_write(const std::string& path, const SavedConversation& meta,
 // verdict); the file is never touched.
 struct SessionReadLimits;  // declared with the read path below; the append plan takes the runtime's bounds too
 
+// One later stage: everything a chain-framing preamble records about it and everything an append must keep
+// identical.  This is the surviving shape of the split-era stage table (adjudicate-split-overlap-0248): the
+// engine-side split capture now rides #11316's staged format (SavedConversation::stage_images over
+// SessionReadLimits::stage_limits), but a chain file a split-era writer produced still carries its stage table
+// in the preamble, and session_file_append_plan hands that table to an append unchanged.
+struct SessionStageGeom {
+    int64_t layer_lo = 0, layer_hi = 0;   // the stage's own layer range
+    int64_t qsa_alloc = 0, gdn_alloc = 0; // its session carve sizes
+    bool draft = false;                   // its K/V group ends with the draft layer's source
+    bool operator==(const SessionStageGeom&) const = default;
+};
+
 struct SessionAppendPlan {
     SessionCheckpoint checkpoint;                      // the newest candidate the framing walk verified
     SessionHasher hasher;                              // resumed from the checkpoint trailer's state

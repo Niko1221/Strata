@@ -69,6 +69,13 @@ bool copy(void* dst, const void* src, size_t bytes, std::string& error, bool que
 size_t owned_qsa(const SessionState& ss) { return (size_t) std::max<int64_t>(ss.qsa_alloc, 0); }
 const QsaState& owned(const SessionState& ss, size_t j) { return ss.qsa_states[(size_t) ss.qsa_ord0 + j]; }
 
+// The token bound a session's read limits can ever use: at most the caller's max_tokens, never more than the
+// session's own cells.  Shared by the per-stage and whole-session read limits so the clamp is defined once.
+// (Restored from v0.2.48's conversation_state.cpp - the replay had dropped it along with the per-stage helper.)
+uint64_t read_limit_tokens(uint64_t max_tokens, const SessionState& ss) {
+    return std::min<uint64_t>(max_tokens, (uint64_t) ss.max_cells);
+}
+
 bool image_keys(const std::vector<ConversationImageKey>& images, size_t tokens) {
     int64_t previous = -1;
     for (const auto& image : images) {
@@ -795,6 +802,54 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
     return true;
 }
 
+// STRATA_START_PARK.  (Restored from v0.2.48's conversation_state.cpp: the replay had dropped the definition while
+// the engine's hold-save call site remained - the symbol is generate.cpp's side of the STRATA_Q4_LITE/SM120_FILL
+// hold-save lane, and conversation_snapshot.hpp declares it under the same guards.)
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+bool conversation_hold_save(std::vector<ConversationKv>& main_kv, ConversationKv* draft_kv, const SessionState& ss,
+                            const ModelGeometry& g, const QsaState* draft, int64_t upto, int64_t draft_cells, size_t& saved_bytes,
+                            std::string& error) {
+    const size_t layers = owned_qsa(ss);
+    size_t need = 0;
+    bool resident = true;   // (a streamed K/V has its bytes in RAM already: nothing for the card to copy)
+    for (size_t j = 0; j < layers; ++j) {
+        resident = resident && owned(ss, j).kv_mode == 0;
+        need += conversation_kv_bytes(owned(ss, j), g, upto, true);
+    }
+    if (draft != nullptr && draft_kv != nullptr) {
+        resident = resident && draft->kv_mode == 0;
+        need += conversation_kv_bytes(*draft, g, draft_cells, false);
+    }
+    main_kv.clear();
+    main_kv.resize(layers);
+    const bool staged = resident && conversation_park_async_begin(need);
+    struct Abandon { bool on; ~Abandon() { if (on) conversation_park_async_abandon(); } } abandon{staged};
+    for (size_t j = 0; j < layers; ++j) {
+        if (!conversation_kv_save(main_kv[j], owned(ss, j), g, upto, true, error)) return false;
+        saved_bytes += main_kv[j].bytes();
+    }
+    if (draft != nullptr && draft_kv != nullptr) {
+        if (!conversation_kv_save(*draft_kv, *draft, g, draft_cells, false, error)) return false;
+        saved_bytes += draft_kv->bytes();
+    }
+    abandon.on = false;
+    if (!staged) return true;
+    if (!conversation_park_async_launch(error)) return false;
+    // each layer waits for the copy into its buffers before it frees them, and the slot goes with the first of them (all go together)
+    const uint64_t slot = conversation_park_slot_tag();
+    auto token = [slot] {
+        return std::shared_ptr<void>(new char, [slot](void* p) {
+            conversation_park_join();
+            conversation_park_slot_release(slot);
+            delete (char*) p;
+        });
+    };
+    for (auto& k : main_kv) k.pending = token();
+    if (draft_kv != nullptr) draft_kv->pending = token();
+    return true;
+}
+#endif
+
 bool conversation_snapshot_sources(SavedConversation& meta, std::vector<SessionKvSource>& sources,
                                    const ConversationView& view, const SessionState& ss, const ModelGeometry& g,
                                    const QsaState* draft, std::string& error) {
@@ -820,6 +875,39 @@ bool conversation_snapshot_sources(SavedConversation& meta, std::vector<SessionK
     if (draft && !conversation_kv_source(out.back(), *draft, g, upto, false, error)) return false;
     meta = std::move(captured);
     sources = std::move(out);
+    return true;
+}
+
+// One stage's read limits from its carve: its layer range, running-state bounds and per-K/V-layer bounds.  It does
+// not touch the top-level max_tokens / max_checkpoints / geometry / max_kv_layers; the caller sets those.  A later
+// stage passes draft == nullptr (it owns no draft layer).
+// (Restored from v0.2.48's conversation_state.cpp - the replay had dropped the definition and the snapshot.hpp
+// declaration; the replayed engine builds SessionReadLimits::stage_limits per stage through this helper.)
+bool conversation_stage_read_limits(SessionReadLimits::SessionStageLimits& sl, const SessionState& ss,
+                                    const ModelGeometry& g, const QsaState* draft, uint64_t max_tokens,
+                                    std::string& error) {
+    ConversationStateSizes z;
+    if (!conversation_session_sizes(g, ss, z, error)) return false;
+    if (ss.max_cells < 0) return fail(error, "invalid session cells");
+    const uint64_t tokens = read_limit_tokens(max_tokens, ss);
+    const size_t layers = owned_qsa(ss);
+    if ((owned_qsa(ss) && !ss.qsa_states)) return fail(error, "invalid session running-state targets");
+    size_t tails = 0, dead = 0, block_pos = 0;
+    if (!product(tails, {layers, z.tail}) || !product(dead, {layers, z.dead}) ||
+        !product(block_pos, {layers, z.block_pos})) return fail(error, "indexer byte count overflow");
+    sl.layer_range = std::make_pair(ss.layer_lo, ss.layer_hi);
+    sl.max_state_bytes = {z.gdn, ss.ple_hist ? z.ple : 0, tails, dead, block_pos};
+    const size_t kv_layers = layers + (draft ? 1 : 0);
+    sl.max_kv_bytes.assign(kv_layers, {});
+    for (size_t j = 0; j < layers; ++j) {
+        const auto& st = owned(ss, j);
+        const int64_t upto = (int64_t) std::min<uint64_t>(tokens, (uint64_t) std::max<int64_t>(st.max_cells, 0));
+        if (!conversation_kv_part_sizes(st, g, upto, true, sl.max_kv_bytes[j], error)) return false;
+    }
+    if (draft) {
+        const int64_t dupto = (int64_t) std::min<uint64_t>(tokens, (uint64_t) std::max<int64_t>(draft->max_cells, 0));
+        if (!conversation_kv_part_sizes(*draft, g, dupto, false, sl.max_kv_bytes.back(), error)) return false;
+    }
     return true;
 }
 
@@ -852,9 +940,9 @@ bool conversation_session_read_limits(SessionReadLimits& limits, const SessionSt
         const int64_t dupto = (int64_t) std::min<uint64_t>(tokens, (uint64_t) std::max<int64_t>(draft->max_cells, 0));
         if (!conversation_kv_part_sizes(*draft, g, dupto, false, l.max_kv_bytes.back(), error)) return false;
     }
-    // A single-device runtime engages an empty stage table (format v2 compares it): a file saved with later
-    // stages is refused by this session before its state arrays are read, and the closed table bounds its size.
-    l.stages = std::vector<SessionStageGeom>{};
+    // A single-device runtime bounds no later stage (stage_limits stays empty): a file saved with stage images is
+    // refused by this session, before its state arrays are read, by the closed max_stages.  (Replay wiring: the
+    // fork-era empty stage table was this same refusal under the retired split-era format.)
     l.max_stages = 0;
     limits = std::move(l);
     return true;
@@ -873,11 +961,13 @@ bool conversation_session_sizes_split(const ModelGeometry& g, const std::vector<
     return true;
 }
 
-// conversation_snapshot_sources for a layer split: `meta` records the later stages' geometry and the live
-// checkpoint's per-stage parts - each stage saves its own running state, the part carrying the parent's token
-// metadata, as the split engine's per-stage checkpoints already do (generate.cpp's on_stage_chunk capture) - while
-// chain checkpoints pass through as given (their host state and parts are already captured).  `sources` holds one
-// streamed source per owned QSA layer, the draft closing the group of the stage that owns it.
+// conversation_snapshot_sources for a layer split (#11316 staged form): `meta` carries the main-carve image and each
+// later stage as its own image under `meta.stage_images`, in stage order - its own live checkpoint (each stage saves
+// its own running state, carrying the parent's token metadata as its ids, as the split engine's per-stage capture in
+// generate.cpp already does) and its own checkpoint list (the beating chain checkpoints' k-th stage parts - the same
+// distribution conversation_checkpoints_split performs for the engine).  The staged framing has no room for stage
+// parts, so the main image's checkpoints keep only their main-carve state.  `sources` holds one streamed source per
+// owned QSA layer across all stages, the draft closing the group of the stage that owns it.
 // Park's per-stage device discipline (generate.cpp's stage capture): each stage is captured with its own carve's
 // device current and synchronized first - the copies ride that device's private stream and a pending kernel on the
 // owning card cannot leave a torn stage in the file.
@@ -898,11 +988,16 @@ bool conversation_snapshot_sources_split(SavedConversation& meta, std::vector<Se
     captured.live.ids = view.ids; captured.live.imgs = view.images;
     captured.cvec = view.cvec;
     captured.checkpoints = conversation_detail::copy_checkpoints_beating(view.checkpoints);
-    captured.stage_table.reserve(sessions.size() - 1);
-    for (size_t k = 1; k < sessions.size(); ++k)
-        captured.stage_table.push_back(SessionStageGeom{sessions[k]->layer_lo, sessions[k]->layer_hi,
-                                                        sessions[k]->qsa_alloc, sessions[k]->gdn_alloc,
-                                                        draft_of[k]});
+    captured.stage_images.reserve(sessions.size() - 1);
+    for (size_t k = 1; k < sessions.size(); ++k) {
+        SavedConversation si;
+        si.geometry = captured.geometry;
+        si.layer_lo = sessions[k]->layer_lo; si.layer_hi = sessions[k]->layer_hi;
+        si.cvec = view.cvec;
+        for (const auto& c : captured.checkpoints) si.checkpoints.push_back(c.stage_parts[k - 1]);
+        captured.stage_images.push_back(std::move(si));
+    }
+    for (auto& c : captured.checkpoints) c.stage_parts.clear();
     // The live state comes off the main device, made current and quiesced first (park's rule, main included).
     {
         const OnDevice on_main(devices[0]);
@@ -929,7 +1024,7 @@ bool conversation_snapshot_sources_split(SavedConversation& meta, std::vector<Se
         // LAST stage the cover never exists, and the part moves into the record while its copy is still landing -
         // a torn stage inside a file whose payload hash validates.  Join before the move (the same pointer).
         conversation_checkpoint_join(part.gdn.data());
-        captured.live.stage_parts.push_back(std::move(part));
+        captured.stage_images[k - 1].live = std::move(part);
     }
     // The K/V sources are lazy: their reads happen during the file write and ride each pool's own device
     // (conversation_kv_source's `device`).  Nothing was enqueued on any stage since its sync above.
@@ -945,10 +1040,11 @@ bool conversation_snapshot_sources_split(SavedConversation& meta, std::vector<Se
     return true;
 }
 
-// conversation_session_read_limits for a layer split: the main carve bounds the live state, each later stage its
-// checkpoint parts, and every stage's pools bound their K/V group positions - so session_file_read refuses a file
-// that could not restore into THIS runtime, per stage, before it allocates.  The stage table is engaged (empty for
-// one carve) and the closed `max_stages` bounds the file's table exactly as the runtime's looks.
+// conversation_session_read_limits for a layer split (#11316 staged form): stage 0 is bounded by the top-level
+// fields (its carve's live state and K/V group), each later stage by its own SessionStageLimits block - the same
+// per-stage wiring the engine assembles when it restores a staged file - so session_file_read refuses a file that
+// could not restore into THIS runtime, per stage, before it allocates.  The closed `max_stages` bounds the file's
+// stage_images count exactly as the runtime's looks.
 bool conversation_session_read_limits_split(SessionReadLimits& limits, const std::vector<const SessionState*>& sessions,
                                             const ModelGeometry& g, const std::vector<bool>& draft_of,
                                             const QsaState* draft, uint64_t max_tokens, uint64_t max_checkpoints,
@@ -959,76 +1055,52 @@ bool conversation_session_read_limits_split(SessionReadLimits& limits, const std
     for (bool b : draft_of) marked += b ? 1 : 0;
     if (marked != (draft != nullptr ? 1 : 0))
         return fail(error, "the draft layer belongs to exactly one stage when a drafter runs");
-    if (sessions[0]->max_cells < 0) return fail(error, "invalid session cells");
-    const uint64_t tokens = std::min<uint64_t>(max_tokens, (uint64_t) sessions[0]->max_cells);
-    size_t layers = 0;
-    for (size_t k = 0; k < sessions.size(); ++k) layers += owned_qsa(*sessions[k]) + (draft_of[k] ? 1 : 0);
     SessionReadLimits l = limits;   // keeps the caller's admit / progress / max_file_bytes
-    l.max_tokens = tokens;
     l.max_checkpoints = max_checkpoints;
-    l.max_kv_layers = layers;
     l.geometry = geometry_key(g);
-    l.layer_range = std::make_pair(sessions[0]->layer_lo, sessions[0]->layer_hi);
-    l.max_kv_bytes.assign(layers, {});
-    std::vector<std::array<uint64_t, 5>> stage_state;
-    stage_state.reserve(sessions.size() - 1);
-    size_t at = 0;
-    for (size_t k = 0; k < sessions.size(); ++k) {
-        const SessionState& ss = *sessions[k];
-        ConversationStateSizes z;
-        if (!conversation_session_sizes(g, ss, z, error)) return false;
-        const size_t owned_layers = owned_qsa(ss);
-        if (owned_layers && !ss.qsa_states) return fail(error, "invalid session running-state targets");
-        size_t tails = 0, dead = 0, block_pos = 0;
-        if (!product(tails, {owned_layers, z.tail}) || !product(dead, {owned_layers, z.dead}) ||
-            !product(block_pos, {owned_layers, z.block_pos})) return fail(error, "indexer byte count overflow");
-        const std::array<uint64_t, 5> state_bytes = {z.gdn, ss.ple_hist ? z.ple : 0, tails, dead, block_pos};
-        if (k == 0) l.max_state_bytes = state_bytes;
-        else stage_state.push_back(state_bytes);
-        for (size_t j = 0; j < owned_layers; ++j) {
-            const auto& st = owned(ss, j);
-            const int64_t upto = (int64_t) std::min<uint64_t>(tokens, (uint64_t) std::max<int64_t>(st.max_cells, 0));
-            if (!conversation_kv_part_sizes(st, g, upto, true, l.max_kv_bytes[at + j], error)) return false;
-        }
-        if (draft_of[k]) {
-            const int64_t dupto = (int64_t) std::min<uint64_t>(tokens, (uint64_t) std::max<int64_t>(draft->max_cells, 0));
-            if (!conversation_kv_part_sizes(*draft, g, dupto, false, l.max_kv_bytes[at + owned_layers], error)) return false;
-        }
-        at += owned_layers + (draft_of[k] ? 1 : 0);
+    SessionReadLimits::SessionStageLimits main_limits;
+    if (!conversation_stage_read_limits(main_limits, *sessions[0], g, draft_of[0] ? draft : nullptr, max_tokens, error))
+        return false;
+    l.max_tokens = read_limit_tokens(max_tokens, *sessions[0]);
+    l.max_kv_layers = main_limits.max_kv_bytes.size();   // stage 0's group: its QSA layers, then its draft
+    l.layer_range = main_limits.layer_range;
+    l.max_state_bytes = main_limits.max_state_bytes;
+    l.max_kv_bytes = std::move(main_limits.max_kv_bytes);
+    l.stage_limits.clear();
+    for (size_t k = 1; k < sessions.size(); ++k) {
+        // Each stage's token bound clamps to its own cells (the helper's rule); draft_of marks the stage whose
+        // group ends with the draft layer (only one stage can, as checked above).
+        SessionReadLimits::SessionStageLimits sl;
+        if (!conversation_stage_read_limits(sl, *sessions[k], g, draft_of[k] ? draft : nullptr, max_tokens, error))
+            return false;
+        l.stage_limits.push_back(std::move(sl));
     }
-    std::vector<SessionStageGeom> table;
-    table.reserve(sessions.size() - 1);
-    for (size_t k = 1; k < sessions.size(); ++k)
-        table.push_back(SessionStageGeom{sessions[k]->layer_lo, sessions[k]->layer_hi,
-                                         sessions[k]->qsa_alloc, sessions[k]->gdn_alloc, draft_of[k]});
-    l.stages = std::move(table);
     l.max_stages = sessions.size() - 1;
-    l.max_stage_state_bytes = std::move(stage_state);
     limits = std::move(l);
     return true;
 }
 
-// The small parts of the split validation — everything BEFORE the K/V groups: the stage table,
-// the geometry, the layer range, the draft placement, the stage-parts count, and the running-state
-// view (the live record and every checkpoint over its own carve).  The streaming restore runs this
-// over the file's small parts BEFORE the first pool write (spec §1: a malformed checkpoint fails
-// before a single pool cell is touched); the whole-image validator runs it and then the K/V groups.
+// The small parts of the split validation — everything BEFORE the K/V groups, for a staged (#11316) file: the
+// stage images' count against this runtime's later carves, the geometry, the layer ranges, the draft placement, and
+// the running-state view (the main image's live record and checkpoints over the main carve, every stage image's own
+// live record over its carve).  The streaming restore runs this over the file's small parts BEFORE the first pool
+// write (spec §1: a malformed checkpoint fails before a single pool cell is touched); the whole-image validator runs
+// it and then the K/V groups.  (Replay wiring: the fork-era stage-table comparison retired with the split-era
+// format; the stage_images count and per-stage layer ranges are its replacement, adjudicate-split-overlap-0248.)
 bool conversation_snapshot_validate_split_meta(const SavedConversation& image,
                                                const std::vector<SessionState*>& sessions,
                                                const std::vector<bool>& draft_of, const QsaState* draft,
                                                const ModelGeometry& g, std::string& error) {
     if (sessions.empty() || draft_of.size() != sessions.size())
         return fail(error, "invalid layer-split layout");
-    if (!image.stage_images.empty())
-        return fail(error, "a parked conversation restores through its stage images, not the split file form");
-    // The file's stage table must be exactly this runtime's later carves, draft placement included: an image from
-    // another split cannot restore per stage here, and is refused before any of its arrays is looked at.
-    std::vector<SessionStageGeom> table;
-    table.reserve(sessions.size() - 1);
-    for (size_t k = 1; k < sessions.size(); ++k)
-        table.push_back(SessionStageGeom{sessions[k]->layer_lo, sessions[k]->layer_hi,
-                                         sessions[k]->qsa_alloc, sessions[k]->gdn_alloc, draft_of[k]});
-    if (image.stage_table != table) return fail(error, "saved with a different layer split than this runtime's");
+    // The staged framing carries no stage parts (its checkpoint records have no room for them): a live record with
+    // parts is a chain/park form, not a staged file.
+    if (!image.live.stage_parts.empty())
+        return fail(error, "a running checkpoint's stage parts belong in the stage images, not in live.stage_parts");
+    // The file's stage images must cover exactly this runtime's later carves, in stage order: a file from another
+    // split cannot restore per stage here, and is refused before any of its arrays is looked at.
+    if (image.stage_images.size() != sessions.size() - 1)
+        return fail(error, "saved with a different number of later stages than this runtime's carves");
     if (image.geometry != geometry_key(g)) return fail(error, "incompatible runtime geometry");
     if (image.layer_lo != sessions[0]->layer_lo || image.layer_hi != sessions[0]->layer_hi)
         return fail(error, "snapshot from another session layer range");
@@ -1036,14 +1108,23 @@ bool conversation_snapshot_validate_split_meta(const SavedConversation& image,
     for (bool owns : draft_of) owned_draft += owns ? 1 : 0;
     if (owned_draft != (draft ? size_t{1} : size_t{0}))
         return fail(error, "the draft layer belongs to exactly one stage of the split");
-    if (image.live.stage_parts.size() != sessions.size() - 1)
-        return fail(error, "the running checkpoint's stage parts do not match the stage table");
-    std::vector<const SessionState*> carves(sessions.begin(), sessions.end());
+    // Stage 0 over the main carve: its checkpoints are main-carve records (the staged framing strips the parts on
+    // the way in, so exactly zero are allowed).
     const ConversationView view{image.live.ids, image.live.imgs, image.checkpoints, image.cvec};
-    if (!view_validate_split(view, carves, g, error)) return false;
+    if (!view_validate(view, *sessions[0], g, error, 0)) return false;
     if (!conversation_checkpoint_validate(image.live, *sessions[0], g, error)) return false;
-    for (size_t k = 1; k < sessions.size(); ++k)
-        if (!conversation_checkpoint_validate(image.live.stage_parts[k - 1], *sessions[k], g, error)) return false;
+    // Each later stage over its own carve: same geometry, the carve's own layer range, its own live record.  The
+    // live metadata rule the fork-era stage parts carried ("a part carries its parent's ids") survives as the stage
+    // images sharing the main image's live token/image metadata - the staged form's counterpart.
+    for (size_t k = 1; k < sessions.size(); ++k) {
+        const SavedConversation& si = image.stage_images[k - 1];
+        if (si.geometry != geometry_key(g)) return fail(error, "incompatible runtime geometry");
+        if (si.layer_lo != sessions[k]->layer_lo || si.layer_hi != sessions[k]->layer_hi)
+            return fail(error, "a stage image is from another session layer range");
+        if (si.live.ids != image.live.ids || si.live.imgs != image.live.imgs)
+            return fail(error, "a stage image's live metadata is not the main image's");
+        if (!conversation_checkpoint_validate(si.live, *sessions[k], g, error)) return false;
+    }
     return true;
 }
 
@@ -1051,20 +1132,19 @@ bool conversation_snapshot_validate_split(const SavedConversation& image, const 
                                           const std::vector<bool>& draft_of, const QsaState* draft,
                                           const ModelGeometry& g, std::string& error) {
     if (!conversation_snapshot_validate_split_meta(image, sessions, draft_of, draft, g, error)) return false;
-    // K/V groups sliced by the stage table: each stage's QSA layers over its own carve, the draft at its owner's
-    // group end - the exact order conversation_snapshot_sources_split wrote.
-    size_t total = 0;
-    for (size_t k = 0; k < sessions.size(); ++k) total += owned_qsa(*sessions[k]) + (draft_of[k] ? 1 : 0);
-    if (image.kv.size() != total) return fail(error, "invalid K/V layer count");
-    const int64_t upto = (int64_t) image.live.ids.size();
-    size_t at = 0;
-    for (size_t k = 0; k < sessions.size(); ++k) {
-        const size_t layers = owned_qsa(*sessions[k]);
+    // K/V groups arrive per image: stage 0's QSA layers on the main image, each later stage's on its own stage
+    // image, the draft at the group end of the stage that owns it - the exact order the staged writer lays them.
+    auto check_group = [&](const SavedConversation& img, const SessionState& ss, bool owns_draft) {
+        const int64_t upto = (int64_t) img.live.ids.size();
+        const size_t layers = owned_qsa(ss);
+        if (img.kv.size() != layers + (owns_draft ? 1 : 0)) return fail(error, "invalid K/V layer count");
         for (size_t j = 0; j < layers; ++j)
-            if (!conversation_kv_validate(image.kv[at + j], owned(*sessions[k], j), g, upto, true, error)) return false;
-        if (draft_of[k] && !conversation_kv_validate(image.kv[at + layers], *draft, g, upto, false, error)) return false;
-        at += layers + (draft_of[k] ? 1 : 0);
-    }
+            if (!conversation_kv_validate(img.kv[j], owned(ss, j), g, upto, true, error)) return false;
+        return !owns_draft || conversation_kv_validate(img.kv.back(), *draft, g, upto, false, error);
+    };
+    if (!check_group(image, *sessions[0], draft_of[0])) return false;
+    for (size_t k = 1; k < sessions.size(); ++k)
+        if (!check_group(image.stage_images[k - 1], *sessions[k], draft_of[k])) return false;
     return true;
 }
 
@@ -1075,25 +1155,23 @@ ConversationRestore conversation_snapshot_restore_split(const SavedConversation&
     if (devices.size() != sessions.size()) { fail(error, "invalid layer-split layout"); return ConversationRestore::invalid; }
     if (!conversation_snapshot_validate_split(image, sessions, draft_of, draft, g, error))
         return ConversationRestore::invalid;   // every stage validated: nothing transfers for a refused image
-    const int64_t upto = (int64_t) image.live.ids.size();
-    size_t at = 0;
     // The per-stage transfer, main stage first, mirroring the park stage order: each carve's own device is made
     // current and quiesced before its write (pending kernels must not still read the carve when the host state
     // overwrites it), and that stage's residency refresh kernels launch on that device (park's per-stage restore
-    // does the same with its OnDevice wraps).
+    // does the same with its OnDevice wraps).  Each stage's K/V and running state come from its own image.
     for (size_t k = 0; k < sessions.size(); ++k) {
         const OnDevice on(devices[k]);
         if (!sync(error)) return ConversationRestore::transfer_failed;
+        const SavedConversation& img = k == 0 ? image : image.stage_images[k - 1];
+        const int64_t stage_upto = (int64_t) img.live.ids.size();   // the validator made this the main image's ids
         const size_t layers = owned_qsa(*sessions[k]);
         for (size_t j = 0; j < layers; ++j)
-            if (!conversation_kv_restore(image.kv[at + j], owned(*sessions[k], j), g, upto, true, error))
+            if (!conversation_kv_restore(img.kv[j], owned(*sessions[k], j), g, stage_upto, true, error))
                 return ConversationRestore::transfer_failed;
-        if (draft_of[k] && !conversation_kv_restore(image.kv[at + layers], *draft, g, upto, false, error))
+        if (draft_of[k] && !conversation_kv_restore(img.kv.back(), *draft, g, stage_upto, false, error))
             return ConversationRestore::transfer_failed;
-        if (k == 0 ? !conversation_checkpoint_restore(image.live, *sessions[0], g, error)
-                   : !conversation_checkpoint_restore(image.live.stage_parts[k - 1], *sessions[k], g, error))
+        if (!conversation_checkpoint_restore(img.live, *sessions[k], g, error))
             return ConversationRestore::transfer_failed;
-        at += layers + (draft_of[k] ? 1 : 0);
     }
     return ConversationRestore::restored;
 }
