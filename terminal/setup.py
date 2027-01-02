@@ -9488,6 +9488,18 @@ SETUP_ENV = frozenset({"STRATA_HIPBLASLT_TUNING", "STRATA_ROCBLAS_TUNING", "STRA
 SETUP_ENV_UNSLOTH = frozenset({"STRATA_MMQ_KQ", "STRATA_HC_Q8", "STRATA_ROUTE_TAIL_SKIP"})
 # The only values setup writes for an entry that people also set by hand. STRATA_RESIDENT_PIN: setup writes "0" (ROCm, resident experts); a "1" is the person's (#6244).
 SETUP_ENV_VALUES = {"STRATA_RESIDENT_PIN": frozenset({"0"})}
+
+# The hipBLASLt tables setup picks by itself (hipblaslt_table): <arch>-hipblaslt-<version>.txt of tools/hip or of an engine's tuning/.
+_SETUP_TABLE = re.compile(r"(?:^|[\\/])(?:tools[\\/]hip|tuning)[\\/][^\\/]+-hipblaslt-\d+\.txt$")
+
+
+def _set_by_hand(key: str, value) -> bool:
+    """Is this old "env" value of an entry of setup's own one that setup never writes?"""
+    if key == "STRATA_HIPBLASLT_TUNING":               # a table of their own, or one of tools/hip that setup does not use (-rocm102, -qwen4)
+        return bool(str(value or "").strip()) and not _SETUP_TABLE.search(str(value).strip())
+    return key in SETUP_ENV_VALUES and str(value) not in SETUP_ENV_VALUES[key]
+
+
 SETUP_VISION = frozenset({"exe", "cpu_exe", "mmproj", "model", "gpu", "max_tokens", "threads"})
 
 
@@ -9527,10 +9539,10 @@ def carry_over(old: dict, cfg: dict, explicit: list[str] | None = None) -> list[
     env = {k: v for k, v in (old.get("env") or {}).items() if k not in mine and k not in (cfg.get("env") or {})} \
         if isinstance(old.get("env"), dict) else {}
     # #6244: an entry of setup's own is refreshed on every run, but only to the values setup writes; any other value was put there by the person
-    # (STRATA_RESIDENT_PIN=1, which setup never writes) and is kept over the one this run generated.
+    # (STRATA_RESIDENT_PIN=1, which setup never writes, or their own hipBLASLt table) and is kept over the one this run generated.
     if isinstance(old.get("env"), dict):
         for k, v in old["env"].items():
-            if k in mine and k in SETUP_ENV_VALUES and str(v) not in SETUP_ENV_VALUES[k]:
+            if k in mine and _set_by_hand(k, v):
                 env[k] = v
     if env:
         cfg["env"] = {**(cfg.get("env") or {}), **env}
