@@ -5102,6 +5102,9 @@ class Vision:
         """The next start is the CPU reader's (the card has no room for the GPU one): False when there is no CPU reader to use."""
         if self.fallback is None:
             return False
+        if self.gpu_unloaded:                           # #13174: the GPU reader waits for a RELOAD; left alive it would be reloaded, not replaced
+            self.close()
+            self.gpu_unloaded = False
         self.spawn, self.fallback, self.on_cpu = self.fallback, None, True
         return True
 

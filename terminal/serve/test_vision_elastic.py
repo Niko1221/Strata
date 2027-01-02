@@ -541,6 +541,56 @@ class V0247AllGpuElastic(unittest.TestCase):
         self.assertFalse(v.gpu_unloaded)
         self.assertEqual(written, ["UNLOAD\n", "RELOAD\n"])
 
+    def unloaded_in_place(self, free_mib):
+        """A service whose engine refuses to shrink (slots decode) and whose GPU reader gave its VRAM back but still runs, as after an
+        earlier picture; its RELOAD runs out of memory below 1,300 MiB.  -> (service, reader, lines written to it, readers started)."""
+        v = Vision({"exe": "gpu-reader", "mmproj": "m", "model": "t", "gpu": True, "cpu_exe": "cpu-reader", "elastic": True,
+                    "_elastic_v0247": True}, lazy=True)
+        written, started = [], []
+
+        def start_reader():
+            started.append("cpu" if v.on_cpu else "gpu")
+            v.proc = mock.Mock()
+            v.proc.poll.return_value = None
+            v.proc.stdin.write.side_effect = written.append
+            v.stopped, v.reader = False, "own"
+        v._start_reader = start_reader
+        v._readline = lambda timeout, what: ("ERR reload failed (GPU memory: out of memory)\n" if "RELOAD" in what and svc.free_vram_mib() < 1300
+                                             else "OK\n")
+        v._start()
+        self.assertTrue(v.unload_gpu())
+        written.clear()
+        tok = ByteTokenizer()
+        engine = VramEngine(tok)
+        engine.loaded = True
+        engine.vram = mock.Mock(side_effect=ValueError("VRAM: not while batch slots are decoding"))
+        svc = Service(engine, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"), vision=v)
+        svc.free_vram_mib = lambda: free_mib
+        return svc, v, written, started
+
+    def test_no_room_while_slots_decode_replaces_the_unloaded_gpu_reader(self):
+        """#13174: the picture goes to the CPU reader; the GPU reader of the earlier picture is ended, not asked for a RELOAD it has no room for."""
+        svc, v, written, started = self.unloaded_in_place(free_mib=547)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            svc._vision_up()                                # was a 503: "vision RELOAD failed: ... out of memory"
+        self.assertIn("this picture is read on the CPU", out.getvalue())
+        self.assertNotIn("RELOAD\n", written)
+        self.assertEqual(started, ["gpu", "cpu"])
+        self.assertTrue(v.alive() and v.on_cpu)
+        svc._vision_post_encode()                           # the CPU reader goes after its picture, and the next one tries the card again
+        self.assertFalse(v.alive() or v.on_cpu)
+        svc.free_vram_mib = lambda: 5000
+        svc._vision_up()
+        self.assertEqual(started, ["gpu", "cpu", "gpu"])
+
+    def test_room_enough_while_slots_decode_still_reloads_the_gpu_reader(self):
+        svc, v, written, started = self.unloaded_in_place(free_mib=5000)
+        svc._vision_up()
+        self.assertEqual(written, ["RELOAD\n"])
+        self.assertEqual(started, ["gpu"])
+        self.assertFalse(v.on_cpu or v.gpu_unloaded)
+
     def test_immediate_post_encode_reclaim_and_warm_keep_gate(self):
         d = tempfile.mkdtemp()
         tok = ByteTokenizer()
