@@ -810,6 +810,9 @@ void* ExpertCache::borrow_banked_region(int64_t first_slot, uint64_t need_bytes,
             } else {
                 (void) cudaGetLastError();
                 slabs_[(size_t) k] = nullptr;
+                live_slabs_ = k;
+                live_slots_ = k > 0 ? slab_end_slot_[(size_t) (k - 1)] : 0;
+                break;
             }
         }
         ++layout_epoch_;
