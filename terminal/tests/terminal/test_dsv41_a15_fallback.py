@@ -4,7 +4,7 @@ strip_draft_args() treated any `--engram` argv as Hy4.1-Flash, appended `--draft
 (unsupported by strata-dsv41, exit 2), and kept DSpark flags. strata-dsv41 carries
 `--engram` and `--dspark-gguf`/`--dspark`, so it must be recognized from its executable
 name (POSIX or Windows paths) or `--dspark*` flags, its DSpark flags stripped in spaced
-and `=` forms, `--engram` kept, and no flags appended; Hy4.1-Flash stays unchanged.
+and `=` forms, `--engram` kept, and automatic DSpark loading disabled on known DeepSeek executables; Hy4.1-Flash stays unchanged.
 """
 from __future__ import annotations
 
@@ -30,6 +30,15 @@ DSV41_ARGV = [
 
 
 class TestA15Dsv41Fallback(unittest.TestCase):
+    def test_cautious_restart_disables_automatic_dspark_loading(self):
+        for exe in (DSV41_EXE, r"C:\Program Files\Strata\strata-ds4.exe"):
+            for draft in ([], ["--dspark", "none"], ["--dspark-gguf=d.gguf"], ["--dspark"]):
+                with self.subTest(exe=exe, draft=draft):
+                    keep = ["--engram", "e.gguf", "--parallel", "8"]
+                    out = server.strip_draft_args(draft + keep, exe=exe)
+                    self.assertEqual(out, keep + ["--dspark", "none"])
+                    self.assertEqual(server.strip_draft_args(out, exe=exe), out)
+
     def test_dsv41_with_exe_strips_dspark_keeps_engram_and_no_draft(self):
         out = server.strip_draft_args(DSV41_ARGV, exe=DSV41_EXE, backend="cuda", hy4_flash=False)
         self.assertNotIn("--draft", out)
@@ -63,6 +72,8 @@ class TestA15Dsv41Fallback(unittest.TestCase):
             "--parallel", "8",
         ]
         out = server.strip_draft_args(args, exe=DSV41_EXE)
+        self.assertEqual(out[-2:], ["--dspark", "none"])
+        out = out[:-2]
         self.assertNotIn("--draft", out)
         self.assertNotIn("--spec", out)
         for gone in ("--dspark", "--dspark-gguf", "/models/d1.gguf", "/models/d2.gguf",
@@ -107,7 +118,8 @@ class TestA15Dsv41Fallback(unittest.TestCase):
                 out = server.strip_draft_args(args + ["--dspark=off"], exe=exe)
                 self.assertNotIn("--draft", out)
                 self.assertNotIn("--spec", out)
-                self.assertNotIn("--dspark", out)
+                self.assertEqual(out[-2:], ["--dspark", "none"])
+                self.assertNotIn("--dspark", out[:-2])
                 self.assertIn("--engram", out)
                 self.assertIn("/models/e.gguf", out)
 

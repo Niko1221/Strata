@@ -661,7 +661,8 @@ def strip_draft_args(args: list[str], *, exe: str | None = None, backend: str | 
       `--draft`, `--draft-model`, `--draft-max`, `--draft-window`, `--draft-tokens`, and passes `--draft off` (prevents
       rediscovery of orphaned DFly model).
     - Other dedicated engines (`ling32`, `nemochonk`, `muse`, `dsv41`, `inkling`): strips draft flags and appends no
-      unknown flags. `strata-dsv41` (`strata-dsv41`/`strata-ds4` exe or `--dspark*` argv) always strips `--dspark-gguf`
+      unknown flags. Known DeepSeek executables get `--dspark none` to prevent automatic loading.
+      DeepSeek (`strata-dsv41`/`strata-ds4` exe or `--dspark*` argv) always strips `--dspark-gguf`
       / `--dspark` (both spaced and `=` forms), keeps `--engram`, and never adds `--draft` (dsv41 rejects it with exit 2).
     """
     raw = [str(a) for a in (args or ())]
@@ -693,9 +694,12 @@ def strip_draft_args(args: list[str], *, exe: str | None = None, backend: str | 
         out.append(tok)
         i += 1
     base = str(exe or "").replace("\\", "/").rsplit("/", 1)[-1].lower()
+    # Omitting the policy restores auto loading. Inkling also takes --dspark (a path),
+    # so only emit the DeepSeek policy for a recognized executable.
+    if dsv41_kind.is_dsv41_exe(exe) or base.startswith("strata-ds4"):
+        return out + ["--dspark", "none"]
     is_dsv41 = bool(
-        (exe and dsv41_kind.is_dsv41_exe(exe))
-        or "dsv41" in base
+        "dsv41" in base
         or "ds4" in base
         or any(tok.startswith("--dspark") for tok in raw)
     )
