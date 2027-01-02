@@ -376,6 +376,33 @@ class JsonAndInklingHoldAndMinFloor(unittest.TestCase):
         with self.assertRaises(ContextOverflow):
             svc.prepare(big_msg, None, {}, 4096, req={"strata_min_completion_tokens": 2048})
 
+    def test_nemochonk_retry_uses_native_turn_tokens_and_literal_example(self):
+        from serve import frontend
+        from serve.test_nemochonk_serve_hold import NemochonkHoldTokenizer, TEMPLATE
+
+        tok = NemochonkHoldTokenizer()
+        eng = MockEngine(tok, "unused")
+        eng.nemochonk_engine = True
+        bad = '[TOOL_CALLS]reed[ARGS]{"file_path":"a"}'
+        good = '[TOOL_CALLS]read[ARGS]{"file_path":"a"}'
+        eng.scripts = [tok.encode(text + "</s>", parse_special=True) for text in (bad, good)]
+        svc = Service(eng, tok, ChatTemplate(TEMPLATE))
+        self.addCleanup(frontend.use_family, frontend._FAMILY)
+        svc.set_family("nemochonk")
+        ids, thinking, limit = svc.prepare([{"role": "user", "content": "Read a"}], TOOLS,
+                                          {"reasoning_effort": "none"}, max_new=2048)
+        events = list(svc.run(ids, thinking, TOOLS, limit, {}, cancel=mock.MagicMock(is_set=lambda: False),
+                              declared_only=True))
+        self.assertEqual([e.call.name for k, e in events if k == "event" and e.kind == "tool_call"], ["read"])
+        self.assertEqual(eng.turns, 2)
+        retry = eng.last_prompt[len(ids):]
+        self.assertTrue(tok.decode(retry).startswith(bad + "</s>[INST][Strata server]"))
+        self.assertTrue(tok.decode(retry).endswith("[/INST][THINK][/THINK]"))
+        # The example inside the user note must not start another control-token call.
+        self.assertIn("[TOOL_CALLS]TOOL_NAME[ARGS]", tok.decode(retry))
+        self.assertEqual([t for t in retry if t >= 256],
+                         tok.encode("[TOOL_CALLS][ARGS]</s>[INST][/INST][THINK][/THINK]", parse_special=True))
+
     def test_qwen4_family_arms_tool_markup_hold(self):
         tok = ByteTokenizer()
         bad = "Let me check.\n<tool_call>\n<function=psh>\n<parameter=command>ls</parameter>\n</function>\n</tool_call>"
