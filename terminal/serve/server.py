@@ -1431,7 +1431,7 @@ class StrataEngine:
         if log:                                          # #779: when an engine started (a crash report has the time)
             try:
                 self.log.write(f"[strata] {time.strftime('%Y-%m-%d %H:%M:%S')} engine started: {exe} --serve "
-                               f"{' '.join(args)}\n")
+                               f"{' '.join(redact_secret_argv(args))}\n")
                 self.log.flush()
             except OSError:
                 pass
@@ -6776,6 +6776,81 @@ class RawCompletionParser:
         return []
 
 
+_SECRET_SWITCH_SEGMENTS = {"secret", "password", "passwd", "credential", "credentials", "bearer", "apikey", "auth"}
+_TOKEN_QUALIFIERS = {"api", "auth", "access", "bearer", "hf", "session", "refresh", "secret", "telemetry", "owner", "client", "signing"}
+
+
+def _is_secret_switch(name: str) -> bool:
+    """True when a switch/env name (e.g. --api-key, STRATA_API_KEY, --telemetry-key) names a secret value.
+
+    Segment-based so non-secret Strata flags (--max-tokens, --draft-tokens, --tokenizer, --tail-role-token,
+    --turn-token, --draft-costs-key, boolean --no-api-key) keep their values visible."""
+    word = str(name or "").strip().split("=", 1)[0].lstrip("-").lower()
+    parts = [p for p in re.split(r"[-_]+", word) if p]
+    if not parts or parts[0] == "no":
+        return False
+    if any(p in _SECRET_SWITCH_SEGMENTS for p in parts):
+        return True
+    if "key" in parts and "costs" not in parts:
+        return True
+    if "token" in parts and (len(parts) == 1 or any(p in _TOKEN_QUALIFIERS for p in parts)):
+        return True
+    return False
+
+
+def redact_secret_argv(args) -> list[str]:
+    """Redact secret flag/token values (`--api-key`, `--telemetry-key`, Bearer tokens) to '[REDACTED]',
+    in both `--flag VALUE` and `--flag=VALUE` forms; non-secret flags stay visible."""
+    raw = [str(a) for a in (args or ())]
+    out: list[str] = []
+    i = 0
+    while i < len(raw):
+        tok = raw[i]
+        low = tok.lower()
+        if tok.startswith("-") and _is_secret_switch(tok.split("=", 1)[0]):
+            if "=" in tok:
+                out.append(tok.split("=", 1)[0] + "=[REDACTED]")
+                i += 1
+            else:
+                out.append(tok)
+                if i + 1 < len(raw) and not raw[i + 1].startswith("--"):
+                    out.append("[REDACTED]")
+                    i += 2
+                else:
+                    i += 1
+            continue
+        if low == "bearer" and i + 1 < len(raw):
+            out.append(tok)
+            out.append("[REDACTED]")
+            i += 2
+            continue
+        if "bearer " in low:
+            out.append(re.sub(r"(?i)\bbearer\s+\S+", "[REDACTED]", tok))
+            i += 1
+            continue
+        out.append(tok)
+        i += 1
+    return out
+
+
+def redacted_switches(args, env_map: dict | None) -> str:
+    """Engine-death `switches` string: STRATA_ env switches first (never clipped by long argv), then
+    redacted args; values are truncated to 480 chars."""
+    tokens = redact_secret_argv(args)
+    env_parts: list[str] = []
+    for k, v in sorted((env_map or {}).items()):
+        key = str(k)
+        if not key.startswith("STRATA_"):
+            continue
+        env_parts.append(f"{key}={('[REDACTED]' if _is_secret_switch(key) else str(v))}")
+    parts = []
+    if env_parts:
+        parts.append(" ".join(env_parts))
+    if tokens:
+        parts.append(" ".join(tokens))
+    return " ".join(parts)[:480]
+
+
 class Service:
     def __init__(self, engine: Engine, tokenizer, template: ChatTemplate, model_name: str = "qwen3.8-flash-next",
                  vision: Vision | None = None, sampling_defaults: dict | None = None,
@@ -7853,7 +7928,8 @@ class Service:
         spawn = getattr(eng, "spawn", None)
         env_idx = _spawn_env_index(spawn) if isinstance(spawn, tuple) else -1
         env_map = spawn[env_idx] if env_idx >= 0 and isinstance(spawn[env_idx], dict) else {}
-        switches = " ".join(f"{k}={v}" for k, v in sorted(env_map.items()) if k.startswith("STRATA_"))[:240]
+        spawn_args = spawn[1] if isinstance(spawn, tuple) and len(spawn) > 1 and isinstance(spawn[1], (list, tuple)) else []
+        switches = redacted_switches(spawn_args, env_map)
         launcher_archs = getattr(self, "_launcher_archs", None) or ()
         record = {
             "engine": info.get("version") or getattr(eng, "exe", None) or "unknown",
