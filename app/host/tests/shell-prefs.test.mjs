@@ -11,7 +11,16 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import net from 'node:net';
 import { fileURLToPath } from 'node:url';
-import { readShellPrefs, writeShellPrefs, validWindowDrawing, WINDOW_DRAWING_MODES } from '../server/shell-prefs.mjs';
+import { shellPrefsFile, readShellPrefs, writeShellPrefs, validWindowDrawing, WINDOW_DRAWING_MODES } from '../server/shell-prefs.mjs';
+
+test('shell preferences follow relocated components before the desktop override', () => {
+  const env = { STRATA_DESKTOP_DATA_DIR: 'desktop' };
+  assert.equal(shellPrefsFile({ env }), join('desktop', 'shell-prefs.json'));
+  env.STRATA_COMPONENTS_DIR = 'custom/components/';
+  assert.equal(shellPrefsFile({ env }), join('custom', 'shell-prefs.json'));
+  env.STRATA_COMPONENTS_DIR = '';
+  assert.equal(shellPrefsFile({ env }), join('desktop', 'shell-prefs.json'));
+});
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const delay = ms => new Promise(r => setTimeout(r, ms));
