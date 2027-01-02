@@ -34,8 +34,9 @@ void run(const char* name, int type, int ni, int no, const void* wa, const void*
     const auto ws = strata::hy4_flash::own::mmvq_weight_bytes(type, ni, no);
     constexpr int experts = 16, k = 4;
     Device w(ws * experts), w2(ws * experts);
-    ck(cudaMemcpy(w.p, wa, ws * experts, cudaMemcpyHostToDevice));
-    if (wb) ck(cudaMemcpy(w2.p, wb, ws * experts, cudaMemcpyHostToDevice));
+    // The nonblocking test stream does not wait for uploads on the default stream.
+    ck(cudaMemcpyAsync(w.p, wa, ws * experts, cudaMemcpyHostToDevice, stream));
+    if (wb) ck(cudaMemcpyAsync(w2.p, wb, ws * experts, cudaMemcpyHostToDevice, stream));
     std::mt19937 rng(95317);
     std::uniform_real_distribution<float> dist(-2.f, 2.f);
     for (int width = 1; width <= 4; ++width) for (int shared : {0, 2, 4}) {
@@ -48,8 +49,8 @@ void run(const char* name, int type, int ni, int no, const void* wa, const void*
         for (float& v : inputs) v = dist(rng);
         const auto xs = strata::hy4_flash::own::act_size(ni, 1), bytes = std::size_t(no) * groups * 4;
         Device in(inputs.size() * 4), q(xs * groups), di(groups * 4), out(bytes), out2(bytes), ref(bytes), ref2(bytes);
-        ck(cudaMemcpy(in.p, inputs.data(), inputs.size() * 4, cudaMemcpyHostToDevice));
-        ck(cudaMemcpy(di.p, ids.data(), groups * 4, cudaMemcpyHostToDevice));
+        ck(cudaMemcpyAsync(in.p, inputs.data(), inputs.size() * 4, cudaMemcpyHostToDevice, stream));
+        ck(cudaMemcpyAsync(di.p, ids.data(), groups * 4, cudaMemcpyHostToDevice, stream));
         strata::hy4_flash::own::quantize_act(in.as<float>(), q.p, ni, groups, stream);
         auto oracle = [&] {
             for (int g = 0; g < groups; ++g) {
@@ -82,7 +83,7 @@ void run(const char* name, int type, int ni, int no, const void* wa, const void*
         ck(cudaGraphDestroy(graph));
         for (auto& id : ids) id = experts - 1 - id;
         std::sort(ids.begin(), ids.end());
-        ck(cudaMemcpy(di.p, ids.data(), groups * 4, cudaMemcpyHostToDevice));
+        ck(cudaMemcpyAsync(di.p, ids.data(), groups * 4, cudaMemcpyHostToDevice, stream));
         oracle(); ck(cudaGraphLaunch(exec, stream)); ck(cudaStreamSynchronize(stream)); check();
         ck(cudaGraphExecDestroy(exec));
         std::printf("PASS %s width=%d shared=%d%% eager+graph\n", name, width, shared * 25);
