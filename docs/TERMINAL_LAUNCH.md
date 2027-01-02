@@ -114,6 +114,8 @@ strata launch --show-key
 | `--plan` | Show what would happen and exit. It lists the model, context, picture setting and what would download (0 when everything is here). |
 | `--feed URL\|DIR` | The signed update feed. Default: `STRATA_UPDATE_FEED` or the project's. |
 | `--output human\|json` | Output format. |
+| `--progress` | With `--output json`, send live progress to stderr. Stdout still contains one final JSON object. |
+| `--reasoning-loop-recovery false\|stop\|recover` | Set the server's loop handling before launch. Omit to keep the configured behavior. Changing it on an existing launch requires a restart. |
 | `--status`, `--stop`, `--show-key` | Show, stop, or print the key of the running launch (add `--preset NAME` to pick one). |
 
 For updates, `strata update --want-shape SHAPE` installs or updates a specific model-shape engine (`q4_lite`, `nemochonk`, `hy4`, `dsv41`, `glimmer`, `ling32`, `inkling2`), and setting `STRATA_DELTA_UPDATE=1` opts into byte-range delta updates for pinned GGUF files.

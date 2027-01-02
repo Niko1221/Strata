@@ -31,6 +31,21 @@ class SecondLaunchTests(unittest.TestCase):
         return [{"profile": "launch-" + (name or r.name), "name": name or r.name, "port": port,
                  "choices": r.choices() if choices is None else choices}]
 
+    def test_recovery_change_requires_restart(self):
+        r = self.runner()
+        self.assertNotIn("reasoning_loop_recovery", r.choices())
+        r.s.reasoning_loop_recovery = "stop"
+        rows = self.row(r)
+        with mock.patch.object(Runner, "serving_launches", return_value=rows), mock.patch.object(Runner, "engine_alive", return_value=True):
+            self.assertTrue(r.check_serving().reused)
+            r.s.reasoning_loop_recovery = "false"
+            with self.assertRaises(LaunchError) as exc:
+                r.check_serving()
+            self.assertEqual(exc.exception.code, 6)
+            r.restart = True
+            self.assertIsNone(r.check_serving())
+            self.assertEqual(r._stop_own, r.profile)
+
     def test_same_choices_reuse_the_running_server(self):
         r = self.runner()
         rows = self.row(r)
