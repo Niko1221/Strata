@@ -121,6 +121,8 @@ public:
         auto& s=p.spec;
         s.lookup_skip=number("STRATA_DF2_LOOKUP_SKIP");
         s.shadow_skip=number("STRATA_DF2_SHADOW_SKIP");
+        s.mtp_skip=number("STRATA_MTP_LOOKUP_SKIP").value_or(0);
+        s.mtp_skip_full=number("STRATA_MTP_LOOKUP_SKIP_FULL").value_or(0);
         if(lookup("STRATA_DRAFT_COPY"))s.copy=flag("STRATA_DRAFT_COPY");
         s.confidence=spec::parse_mtp_tau(lookup("STRATA_MTP_CONF_TAU"));
         s.stochastic=spec::parse_mtp_tau(lookup("STRATA_MTP_STOCH_TAU"));
