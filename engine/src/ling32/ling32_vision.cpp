@@ -547,9 +547,10 @@ L32V_AVX2 void pack_panel_avx2(const WSrc& W, int n0, int nc, int K, float* pane
     }
 }
 
+// Operand order (x second) preserves NaN through x86 vmaxps/vminps.
 L32V_AVX2 inline __m256 exp256_ps(__m256 x) {
     const __m256 x_lo = _mm256_set1_ps(-87.33654475f), x_hi = _mm256_set1_ps(88.0f);
-    const __m256 xc = _mm256_min_ps(_mm256_max_ps(x, x_lo), x_hi);
+    const __m256 xc = _mm256_min_ps(x_hi, _mm256_max_ps(x_lo, x));
     const __m256 kf = _mm256_round_ps(_mm256_mul_ps(xc, _mm256_set1_ps(1.44269504088896341f)), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
     __m256 r = _mm256_fnmadd_ps(kf, _mm256_set1_ps(0.693359375f), xc);
     r = _mm256_fnmadd_ps(kf, _mm256_set1_ps(-2.12194440e-4f), r);
