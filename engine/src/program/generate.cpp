@@ -1761,7 +1761,8 @@ struct Options {
     /// --conversation-spill-persist: the tier's folder is `<root>/fp-<model fingerprint>` and its entries survive a restart (a reboot): at
     /// start those of the current model and settings are adopted and indexed, the folders of other fingerprints are removed.  No time
     /// limit: an entry goes when the size cap needs room (least recently used first) or when a longer spill of the same conversation
-    /// replaces it.  Off by default (a per-process folder, removed at the end).
+    /// replaces it.  Off by default (a per-process folder, removed at the end).  A layer split's conversations are kept too (one
+    /// file with every stage).
     bool conversation_spill_persist = false;
     /// --conversation-spill-idle-s N (with --conversation-spill-persist): after N seconds without a request the live
     /// conversation and then the parked ones the SSD tier lacks are written (one per wait), so a restart finds them; a graceful
@@ -22144,9 +22145,8 @@ int main(int argc, char** argv) {
         // The conversation cache's SSD tier (P2 of the cache admission design; conversation_spill.hpp).  A parked conversation the
         // RAM tier evicts (its byte budget, its slot count, the RAM gate) or a captured one the RAM floor refuses is written as a
         // session file into this process's own folder under the data folder, instead of being dropped; a later request whose
-        // prompt it serves best reads it back.  Only on pressure: a park that fits in RAM never touches the disk.  A single-stage
-        // serve only (a layer split's stage images are not written).  The file format, its identity and its read limits are the
-        // session SAVE / RESTORE's.
+        // prompt it serves best reads it back.  Only on pressure: a park that fits in RAM never touches the disk.  A layer split's
+        // conversation is one file with every stage.  The file format, its identity and its read limits are the session SAVE / RESTORE's.
         strata::core::ConversationSpill spill;
         std::optional<strata::core::SessionFileIdentity> spill_id;
         strata::core::SpillCost spill_cost;   // only conversations whose re-read costs more than the disk round trip go there
@@ -22154,9 +22154,9 @@ int main(int argc, char** argv) {
         // even when RAM conversation cache budget is 0 so large chats still spill directly to SSD instead of being dropped.
         if ((conversations.enabled() || o.prompt_cache > 0) &&
 #ifdef STRATA_Q4_TP2
-            stages.empty() && !tp2_active && o.conversation_spill_mib != 0) {
+            !tp2_active && o.conversation_spill_mib != 0) {
 #else
-            stages.empty() && o.conversation_spill_mib != 0) {
+            o.conversation_spill_mib != 0) {
 #endif
             std::filesystem::path root;
             if (!o.conversation_spill_dir.empty()) {
@@ -22208,10 +22208,10 @@ int main(int argc, char** argv) {
             }
         }
         std::mutex spill_cost_mu;   // (the background writer measures writes while the serve loop asks the rule)
-        // On the serve thread: whether `img` goes to the SSD tier at all - the tier is on, one stage, the cost rule says it pays -
+        // On the serve thread: whether `img` goes to the SSD tier at all - the tier is on, the cost rule says it pays -
         // and the model's identity is known (it is fingerprinted once, here, never on the writer thread).
         auto spill_ready = [&](const strata::core::SavedConversation& img, const char* why) -> bool {
-            if (!spill.enabled() || !img.stage_images.empty()) return false;
+            if (!spill.enabled()) return false;
             const int64_t tokens = (int64_t) img.live.ids.size();
             const uint64_t bytes = (uint64_t) img.bytes();
             {
@@ -33343,7 +33343,7 @@ int main(int argc, char** argv) {
             strata::core::ConversationCache::Match taken = parked;   // the match whose image is restored: RAM's, or the SSD tier's
             // 2c: a conversation the background writer still holds is still in RAM: when it serves this prompt best it is taken
             // back as it is (waiting for the one write in flight, if it is that one) and its SSD copy dropped - no read.
-            if (spill_writer && stages.empty()) {
+            if (spill_writer) {
                 const int64_t floor_tokens = std::max({resume, slot_tokens, parked.tokens});
                 int64_t held = 0;
                 spill_writer->for_each_held([&](const strata::core::SavedConversation& s) {
@@ -33420,7 +33420,7 @@ int main(int argc, char** argv) {
 #else
             spill_reclaim();   // what the writer finished meanwhile is on the SSD tier: its RAM goes back before this request parks
 #endif
-            if (!from_ssd && spill.enabled() && spill.size() > 0 && stages.empty()) {
+            if (!from_ssd && spill.enabled() && spill.size() > 0) {
 #ifdef STRATA_WITH_LOOP
                 const auto sp = spill.best(ids, req_imgs, want_cvec, want_loop_key);
 #else
@@ -33539,7 +33539,16 @@ int main(int argc, char** argv) {
                             strata::core::progress_beat();
                         };
                         bool ram_short = false;
-                        if (strata::core::conversation_session_read_limits(limits, active_ss(0), g, use_mtp ? &active_mtp().kv_state() : nullptr,
+                        // a layer split's later stages: each bounded by its own layers, as in the session RESTORE
+                        limits.max_stages = stages.size();
+                        limits.stage_limits.resize(stages.size());
+                        bool bounded = true;
+                        for (size_t k = 0; bounded && k < stages.size(); ++k)
+                            bounded = strata::core::conversation_stage_read_limits(
+                                limits.stage_limits[k], stages[k]->ss, g,
+                                draft_stage_kv(k, stages.size(), mtp_first, use_mtp, active_mtp().kv_state()),
+                                (uint64_t) o.max_context, why);
+                        if (bounded && strata::core::conversation_session_read_limits(limits, active_ss(0), g, use_mtp ? &active_mtp().kv_state() : nullptr,
                                 (uint64_t) o.max_context, (uint64_t) std::max(o.prompt_cache, 1), why) &&
                             spill.take_serial(sp.serial, *spill_id, limits, image, why, &ram_short)) {
 #if defined(STRATA_Q4_LITE)
