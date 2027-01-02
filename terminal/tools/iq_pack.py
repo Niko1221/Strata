@@ -292,10 +292,11 @@ MERGED_DIRECT_SUFFIXES = (
 )
 
 
-def _skip_direct_native(name: str) -> bool:
+def _skip_direct_native(name: str, mtp_block: int = 40) -> bool:
     """C4 (#11090): tensors skipped from dense.bin when indexing an original unsplit Qwen4 GGUF directly
-    (the CUDA/HIP/SYCL loader splits merged tensors on load; blk.40 is the optional MTP draft block)."""
-    return name.startswith("blk.40.") or name.endswith(MERGED_DIRECT_SUFFIXES)
+    (the CUDA/HIP/SYCL loader splits merged tensors on load; blk.<mtp_block> is the optional MTP draft block:
+    40 for Qwen4-35B-A3B, 48 for Agnes 3.1 Flash, whose blk.40 is a trunk layer)."""
+    return name.startswith("blk.%d." % mtp_block) or name.endswith(MERGED_DIRECT_SUFFIXES)
 
 
 def index_standalone(src, out, model: Model, compat_bf16: bool = False, *, direct_native: bool = False) -> int:
@@ -305,11 +306,14 @@ def index_standalone(src, out, model: Model, compat_bf16: bool = False, *, direc
         print("this GGUF uses llama.cpp's merged tensors (attn_qkv_gate / ssm_beta_alpha / hc_*_down_inject); "
               "write the trunk view with terminal/tools/qwen4_split_gguf.py and pack that file")
         return 1
+    meta = model.files[0].metadata
+    n_mtp = int(meta.get("qwen4exp.nextn_predict_layers", 0) or 0)
+    mtp_block = int(meta["qwen4exp.block_count"]) - n_mtp if n_mtp > 0 else 40
     todo, problems = [], []
     for name, (g, t, mm, p) in model.where.items():
         if is_expert(t.name) or t.name in NOT_IN_PACK:
             continue
-        if direct_native and _skip_direct_native(t.name):
+        if direct_native and _skip_direct_native(t.name, mtp_block):
             continue
         if len(t.shape) > 3:
             print("tensor %s has %d dimensions; the index holds three" % (t.name, len(t.shape)))
@@ -700,7 +704,7 @@ def main() -> int:
                          "(rounds weights; leaves experts and the PLE table unchanged)")
     ap.add_argument("--direct-native", action="store_true",
                     help="index an original unsplit Qwen4 GGUF directly without a separate trunk copy "
-                         "(skips merged tensors the engine splits on load and blk.40 MTP tensors)")
+                         "(skips merged tensors the engine splits on load and the MTP block)")
     ap.add_argument("--experts-bin", action="store_true",
                     help="also write experts.bin (the engine otherwise reads the experts from the GGUF itself)")
     a = ap.parse_args()

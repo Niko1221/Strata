@@ -7626,9 +7626,11 @@ int main(int argc, char** argv) {
         spec.settings = {kv_settings.data(), kv_settings.size()};
         spec.provider = active_provider ? &*active_provider : nullptr;
         const bool is_qwen4_geo = kv_geometry.n_embd == 2048 && kv_geometry.n_ff == 512 &&
-                                  kv_geometry.n_layers == 40 && kv_geometry.n_expert == 256;
+                                  (kv_geometry.n_layers == 40 || kv_geometry.n_layers == 48) && kv_geometry.n_expert == 256;
         if (is_qwen4_geo) {
             spec.model = strata::models::qwen4::kDescriptor;
+            // Agnes 3.1 Flash: the same layers, 48 of them
+            spec.model.moe.num_layers = spec.model.moe.moe_layers = spec.model.virtual_visits = (int) kv_geometry.n_layers;
         }
         spec.contract = contract;
         spec.scheduler = bcfg;
@@ -26282,7 +26284,7 @@ int main(int argc, char** argv) {
                 }
 #endif
                 stsum.pool_cores = pool.workers();
-                stsum.file_has_draft_layer = (!o.mtp.empty() || !o.draft_model.empty() || wt.find("blk.40.ffn_gate_inp.weight") != nullptr);
+                stsum.file_has_draft_layer = (!o.mtp.empty() || !o.draft_model.empty() || wt.find("blk." + std::to_string(g.n_layers) + ".ffn_gate_inp.weight") != nullptr);
                 std::fprintf(stderr, "%s\n", strata::program::telemetry::format_start_summary(stsum).c_str());
                 for (const std::string& warn : strata::program::telemetry::start_warnings(stsum))
                     std::fprintf(stderr, "%s\n", warn.c_str());

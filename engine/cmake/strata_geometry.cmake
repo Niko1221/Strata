@@ -33,17 +33,24 @@ elseif(NOT STRATA_GEOMETRY STREQUAL "flash_next")
   set(_strata_geo_label "${STRATA_GEOMETRY}")
 endif()
 
-# Qwen4-35B-A3B geometry fence (STRATA_Q4_LITE=1): defined ONLY when STRATA_GEOMETRY=q4_lite (and not
+# The Qwen4-35B-A3B row widths: q4_lite (40 layers) and agnes31 (Agnes 3.1 Flash, 48 layers).  The two differ in the
+# layer count only, so both compile the same sources and definitions below.
+set(STRATA_QWEN4_35B_SHAPE OFF)
+if(NOT STRATA_GEOMETRY_FILE AND (STRATA_GEOMETRY STREQUAL "q4_lite" OR STRATA_GEOMETRY STREQUAL "agnes31"))
+  set(STRATA_QWEN4_35B_SHAPE ON)
+endif()
+
+# Qwen4-35B-A3B geometry fence (STRATA_Q4_LITE=1): defined ONLY for the two shapes above (and not
 # STRATA_GEOMETRY_FILE), so mature STRATA_GEOMETRY=flash_next (Qwen3.8-Flash-Next) compiles identically to v0.2.46
 # with zero functional changes when shared core/program/prefill/CUDA files carry Qwen4 v0.2.47+ paths.
-if(NOT STRATA_GEOMETRY_FILE AND STRATA_GEOMETRY STREQUAL "q4_lite")
+if(STRATA_QWEN4_35B_SHAPE)
   add_compile_definitions(STRATA_Q4_LITE=1)
 endif()
 
 # The looped-core adapter (--loop-adapter, the owner's Qwen4-35B-A3B-Loop.safetensors, community #7673) is compiled into the q4_lite shape only:
 # every other build (Flash-Next, Qwen3.6, Ling, Hy4, Inkling, SYCL ...) compiles the text it had before the adapter (STRATA_WITH_LOOP undefined).
 set(STRATA_WITH_LOOP_BUILD OFF)
-if(NOT STRATA_GEOMETRY_FILE AND STRATA_GEOMETRY STREQUAL "q4_lite")
+if(STRATA_QWEN4_35B_SHAPE)
   set(STRATA_WITH_LOOP_BUILD ON)
   add_compile_definitions(STRATA_WITH_LOOP=1)
   message(STATUS "strata: looped-core adapter compiled in (STRATA_WITH_LOOP)")
@@ -55,13 +62,13 @@ endif()
 # RX 6700 XT with STRATA_RDNA23=1), and the compile-time-only 2048-wide reads (native_bf16.cu, verify_kernels.cu) ask it through their `fast` bits, so
 # every other AMD card runs the text a build without the macro ran (0.1.75.1).  Metal / SYCL / CPU-only q4_lite builds keep it off
 # (native_router.cu is CUDA/HIP-only: a Metal q4_lite build with the macro on failed to link, found by the final pass on 507f1b34b2).
-if(NOT STRATA_GEOMETRY_FILE AND STRATA_GEOMETRY STREQUAL "q4_lite" AND (STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP))
+if(STRATA_QWEN4_35B_SHAPE AND (STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP))
   add_compile_definitions(STRATA_Q4_OPT=1)
 endif()
 # SpecMoEOff++ PLE batch reads (PleTable::issue_batch_raw / collect_batch_raw, the 256-row stack path of PleReader::issue): the q4_lite shape only,
 # on every backend.  Every other build (Flash-Next, Hy4-Flash GGUF, Ling, Inkling ...) compiles ngram.cpp, ngram.hpp and ple_reader.cpp as they were
 # before (STRATA_Q4_PLE_BATCH_BUILD undefined: PleReader keeps its 64-row stack path).
-if(NOT STRATA_GEOMETRY_FILE AND STRATA_GEOMETRY STREQUAL "q4_lite")
+if(STRATA_QWEN4_35B_SHAPE)
   add_compile_definitions(STRATA_Q4_PLE_BATCH_BUILD=1)
 endif()
 # Strix Halo (owner/gpu-strixhalo-q4): -DSTRATA_HALO_Q4_BUILD=ON lets q4_opt_enabled() ask the Strix Halo switch (include/strata/core/halo_q4.hpp) on a HIP q4_lite build
@@ -69,7 +76,7 @@ endif()
 # changes at run time either until STRATA_HALO_Q4=1 is set on a Strix Halo (gfx1151, 40 CUs, integrated); every other card refuses the switch, and the
 # compile-time-only 2048-wide reads of native_bf16.cu / verify_kernels.cu stay off on it (the fast bit comes from q4_opt_enabled()).
 option(STRATA_HALO_Q4_BUILD "HIP q4_lite: compile the Strix Halo (gfx1151) Qwen4 speed paths (run-time switch STRATA_HALO_Q4=1, off by default)" OFF)
-if(STRATA_HALO_Q4_BUILD AND NOT STRATA_GEOMETRY_FILE AND STRATA_GEOMETRY STREQUAL "q4_lite" AND STRATA_ENABLE_HIP)
+if(STRATA_HALO_Q4_BUILD AND STRATA_QWEN4_35B_SHAPE AND STRATA_ENABLE_HIP)
   add_compile_definitions(STRATA_HALO_Q4_BUILD=1)
   message(STATUS "strata: Strix Halo Qwen4 paths compiled in (STRATA_HALO_Q4_BUILD; run-time switch STRATA_HALO_Q4=1)")
 elseif(STRATA_HALO_Q4_BUILD)
@@ -82,7 +89,7 @@ endif()
 # engine/sycl sets the same definition from its own STRATA_SYCL_Q4S (sycl/CMakeLists.txt).  -DSTRATA_Q4S=OFF leaves it out of a q4_lite build.
 option(STRATA_Q4S "CUDA / HIP q4_lite builds: compile the Qwen4 .strata (Q4S) expert route of the main engine" ON)
 set(STRATA_HAVE_Q4S_BUILD OFF)
-if(STRATA_Q4S AND NOT STRATA_GEOMETRY_FILE AND STRATA_GEOMETRY STREQUAL "q4_lite" AND
+if(STRATA_Q4S AND STRATA_QWEN4_35B_SHAPE AND
    (STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP OR STRATA_HIP_GFX906))
   set(STRATA_HAVE_Q4S_BUILD ON)
   add_compile_definitions(STRATA_HAVE_Q4S=1)
@@ -93,7 +100,7 @@ endif()
 # compiled ONLY into CUDA q4_lite builds (NOT flash_next, NOT HIP/gfx906, NOT Metal/SYCL, NOT CPU-only)
 # so mature Qwen3.8-Flash-Next (strata-engine) and all non-CUDA backends stay 100% untouched.
 set(STRATA_Q4_SM120_FILL_BUILD OFF)
-if(NOT STRATA_GEOMETRY_FILE AND STRATA_GEOMETRY STREQUAL "q4_lite" AND
+if(STRATA_QWEN4_35B_SHAPE AND
    STRATA_ENABLE_CUDA AND NOT STRATA_ENABLE_HIP AND NOT STRATA_HIP_GFX906)
   set(STRATA_Q4_SM120_FILL_BUILD ON)
   add_compile_definitions(STRATA_Q4_SM120_FILL=1)

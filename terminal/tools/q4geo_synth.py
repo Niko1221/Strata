@@ -62,6 +62,7 @@ SHAPES = {
     "flash_next": {},
     "q4_deep": dict(n_layers=64),
     "q4_lite": dict(n_embd=2048, n_layers=40, n_head=16, ssm_v_heads=32, hc_lr=256, n_expert=256, n_expert_used=8, n_ff=512),
+    "agnes31": dict(n_embd=2048, n_layers=48, n_head=16, ssm_v_heads=32, hc_lr=256, n_expert=256, n_expert_used=8, n_ff=512),
     "q4_mid": dict(n_embd=3072, n_layers=48, n_head=32, ssm_v_heads=64, hc_lr=384, n_expert=256, n_expert_used=8, n_ff=1024),
     "q4_big": dict(n_embd=4096, n_layers=60, n_head=32, ssm_v_heads=64, hc_lr=512, n_expert=512, n_expert_used=10, n_ff=1024),
 }

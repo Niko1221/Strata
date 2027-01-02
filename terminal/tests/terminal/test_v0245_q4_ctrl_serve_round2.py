@@ -305,6 +305,9 @@ class TestC2C3C4CatalogImportDedup(unittest.TestCase):
         ):
             self.assertTrue(iq_pack._skip_direct_native(name), f"must skip {name} under --direct-native")
         self.assertFalse(iq_pack._skip_direct_native("blk.0.attn_q.weight"))
+        # Agnes 3.1 Flash: 48 trunk layers, blk.48 is the draft block and blk.40 a trunk layer
+        self.assertFalse(iq_pack._skip_direct_native("blk.40.ssm_out.weight", 48))
+        self.assertTrue(iq_pack._skip_direct_native("blk.48.nextn.eh_proj.weight", 48))
         with tempfile.TemporaryDirectory() as d:
             # split_shards_complete guards standalone PLE (--ple bf16) when -00002-of-00002.gguf is absent
             s1 = Path(d) / "Qwen4-35B-A3B-GSQ-RCO-Q4_K_S-00001-of-00002.gguf"

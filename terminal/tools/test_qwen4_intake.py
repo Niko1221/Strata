@@ -664,6 +664,18 @@ class TablesMatchTheSources(unittest.TestCase):
         py |= {n for n, _ in Q.layer_tensors(Q.Geometry(n_mtp_layers=1), 48)}      # the MTP kind on the hyper-connection side
         self.assertEqual(py, cpp)
 
+    def test_agnes31_is_the_48_layer_shape_and_takes_the_n_by_1_gate(self):
+        g = Q.KNOWN_SHAPES["agnes31"]
+        self.assertEqual(Q.match_known_shape(g), "agnes31")
+        names = dict(Q.global_tensors(g))
+        for l in range(g.n_layers):
+            names.update({"blk.%d.%s" % (l, n): s for n, s in Q.layer_tensors(g, l)})
+        for l in range(g.n_layers):
+            names["blk.%d.ffn_gate_inp_shexp.weight" % l] = [g.n_embd, 1]
+        self.assertTrue(Q.check_layout(names, g, complete=False)["ok"])
+        names["blk.40.ffn_gate_inp_shexp.weight"] = [g.n_embd, 2]
+        self.assertEqual(len(Q.check_layout(names, g, complete=False)["reshaped"]), 1)
+
     def test_family_names_and_runs(self):
         text = _read("include/strata/artifact/model_family.hpp")
         self.assertIn('arch == "qwen4exp"', text)
