@@ -10,6 +10,25 @@ from serve import qwen4_kind
 
 
 class UniversalKvSpillPolicyTests(unittest.TestCase):
+    def test_start_fit_keeps_a_hand_edited_kv_window(self):
+        from serve import server
+
+        args = ("--native trunk.gguf --ple-gguf ple.gguf --max-context 262144 --kv int8 "
+                "--kv-resident 16384 --prefill 4096 --vram-reserve-mib 128 --draft dflash2 --draft-fallback none").split()
+        cfg = {"arch": qwen4_family.ARCH, "backend": "cuda", "model_name": "qwen4-35b-a3b-custom", "args": args}
+        written = list(args)
+        written[written.index("--kv-resident") + 1] = "8192"
+        # Same current args, but only a change since setup wrote them is a user override.
+        with patch.object(server, "drafting_vram_mib", return_value=8188), \
+             patch.object(server.drafting, "hardware_of_config", return_value=("cuda", ["sm_86"])), \
+             patch.object(server.drafting, "apply"), \
+             patch.object(qwen4_kind, "with_windows_vram_rule", side_effect=lambda c, a, announce: a):
+            for saved, expected in ((list(args), "4096"), (written, "16384")):
+                with self.subTest(saved=saved):
+                    out = server.engine_args({**cfg, "args_written": saved}, announce=False)
+                    self.assertEqual(out.count("--kv-resident"), 1)
+                    self.assertEqual(out[out.index("--kv-resident") + 1], expected)
+
     def test_8gb_12gb_c1_long_context(self):
         # 8 GB and 12 GB discrete GPUs (RTX 5070 / 3060 / RX 6700 XT) at C1 128K & 256K:
         for vram in (8.0, 12.0):
