@@ -545,6 +545,17 @@ if(STRATA_BUILD_TESTS AND EXISTS "${_dsv41_tests_dir}/ds4_rules_test.cpp")
   set_target_properties(ds4_rules_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
   add_test(NAME ds4_rules_test COMMAND ds4_rules_test)
 endif()
+# Host CUDA IMA-prevention guard unit tests (zero GPU required).
+if(STRATA_BUILD_TESTS AND EXISTS "${_dsv41_tests_dir}/ds4_ima_guards_test.cpp")
+  add_executable(ds4_ima_guards_test "${_dsv41_tests_dir}/ds4_ima_guards_test.cpp")
+  target_include_directories(ds4_ima_guards_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+  if(MSVC)
+    target_compile_options(ds4_ima_guards_test PRIVATE /utf-8)
+  endif()
+  set_target_properties(ds4_ima_guards_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+  add_test(NAME ds4_ima_guards_test COMMAND ds4_ima_guards_test)
+endif()
+
 # Cleanroom multi-vendor backends (Apple Metal + AMD HIP 4-arch + Intel SYCL Xe2).
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/dsv41_multivendor.cmake")
   include("${CMAKE_CURRENT_SOURCE_DIR}/dsv41_multivendor.cmake")
