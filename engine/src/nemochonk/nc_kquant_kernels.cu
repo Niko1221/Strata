@@ -1,6 +1,7 @@
 // engine/src/nemochonk/nc_kquant_kernels.cu - Roofline CUDA DP4A K-quant (Q4_K/Q6_K/Q5_K/Q3_K/Q8_0/F16/F32)
 // dense GEMV, prefill dequant, and MoE batched/grouped kernels for Mistral 5 NemoChonk (sm_75..sm_120, 0 register spills).
 #include "nc_kernels.cuh"
+#include "nc_kquant_policy.hpp"
 #include "ncx/ncx_iq_codec.cuh"
 #include "strata/kernels/dp4a.hpp"
 
@@ -11,6 +12,38 @@
 namespace strata::nemochonk {
 
 namespace {
+
+bool nc_use_gfx90a_q6k_r1_wpb2(int M, int N, int K) {
+#if defined(STRATA_USE_HIP)
+    struct DeviceArchCache {
+        int device = -1;
+        char arch[256] = {};
+    };
+    static thread_local DeviceArchCache cache;
+
+    int device = -1;
+    if (cudaGetDevice(&device) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    if (cache.device != device) {
+        cudaDeviceProp prop{};
+        cache.device = device;
+        cache.arch[0] = '\0';
+        if (cudaGetDeviceProperties(&prop, device) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return false;
+        }
+        std::snprintf(cache.arch, sizeof(cache.arch), "%s", prop.gcnArchName);
+    }
+    return nc_gfx90a_q6k_r1_wpb2_policy(cache.arch, M, N, K);
+#else
+    (void)M;
+    (void)N;
+    (void)K;
+    return false;
+#endif
+}
 
 __device__ __forceinline__ float kq_bf16_to_f32(__nv_bfloat16 x) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
@@ -1423,6 +1456,15 @@ void launch_kquant_gemv_t(const uint8_t* W, const uint8_t* act_img, OutT* C,
     const size_t dsz = nc_act_img_dsz(K);
     const size_t cs  = nc_act_img_col_bytes(K);
     if (M == 1) {
+#if defined(STRATA_USE_HIP)
+        if constexpr (QT == NcQuantType::Q6_K) {
+            if (nc_use_gfx90a_q6k_r1_wpb2(M, N, K)) {
+                const int blocks = (N + 1) / 2;
+                k_kquant_gemv<QT, 1, 1, OutT, 2><<<blocks, 64, 0, stream>>>(W, act_img, C, 1, N, K, cs, dsz);
+                return;
+            }
+        }
+#endif
         if (N >= 1024) {
             const int blocks = (N + 7) / 8;
             k_kquant_gemv<QT, 1, 2, OutT, 4><<<blocks, 128, 0, stream>>>(W, act_img, C, 1, N, K, cs, dsz);
@@ -1474,6 +1516,19 @@ void nc_quant_bf16_to_act_img(const __nv_bfloat16* x, uint8_t* act_img,
     const size_t cs  = nc_act_img_col_bytes(K);
     k_quant_bf16_to_act_img<<<grid, 128, 0, stream>>>(x, act_img, M, K, cs, dsz);
 }
+
+namespace nc_kquant_test_detail {
+
+void launch_q6k_gemv_baseline(const uint8_t* W, const uint8_t* act_img,
+                              __nv_bfloat16* C, int N, int K, cudaStream_t stream) {
+    const size_t dsz = nc_act_img_dsz(K);
+    const size_t cs = nc_act_img_col_bytes(K);
+    const int blocks = (N + 7) / 8;
+    k_kquant_gemv<NcQuantType::Q6_K, 1, 2, __nv_bfloat16, 4>
+        <<<blocks, 128, 0, stream>>>(W, act_img, C, 1, N, K, cs, dsz);
+}
+
+}  // namespace nc_kquant_test_detail
 
 void nc_dequant_to_bf16(NcQuantType qt, const uint8_t* src, __nv_bfloat16* dst,
                         int64_t total_elems, cudaStream_t stream) {

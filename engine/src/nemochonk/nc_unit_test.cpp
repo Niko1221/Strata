@@ -25,6 +25,11 @@
 
 using namespace strata::nemochonk;
 
+namespace strata::nemochonk::nc_kquant_test_detail {
+void launch_q6k_gemv_baseline(const uint8_t* W, const uint8_t* act_img,
+                              __nv_bfloat16* C, int N, int K, cudaStream_t stream);
+}
+
 static inline uint16_t f32_to_bf16(float x) {
     uint32_t u; std::memcpy(&u, &x, 4);
     uint32_t lsb = (u >> 16) & 1u;
@@ -897,6 +902,76 @@ static bool test_kquant_cuda_and_cpu_parity() {
     }
     cublasDestroy(cublas);
 #undef NC_UT_GPU
+    return ok;
+}
+
+static bool test_gfx90a_q6k_decode_dispatch() {
+    constexpr int guard = 8, iters = 20;
+    const int shapes[][2] = {{3072, 1536}, {1536, 3072}};  // K, N
+    std::mt19937 rng(90210);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    bool ok = true;
+
+    for (const auto& shape : shapes) {
+        const int K = shape[0], N = shape[1];
+        std::vector<uint8_t> h_w((size_t)N * nc_qtype_row_bytes(NcQuantType::Q6_K, K));
+        std::vector<uint16_t> h_a(K);
+        fill_valid_kquant(NcQuantType::Q6_K, h_w.data(), N, K, rng);
+        for (uint16_t& v : h_a) v = f32_to_bf16(dist(rng));
+
+        uint8_t *d_w = nullptr, *d_act = nullptr;
+        __nv_bfloat16 *d_a = nullptr, *d_got_mem = nullptr, *d_ref_mem = nullptr;
+        cudaMalloc(&d_w, h_w.size());
+        cudaMalloc(&d_a, (size_t)K * 2);
+        cudaMalloc(&d_act, nc_act_img_col_bytes(K));
+        cudaMalloc(&d_got_mem, (size_t)(N + 2 * guard) * 2);
+        cudaMalloc(&d_ref_mem, (size_t)(N + 2 * guard) * 2);
+        cudaMemcpy(d_w, h_w.data(), h_w.size(), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_a, h_a.data(), (size_t)K * 2, cudaMemcpyHostToDevice);
+        nc_quant_bf16_to_act_img(d_a, d_act, 1, K, nullptr);
+
+        __nv_bfloat16* d_got = d_got_mem + guard;
+        __nv_bfloat16* d_ref = d_ref_mem + guard;
+        NcLinearWeight lw{};
+        lw.qtype = NcQuantType::Q6_K; lw.raw = d_w; lw.N = N; lw.K = K;
+        cudaMemset(d_got_mem, 0x5a, (size_t)(N + 2 * guard) * 2);
+        cudaMemset(d_ref_mem, 0x5a, (size_t)(N + 2 * guard) * 2);
+        nc_kquant_linear(nullptr, d_a, d_act, lw, d_got, 1, nullptr, nullptr, nullptr, 0);
+        nc_kquant_test_detail::launch_q6k_gemv_baseline(d_w, d_act, d_ref, N, K, nullptr);
+        const cudaError_t run_error = cudaDeviceSynchronize();
+
+        std::vector<uint16_t> got(N + 2 * guard), ref(N + 2 * guard);
+        cudaMemcpy(got.data(), d_got_mem, got.size() * 2, cudaMemcpyDeviceToHost);
+        cudaMemcpy(ref.data(), d_ref_mem, ref.size() * 2, cudaMemcpyDeviceToHost);
+        const bool exact = got == ref;
+        bool guards_ok = true;
+        for (int i = 0; i < guard; ++i) {
+            guards_ok &= got[i] == 0x5a5a && got[N + guard + i] == 0x5a5a;
+            guards_ok &= ref[i] == 0x5a5a && ref[N + guard + i] == 0x5a5a;
+        }
+        ok &= run_error == cudaSuccess && exact && guards_ok;
+
+        cudaEvent_t start{}, stop{};
+        cudaEventCreate(&start); cudaEventCreate(&stop);
+        cudaEventRecord(start);
+        for (int i = 0; i < iters; ++i)
+            nc_kquant_linear(nullptr, d_a, d_act, lw, d_got, 1, nullptr, nullptr, nullptr, 0);
+        cudaEventRecord(stop); cudaEventSynchronize(stop);
+        float dispatch_ms = 0.0f;
+        cudaEventElapsedTime(&dispatch_ms, start, stop);
+        cudaEventRecord(start);
+        for (int i = 0; i < iters; ++i)
+            nc_kquant_test_detail::launch_q6k_gemv_baseline(d_w, d_act, d_ref, N, K, nullptr);
+        cudaEventRecord(stop); cudaEventSynchronize(stop);
+        float baseline_ms = 0.0f;
+        cudaEventElapsedTime(&baseline_ms, start, stop);
+
+        std::printf("[%s] gfx90a Q6_K K=%d N=%d bitwise BF16 + guards; dispatch %.3f us baseline %.3f us\n",
+                    run_error == cudaSuccess && exact && guards_ok ? "PASS/CHECK" : "FAIL", K, N,
+                    dispatch_ms * 1000.0f / iters, baseline_ms * 1000.0f / iters);
+        cudaEventDestroy(start); cudaEventDestroy(stop);
+        cudaFree(d_w); cudaFree(d_a); cudaFree(d_act); cudaFree(d_got_mem); cudaFree(d_ref_mem);
+    }
     return ok;
 }
 
@@ -3543,6 +3618,7 @@ int main() {
     ok &= test_sk_gpu_vs_cpu_parity();
     ok &= test_parallel_moe_router();
     ok &= test_kquant_cuda_and_cpu_parity();
+    ok &= test_gfx90a_q6k_decode_dispatch();
     ok &= test_fused_q8_epilogues();
     ok &= test_mqa16_and_256k_dsa_topk();
     ok &= test_mqa_tiled_tc_parity();
