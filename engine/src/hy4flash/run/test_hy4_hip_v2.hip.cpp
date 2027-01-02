@@ -625,21 +625,22 @@ bool run_suite2_moe_wmma128(hipStream_t s, gq::HipArch arch) {
     // Baseline BM=32 WMMA (or fdot2 on RDNA2) across all active experts
     HCK(hipMemsetAsync(dY_ref, 0, (size_t)P_acc * MOE_D * 4, s));
     HCK(hipMemsetAsync(dY_v2,  0, (size_t)P_acc * MOE_D * 4, s));
+    // Both BM=32 baselines use one entry per active expert. No 128-row tile offsets (wl_ty).
     const int max_m32 = (320 + 31) / 32;
     auto launch_base_moe = [&](hipStream_t st) {
         dim3 g_base(MOE_D / 64, hNact, max_m32);
         if (arch == gq::HipArch::Rdna4) {
-            hipLaunchKernelGGL((gq::k_moe_gguf_pf_wmma_g12<true>),  g_base, dim3(256), 0, st, arena.d_sec4, (const uint8_t*)arena.d_ex, dZ,      dTopW, dCnt, dOff, dPairs, dAct, dNact, dH2_ref, dY_ref);
-            hipLaunchKernelGGL((gq::k_moe_gguf_pf_wmma_g12<false>), g_base, dim3(256), 0, st, arena.d_sec4, (const uint8_t*)arena.d_ex, dH2_ref, dTopW, dCnt, dOff, dPairs, dAct, dNact, dH2_ref, dY_ref);
+            hipLaunchKernelGGL((gq::k_moe_gguf_pf_wmma_g12<true>),  g_base, dim3(256), 0, st, arena.d_sec4, (const uint8_t*)arena.d_ex, dZ,      dTopW, dCnt, dOff, dPairs, dAct, nullptr, dNact, dH2_ref, dY_ref);
+            hipLaunchKernelGGL((gq::k_moe_gguf_pf_wmma_g12<false>), g_base, dim3(256), 0, st, arena.d_sec4, (const uint8_t*)arena.d_ex, dH2_ref, dTopW, dCnt, dOff, dPairs, dAct, nullptr, dNact, dH2_ref, dY_ref);
         } else if (arch == gq::HipArch::Rdna3) {
-            hipLaunchKernelGGL((gq::k_moe_gguf_pf_wmma_g11_rdna3<true>),  g_base, dim3(256), 0, st, arena.d_sec4, (const uint8_t*)arena.d_ex, dZ,      dTopW, dCnt, dOff, dPairs, dAct, dNact, dH2_ref, dY_ref);
-            hipLaunchKernelGGL((gq::k_moe_gguf_pf_wmma_g11_rdna3<false>), g_base, dim3(256), 0, st, arena.d_sec4, (const uint8_t*)arena.d_ex, dH2_ref, dTopW, dCnt, dOff, dPairs, dAct, dNact, dH2_ref, dY_ref);
+            hipLaunchKernelGGL((gq::k_moe_gguf_pf_wmma_g11_rdna3<true>),  g_base, dim3(256), 0, st, arena.d_sec4, (const uint8_t*)arena.d_ex, dZ,      dTopW, dCnt, dOff, dPairs, dAct, nullptr, dNact, dH2_ref, dY_ref);
+            hipLaunchKernelGGL((gq::k_moe_gguf_pf_wmma_g11_rdna3<false>), g_base, dim3(256), 0, st, arena.d_sec4, (const uint8_t*)arena.d_ex, dH2_ref, dTopW, dCnt, dOff, dPairs, dAct, nullptr, dNact, dH2_ref, dY_ref);
         } else if (arch == gq::HipArch::Rdna35) {
-            hipLaunchKernelGGL((gq::k_moe_gguf_pf_wmma_g11_rdna35<true>),  g_base, dim3(256), 0, st, arena.d_sec4, (const uint8_t*)arena.d_ex, dZ,      dTopW, dCnt, dOff, dPairs, dAct, dNact, dH2_ref, dY_ref);
-            hipLaunchKernelGGL((gq::k_moe_gguf_pf_wmma_g11_rdna35<false>), g_base, dim3(256), 0, st, arena.d_sec4, (const uint8_t*)arena.d_ex, dH2_ref, dTopW, dCnt, dOff, dPairs, dAct, dNact, dH2_ref, dY_ref);
+            hipLaunchKernelGGL((gq::k_moe_gguf_pf_wmma_g11_rdna35<true>),  g_base, dim3(256), 0, st, arena.d_sec4, (const uint8_t*)arena.d_ex, dZ,      dTopW, dCnt, dOff, dPairs, dAct, nullptr, dNact, dH2_ref, dY_ref);
+            hipLaunchKernelGGL((gq::k_moe_gguf_pf_wmma_g11_rdna35<false>), g_base, dim3(256), 0, st, arena.d_sec4, (const uint8_t*)arena.d_ex, dH2_ref, dTopW, dCnt, dOff, dPairs, dAct, nullptr, dNact, dH2_ref, dY_ref);
         } else {
-            hipLaunchKernelGGL((gq::k_moe_gguf_pf_fdot2<true>),  g_base, dim3(256), 0, st, arena.d_sec4, (const uint8_t*)arena.d_ex, dZ,      dTopW, dCnt, dOff, dPairs, dAct, dNact, dH2_ref, dY_ref);
-            hipLaunchKernelGGL((gq::k_moe_gguf_pf_fdot2<false>), g_base, dim3(256), 0, st, arena.d_sec4, (const uint8_t*)arena.d_ex, dH2_ref, dTopW, dCnt, dOff, dPairs, dAct, dNact, dH2_ref, dY_ref);
+            hipLaunchKernelGGL((gq::k_moe_gguf_pf_fdot2<true>),  g_base, dim3(256), 0, st, arena.d_sec4, (const uint8_t*)arena.d_ex, dZ,      dTopW, dCnt, dOff, dPairs, dAct, nullptr, dNact, dH2_ref, dY_ref);
+            hipLaunchKernelGGL((gq::k_moe_gguf_pf_fdot2<false>), g_base, dim3(256), 0, st, arena.d_sec4, (const uint8_t*)arena.d_ex, dH2_ref, dTopW, dCnt, dOff, dPairs, dAct, nullptr, dNact, dH2_ref, dY_ref);
         }
     };
     launch_base_moe(s);
@@ -704,17 +705,17 @@ bool run_suite2_moe_wmma128(hipStream_t s, gq::HipArch arch) {
         const dim3 g32(MOE_D / 64, hNact, 4);  // 128/32 = 4 M-tiles
         const float ms_base = bench_ms(s, 2, 10, [&]() {
             if (arch == gq::HipArch::Rdna4) {
-                hipLaunchKernelGGL((gq::k_moe_gguf_pf_wmma_g12<true>),  g32, dim3(256), 0, s, ba.d_sec4, (const uint8_t*)ba.d_ex, dZ,      dTopW, dCnt, dOff, dPairs, dAct, dNact, dH2_ref, dY_ref);
-                hipLaunchKernelGGL((gq::k_moe_gguf_pf_wmma_g12<false>), g32, dim3(256), 0, s, ba.d_sec4, (const uint8_t*)ba.d_ex, dH2_ref, dTopW, dCnt, dOff, dPairs, dAct, dNact, dH2_ref, dY_ref);
+                hipLaunchKernelGGL((gq::k_moe_gguf_pf_wmma_g12<true>),  g32, dim3(256), 0, s, ba.d_sec4, (const uint8_t*)ba.d_ex, dZ,      dTopW, dCnt, dOff, dPairs, dAct, nullptr, dNact, dH2_ref, dY_ref);
+                hipLaunchKernelGGL((gq::k_moe_gguf_pf_wmma_g12<false>), g32, dim3(256), 0, s, ba.d_sec4, (const uint8_t*)ba.d_ex, dH2_ref, dTopW, dCnt, dOff, dPairs, dAct, nullptr, dNact, dH2_ref, dY_ref);
             } else if (arch == gq::HipArch::Rdna3) {
-                hipLaunchKernelGGL((gq::k_moe_gguf_pf_wmma_g11_rdna3<true>),  g32, dim3(256), 0, s, ba.d_sec4, (const uint8_t*)ba.d_ex, dZ,      dTopW, dCnt, dOff, dPairs, dAct, dNact, dH2_ref, dY_ref);
-                hipLaunchKernelGGL((gq::k_moe_gguf_pf_wmma_g11_rdna3<false>), g32, dim3(256), 0, s, ba.d_sec4, (const uint8_t*)ba.d_ex, dH2_ref, dTopW, dCnt, dOff, dPairs, dAct, dNact, dH2_ref, dY_ref);
+                hipLaunchKernelGGL((gq::k_moe_gguf_pf_wmma_g11_rdna3<true>),  g32, dim3(256), 0, s, ba.d_sec4, (const uint8_t*)ba.d_ex, dZ,      dTopW, dCnt, dOff, dPairs, dAct, nullptr, dNact, dH2_ref, dY_ref);
+                hipLaunchKernelGGL((gq::k_moe_gguf_pf_wmma_g11_rdna3<false>), g32, dim3(256), 0, s, ba.d_sec4, (const uint8_t*)ba.d_ex, dH2_ref, dTopW, dCnt, dOff, dPairs, dAct, nullptr, dNact, dH2_ref, dY_ref);
             } else if (arch == gq::HipArch::Rdna35) {
-                hipLaunchKernelGGL((gq::k_moe_gguf_pf_wmma_g11_rdna35<true>),  g32, dim3(256), 0, s, ba.d_sec4, (const uint8_t*)ba.d_ex, dZ,      dTopW, dCnt, dOff, dPairs, dAct, dNact, dH2_ref, dY_ref);
-                hipLaunchKernelGGL((gq::k_moe_gguf_pf_wmma_g11_rdna35<false>), g32, dim3(256), 0, s, ba.d_sec4, (const uint8_t*)ba.d_ex, dH2_ref, dTopW, dCnt, dOff, dPairs, dAct, dNact, dH2_ref, dY_ref);
+                hipLaunchKernelGGL((gq::k_moe_gguf_pf_wmma_g11_rdna35<true>),  g32, dim3(256), 0, s, ba.d_sec4, (const uint8_t*)ba.d_ex, dZ,      dTopW, dCnt, dOff, dPairs, dAct, nullptr, dNact, dH2_ref, dY_ref);
+                hipLaunchKernelGGL((gq::k_moe_gguf_pf_wmma_g11_rdna35<false>), g32, dim3(256), 0, s, ba.d_sec4, (const uint8_t*)ba.d_ex, dH2_ref, dTopW, dCnt, dOff, dPairs, dAct, nullptr, dNact, dH2_ref, dY_ref);
             } else {
-                hipLaunchKernelGGL((gq::k_moe_gguf_pf_fdot2<true>),  g32, dim3(256), 0, s, ba.d_sec4, (const uint8_t*)ba.d_ex, dZ,      dTopW, dCnt, dOff, dPairs, dAct, dNact, dH2_ref, dY_ref);
-                hipLaunchKernelGGL((gq::k_moe_gguf_pf_fdot2<false>), g32, dim3(256), 0, s, ba.d_sec4, (const uint8_t*)ba.d_ex, dH2_ref, dTopW, dCnt, dOff, dPairs, dAct, dNact, dH2_ref, dY_ref);
+                hipLaunchKernelGGL((gq::k_moe_gguf_pf_fdot2<true>),  g32, dim3(256), 0, s, ba.d_sec4, (const uint8_t*)ba.d_ex, dZ,      dTopW, dCnt, dOff, dPairs, dAct, nullptr, dNact, dH2_ref, dY_ref);
+                hipLaunchKernelGGL((gq::k_moe_gguf_pf_fdot2<false>), g32, dim3(256), 0, s, ba.d_sec4, (const uint8_t*)ba.d_ex, dH2_ref, dTopW, dCnt, dOff, dPairs, dAct, nullptr, dNact, dH2_ref, dY_ref);
             }
         });
         const float ms_v2 = bench_ms(s, 2, 10, [&]() {
