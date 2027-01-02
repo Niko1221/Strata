@@ -159,6 +159,23 @@ export function SettingsEngine() {
       .finally(() => setChecking(false));
   }, [list?.available, checking, jobsActive, reload]);
 
+  function advanceUpdateAll(failedName?: string) {
+    if (!updateAllQueue) return;
+    const nextFailed = failedName ? [...updateAllQueue.failed, failedName] : updateAllQueue.failed;
+    const nextIndex = updateAllQueue.index + 1;
+    if (nextIndex < updateAllQueue.items.length) {
+      const next = updateAllQueue.items[nextIndex];
+      setUpdateAllQueue({ items: updateAllQueue.items, index: nextIndex, failed: nextFailed });
+      setSaid(tr('Updating engines ({0}/{1}): {2} {3}…', [String(nextIndex + 1), String(updateAllQueue.items.length), title(next.group), next.offer.version]));
+      void downloadInline(next.group, next.offer, true);
+    } else {
+      setUpdateAllQueue(null);
+      setSaid(nextFailed.length
+        ? tr('Finished with {0} failure(s): {1}', [String(nextFailed.length), nextFailed.join(', ')])
+        : tr('All engines updated.'));
+    }
+  }
+
   // After an inline engine download completes, refresh & surface failure or activate as family default.
   useEffect(() => {
     if (!activateAfter || jobsActive) return;
@@ -172,17 +189,7 @@ export function SettingsEngine() {
       setActivateAfter(null);
       if (updateAllQueue) {
         const failedItem = updateAllQueue.items[updateAllQueue.index];
-        const nextFailed = failedItem ? [...updateAllQueue.failed, title(failedItem.group)] : updateAllQueue.failed;
-        const nextIndex = updateAllQueue.index + 1;
-        if (nextIndex < updateAllQueue.items.length) {
-          const next = updateAllQueue.items[nextIndex];
-          setUpdateAllQueue({ items: updateAllQueue.items, index: nextIndex, failed: nextFailed });
-          setSaid(tr('Updating engines ({0}/{1}): {2} {3}…', [String(nextIndex + 1), String(updateAllQueue.items.length), title(next.group), next.offer.version]));
-          void downloadInline(next.group, next.offer);
-        } else {
-          setUpdateAllQueue(null);
-          setSaid(tr('Finished with {0} failure(s): {1}', [String(nextFailed.length), nextFailed.join(', ')]));
-        }
+        advanceUpdateAll(failedItem ? title(failedItem.group) : undefined);
       }
       return;
     }
@@ -195,6 +202,7 @@ export function SettingsEngine() {
       if (tracked?.state === 'done') {
         void reload();
         setActivateAfter(null);
+        advanceUpdateAll();
       }
       return;
     }
@@ -202,21 +210,7 @@ export function SettingsEngine() {
     if (!installed.active && installed.fits && canUseEngine(installed)) {
       void activateInline(targetGroup!, installed, 'follow');
     }
-    if (updateAllQueue) {
-      const nextIndex = updateAllQueue.index + 1;
-      if (nextIndex < updateAllQueue.items.length) {
-        const next = updateAllQueue.items[nextIndex];
-        setUpdateAllQueue({ items: updateAllQueue.items, index: nextIndex, failed: updateAllQueue.failed });
-        setSaid(tr('Updating engines ({0}/{1}): {2} {3}…', [String(nextIndex + 1), String(updateAllQueue.items.length), title(next.group), next.offer.version]));
-        void downloadInline(next.group, next.offer);
-      } else {
-        const failed = updateAllQueue.failed;
-        setUpdateAllQueue(null);
-        setSaid(failed.length
-          ? tr('Finished with {0} failure(s): {1}', [String(failed.length), failed.join(', ')])
-          : tr('All engines updated.'));
-      }
-    }
+    advanceUpdateAll();
   }, [activateAfter, jobsActive, list, job?.state, job?.id, updateAllQueue]);
 
   const picked = review && review.action !== 'stage' ? review.engine : null;
@@ -326,8 +320,8 @@ export function SettingsEngine() {
     }
   }
 
-  async function downloadInline(group: EngineGroup, offer: EngineOffer) {
-    if (pending || jobsActive) return;
+  async function downloadInline(group: EngineGroup, offer: EngineOffer, fromQueue = false) {
+    if (!fromQueue && (pending || jobsActive)) return;
     if (running && !jobsActive) {
       open({ action: 'stage', offer, group });
       return;
