@@ -7223,11 +7223,15 @@ bool prepare_experts(const std::string& path, const Geometry& g, const ForwardOp
         const size_t required = ram_bytes + spare_bytes + staging_bytes;
         // Reserve >= 10-12 GiB host RAM for OS + CUDA driver + dense trunk + KV + Engram before
         // allocating/pinning the resident expert pool (prevents Linux OOM-killer SIGKILL on 64 GB RAM PCs).
-        const std::size_t host_headroom = have_mem
+        std::size_t host_headroom = have_mem
             ? std::min<std::size_t>(std::size_t(12) << 30,
                                     std::max<std::size_t>(std::size_t(10) << 30,
                                                           static_cast<std::size_t>(memory.available / 6)))
             : std::size_t(0);
+        if (const char* floor_env = std::getenv("STRATA_HY4_FLASH_RAM_FLOOR_GIB")) {
+            const double gib = std::atof(floor_env);
+            if (gib > 0.0) host_headroom = static_cast<std::size_t>(gib * double(1ull << 30));
+        }
         const std::size_t safe_headroom = (have_mem && memory.available > host_headroom + (std::size_t(2) << 30))
             ? host_headroom
             : (have_mem ? static_cast<std::size_t>(memory.available / 3) : std::size_t(0));
