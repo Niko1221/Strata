@@ -279,7 +279,8 @@ def engine_accepts_flag(engine: Path, flag: str, timeout: float = 15.0) -> bool:
     except (OSError, subprocess.SubprocessError):
         return False
     answer = f"{proc.stdout or ''}\n{proc.stderr or ''}"
-    return f"unknown argument: {flag}" not in answer
+    # Inkling reports "unknown option" on a rejected flag (ink_main.cpp).
+    return all(f"unknown {kind}: {flag}" not in answer for kind in ("argument", "option"))
 
 
 # --------------------------------------------------------------------------- the job

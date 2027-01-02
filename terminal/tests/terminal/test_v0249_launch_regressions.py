@@ -231,6 +231,17 @@ class TestDraftModelFlag13338(unittest.TestCase):
                     self.assertIn("--draft-model", notes[0])
                     self.assertEqual(kept, {})
 
+    def test_inkling_unknown_option_does_not_advertise_draft_model(self):
+        def run(cmd, **kwargs):
+            if cmd[-1] == "--help":
+                return mock.Mock(stdout="", stderr="  --draft auto|dflash2|on|off\n")
+            return mock.Mock(stdout="", stderr=f"unknown option: {cmd[-1]}\n", returncode=2)
+
+        with mock.patch("subprocess.run", side_effect=run), \
+             mock.patch.object(tuning, "engine_command", return_value=["strata-inkling"]), \
+             mock.patch.object(tuning, "engine_env", return_value={}):
+            self.assertEqual(tuning.engine_flag_inventory(Path("strata-inkling")), ["--draft"])
+
     def test_build_config_keeps_set_draft_model_when_engine_accepts_it(self):
         from tests.terminal.launch_support import HW_12, Home, catalog
 
