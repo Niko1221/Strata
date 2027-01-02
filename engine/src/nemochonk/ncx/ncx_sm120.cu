@@ -469,6 +469,7 @@ static OverlapState g_ov;
 // ---- Task 20: Dual-Blackwell fused AllReduce state ----
 struct PeerArState {
     bool ready = false;
+    bool ch_created = false;
     sm::tp::Channel ch{};
     sm::tp::SyncConfig cfg{};
     int8_t* d_q[2] = {nullptr, nullptr};
@@ -487,6 +488,8 @@ bool ensure_kv_buffers(size_t f32_elems, size_t ws_o_floats, size_t ws_ml_n) {
         if (cudaMalloc(&g_st.d_kv_f32_a, n * sizeof(float)) != cudaSuccess ||
             cudaMalloc(&g_st.d_kv_f32_b, n * sizeof(float)) != cudaSuccess) {
             (void)cudaGetLastError();
+            if (g_st.d_kv_f32_a) { (void)cudaFree(g_st.d_kv_f32_a); g_st.d_kv_f32_a = nullptr; }
+            if (g_st.d_kv_f32_b) { (void)cudaFree(g_st.d_kv_f32_b); g_st.d_kv_f32_b = nullptr; }
             return false;
         }
         g_st.kv_f32_cap = n;
@@ -525,6 +528,9 @@ bool ensure_pf_buffers(size_t x_elems, size_t y_elems, size_t prog_words, cudaSt
             cudaMalloc(&g_st.d_pf_q8, x_elems) != cudaSuccess ||
             cudaMalloc(&g_st.d_pf_meta, (x_elems / 32u + 16u) * sizeof(sm::Q81Meta)) != cudaSuccess) {
             (void)cudaGetLastError();
+            if (g_st.d_pf_x_f32) { (void)cudaFree(g_st.d_pf_x_f32); g_st.d_pf_x_f32 = nullptr; }
+            if (g_st.d_pf_q8) { (void)cudaFree(g_st.d_pf_q8); g_st.d_pf_q8 = nullptr; }
+            if (g_st.d_pf_meta) { (void)cudaFree(g_st.d_pf_meta); g_st.d_pf_meta = nullptr; }
             return false;
         }
         g_st.pf_x_cap = x_elems;
@@ -630,6 +636,15 @@ bool init(int device) {
         cudaMalloc(&g_st.d_sg_y_f32, 8 * 12288 * sizeof(float)) != cudaSuccess ||
         cudaMalloc(&g_st.d_fp8_nonfinite, sizeof(uint32_t)) != cudaSuccess) {
         (void)cudaGetLastError();
+        if (g_st.d_work) { (void)cudaFree(g_st.d_work); g_st.d_work = nullptr; }
+        if (g_st.d_lat_f32) { (void)cudaFree(g_st.d_lat_f32); g_st.d_lat_f32 = nullptr; }
+        if (g_st.d_out_f32) { (void)cudaFree(g_st.d_out_f32); g_st.d_out_f32 = nullptr; }
+        if (g_st.d_zs_scratch) { (void)cudaFree(g_st.d_zs_scratch); g_st.d_zs_scratch = nullptr; }
+        if (g_st.d_sg_x_f32) { (void)cudaFree(g_st.d_sg_x_f32); g_st.d_sg_x_f32 = nullptr; }
+        if (g_st.d_sg_q8) { (void)cudaFree(g_st.d_sg_q8); g_st.d_sg_q8 = nullptr; }
+        if (g_st.d_sg_meta) { (void)cudaFree(g_st.d_sg_meta); g_st.d_sg_meta = nullptr; }
+        if (g_st.d_sg_y_f32) { (void)cudaFree(g_st.d_sg_y_f32); g_st.d_sg_y_f32 = nullptr; }
+        if (g_st.d_fp8_nonfinite) { (void)cudaFree(g_st.d_fp8_nonfinite); g_st.d_fp8_nonfinite = nullptr; }
         return false;
     }
     (void)cudaMemset(g_st.d_zs_scratch, 0, zsb);
@@ -1391,11 +1406,25 @@ bool index_topk_fp16(const void* d_q_idx_bf16, const void* d_w_idx_bf16,
             (void)cudaGetLastError();
             return false;
         }
-        if (!g_st.d_idx_q_f16 && cudaMalloc(&g_st.d_idx_q_f16, 4u * 128u * sizeof(__half)) != cudaSuccess) return false;
-        if (!g_st.d_idx_w_f32 && cudaMalloc(&g_st.d_idx_w_f32, 4u * sizeof(float)) != cudaSuccess) return false;
-        if (!g_st.d_idx_cnt && cudaMalloc(&g_st.d_idx_cnt, sizeof(uint32_t)) != cudaSuccess) return false;
+        if ((!g_st.d_idx_q_f16 && cudaMalloc(&g_st.d_idx_q_f16, 4u * 128u * sizeof(__half)) != cudaSuccess) ||
+            (!g_st.d_idx_w_f32 && cudaMalloc(&g_st.d_idx_w_f32, 4u * sizeof(float)) != cudaSuccess) ||
+            (!g_st.d_idx_cnt && cudaMalloc(&g_st.d_idx_cnt, sizeof(uint32_t)) != cudaSuccess)) {
+            (void)cudaGetLastError();
+            if (g_st.d_idx_state_mem) { (void)cudaFree(g_st.d_idx_state_mem); g_st.d_idx_state_mem = nullptr; }
+            if (g_st.d_idx_q_f16) { (void)cudaFree(g_st.d_idx_q_f16); g_st.d_idx_q_f16 = nullptr; }
+            if (g_st.d_idx_w_f32) { (void)cudaFree(g_st.d_idx_w_f32); g_st.d_idx_w_f32 = nullptr; }
+            if (g_st.d_idx_cnt) { (void)cudaFree(g_st.d_idx_cnt); g_st.d_idx_cnt = nullptr; }
+            return false;
+        }
         g_st.idx_state = sm::indexer::make_state(g_st.d_idx_state_mem, 1, max_ctx);
-        if (sm::indexer::reset_state(g_st.idx_state, st) != cudaSuccess) return false;
+        if (sm::indexer::reset_state(g_st.idx_state, st) != cudaSuccess) {
+            (void)cudaGetLastError();
+            if (g_st.d_idx_state_mem) { (void)cudaFree(g_st.d_idx_state_mem); g_st.d_idx_state_mem = nullptr; }
+            if (g_st.d_idx_q_f16) { (void)cudaFree(g_st.d_idx_q_f16); g_st.d_idx_q_f16 = nullptr; }
+            if (g_st.d_idx_w_f32) { (void)cudaFree(g_st.d_idx_w_f32); g_st.d_idx_w_f32 = nullptr; }
+            if (g_st.d_idx_cnt) { (void)cudaFree(g_st.d_idx_cnt); g_st.d_idx_cnt = nullptr; }
+            return false;
+        }
         g_st.idx_state_bytes = sb;
         g_st.idx_state_max_entries = max_ctx;
     }
@@ -1437,13 +1466,19 @@ bool index_topk_fp16(const void* d_q_idx_bf16, const void* d_w_idx_bf16,
 // Task 20: Dual-Blackwell fused AllReduce (`allreduce_sm120.cuh`) for `ncx_peer.cu`
 // ============================================================================
 void peer_ar_destroy() {
-    if (!g_ar.ready) return;
+    if (!g_ar.ready && !g_ar.ch_created &&
+        !g_ar.d_q[0] && !g_ar.d_q[1] && !g_ar.d_meta[0] && !g_ar.d_meta[1]) {
+        return;
+    }
     for (int r = 0; r < 2; ++r) {
         const sm::tp::DeviceScope on(g_ar.ch.device[r]);
         if (g_ar.d_q[r]) { (void)cudaFree(g_ar.d_q[r]); g_ar.d_q[r] = nullptr; }
         if (g_ar.d_meta[r]) { (void)cudaFree(g_ar.d_meta[r]); g_ar.d_meta[r] = nullptr; }
     }
-    (void)sm::tp::destroy_channel(&g_ar.ch);
+    if (g_ar.ch_created) {
+        (void)sm::tp::destroy_channel(&g_ar.ch);
+        g_ar.ch_created = false;
+    }
     g_ar.ready = false;
     g_ar.max_rows = 0;
 }
@@ -1474,6 +1509,7 @@ bool peer_ar_init(int dev0, int dev1, int max_rows, bool p2p) {
         (void)cudaGetLastError();
         return false;
     }
+    g_ar.ch_created = true;
     g_ar.cfg = sm::tp::default_config(g_ar.ch);
     g_ar.cfg.late_trigger = true;  // safe for multi-rank captured graphs
     g_ar.max_rows = max_rows;
