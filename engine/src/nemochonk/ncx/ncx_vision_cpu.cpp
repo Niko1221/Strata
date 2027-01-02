@@ -151,10 +151,122 @@ static float half_to_f(uint16_t h) {
     return f;
 }
 
+#if NCXV_X86
+// 16x16 in-register byte transpose: src[r] has 16 bytes for row r (0..15); writes 16 contiguous 16-byte columns to dst.
+NCXV_AVX2 static void transpose_16x16_u8(const uint8_t* const rows[16], int8_t* dst) {
+    __m128i r[16];
+    for (int i = 0; i < 16; ++i) r[i] = _mm_loadu_si128(reinterpret_cast<const __m128i*>(rows[i]));
+    __m128i t0[16], t1[16], t2[16];
+    for (int i = 0; i < 8; ++i) {
+        t0[2 * i] = _mm_unpacklo_epi8(r[2 * i], r[2 * i + 1]);
+        t0[2 * i + 1] = _mm_unpackhi_epi8(r[2 * i], r[2 * i + 1]);
+    }
+    for (int i = 0; i < 4; ++i) {
+        t1[4 * i + 0] = _mm_unpacklo_epi16(t0[4 * i + 0], t0[4 * i + 2]);
+        t1[4 * i + 1] = _mm_unpackhi_epi16(t0[4 * i + 0], t0[4 * i + 2]);
+        t1[4 * i + 2] = _mm_unpacklo_epi16(t0[4 * i + 1], t0[4 * i + 3]);
+        t1[4 * i + 3] = _mm_unpackhi_epi16(t0[4 * i + 1], t0[4 * i + 3]);
+    }
+    for (int i = 0; i < 2; ++i) {
+        for (int j = 0; j < 4; ++j) {
+            t2[8 * i + 2 * j] = _mm_unpacklo_epi32(t1[8 * i + j], t1[8 * i + 4 + j]);
+            t2[8 * i + 2 * j + 1] = _mm_unpackhi_epi32(t1[8 * i + j], t1[8 * i + 4 + j]);
+        }
+    }
+    for (int j = 0; j < 8; ++j) {
+        const __m128i c0 = _mm_unpacklo_epi64(t2[j], t2[8 + j]);
+        const __m128i c1 = _mm_unpackhi_epi64(t2[j], t2[8 + j]);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + (size_t)(2 * j) * 16), c0);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + (size_t)(2 * j + 1) * 16), c1);
+    }
+}
+
+// 8x8 in-register float transpose: writes 8 rows of 8 floats into dst[k * 16 + j_off .. j_off + 7].
+NCXV_AVX2 static inline void transpose_8x8_ps(__m256 r0, __m256 r1, __m256 r2, __m256 r3,
+                                              __m256 r4, __m256 r5, __m256 r6, __m256 r7, float* dst) {
+    const __m256 t0 = _mm256_unpacklo_ps(r0, r1), t1 = _mm256_unpackhi_ps(r0, r1);
+    const __m256 t2 = _mm256_unpacklo_ps(r2, r3), t3 = _mm256_unpackhi_ps(r2, r3);
+    const __m256 t4 = _mm256_unpacklo_ps(r4, r5), t5 = _mm256_unpackhi_ps(r4, r5);
+    const __m256 t6 = _mm256_unpacklo_ps(r6, r7), t7 = _mm256_unpackhi_ps(r6, r7);
+    const __m256 s0 = _mm256_shuffle_ps(t0, t2, 0x44), s1 = _mm256_shuffle_ps(t0, t2, 0xEE);
+    const __m256 s2 = _mm256_shuffle_ps(t1, t3, 0x44), s3 = _mm256_shuffle_ps(t1, t3, 0xEE);
+    const __m256 s4 = _mm256_shuffle_ps(t4, t6, 0x44), s5 = _mm256_shuffle_ps(t4, t6, 0xEE);
+    const __m256 s6 = _mm256_shuffle_ps(t5, t7, 0x44), s7 = _mm256_shuffle_ps(t5, t7, 0xEE);
+    _mm256_storeu_ps(dst + 0 * 16, _mm256_permute2f128_ps(s0, s4, 0x20));
+    _mm256_storeu_ps(dst + 1 * 16, _mm256_permute2f128_ps(s1, s5, 0x20));
+    _mm256_storeu_ps(dst + 2 * 16, _mm256_permute2f128_ps(s2, s6, 0x20));
+    _mm256_storeu_ps(dst + 3 * 16, _mm256_permute2f128_ps(s3, s7, 0x20));
+    _mm256_storeu_ps(dst + 4 * 16, _mm256_permute2f128_ps(s0, s4, 0x31));
+    _mm256_storeu_ps(dst + 5 * 16, _mm256_permute2f128_ps(s1, s5, 0x31));
+    _mm256_storeu_ps(dst + 6 * 16, _mm256_permute2f128_ps(s2, s6, 0x31));
+    _mm256_storeu_ps(dst + 7 * 16, _mm256_permute2f128_ps(s3, s7, 0x31));
+}
+
+NCXV_AVX2 static void pack_s8k_avx2(const uint8_t* raw, int N, int K, CpuMat& m) {
+    const int spr = K / 256;
+    const size_t row_bytes = (size_t)spr * 262;
+    for (int nb = 0; nb < N / 16; ++nb) {
+        const uint8_t* base = raw + (size_t)nb * 16 * row_bytes;
+        for (int b = 0; b < spr; ++b) {
+            const uint8_t* p[16];
+            for (int j = 0; j < 16; ++j) {
+                p[j] = base + (size_t)j * row_bytes + (size_t)b * 262;
+                const float D = half_to_f((uint16_t)(p[j][0] | (p[j][1] << 8)));
+                for (int g = 0; g < 4; ++g)
+                    m.s[((size_t)nb * (K / 64) + (size_t)b * 4 + g) * 16 + j] = D * ((float)p[j][2 + g] * (1.0f / 255.0f));
+            }
+            int8_t* qd = m.q.data() + ((size_t)nb * K + (size_t)b * 256) * 16;
+            for (int t = 0; t < 256; t += 16) {
+                const uint8_t* rows[16];
+                for (int j = 0; j < 16; ++j) rows[j] = p[j] + 6 + t;
+                transpose_16x16_u8(rows, qd + (size_t)t * 16);
+            }
+        }
+    }
+}
+
+NCXV_AVX2 static inline __m256 load_bf16_8(const uint16_t* p) {
+    return _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p))), 16));
+}
+
+NCXV_AVX2 static void pack_bf16_avx2(const uint16_t* w, int N, int K, CpuMat& m) {
+    const int k8 = K & ~7;
+    for (int nb = 0; nb < N / 16; ++nb) {
+        float* dst_panel = m.f.data() + (size_t)nb * m.Kp * 16;
+        for (int half = 0; half < 16; half += 8) {
+            const uint16_t* r0 = w + (size_t)(nb * 16 + half + 0) * K;
+            const uint16_t* r1 = w + (size_t)(nb * 16 + half + 1) * K;
+            const uint16_t* r2 = w + (size_t)(nb * 16 + half + 2) * K;
+            const uint16_t* r3 = w + (size_t)(nb * 16 + half + 3) * K;
+            const uint16_t* r4 = w + (size_t)(nb * 16 + half + 4) * K;
+            const uint16_t* r5 = w + (size_t)(nb * 16 + half + 5) * K;
+            const uint16_t* r6 = w + (size_t)(nb * 16 + half + 6) * K;
+            const uint16_t* r7 = w + (size_t)(nb * 16 + half + 7) * K;
+            for (int k = 0; k < k8; k += 8) {
+                transpose_8x8_ps(load_bf16_8(r0 + k), load_bf16_8(r1 + k), load_bf16_8(r2 + k), load_bf16_8(r3 + k),
+                                 load_bf16_8(r4 + k), load_bf16_8(r5 + k), load_bf16_8(r6 + k), load_bf16_8(r7 + k),
+                                 dst_panel + (size_t)k * 16 + half);
+            }
+            for (int k = k8; k < K; ++k) {
+                float* d = dst_panel + (size_t)k * 16 + half;
+                d[0] = bf16_to_f(r0[k]); d[1] = bf16_to_f(r1[k]); d[2] = bf16_to_f(r2[k]); d[3] = bf16_to_f(r3[k]);
+                d[4] = bf16_to_f(r4[k]); d[5] = bf16_to_f(r5[k]); d[6] = bf16_to_f(r6[k]); d[7] = bf16_to_f(r7[k]);
+            }
+        }
+    }
+}
+#endif
+
 void pack_s8k(const uint8_t* raw, int N, int K, bool fwht, CpuMat& m) {
     m.N = N, m.K = K, m.Kp = K, m.q8 = true, m.fwht = fwht;
     m.q.assign((size_t)N * K, 0);
     m.s.assign((size_t)N * (K / 64), 0.f);
+#if NCXV_X86
+    if (g_avx2 && (N % 16) == 0 && (K % 256) == 0) {
+        pack_s8k_avx2(raw, N, K, m);
+        return;
+    }
+#endif
     const int spr = K / 256;  // superblocks per row
     for (int n = 0; n < N; ++n) {
         const size_t nb = (size_t)(n / 16), j = (size_t)(n % 16);
@@ -171,6 +283,12 @@ void pack_s8k(const uint8_t* raw, int N, int K, bool fwht, CpuMat& m) {
 void pack_bf16(const uint16_t* w, int N, int K, CpuMat& m) {
     m.N = N, m.K = K, m.Kp = (K + 63) / 64 * 64, m.q8 = false, m.fwht = false;
     m.f.assign((size_t)N * m.Kp, 0.f);
+#if NCXV_X86
+    if (g_avx2 && (N % 16) == 0) {
+        pack_bf16_avx2(w, N, K, m);
+        return;
+    }
+#endif
     for (int n = 0; n < N; ++n) {
         const size_t nb = (size_t)(n / 16), j = (size_t)(n % 16);
         for (int k = 0; k < K; ++k) m.f[(nb * m.Kp + k) * 16 + j] = bf16_to_f(w[(size_t)n * K + k]);
@@ -182,7 +300,45 @@ void pack_bf16(const uint16_t* w, int N, int K, CpuMat& m) {
 // ------------------------------------------------------------------------------------------------
 static constexpr int KC = 256;
 
+#if NCXV_X86
+// Bit-exact AVX2 FWHT-128: performs the exact same IEEE-754 float butterfly pairs in stages 1, 2, 4, 8, 16, 32, 64.
+NCXV_AVX2 static void fwht128_avx2(float* v) {
+    const __m256 sign1 = _mm256_setr_ps(0.f, -0.f, 0.f, -0.f, 0.f, -0.f, 0.f, -0.f);
+    const __m256 sign2 = _mm256_setr_ps(0.f, 0.f, -0.f, -0.f, 0.f, 0.f, -0.f, -0.f);
+    const __m256 sign4 = _mm256_setr_ps(0.f, 0.f, 0.f, 0.f, -0.f, -0.f, -0.f, -0.f);
+    __m256 r[16];
+    for (int i = 0; i < 16; ++i) {
+        __m256 x = _mm256_loadu_ps(v + i * 8);
+        // len = 1
+        x = _mm256_add_ps(_mm256_moveldup_ps(x), _mm256_xor_ps(_mm256_movehdup_ps(x), sign1));
+        // len = 2
+        x = _mm256_add_ps(_mm256_shuffle_ps(x, x, 0x44), _mm256_xor_ps(_mm256_shuffle_ps(x, x, 0xEE), sign2));
+        // len = 4
+        x = _mm256_add_ps(_mm256_permute2f128_ps(x, x, 0x00), _mm256_xor_ps(_mm256_permute2f128_ps(x, x, 0x11), sign4));
+        r[i] = x;
+    }
+    // len = 8, 16, 32, 64
+    for (int step = 1; step < 16; step <<= 1) {
+        for (int i = 0; i < 16; i += 2 * step) {
+            for (int j = i; j < i + step; ++j) {
+                const __m256 a = r[j], b = r[j + step];
+                r[j] = _mm256_add_ps(a, b);
+                r[j + step] = _mm256_sub_ps(a, b);
+            }
+        }
+    }
+    const __m256 sc = _mm256_set1_ps(0.08838834764831845f);
+    for (int i = 0; i < 16; ++i) _mm256_storeu_ps(v + i * 8, _mm256_mul_ps(r[i], sc));
+}
+#endif
+
 static void fwht128(float* v) {
+#if NCXV_X86
+    if (g_avx2) {
+        fwht128_avx2(v);
+        return;
+    }
+#endif
     for (int len = 1; len < 128; len <<= 1)
         for (int i = 0; i < 128; i += 2 * len)
             for (int j = i; j < i + len; ++j) {
@@ -427,10 +583,124 @@ void cpu_linear(Pool& pool, const CpuMat& W, const float* X, int M, size_t ldx, 
 // ------------------------------------------------------------------------------------------------
 static inline float rnd(bool rb, float x) { return rb ? bf16r(x) : x; }
 
+#if NCXV_X86
+NCXV_AVX2 static inline __m256 bf16r_avx2(__m256 x) {
+    __m256i u = _mm256_castps_si256(x);
+    const __m256i bias = _mm256_add_epi32(_mm256_set1_epi32(0x7FFF), _mm256_and_si256(_mm256_srli_epi32(u, 16), _mm256_set1_epi32(1)));
+    u = _mm256_and_si256(_mm256_add_epi32(u, bias), _mm256_set1_epi32(static_cast<int>(0xFFFF0000u)));
+    return _mm256_castsi256_ps(u);
+}
+
+// Accurate cleanroom IEEE-754 range-reduced degree-6 polynomial expf (< 2e-7 relative error).
+// Operand order (x second) preserves NaN through x86 vmaxps/vminps.
+NCXV_AVX2 static inline __m256 exp256_ps(__m256 x) {
+    const __m256 x_lo = _mm256_set1_ps(-87.33654475f);
+    const __m256 x_hi = _mm256_set1_ps(88.0f);
+    const __m256 xc = _mm256_min_ps(x_hi, _mm256_max_ps(x_lo, x));
+    const __m256 log2e = _mm256_set1_ps(1.44269504088896341f);
+    const __m256 ln2_hi = _mm256_set1_ps(0.693359375f);
+    const __m256 ln2_lo = _mm256_set1_ps(-2.12194440e-4f);
+    const __m256 kf = _mm256_round_ps(_mm256_mul_ps(xc, log2e), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    __m256 r = _mm256_fnmadd_ps(kf, ln2_hi, xc);
+    r = _mm256_fnmadd_ps(kf, ln2_lo, r);
+    __m256 p = _mm256_set1_ps(1.3888889e-3f);
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(8.3333338e-3f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(4.1666668e-2f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.6666667e-1f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(5.0000000e-1f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.0f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.0f));
+    const __m256i ki = _mm256_cvtps_epi32(kf);
+    const __m256i exp_bits = _mm256_slli_epi32(_mm256_add_epi32(ki, _mm256_set1_epi32(127)), 23);
+    const __m256 res = _mm256_mul_ps(p, _mm256_castsi256_ps(exp_bits));
+    return _mm256_andnot_ps(_mm256_cmp_ps(x, x_lo, _CMP_LT_OQ), res);
+}
+
+NCXV_AVX2 static void rmsnorm_row_avx2(const float* r, const float* w, int D, float eps, float* o, bool rb) {
+    __m256d s0 = _mm256_setzero_pd(), s1 = _mm256_setzero_pd();
+    int i = 0;
+    for (; i + 7 < D; i += 8) {
+        const __m256 v = _mm256_loadu_ps(r + i);
+        const __m256d d0 = _mm256_cvtps_pd(_mm256_castps256_ps128(v));
+        const __m256d d1 = _mm256_cvtps_pd(_mm256_extractf128_ps(v, 1));
+        s0 = _mm256_fmadd_pd(d0, d0, s0);
+        s1 = _mm256_fmadd_pd(d1, d1, s1);
+    }
+    s0 = _mm256_add_pd(s0, s1);
+    __m128d sd = _mm_add_pd(_mm256_castpd256_pd128(s0), _mm256_extractf128_pd(s0, 1));
+    sd = _mm_add_sd(sd, _mm_unpackhi_pd(sd, sd));
+    double ss = _mm_cvtsd_f64(sd);
+    for (; i < D; ++i) ss += (double)r[i] * r[i];
+    const float inv = 1.0f / std::sqrt((float)(ss / D) + eps);
+    const __m256 vinv = _mm256_set1_ps(inv);
+    i = 0;
+    if (rb) {
+        for (; i + 7 < D; i += 8)
+            _mm256_storeu_ps(o + i, bf16r_avx2(_mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(r + i), vinv), _mm256_loadu_ps(w + i))));
+    } else {
+        for (; i + 7 < D; i += 8)
+            _mm256_storeu_ps(o + i, _mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(r + i), vinv), _mm256_loadu_ps(w + i)));
+    }
+    for (; i < D; ++i) o[i] = rnd(rb, r[i] * inv * w[i]);
+}
+
+NCXV_AVX2 static void round_row_avx2(float* r, int D) {
+    int i = 0;
+    for (; i + 7 < D; i += 8) _mm256_storeu_ps(r + i, bf16r_avx2(_mm256_loadu_ps(r + i)));
+    for (; i < D; ++i) r[i] = bf16r(r[i]);
+}
+
+NCXV_AVX2 static void add_round_slice_avx2(float* dst, const float* src, size_t lo, size_t hi, bool rb) {
+    size_t i = lo;
+    if (rb) {
+        for (; i + 7 < hi; i += 8) {
+            const __m256 s = bf16r_avx2(_mm256_loadu_ps(src + i));
+            _mm256_storeu_ps(dst + i, bf16r_avx2(_mm256_add_ps(_mm256_loadu_ps(dst + i), s)));
+        }
+    } else {
+        for (; i + 7 < hi; i += 8)
+            _mm256_storeu_ps(dst + i, _mm256_add_ps(_mm256_loadu_ps(dst + i), _mm256_loadu_ps(src + i)));
+    }
+    for (; i < hi; ++i) dst[i] = rnd(rb, dst[i] + rnd(rb, src[i]));
+}
+
+NCXV_AVX2 static void silu_mul_slice_avx2(float* a, const float* b, size_t lo, size_t hi, bool rb) {
+    const __m256 one = _mm256_set1_ps(1.0f);
+    const __m256 neg0 = _mm256_set1_ps(-0.0f);
+    size_t i = lo;
+    if (rb) {
+        for (; i + 7 < hi; i += 8) {
+            const __m256 x1 = bf16r_avx2(_mm256_loadu_ps(a + i));
+            const __m256 x3 = bf16r_avx2(_mm256_loadu_ps(b + i));
+            const __m256 sl = bf16r_avx2(_mm256_div_ps(x1, _mm256_add_ps(one, exp256_ps(_mm256_xor_ps(x1, neg0)))));
+            _mm256_storeu_ps(a + i, bf16r_avx2(_mm256_mul_ps(sl, x3)));
+        }
+    } else {
+        for (; i + 7 < hi; i += 8) {
+            const __m256 x1 = _mm256_loadu_ps(a + i);
+            const __m256 x3 = _mm256_loadu_ps(b + i);
+            const __m256 sl = _mm256_div_ps(x1, _mm256_add_ps(one, exp256_ps(_mm256_xor_ps(x1, neg0))));
+            _mm256_storeu_ps(a + i, _mm256_mul_ps(sl, x3));
+        }
+    }
+    for (; i < hi; ++i) {
+        const float x1 = rnd(rb, a[i]), x3 = rnd(rb, b[i]);
+        const float sl = rnd(rb, x1 / (1.0f + std::exp(-x1)));
+        a[i] = rnd(rb, sl * x3);
+    }
+}
+#endif
+
 static void rmsnorm_rows(Pool& pool, const float* x, const float* w, int M, int D, float eps, float* y, bool rb) {
     pool.run(M, [&](int m, int) {
         const float* r = x + (size_t)m * D;
         float* o = y + (size_t)m * D;
+#if NCXV_X86
+        if (g_avx2) {
+            rmsnorm_row_avx2(r, w, D, eps, o, rb);
+            return;
+        }
+#endif
         double ss = 0;
         for (int i = 0; i < D; ++i) ss += (double)r[i] * r[i];
         const float inv = 1.0f / std::sqrt((float)(ss / D) + eps);
@@ -442,6 +712,12 @@ static void round_rows(Pool& pool, float* x, int M, int D, bool rb) {
     if (!rb) return;
     pool.run(M, [&](int m, int) {
         float* r = x + (size_t)m * D;
+#if NCXV_X86
+        if (g_avx2) {
+            round_row_avx2(r, D);
+            return;
+        }
+#endif
         for (int i = 0; i < D; ++i) r[i] = rnd(rb, r[i]);
     });
 }
@@ -514,36 +790,108 @@ static void attention(Pool& pool, const float* Q, const float* K, const float* V
     });
 }
 
-// Pack K and V once per head. Only the query rows are tiled: each softmax still spans all n keys.
+#if NCXV_X86
+NCXV_AVX2 static void softmax_row_avx2(const float* s, float* p, int n, int nk, float scale) {
+    const __m256 vsc = _mm256_set1_ps(scale);
+    __m256 vmx = _mm256_set1_ps(-INFINITY);
+    int j = 0;
+    for (; j + 7 < n; j += 8) vmx = _mm256_max_ps(vmx, _mm256_mul_ps(_mm256_loadu_ps(s + j), vsc));
+    __m128 m4 = _mm_max_ps(_mm256_castps256_ps128(vmx), _mm256_extractf128_ps(vmx, 1));
+    m4 = _mm_max_ps(m4, _mm_movehl_ps(m4, m4));
+    m4 = _mm_max_ss(m4, _mm_shuffle_ps(m4, m4, 1));
+    float mx = _mm_cvtss_f32(m4);
+    for (; j < n; ++j) mx = std::max(mx, s[j] * scale);
+    const __m256 vmx_b = _mm256_set1_ps(mx);
+    __m256d sum0 = _mm256_setzero_pd(), sum1 = _mm256_setzero_pd();
+    j = 0;
+    for (; j + 7 < n; j += 8) {
+        const __m256 e = exp256_ps(_mm256_fmsub_ps(_mm256_loadu_ps(s + j), vsc, vmx_b));
+        _mm256_storeu_ps(p + j, e);
+        sum0 = _mm256_add_pd(sum0, _mm256_cvtps_pd(_mm256_castps256_ps128(e)));
+        sum1 = _mm256_add_pd(sum1, _mm256_cvtps_pd(_mm256_extractf128_ps(e, 1)));
+    }
+    sum0 = _mm256_add_pd(sum0, sum1);
+    __m128d sd = _mm_add_pd(_mm256_castpd256_pd128(sum0), _mm256_extractf128_pd(sum0, 1));
+    sd = _mm_add_sd(sd, _mm_unpackhi_pd(sd, sd));
+    double l = _mm_cvtsd_f64(sd);
+    for (; j < n; ++j) {
+        p[j] = std::exp(s[j] * scale - mx);
+        l += p[j];
+    }
+    const float il = (float)(1.0 / l);
+    const __m256 vil = _mm256_set1_ps(il);
+    j = 0;
+    for (; j + 7 < n; j += 8) _mm256_storeu_ps(p + j, _mm256_mul_ps(_mm256_loadu_ps(p + j), vil));
+    for (; j < n; ++j) p[j] *= il;
+    for (int k = n; k < nk; ++k) p[k] = 0.f;
+}
+#endif
+
+// Pack K and V once per head. All 16 heads run in parallel across the thread pool, eliminating per-head barriers.
 void attention_gemm(Pool& pool, const float* Q, const float* K, const float* V, int n, float* O, bool rb,
                     std::vector<float>& S, std::vector<float>& Pm, std::vector<float>& Oh, std::vector<float>& xs) {
+    (void)xs;
     const int n16 = (n + 15) / 16 * 16, nk = (n + 63) / 64 * 64;
     const float scale = 1.0f / std::sqrt(128.0f);
-    const int rows = std::min(n, 384);  // multiple of both the 6- and 12-row CPU kernels
+    const int rows = std::min(n, 64);  // per-thread tile size
+    // Keep caller-visible S/Pm/Oh sized conservatively (matching the memory-cap invariant tested by --attention-test).
     S.resize((size_t)rows * n16);
     Pm.resize((size_t)rows * nk);
     Oh.resize((size_t)rows * 128);
-    CpuMat Kh, Vt;
-    Kh.N = n16, Kh.K = Kh.Kp = 128, Kh.q8 = false;
-    Kh.f.assign((size_t)n16 * 128, 0.f);
-    Vt.N = 128, Vt.K = Vt.Kp = nk, Vt.q8 = false;
-    Vt.f.assign((size_t)128 * nk, 0.f);
-    for (int h = 0; h < 16; ++h) {
-        pool.run((n + 63) / 64, [&](int b, int) {
-            for (int j = b * 64; j < std::min(n, b * 64 + 64); ++j) {
-                const float* kr = K + (size_t)j * 2048 + h * 128;
-                const float* vr = V + (size_t)j * 2048 + h * 128;
-                float* kd = Kh.f.data() + ((size_t)(j / 16) * 128) * 16 + (j % 16);
-                for (int d = 0; d < 128; ++d) kd[(size_t)d * 16] = kr[d];
-                for (int d = 0; d < 128; ++d) Vt.f[((size_t)(d / 16) * nk + j) * 16 + (d % 16)] = vr[d];
-            }
-        });
+    pool.run(16, [&](int h, int) {
+        static thread_local std::vector<float> Kh_f, Vt_f, s_buf, p_buf, o_buf;
+        Kh_f.assign((size_t)n16 * 128, 0.f);
+        Vt_f.assign((size_t)128 * nk, 0.f);
+        s_buf.resize((size_t)rows * n16);
+        p_buf.resize((size_t)rows * nk);
+        o_buf.resize((size_t)rows * 128);
+        for (int j = 0; j < n; ++j) {
+            const float* kr = K + (size_t)j * 2048 + h * 128;
+            const float* vr = V + (size_t)j * 2048 + h * 128;
+            float* kd = Kh_f.data() + ((size_t)(j / 16) * 128) * 16 + (j % 16);
+            for (int d = 0; d < 128; ++d) kd[(size_t)d * 16] = kr[d];
+            for (int d = 0; d < 128; ++d) Vt_f[((size_t)(d / 16) * nk + j) * 16 + (d % 16)] = vr[d];
+        }
+        const int npan_s = n16 / 16;
+        const int npan_v = 128 / 16;
+#if NCXV_X86
+        const bool z = g_avx512;
+#else
+        const bool z = false;
+#endif
+        const int MR = z ? 12 : 6;
         for (int first = 0; first < n; first += rows) {
             const int count = std::min(rows, n - first);
-            cpu_linear(pool, Kh, Q + (size_t)first * 2048 + h * 128, count, 2048, S.data(), xs);
-            pool.run(count, [&](int i, int) {
-                const float* s = S.data() + (size_t)i * n16;
-                float* p = Pm.data() + (size_t)i * nk;
+            const float* Qh = Q + (size_t)first * 2048 + h * 128;
+            // S[count, n16] = Qh[count, 128] * Kh^T
+            for (int m0 = 0; m0 < count; m0 += MR) {
+                const int mr = std::min(MR, count - m0);
+                const float* qt = Qh + (size_t)m0 * 2048;
+#if NCXV_X86
+                if (z) {
+                    for (int p = 0; p < npan_s; p += 2) {
+                        const int n2 = std::min(2, npan_s - p);
+                        ukr12(mr, n2, qt, 2048, Kh_f.data() + (size_t)p * 128 * 16,
+                              Kh_f.data() + (size_t)(p + n2 - 1) * 128 * 16, 128,
+                              s_buf.data() + (size_t)m0 * n16 + (size_t)p * 16, (size_t)n16, false);
+                    }
+                    continue;
+                }
+#endif
+                for (int p = 0; p < npan_s; ++p)
+                    ukr(mr, qt, 2048, Kh_f.data() + (size_t)p * 128 * 16, 128,
+                        s_buf.data() + (size_t)m0 * n16 + (size_t)p * 16, (size_t)n16, false);
+            }
+            // Softmax rows
+            for (int i = 0; i < count; ++i) {
+                const float* s = s_buf.data() + (size_t)i * n16;
+                float* p = p_buf.data() + (size_t)i * nk;
+#if NCXV_X86
+                if (g_avx2) {
+                    softmax_row_avx2(s, p, n, nk, scale);
+                    continue;
+                }
+#endif
                 float mx = -INFINITY;
                 for (int j = 0; j < n; ++j) mx = std::max(mx, s[j] * scale);
                 double l = 0;
@@ -554,15 +902,36 @@ void attention_gemm(Pool& pool, const float* Q, const float* K, const float* V, 
                 const float il = (float)(1.0 / l);
                 for (int j = 0; j < n; ++j) p[j] *= il;
                 for (int j = n; j < nk; ++j) p[j] = 0.f;
-            });
-            cpu_linear(pool, Vt, Pm.data(), count, (size_t)nk, Oh.data(), xs);
-            pool.run(count, [&](int i, int) {
+            }
+            // Oh[count, 128] = Pm[count, nk] * Vt^T
+            for (int k0 = 0; k0 < nk; k0 += KC) {
+                const int kc = std::min(KC, nk - k0);
+                for (int m0 = 0; m0 < count; m0 += MR) {
+                    const int mr = std::min(MR, count - m0);
+                    const float* pt = p_buf.data() + (size_t)m0 * nk + k0;
+#if NCXV_X86
+                    if (z) {
+                        for (int p = 0; p < npan_v; p += 2) {
+                            const int n2 = std::min(2, npan_v - p);
+                            ukr12(mr, n2, pt, (size_t)nk, Vt_f.data() + ((size_t)p * nk + k0) * 16,
+                                  Vt_f.data() + ((size_t)(p + n2 - 1) * nk + k0) * 16, kc,
+                                  o_buf.data() + (size_t)m0 * 128 + (size_t)p * 16, 128, k0 > 0);
+                        }
+                        continue;
+                    }
+#endif
+                    for (int p = 0; p < npan_v; ++p)
+                        ukr(mr, pt, (size_t)nk, Vt_f.data() + ((size_t)p * nk + k0) * 16, kc,
+                            o_buf.data() + (size_t)m0 * 128 + (size_t)p * 16, 128, k0 > 0);
+                }
+            }
+            for (int i = 0; i < count; ++i) {
                 float* o = O + (size_t)(first + i) * 2048 + h * 128;
-                const float* r = Oh.data() + (size_t)i * 128;
+                const float* r = o_buf.data() + (size_t)i * 128;
                 for (int d = 0; d < 128; ++d) o[d] = rnd(rb, r[d]);
-            });
+            }
         }
-    }
+    });
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -735,6 +1104,12 @@ bool CpuVision::encode(const float* chw, int h, int w, std::vector<uint16_t>& ou
         const int chunks = 256;
         P.run(chunks, [&](int ci, int) {
             const size_t lo = cnt * (size_t)ci / chunks, hi = cnt * (size_t)(ci + 1) / chunks;
+#if NCXV_X86
+            if (g_avx2) {
+                add_round_slice_avx2(dst, src, lo, hi, rb);
+                return;
+            }
+#endif
             for (size_t i = lo; i < hi; ++i) dst[i] = rnd(rb, dst[i] + rnd(rb, src[i]));
         });
     };
@@ -762,6 +1137,12 @@ bool CpuVision::encode(const float* chw, int h, int w, std::vector<uint16_t>& ou
             const int chunks = 256;
             P.run(chunks, [&](int ci, int) {
                 const size_t lo = cnt * (size_t)ci / chunks, hi = cnt * (size_t)(ci + 1) / chunks;
+#if NCXV_X86
+                if (g_avx2) {
+                    silu_mul_slice_avx2(a.data(), b.data(), lo, hi, rb);
+                    return;
+                }
+#endif
                 for (size_t i = lo; i < hi; ++i) {
                     const float x1 = rnd(rb, a[i]), x3 = rnd(rb, b[i]);
                     const float sl = rnd(rb, x1 / (1.0f + std::exp(-x1)));

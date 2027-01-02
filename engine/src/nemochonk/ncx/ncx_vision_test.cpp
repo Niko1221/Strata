@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -86,6 +87,21 @@ static int attention_test() {
             const float expected = 1.f / (1.f + (n - 1) * std::exp(-q[pos] / std::sqrt(128.f)));
             if (!(std::abs(out[pos] - expected) < 1e-6f)) return 1;
         }
+    }
+    // NaN propagation regression check (covers AVX2 vector width multiples like n=64 as well as scalar tails like n=65).
+    for (int nn : {64, 65}) {
+        std::vector<float> qn(nn * 2048, 0.1f), kn(nn * 2048, 0.1f), vn(nn * 2048, 0.5f), on(nn * 2048, 0.f);
+        // Case 1: NaN in head 0 query row 0 -> all 128 outputs of head 0 row 0 must be NaN; head 1 must stay finite.
+        qn[0] = std::numeric_limits<float>::quiet_NaN();
+        ncxv::attention_gemm(pool, qn.data(), kn.data(), vn.data(), nn, on.data(), false, s, p, oh, xs);
+        for (int d = 0; d < 128; ++d)
+            if (!std::isnan(on[d]) || !std::isfinite(on[128 + d])) return 1;
+        // Case 2: single NaN in head 0 key row 0 -> all 128 outputs of head 0 row 0 must be NaN; head 1 must stay finite.
+        qn[0] = 0.1f;
+        kn[0] = std::numeric_limits<float>::quiet_NaN();
+        ncxv::attention_gemm(pool, qn.data(), kn.data(), vn.data(), nn, on.data(), false, s, p, oh, xs);
+        for (int d = 0; d < 128; ++d)
+            if (!std::isnan(on[d]) || !std::isfinite(on[128 + d])) return 1;
     }
     return 0;
 }
