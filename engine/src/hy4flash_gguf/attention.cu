@@ -4061,7 +4061,7 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
     bool peer_ran_shared = false;
     if (w.peer_gpu != nullptr) {
         const auto st = static_cast<cudaStream_t>(stream);
-        if (n_tok == 1) {
+        if (w.peer_decode) {
             peer_publish_k<<<1, 256, 0, st>>>(w.peer_gpu->mailbox_dev0, ids, rw, routed_in,
                                               w.peer_gpu->host_in_dev0, expert_dim, k);
             // Overlap shared_expert on primary GPU while peer GPU computes the 16 routed experts!

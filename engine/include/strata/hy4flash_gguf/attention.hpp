@@ -188,6 +188,7 @@ namespace own { struct Sm120OverlapMoe; }
 struct LatentMoeWeights {
     const PeerLayerHandle* peer_gpu = nullptr;
     const PeerShexpHandle* peer_shexp = nullptr;
+    bool peer_decode = false;
     own::Sm120OverlapMoe* sm120_overlap = nullptr;
     int sm120_overlap_layer = -1;
     const float* hc_residual = nullptr;

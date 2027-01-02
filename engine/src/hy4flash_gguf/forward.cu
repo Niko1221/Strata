@@ -12559,6 +12559,8 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         W kb = take(gg, rs, budget, blk(il) + "attn_k_b.weight");
         W vb = take(gg, rs, budget, blk(il) + "attn_v_b.weight");
         W sinks = take(gg, rs, budget, blk(il) + "attn_sinks.weight");
+        // A one-token layer-major tail cannot service a whole-token peer decode graph.
+        const bool peer_decode = nt == 1 && !g_layer_major;
         const bool use_peer_attn = (wk.peer != nullptr && wk.peer->has_attn_tp());
         W agate = use_peer_attn ? W{} : take(gg, rs, budget, blk(il) + "attn_gate.weight");
         W wo = use_peer_attn ? W{} : take(gg, rs, budget, blk(il) + "attn_output.weight");
@@ -12863,7 +12865,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         // prompt chunk.
         const MatIn cur_in = mat_staged(mc, reduced.as<float>(), cur_q8.p, n_embd, nt, stream);
         if (use_peer_attn) {
-            if (nt == 1 && !g_layer_major) {
+            if (peer_decode) {
                 wk.peer->attn_gate_decode_kick(il, cur_q8.p, stream);
             } else if (!wk.peer->attn_gate_prefill_begin(il, reduced.as<float>(), cur_q8.p, nt, stream)) {
                 err = "forward_prefill: peer attn_gate_prefill_begin failed";
@@ -13772,6 +13774,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             bool lm_resident_ok = false;
             if (peer_layer) {
                 mw.peer_gpu = wk.peer->handle(il);
+                mw.peer_decode = peer_decode;
                 if (g_layer_major && nt > 1 && il + 1 < n_blocks && !(wk.peer && wk.peer->has_block(il + 1))) {
                     lm_start_prefetch(*g_layer_major, gg, wk, n_blocks, n_expert, il + 1, 0);
                 }
@@ -13917,7 +13920,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                 }
             }
             mw.routed_up = ru.p;    mw.routed_up_type = ru.type;
-            if (nt == 1 && !peer_layer && wk.peer && wk.peer->has_shexp(il)) {
+            if (peer_decode && !peer_layer && wk.peer && wk.peer->has_shexp(il)) {
                 mw.peer_shexp = wk.peer->shexp_handle(il);
             }
             mw.gate_shexp = gs.p;   mw.gate_shexp_type = gs.type;
