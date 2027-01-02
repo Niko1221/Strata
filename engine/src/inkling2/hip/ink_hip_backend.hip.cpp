@@ -16,6 +16,7 @@
 #include "../ink_cold_store.hpp"
 #include "ink_vision.h"
 #include "ink_hip_ops.hip.h"
+#include "ink_hip_decfuse.hip.h"
 #include "ink_hip_moe_pf.hip.h"
 #include "ink_hip_tree.hip.h"
 #include "ink_hip_gqa.hip.h"
@@ -1359,6 +1360,11 @@ public:
             } else if (explicit_on) {
                 std::fprintf(stderr, "[ink-hip] STRATA_INK_GQA_SHARED=1 is taken on the generic/gfx11-fast gfx1100..gfx1103 path with 24 q / 8 kv heads of 128 only: off\n");
             }
+        }
+        dec_fuse_ = strata::inkling2::decfuse::dec_fuse_parse(std::getenv("STRATA_INK_DEC_FUSE"));
+        if (dec_fuse_ != 0) {
+            std::fprintf(stderr, "[ink-hip] STRATA_INK_DEC_FUSE=%u: fewer launches in a decode step, the same bits (1 QKV projection in one launch=%d, "
+                                 "2 ShortConv K/V in the KV-store kernel=%d)\n", dec_fuse_, (int)(dec_fuse_ & 1u), (int)((dec_fuse_ >> 1) & 1u));
         }
         // SWA KV ring. forward_batch_chunk stores K/V of all B batch tokens before attention reads the ring, so a
         // ring of exactly swa_win positions lets a later token of the same batch overwrite a key that an earlier
@@ -10134,6 +10140,25 @@ private:
                     }
                 } else {
                     const int qrg_n = 2 * q_dim + r_dim;
+                    // STRATA_INK_DEC_FUSE bit 1: qrg + sink + k + v (+ the two dynamic ShortConv projections of a global visit) in ONE launch (k_bf16_gemv1_qkvrg_mi).
+                    // Only where the unfused path runs exactly those kernels: B == 1, f32 sink, no FP8 trunk, hipBLASLt not taken for M = 1, f32 dynamic projections.
+                    const bool qkv_mi_dyn = (!is_swa && trunk_bf16_.count(p + ".attn.k_sconv.weight_proj") == 0 && trunk_bf16_.count(p + ".attn.v_sconv.weight_proj") == 0 &&
+                                             (D & 3) == 0 && D >= 256 && c_.n_kv * 4 <= 128);
+                    const bool qkv_mi = ((dec_fuse_ & strata::inkling2::decfuse::kFuseQkv) != 0 && B == 1 && D <= 4096 && (D & 7) == 0 && sink_is_f32 &&
+                                         strata::inkling2::decfuse::qkv_layout_ok(q_dim, r_dim, kv_dim) && !r9700_ && !(blaslt_.ready() && blaslt_min_m_ <= 1) &&
+                                         (is_swa || qkv_mi_dyn));
+                    if (qkv_mi) {
+                        const int n_dyn = (!is_swa) ? c_.n_kv * 4 : 0;
+                        const int nb = strata::inkling2::decfuse::qkv_gemv_blocks(q_dim, r_dim, kv_dim, c_.n_head) + 2 * n_dyn;
+                        k_bf16_gemv1_qkvrg_mi<<<nb, 256, 0, stream_>>>(
+                            w_cat, q_in, k_in, v_in, q, r_raw, gatea, k_raw, v_raw,
+                            f32_ptr(p + ".attn.attn_sink_proj.weight"), sinks,
+                            (n_dyn > 0) ? f32_ptr(p + ".attn.k_sconv.weight_proj") : nullptr, (n_dyn > 0) ? f32_ptr(p + ".attn.v_sconv.weight_proj") : nullptr,
+                            k_dyn, v_dyn, q_dim, r_dim, kv_dim, c_.n_head, n_dyn, D);
+                        sink_done = true;
+                        kvdyn_done = (n_dyn > 0);
+                    }
+                    if (!qkv_mi) {
                     if (B == 1 && D <= 4096 && (D & 7) == 0) {
                         const int ns = sink_is_f32 ? c_.n_head : 0;
                         bool ran_fp8_qrg = false;
@@ -10176,6 +10201,7 @@ private:
                     }
                     launch_bf16_opt(w_cat + static_cast<size_t>(qrg_n) * D, k_in, nullptr, k_raw, B, kv_dim, D);
                     launch_bf16_opt(w_cat + static_cast<size_t>(qrg_n + kv_dim) * D, v_in, nullptr, v_raw, B, kv_dim, D);
+                    }
                 }
             } else {
                 launch_trunk_linear(p + ".attn.wq_du.weight", q_in, q,     B, q_dim, D);
@@ -10236,8 +10262,18 @@ private:
                  ip < static_cast<int>(r9700_->q8_wo.size()) && r9700_->q8_wo[ip].ready);
             bool r9700_pf_quant_aout = false;
             const bool fuse_r9700_kv_sconv = (use_r9700_gqa4_dec && all_distinct_slots && rec_slot < 0);
+            const bool use_halo_fused_attn = (halo_ && halo_->cfg.swa_fused && is_contiguous_single_slot && B >= 64 &&
+                                              c_.head_dim == 128 && c_.d_rel <= 16 &&
+                                              ip < static_cast<int>(halo_->rel_proj_f16.size()) &&
+                                              halo_->rel_proj_f16[ip].dev_ptr != nullptr &&
+                                              mem_info_.gen != AmdGen::Rdna2 && mem_info_.gen != AmdGen::Unknown);
+            // STRATA_INK_DEC_FUSE bit 2: where the generic K/V + rel-pos kernel below runs (the last branch of the attention chain) and the
+            // pair ShortConv kernel would run before it, the ShortConv moves into that kernel (k2_sconv_qrkv_kvstore_relpos_fused).
+            const bool dec_fuse_kvs = ((dec_fuse_ & strata::inkling2::decfuse::kFuseKvSconv) != 0 && !fuse_r9700_kv_sconv && all_distinct_slots && rec_slot < 0 &&
+                                       !use_r9700_chunk_attn && !use_r9700_gqa4_dec && !use_halo_fused_attn && !is_fp8 &&
+                                       c_.head_dim <= 128 && c_.d_rel <= 16 && (c_.rel_extent & 3) == 0);
 
-            if (!fuse_r9700_kv_sconv) {
+            if (!fuse_r9700_kv_sconv && !dec_fuse_kvs) {
                 if (all_distinct_slots && rec_slot < 0) {
                     const size_t kv_vstride = static_cast<size_t>(max_slots_) * 3u * static_cast<size_t>(kv_dim) * sizeof(uint16_t);
                     k2_shortconv4_kv_pair<<<dim3((kv_dim + 255) / 256, 2 * B), 256, 0, stream_>>>(
@@ -10252,11 +10288,6 @@ private:
                 }
             }
 
-            const bool use_halo_fused_attn = (halo_ && halo_->cfg.swa_fused && is_contiguous_single_slot && B >= 64 &&
-                                              c_.head_dim == 128 && c_.d_rel <= 16 &&
-                                              ip < static_cast<int>(halo_->rel_proj_f16.size()) &&
-                                              halo_->rel_proj_f16[ip].dev_ptr != nullptr &&
-                                              mem_info_.gen != AmdGen::Rdna2 && mem_info_.gen != AmdGen::Unknown);
             if (use_halo_fused_attn && halo_->cfg.gfx11_fast) ++n_gfx11_fast_hits_;
             if (!use_r9700_chunk_attn && !use_r9700_gqa4_dec && !use_halo_fused_attn) {
                 const size_t rb_need = static_cast<size_t>(B) * c_.n_head * c_.rel_extent * sizeof(float);
@@ -10921,7 +10952,23 @@ private:
                 }
                 }
             } else {
-            if (!is_fp8 && c_.head_dim <= 128 && c_.d_rel <= 16 && (c_.rel_extent & 3) == 0) {
+            if (dec_fuse_kvs) {
+                const size_t kv_vstride_f = static_cast<size_t>(max_slots_) * 3u * static_cast<size_t>(kv_dim) * sizeof(uint16_t);
+                k2_sconv_qrkv_kvstore_relpos_fused<<<dim3(2 * c_.n_head + 2 * c_.n_kv, B), 128, 0, stream_>>>(
+                    q, f32_ptr(q_sc_k), q_sc_stride,
+                    r_raw, f32_ptr(r_sc_k), r_sc_stride,
+                    f32_ptr(p + ".attn.rel_logits_proj.proj"), rbias,
+                    k_raw, reinterpret_cast<const float*>(static_sconv_.at(p + ".k_sconv").dev_ptr), is_swa ? nullptr : k_dyn,
+                    reinterpret_cast<uint16_t*>(d_sconv_k_all_.dev_ptr + visit * kv_vstride_f), k_cv,
+                    v_raw, reinterpret_cast<const float*>(static_sconv_.at(p + ".v_sconv").dev_ptr), is_swa ? nullptr : v_dyn,
+                    reinterpret_cast<uint16_t*>(d_sconv_v_all_.dev_ptr + visit * kv_vstride_f), v_cv,
+                    reinterpret_cast<const int32_t*>(sc_slot_ids_.dev_ptr), pos_dev,
+                    reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                    reinterpret_cast<half_t*>(kvp.k_pool.dev_ptr),
+                    reinterpret_cast<half_t*>(kvp.v_pool.dev_ptr),
+                    !is_swa, c_.qk_l2_clip, c_.rel_l2_clip, c_.rms_eps,
+                    B, c_.n_head, c_.n_kv, c_.head_dim, c_.d_rel, swa_r, c_.rel_extent);
+            } else if (!is_fp8 && c_.head_dim <= 128 && c_.d_rel <= 16 && (c_.rel_extent & 3) == 0) {
                 k2_qrkv_kvstore_relpos_fused<<<dim3(2 * c_.n_head + 2 * c_.n_kv, B), 128, 0, stream_>>>(
                     q, f32_ptr(q_sc_k), q_sc_stride,
                     r_raw, f32_ptr(r_sc_k), r_sc_stride,
@@ -16781,6 +16828,7 @@ private:
     GpuBuffer sc_gqa_part_;
     // STRATA_INK_TOPUP_MOE / STRATA_INK_TOPUP_MAXB: 8-wave int8 grouped MoE for prefill chunks 64 <= B <= topup_maxb_
     bool topup_moe_ = false;
+    unsigned dec_fuse_ = 0;              // STRATA_INK_DEC_FUSE bit set (decfuse::kFuse*), 0 = the default path
     int topup_maxb_ = 256;
     bool topup_moe_on(int B) const { return topup_moe_ && B >= 64 && B <= topup_maxb_; }
     bool moe_y_f16_ = false;   // RDNA2 rocBLAS prompt route: expert GEMMs write FP16 buckets
