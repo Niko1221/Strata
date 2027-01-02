@@ -4113,6 +4113,73 @@ def engine_args(model: str | os.PathLike, *, ple: str | os.PathLike | None = Non
     return out
 
 
+_WIN_DRIVE = re.compile(r"^[A-Za-z]:[\\/]")
+
+
+def _is_relative_strata_ref(raw: str) -> bool:
+    return bool(raw) and not os.path.isabs(raw) and not raw.startswith(("/", "\\")) and not _WIN_DRIVE.match(raw)
+
+
+def resolve_mtp_strata_file(rt_dir: Path, raw: str) -> Path | None:
+    """Resolve a `strata_file` value from `<rt>/experts.txt` (relative to `rt_dir` since #13252, or absolute). Returns the path if the file exists."""
+    val = str(raw or "").strip()
+    if not val:
+        return None
+    cand = (Path(rt_dir) / Path(val.replace("\\", "/"))) if _is_relative_strata_ref(val) else Path(val)
+    try:
+        return cand if cand.is_file() else None
+    except OSError:
+        return None
+
+
+def repair_mtp_experts_path(mtp) -> bool:
+    """Self-heal an existing `<rt>/experts.txt` whose `strata_file` holds an unreachable foreign/moved absolute path (e.g. Windows/WSL bind mount, #13252)
+    by locating the `.strata` file in `rt` or its ancestor model folders and rewriting `strata_file` relative to `rt`. Returns True when updated."""
+    p = Path(str(mtp))
+    exp = p / "experts.txt"
+    if not exp.is_file() or exp.is_symlink():
+        return False
+    try:
+        raw_text = exp.read_text(encoding="utf-8")
+    except OSError:
+        return False
+    lines = raw_text.splitlines()
+    idx, ref = None, None
+    for i, line in enumerate(lines):
+        parts = line.strip().split(None, 1)
+        if len(parts) == 2 and parts[0] == "strata_file":
+            idx, ref = i, parts[1].strip()
+            break
+    if idx is None or not ref or resolve_mtp_strata_file(p, ref) is not None:
+        return False
+    name = re.split(r"[/\\]", ref)[-1].strip()
+    if not name or not name.lower().endswith(".strata"):
+        return False
+    found = None
+    for ancestor in (p, *list(p.parents)[:4]):
+        cand = ancestor / name
+        try:
+            if cand.is_file():
+                found = cand
+                break
+        except OSError:
+            continue
+    if found is None:
+        return False
+    try:
+        new_ref = os.path.relpath(str(found.resolve()), str(p.resolve())).replace("\\", "/")
+    except ValueError:
+        new_ref = str(found.resolve())
+    lines[idx] = f"strata_file {new_ref}"
+    new_text = "\n".join(lines) + "\n"
+    try:
+        from strata_control import atomic
+        atomic.write_text(exp, new_text)
+        return True
+    except OSError:
+        return False
+
+
 def mtp_files_missing(mtp, *, gguf: bool = False, metal: bool = False, main: bool = False) -> str | None:
     """The file of the draft layer the run config names that is NOT on the disk (its name), None when the layer is whole.  setup marks a step done once and the start used to trust the config:
     a deleted or moved derived file ended the start with "cannot open ...".  The GGUF builds: the runtime folder holds dense.bin (qwen4_gguf_mtp_rt); a Mac tier: the folder (`rt`) AND
@@ -4139,8 +4206,9 @@ def mtp_files_missing(mtp, *, gguf: bool = False, metal: bool = False, main: boo
             for line in (p / "experts.txt").read_text(encoding="utf-8").splitlines():
                 parts = line.strip().split(None, 1)
                 if len(parts) == 2 and parts[0] == "strata_file":
-                    if not Path(parts[1].strip()).is_file():
-                        return Path(parts[1].strip()).name
+                    ref = parts[1].strip()
+                    if resolve_mtp_strata_file(p, ref) is None:
+                        return re.split(r"[/\\]", ref)[-1] or ref
         except OSError:
             return str(Path(p.name) / "experts.txt")
         return None

@@ -324,6 +324,22 @@ class TestPackFixQ4sAndMac(unittest.TestCase):
             self.assertEqual(lines[1 + 256], "sk 1 0 7 7 614400 868352 0")
             self.assertEqual(lines[-1], "sk 1 255 1 1 512000 720896 0")
 
+    def test_relative_experts_stamps_portable_posix_path_in_experts_txt(self):
+        """#13252: --relative-experts records strata_file relative to the final runtime directory."""
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            strata_path = tdp / "Qwen4-35B-A3B-MTP.strata"
+            final_rt = tdp / "main" / "compact" / "mtp" / "rt"
+            stage_rt = tdp / "main" / "compact" / ".mtp-stage" / "rt"
+            self.assertEqual(
+                mtp_strata_rt._strata_file_value(strata_path, stage_rt, relative=True, relative_base=final_rt),
+                "../../../../Qwen4-35B-A3B-MTP.strata",
+            )
+            self.assertEqual(
+                mtp_strata_rt._strata_file_value(strata_path, final_rt, relative=False),
+                os.path.abspath(str(strata_path)),
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -67,12 +67,32 @@ def _atomic_write_text(path: Path, text: str) -> None:
     os.replace(tmp, path)
 
 
+def _strata_file_value(
+    strata_path: str | os.PathLike,
+    out_dir: str | os.PathLike,
+    *,
+    relative: bool = False,
+    relative_base: str | os.PathLike | None = None,
+) -> str:
+    """Path recorded in `experts.txt` (`strata_file`): relative POSIX path when requested and on the same drive (#13252), else absolute."""
+    abs_strata = os.path.abspath(str(strata_path))
+    if not relative:
+        return abs_strata
+    base = os.path.abspath(str(relative_base if relative_base is not None else out_dir))
+    try:
+        return os.path.relpath(abs_strata, base).replace("\\", "/")
+    except ValueError:
+        return abs_strata
+
+
 def build_mtp_strata_rt(
     strata_path: str | os.PathLike,
     out_dir: str | os.PathLike,
     *,
     manifest_path: str | os.PathLike | None = None,
     norm_offset: float = 1.0,
+    relative: bool = False,
+    relative_base: str | os.PathLike | None = None,
 ) -> dict:
     """Convert `Qwen4-35B-A3B-MTP.strata` into `<out_dir>/{dense.bin, dense.txt, experts.txt}`.
 
@@ -220,12 +240,13 @@ def build_mtp_strata_rt(
         _atomic_write_text(out / "dense.txt", "\n".join(dense_lines) + "\n")
 
         # Routed experts live in Section 3/4 of MTP.strata: zero experts.bin duplication on disk
+        strata_entry = _strata_file_value(strata_abs, out, relative=relative, relative_base=relative_base)
         experts_txt = (
             f"format q4s\n"
             f"n_expert {NE}\n"
             f"n_embd {N}\n"
             f"n_ff {FF}\n"
-            f"strata_file {strata_abs}\n"
+            f"strata_file {strata_entry}\n"
         )
         _atomic_write_text(out / "experts.txt", experts_txt)
 
@@ -235,7 +256,7 @@ def build_mtp_strata_rt(
             "n_expert": NE,
             "n_embd": N,
             "n_ff": FF,
-            "strata_file": strata_abs,
+            "strata_file": strata_entry,
         }
     finally:
         if getattr(S, "mm", None) is not None:
@@ -256,10 +277,27 @@ def main(argv: list[str] | None = None) -> int:
         default=1.0,
         help="RMSNorm weight offset added to zero-centered MTP.strata norms (default: 1.0)",
     )
+    ap.add_argument(
+        "--relative-experts",
+        action="store_true",
+        help="store strata_file relative to the runtime directory (portable across Windows/WSL bind mounts, #13252)",
+    )
+    ap.add_argument(
+        "--relative-base",
+        default=None,
+        help="base directory for --relative-experts when writing into a staging folder (default: --out)",
+    )
     a = ap.parse_args(argv)
     if a.gguf_py:
         sys.path.insert(0, a.gguf_py)
-    info = build_mtp_strata_rt(a.strata, a.out, manifest_path=a.manifest, norm_offset=a.norm_offset)
+    info = build_mtp_strata_rt(
+        a.strata,
+        a.out,
+        manifest_path=a.manifest,
+        norm_offset=a.norm_offset,
+        relative=a.relative_experts,
+        relative_base=a.relative_base,
+    )
     print(
         f"wrote {a.out}: dense.bin {info['dense_bytes']} B ({info['dense_tensors']} tensors), "
         f"experts.txt format=q4s -> {info['strata_file']}"
