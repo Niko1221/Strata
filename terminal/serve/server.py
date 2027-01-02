@@ -10542,6 +10542,12 @@ class Service:
                                         + inkling_dialect.END_MSG + inkling_dialect.MSG_MODEL + (forced_text or ""),
                                         parse_special=True,
                                     )
+                                elif retry_form == "nemochonk":
+                                    # Start a native user turn. The example in the note is literal user text.
+                                    extra = (self.tok.encode("</s>[INST]", parse_special=True)
+                                             + self.tok.encode(note, parse_special=False)
+                                             + self.tok.encode("[/INST][THINK][/THINK]" + (forced_text or ""),
+                                                               parse_special=True))
                                 elif retry_form == "hy4":
                                     extra = self.tok.encode(
                                         f"<｜hy_end{hy_suffix}｜><｜hy_start{hy_suffix}｜>user<｜hy_middle{hy_suffix}｜>"
