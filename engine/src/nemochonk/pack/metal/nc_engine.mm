@@ -44,6 +44,7 @@
 #include <thread>
 #include <unordered_map>
 #include <vector>
+#include "nc_conv_cache_plan.hpp"
 
 #include "strata/nemochonk/nemochonk_file.hpp"
 #include "ncx_pack.hpp"
@@ -5900,20 +5901,6 @@ static int run_serve_protocol(Engine& eng, uint32_t ctx, int eos_id, const std::
                 return;
             }
         }
-        for (size_t i = 0; i < parked.size();) {
-            const bool imgs_ok = metal_imgs_match_live(parked[i]->imgs, live_imgs);
-            const bool strict_full = imgs_ok && parked[i]->toks.size() < len &&
-                                     metal_lcp(parked[i]->toks, cached, parked[i]->toks.size()) == parked[i]->toks.size();
-            const size_t plen = (parked[i]->prompt_len > 0) ? size_t(parked[i]->prompt_len) : 0;
-            const bool strict_prompt = imgs_ok && plen > 0 && plen < len && plen <= parked[i]->toks.size() &&
-                                       metal_lcp(parked[i]->toks, cached, plen) == plen;
-            if (parked[i].get() != protect && (strict_full || strict_prompt)) {
-                parked_bytes -= parked[i]->total_bytes();
-                parked.erase(parked.begin() + long(i));
-            } else {
-                ++i;
-            }
-        }
         size_t need = len * metal_kv_bytes_per_tok(eng) + size_t([eng.CONVALL length]) + size_t([eng.RECALL length]) + len * sizeof(int);
         if (eng.mtp_ok && ss_.valid && ss_.next == len && eng.MTP_KC != nil && eng.MTP_VC != nil && eng.MTP_KS != nil && eng.MTP_VS != nil) {
             need += size_t([eng.MTP_KC length]) + size_t([eng.MTP_VC length]) + size_t([eng.MTP_KS length]) + size_t([eng.MTP_VS length]) +
@@ -5923,18 +5910,27 @@ static int run_serve_protocol(Engine& eng, uint32_t ctx, int eos_id, const std::
             if (c.toks.size() <= len && metal_lcp(c.toks, cached, c.toks.size()) == c.toks.size() &&
                 metal_imgs_match_live(c.imgs, live_imgs)) need += c.total_bytes();
         }
-        if (need > conv_cache_bytes) return;
-        while (int(parked.size()) >= conv_cache_slots || parked_bytes + need > conv_cache_bytes) {
-            size_t victim = parked.size();
-            for (size_t i = 0; i < parked.size(); ++i) {
-                if (parked[i].get() == protect) continue;
-                if (victim == parked.size() || parked[i]->used < parked[victim]->used) victim = i;
-            }
-            if (victim == parked.size()) return;
-            parked_bytes -= parked[victim]->total_bytes();
-            parked.erase(parked.begin() + long(victim));
-            ++park_evictions;
+        std::vector<strata::nemochonk_metal::ConvCacheSlotView> views;
+        views.reserve(parked.size());
+        for (const auto& pp : parked) {
+            const bool imgs_ok = metal_imgs_match_live(pp->imgs, live_imgs);
+            const bool strict_full = imgs_ok && pp->toks.size() < len &&
+                                     metal_lcp(pp->toks, cached, pp->toks.size()) == pp->toks.size();
+            const size_t plen = (pp->prompt_len > 0) ? size_t(pp->prompt_len) : 0;
+            const bool strict_prompt = imgs_ok && plen > 0 && plen < len && plen <= pp->toks.size() &&
+                                       metal_lcp(pp->toks, cached, plen) == plen;
+            views.push_back({pp->total_bytes(), pp->used, pp.get() == protect, strict_full || strict_prompt});
         }
+        const auto plan = strata::nemochonk_metal::plan_metal_conv_park(
+            views, need, conv_cache_bytes, conv_cache_slots);
+        if (!plan.admit) return;
+        for (size_t i = parked.size(); i-- > 0;) {
+            if (plan.drop[i]) {
+                parked_bytes -= parked[i]->total_bytes();
+                parked.erase(parked.begin() + long(i));
+            }
+        }
+        park_evictions += plan.lru_evictions;
         const double tp0 = now_s();
         std::unique_ptr<MetalParkedConv> p(new MetalParkedConv());
         const size_t pb = metal_park_save(eng, *p, cached, live_imgs, cks, ss_);
