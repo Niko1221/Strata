@@ -1,5 +1,5 @@
 // engine/src/inkling2/hip/ink_hip_decfuse.hip.h
-// STRATA_INK_DEC_FUSE (default 0: the default path, byte for byte): fewer kernel launches for a decode step of up to 12 tokens of strata-inkling
+// STRATA_INK_DEC_FUSE (default 0: the default path, byte for byte): fewer kernel launches in a decode step of strata-inkling (bit 1: a step of one token; bit 2: every token of the step in another conversation)
 // on gfx11 (r9700_ == nullptr).  The switch and the row maps: ink_hip_decfuse_rules.h (tests/core/ink_hip_decfuse_test.cpp).
 //
 // EXACTNESS RULE.  Every fused kernel keeps, per output element, the operations of the kernels it replaces in the same order and with the same dtype
