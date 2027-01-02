@@ -34,6 +34,212 @@ inline ModelGeometry make_tp2_geometry(const ModelGeometry& full) noexcept {
     return g;
 }
 
+/// Parameters beyond sharded ModelGeometry controlling Tp2PrefillQ4::init() per-rank device memory.
+struct Tp2PrefillBudgetSpec {
+    int64_t max_cells = 0;        ///< SessionState::max_cells (or o.max_context before session init)
+    uint64_t max_blob_bytes = 0;  ///< expert_layout().max_blob (16-slot staging buffer)
+    bool has_src = true;          ///< true when ExpertSource is non-null (allocates 16 * max_blob staging)
+    bool fused = false;           ///< true when STRATA_PREFILL_FUSED device buffers are allocated
+    bool q4s_sk = false;          ///< true when Q4S grouped expert scratch is allocated
+};
+
+/// Maximum prompt prefill chunk TP=2 allocates: 4096 in --serve, 512 in one-shot CLI.
+/// Returns 0 when batched prefill is disabled (requested_chunk <= 0).
+inline int64_t tp2_prefill_cap_chunk(int64_t requested_chunk, bool serve) noexcept {
+    if (requested_chunk <= 0) return 0;
+    const int64_t cap = serve ? int64_t{4096} : int64_t{512};
+    return requested_chunk < cap ? requested_chunk : cap;
+}
+
+/// Conservative upper-bound sum of per-rank device allocations made by Tp2PrefillQ4::init(chunk) +
+/// Gemm::init(), including context-dependent QSA selection scores (`sel_scores`), attention scratch,
+/// blob-dependent 16-slot expert staging (`stg_dev`), fused MoE buffers (sized conservatively with
+/// 16-row tile granularity), and Q4S scratch. Assumes the 2,051-slot selector width (`idx_topk + idx_blk - 1`).
+inline uint64_t tp2_prefill_workspace_bytes(const ModelGeometry& g_local, int64_t chunk,
+                                            const Tp2PrefillBudgetSpec& spec) noexcept {
+    if (chunk <= 0) return 0;
+    const uint64_t T = (uint64_t) chunk;
+    const uint64_t N = g_local.n_embd > 0 ? (uint64_t) g_local.n_embd : 0ull;
+    const uint64_t HC = g_local.hc > 0 ? (uint64_t) g_local.hc : 0ull;
+    const uint64_t D = HC * N;
+    const uint64_t LR = g_local.hc_lr > 0 ? (uint64_t) g_local.hc_lr : 0ull;
+    const uint64_t C = g_local.ssm_conv_channels > 0 ? (uint64_t) g_local.ssm_conv_channels : 0ull;
+    const uint64_t ZV = g_local.ssm_value_dim > 0 ? (uint64_t) g_local.ssm_value_dim : 0ull;
+    const uint64_t HV = g_local.ssm_v_heads > 0 ? (uint64_t) g_local.ssm_v_heads : 0ull;
+    const uint64_t NH = g_local.n_head > 0 ? (uint64_t) g_local.n_head : 0ull;
+    const uint64_t NKV = g_local.n_head_kv > 0 ? (uint64_t) g_local.n_head_kv : 0ull;
+    const uint64_t HD = g_local.head_dim > 0 ? (uint64_t) g_local.head_dim : 0ull;
+    const uint64_t NE = g_local.n_expert > 0 ? (uint64_t) g_local.n_expert : 0ull;
+    const uint64_t KU = g_local.n_expert_used > 0 ? (uint64_t) g_local.n_expert_used : 0ull;
+    const uint64_t FF_R = g_local.n_ff > 0 ? (uint64_t) g_local.n_ff : 0ull;
+    const uint64_t FF_SH = g_local.n_ff_shexp > 0 ? (uint64_t) g_local.n_ff_shexp : 0ull;
+    const uint64_t idx_dim = g_local.idx_key_dim > 0 ? (uint64_t) g_local.idx_key_dim : 0ull;
+    const uint64_t idx_qh = g_local.idx_q_heads > 0 ? (uint64_t) g_local.idx_q_heads : 0ull;
+    const uint64_t idx_blk = g_local.idx_block > 0 ? (uint64_t) g_local.idx_block : 4ull;
+    const uint64_t idx_topk = g_local.idx_top_k > 0 ? (uint64_t) g_local.idx_top_k : 2048ull;
+    const uint64_t max_cells = spec.max_cells > 0 ? (uint64_t) spec.max_cells : 0ull;
+
+    const uint64_t cap = idx_topk + idx_blk - 1ull;  // matches selector contract (qsa_selection_width)
+    const uint64_t max_blocks = max_cells / idx_blk + 2ull;
+    const uint64_t sel_batch = T < 256ull ? T : 256ull;
+    const uint64_t attn_batch = T < 128ull ? T : 128ull;
+    // qsa_decode_attn_scratch_floats (CHUNK = 64 cells/block)
+    const uint64_t attn_chunks = (cap + 63ull) / 64ull;
+    const uint64_t attn_sc_floats = attn_batch * (attn_chunks * NH * (HD + 2ull) + 64ull);
+
+    // Gemm::init: 32 MiB workspace + max(C*N, NH*2*HD*N, FF_R*N, N*FF_R) uint16_t scratch
+    uint64_t gemm_elems = C * N;
+    if (NH * 2ull * HD * N > gemm_elems) gemm_elems = NH * 2ull * HD * N;
+    if (FF_R * N > gemm_elems) gemm_elems = FF_R * N;
+    const uint64_t gemm_b = (32ull << 20) + gemm_elems * 2ull;
+
+    uint64_t fixed_b =
+        gemm_b +
+        (D * LR) * 2ull +                    // hc_req8_buf
+        (sel_batch * max_blocks) * 4ull +    // sel_scores (scales with max_cells)
+        attn_sc_floats * 4ull +              // attn_scratch
+        (2ull * FF_R * N) * 2ull +           // dq_gu
+        (N * FF_R) * 2ull +                  // dq_d
+        D * 4ull;                            // ple_norm
+    if (spec.has_src) {
+        const uint64_t blob = spec.max_blob_bytes > 256ull ? spec.max_blob_bytes : 256ull;
+        fixed_b += 16ull * blob;             // stg_dev
+    }
+
+    const uint64_t per_tok_b =
+        4ull +                               // tok_dev
+        N * 4ull +                           // emb
+        D * 4ull +                           // R
+        HC * 4ull +                          // grs
+        D * 2ull +                           // xn16
+        LR * 4ull +                          // lo
+        LR * 2ull +                          // lo16
+        D * 4ull +                           // gated
+        HC * 4ull +                          // inj
+        N * 4ull +                           // mixed
+        N * 2ull +                           // mixed_bf
+        N * 2ull +                           // mixed_h
+        N * 4ull +                           // bo
+        C * 4ull +                           // qkv
+        C * 4ull +                           // hbuf
+        ZV * 4ull +                          // z
+        2ull * HV * 4ull +                   // ab
+        HV * 4ull +                          // gate
+        HV * 4ull +                          // beta
+        ZV * 4ull +                          // oc
+        ZV * 2ull +                          // y_h
+        ZV * 2ull +                          // y_bf
+        NH * 2ull * HD * 4ull +              // Qf
+        NH * HD * 4ull +                     // q
+        NKV * HD * 4ull +                    // Kc
+        NKV * HD * 4ull +                    // Vc
+        idx_dim * 4ull +                     // idx_raw
+        idx_qh * idx_dim * 4ull +            // q_idx
+        4ull * 4ull +                        // steps_dev (kStepCount = 4)
+        cap * 4ull +                         // sel_ids
+        NH * HD * 4ull +                     // attn
+        NH * HD * 2ull +                     // attn_h
+        NH * HD * 2ull +                     // attn_bf
+        NE * 4ull +                          // logits
+        KU * 4ull +                          // ids_dev
+        KU * 4ull +                          // w_dev
+        FF_SH * 4ull +                       // sgate
+        FF_SH * 4ull +                       // sup
+        FF_SH * 2ull +                       // sh_h
+        FF_SH * 2ull +                       // sh_bf
+        N * 4ull +                           // shared
+        4ull +                               // sg
+        KU * N * 4ull +                      // Dm
+        N * 4ull +                           // xr_f32
+        N * 2ull +                           // xr_h
+        N * 2ull +                           // xr_bf
+        N * 2ull +                           // x_e_h
+        N * 2ull +                           // x_e_bf
+        FF_R * 4ull +                        // gu_g
+        FF_R * 4ull +                        // gu_u
+        2ull * FF_R * 4ull +                 // gu_inter
+        FF_R * 2ull +                        // h_e_h
+        FF_R * 2ull +                        // h_e_bf
+        KU * 4ull * 3ull + 4ull;             // ent_tok, tok_off, tok_row, tok_w
+
+    uint64_t total_b = fixed_b + T * per_tok_b + 4ull;  // +1 element of tok_off_dev
+
+    if (spec.fused) {
+        // fused::act_bytes (AB = 80 B / 64 elems) + fused::group_bytes (kTileRows = 16) + fz_bounds_dev
+        const uint64_t fz_xa = T * (N / 64ull) * 80ull;
+        const uint64_t fz_ha = (T * KU) * (FF_R / 64ull) * 80ull;
+        const uint64_t tiles_at = (((4ull * NE + 2ull) * 4ull + 15ull) / 16ull) * 16ull;
+        const uint64_t fz_scratch = tiles_at + (((T * KU) + 15ull) / 16ull + NE) * 8ull;
+        total_b += fz_xa + fz_ha + fz_scratch + (NE + 1ull) * 4ull;
+    }
+
+    if (spec.q4s_sk) {
+        // q4s_expert_scratch_bytes(T * KU, FF_R): 256-byte aligned gu + act buffers
+        const uint64_t gu_b = ((T * KU * 2ull * FF_R * 4ull) + 255ull) & ~255ull;
+        const uint64_t act_b = ((T * KU * FF_R * 4ull) + 255ull) & ~255ull;
+        total_b += gu_b + act_b;
+    }
+
+    return total_b;
+}
+
+/// Conservative per-rank VRAM estimate (MiB) for Tp2PrefillQ4::init(chunk):
+/// conservative summed device allocations rounded up to MiB plus 32 MiB CUDA allocator rounding margin.
+inline int64_t tp2_prefill_est_mib(const ModelGeometry& g_local, int64_t chunk,
+                                   const Tp2PrefillBudgetSpec& spec) noexcept {
+    if (chunk <= 0) return 0;
+    const uint64_t b = tp2_prefill_workspace_bytes(g_local, chunk, spec);
+    return (int64_t) ((b + (1ull << 20) - 1ull) >> 20) + int64_t{32};
+}
+
+/// CUDA 2 MiB slab rounding + device residency-table overhead of ExpertCache::open on each TP=2 rank,
+/// kept out of xcache / xcache1 so post-cache free VRAM satisfies the zero-slack fit check.
+constexpr int64_t kTp2CacheAlignMib = 8;
+
+/// Extra headroom (above vram_reserve_mib) rank 1 keeps out of xcache1 so at least a
+/// minimal TP=2 prefill chunk plus rank 1 verifier/graphs fit even at 1M context.
+inline int64_t tp2_rank1_keep_extra_mib(const ModelGeometry& g_local, int64_t requested_chunk,
+                                        bool serve, const Tp2PrefillBudgetSpec& spec,
+                                        int64_t late1_mib) noexcept {
+    const int64_t cap = tp2_prefill_cap_chunk(requested_chunk, serve);
+    const int64_t min_chunk = cap > 0 ? (cap < 512 ? cap : int64_t{512}) : int64_t{0};
+    const int64_t need = (min_chunk > 0 ? tp2_prefill_est_mib(g_local, min_chunk, spec) + kTp2CacheAlignMib : int64_t{0}) +
+                         (late1_mib > 0 ? late1_mib : int64_t{0});
+    return need > 512 ? need : int64_t{512};
+}
+
+/// Predict rank 1's free VRAM (MiB) after its disjoint EP-2 expert cache allocates,
+/// matching the rank-1 fill rule (`keep1 = reserve_mib + keep1_extra_mib`, taking at most `exp1_bytes`).
+inline int64_t tp2_pred_rank1_free_mib(uint64_t free1_bytes, uint64_t exp1_bytes, int reserve_mib,
+                                       int64_t keep1_extra_mib = 512) noexcept {
+    const uint64_t extra = keep1_extra_mib > 0 ? (uint64_t) keep1_extra_mib : 0ull;
+    const uint64_t keep1 = ((uint64_t) (reserve_mib > 0 ? reserve_mib : 0) + extra) << 20;
+    const uint64_t room1 = free1_bytes > keep1 ? (free1_bytes - keep1) : 0ull;
+    const uint64_t take1 = exp1_bytes < room1 ? exp1_bytes : room1;
+    return free1_bytes > take1 ? (int64_t) ((free1_bytes - take1) >> 20) : int64_t{0};
+}
+
+/// Pick the largest TP=2 serve prefill chunk in {cap_chunk, 4096, 2048, 1024, 512, 256, 128, 64}
+/// (at most cap_chunk) whose per-rank workspace fits within both ranks' available VRAM alongside
+/// each rank's post-prefill headroom (`keep0_mib` on GPU0, `keep1_mib` on GPU1) with zero slack.
+/// Pass `free0_mib < 0` or `free1_mib < 0` to leave that rank unconstrained during pre-cache planning.
+/// Every candidate (including small chunks) is checked; returns 0 if none fits.
+inline int64_t tp2_prefill_fit_chunk(const ModelGeometry& g_local, int64_t cap_chunk,
+                                     const Tp2PrefillBudgetSpec& spec,
+                                     int64_t free0_mib, int64_t keep0_mib,
+                                     int64_t free1_mib, int64_t keep1_mib) noexcept {
+    if (cap_chunk <= 0) return 0;
+    const int64_t cands[8] = {cap_chunk, 4096, 2048, 1024, 512, 256, 128, 64};
+    for (int64_t cand : cands) {
+        if (cand <= 0 || cand > cap_chunk) continue;
+        const int64_t est = tp2_prefill_est_mib(g_local, cand, spec);
+        const bool ok0 = (free0_mib < 0) || (free0_mib >= est + keep0_mib);
+        const bool ok1 = (free1_mib < 0) || (free1_mib >= est + keep1_mib);
+        if (ok0 && ok1) return cand;
+    }
+    return 0;
+}
+
 /// Check whether two visible CUDA devices qualify for TP=2 (matched SM architecture,
 /// VRAM ratio >= 0.85, neither integrated). Returns false + human-readable reason on mismatch.
 bool tp2_gpus_matched(int dev0, int dev1, std::string& reason);
