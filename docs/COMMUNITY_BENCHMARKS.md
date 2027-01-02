@@ -20,6 +20,11 @@ and their limits. Report what you actually measured and label estimates separate
 
 ## Community reports
 
+- [2027-01-02: NVIDIA RTX 5060 Ti 16 GB (sm_120) and AMD RX 9070 XT 16 GB (gfx1201), Windows 11](bench-results/2026-12-23-community-glimmer-15-30b/README.md):
+  v0.2.49 re-check of the Glimmer ladders below on engine `0.1.101` / Control `0.1.101`, zero environment variables,
+  temperature 0 and 1: CUDA prefill **+19.6–20.3%** over the 0.1.93 row (2,930.6 / 2,582.4 / 2,299.1 / 2,121.8 tok/s),
+  HIP prefill +4.8% at 28K rising to +16.5% at 107K; temp-1 decode collapses with MTP draft acceptance and is not
+  comparable to temp-0.
 - [2026-12-30: AMD Radeon RX 9070 XT 16 GB (gfx1201), Windows 11, Ryzen 7 9800X3D, 32 GB DDR5-6000](bench-results/2026-12-30-community-rx-9070-xt-win-qwen4-35b-a3b-ud-iq4-xs/README.md):
   Terminal `0.2.46` (engine `0.1.98`), `Qwen4-35B-A3B` `UD-IQ4_XS` at 131,072-token context, `--kv int8`;
   `tools/strata_bench.py --long`: chat decode 104.9 tok/s, 4K / 16K / 32K prefill 2,651.9 / 2,974.9 / 2,961.7 tok/s
@@ -41,6 +46,8 @@ and their limits. Report what you actually measured and label estimates separate
   Marked nonconforming by the runner (unhashed files, branch commit not detected); sanity checks 12/12 in every run.
 - [2026-12-24: NVIDIA TITAN RTX 24 GB (sm_75, PCIe 3.0 x16), Xeon E5-2680 v4, 70.6 GiB RAM, Linux](bench-results/2026-12-24-community-titan-rtx-nemochonk-nano-95b-a7b-ultra/README.md):
   stock `v0.2.41` (`b931c3063`, engine `0.1.93`, CUDA 13.0.88 `sm_75-real` source build), `NemoChonk-Nano-95B-A7B-Ultra` at `262,144`-token context (`--ram-gib 42.2 --cpu-experts 14 --spec 0`, 38% experts in VRAM / 23.17 GiB GPU used, 10 GiB host-RAM conversation cache); `tools/strata_bench.py --long`: short chat decode 48.5 tok/s (0.64 s TTFT), fresh 4K / 16K / 32K prompt 682.6 / 686.4 / 645.8 tok/s, 5-turn agent session 55.5 tok/s decode and 70.4% cache hit.
+- [2026-12-23: NVIDIA RTX 5060 Ti 16 GB (sm_120) and AMD RX 9070 XT 16 GB (gfx1201), Windows 11](bench-results/2026-12-23-community-glimmer-15-30b/README.md):
+  **Muse-Glimmer 1.5 30B GSQ-RCO-IQ3_XXS** (14.7 GB) on `strata-glimmer` **0.1.91 and 0.1.93** across both cards, with mainline llama.cpp b13531 on the 5060 Ti for comparison. 131,072-token context, MTP drafting, vision projector and drafter in system RAM (0 VRAM for vision), ~13.7 GB VRAM and ~3.1 GB RAM at 131K. Against llama.cpp: **2.31× prefill and 16.2× decode** on CUDA (20.6× at 28K down to 9.3× at 107K); HIP reaches ~76% of CUDA decode at 28K and ~42% of its prefill. **0.2.41's Glimmer speedup did not reproduce** on either card — 0.1.91 and 0.1.93 measured identical prefill and noise-level decode through the same bridge path. Real-work pass on the TORCHLIGHT dungeon build: 225 s (CUDA) and 415 s (HIP) versus 974 s on llama.cpp.
 - [2026-12-22: AMD Radeon RX 9070 XT 16 GB (gfx1201), Ryzen 7 9700X, 31.6 GB RAM, Windows 11](bench-results/2026-12-22-community-rx9070xt-qwen4-compact-v3/README.md):
   Control `0.1.90`, Qwen4-35B-A3B engine `0.1.89` (q4_lite shape), `Qwen4-35B-A3B` **Compact v3** `.strata` pack + PLE-Q4 + MTP, 131,072-token context, int8 KV, MTP drafting on; 14/14 clean at stock `--vram-reserve-mib 1536` with no environment overrides (the #8387 crash does not reproduce on this engine), prefill 2,878–3,126 tok/s from 12K to 117K and decode 103.8–153.6; with `--vram-reserve-mib 768` plus `STRATA_ATTN_LANECELL=0` — **not a default, it has to be set explicitly, and on gfx1201 the useful value is 0** — the same pack reaches 4,402 tok/s prefill and 14.5 s TTFT at 64K; coding decode 112.3 tok/s.
 - [2026-12-22: NVIDIA RTX 5060 Ti 16 GB (sm_120), Ryzen 7 7700X, ~32 GB RAM, Windows 11](bench-results/2026-12-22-community-moongate-nemochonk/README.md):

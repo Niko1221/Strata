@@ -4,7 +4,7 @@ Raw results and short reports from measurement runs, one folder per run, named b
 the Strata version, hardware and method of its own day, and none is a statement about a later release. Current numbers are in the
 [docs](../README.md) and the [README](../../README.md); how to measure is in [BENCHMARK_PROTOCOL.md](../BENCHMARK_PROTOCOL.md).
 
-This page is built by `python tools/bench_results_index.py` (`--check` fails when a folder is missing from it). 204 folders and 3 loose files, 2767 files in all.
+This page is built by `python tools/bench_results_index.py` (`--check` fails when a folder is missing from it). 205 folders and 3 loose files, 2781 files in all.
 
 
 ## 2026-09
@@ -213,6 +213,7 @@ This page is built by `python tools/bench_results_index.py` (`--check` fails whe
 | [2026-12-22-community-moongate-nemochonk](2026-12-22-community-moongate-nemochonk/) | 2026-12-22: NVIDIA RTX 5060 Ti 16 GB (sm_120) — NemoChonk Nano 95B-A7B, Strata ncx bridge, Compact v3.1 pack | 3 |
 | [2026-12-22-community-rx9070xt-qwen4-compact-v3](2026-12-22-community-rx9070xt-qwen4-compact-v3/) | 2026-12-22: AMD Radeon RX 9070 XT 16 GB (gfx1201) — Qwen4-35B-A3B Compact v3 (.strata) on the q4_lite shape, engine 0.1.89 | 8 |
 | [2026-12-23-community-2x-rtx-3060-qwen4-35b-a3b-swift-iq3-s](2026-12-23-community-2x-rtx-3060-qwen4-35b-a3b-swift-iq3-s/) | Community benchmark on NVIDIA GeForce RTX 3060 + NVIDIA GeForce RTX 3060 | 3 |
+| [2026-12-23-community-glimmer-15-30b](2026-12-23-community-glimmer-15-30b/) | 2026-12-23: Muse-Glimmer 1.5 30B on two 16 GB cards — strata-glimmer vs llama.cpp | 14 |
 | [2026-12-23-community-rtx-5060-ti-rtx-2080-ti](2026-12-23-community-rtx-5060-ti-rtx-2080-ti/) | Community benchmark on RTX 5060 Ti 16 GB + RTX 2080 Ti 11 GB | 9 |
 | [2026-12-23-standard-4x-rtx-2080-ti-nemochonk-custom-13191e2f](2026-12-23-standard-4x-rtx-2080-ti-nemochonk-custom-13191e2f/) | Strata standard benchmark: NVIDIA GeForce RTX 2080 Ti, NVIDIA GeForce RTX 2080 Ti, NVIDIA GeForce RTX 2080 Ti, NVIDIA GeForce RTX 2080 Ti | 8 |
 | [2026-12-23-standard-4x-rtx-2080-ti-nemochonk-stock-bbafe541](2026-12-23-standard-4x-rtx-2080-ti-nemochonk-stock-bbafe541/) | Strata standard benchmark: NVIDIA GeForce RTX 2080 Ti, NVIDIA GeForce RTX 2080 Ti, NVIDIA GeForce RTX 2080 Ti, NVIDIA GeForce RTX 2080 Ti | 8 |
