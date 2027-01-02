@@ -213,6 +213,19 @@ int main() {
         check(verdict(54ull * GiB, 8 * GiB, head4, true) == ArenaRamVerdict::FallBack, "54 GiB limit, 8 GiB to keep: the copy");
         check(verdict(std::numeric_limits<uint64_t>::max(), 0, head4, true) == ArenaRamVerdict::Load, "no limit: the arena");
     }
+    // a table on a FUSE file system (Docker Desktop's virtiofs, 64 GB WSL: 41.3 GiB available, 10.7 GiB table, 8.6 GiB of experts): the
+    // lock does not hold the pages there, the table is copied; everywhere else, and without the room, nothing changes
+    {
+        const uint64_t fuse = 0x65735546, ext4 = 0xEF53;
+        const uint64_t small_table = 10ull * GiB + 717ull * (1ull << 20), experts = 8ull * GiB + 614ull * (1ull << 20);
+        const uint64_t enough = small_table + experts + 16 * GiB;
+        check(ple_resident_copy(fuse, 41ull * GiB, small_table, experts), "virtiofs with room: a private copy");
+        check(!ple_resident_copy(ext4, 41ull * GiB, small_table, experts), "ext4: the locked mapping, as before");
+        check(!ple_resident_copy(0, 41ull * GiB, small_table, experts), "unknown file system: the locked mapping, as before");
+        check(ple_resident_copy(fuse, enough, small_table, experts), "exactly table + experts + 16 GiB: a private copy");
+        check(!ple_resident_copy(fuse, enough - 1, small_table, experts), "one byte below: the lock, which can be given back");
+        check(!ple_resident_copy(fuse, std::nullopt, small_table, experts), "unknown telemetry: no copy");
+    }
     std::printf("ple_residency_test: %d checks passed\n", checks);
     return 0;
 }

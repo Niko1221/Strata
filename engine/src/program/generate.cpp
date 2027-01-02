@@ -493,6 +493,9 @@ struct MidSpliceResult {
 #if !defined(__APPLE__)   // major() / minor(): <sys/types.h> on macOS
 #include <sys/sysmacros.h>
 #endif
+#if defined(__linux__)
+#include <sys/vfs.h>
+#endif
 #endif
 
 #include <cuda_runtime.h>
@@ -2657,6 +2660,17 @@ void disk_wait_threads(std::FILE* f) {
                                "direct (#605: --ple-io ram), or a drive too slow for the reads asked of it" : "");
 }
 #endif
+
+// statfs f_type of the file system `path` is on (ple_resident_copy), 0 when it is not known or the OS is not Linux
+uint64_t filesystem_magic(const std::string& path) {
+#if defined(__linux__)
+    struct statfs fs{};
+    if (::statfs(path.c_str(), &fs) == 0) return (uint64_t) fs.f_type;
+#else
+    (void) path;
+#endif
+    return 0;
+}
 
 // #2824: what the drive under `path` reads at, GB/s, for the prompt planner (it prices the file set a chunk re-reads).  Linux:
 // rotational disk 0.15, NVMe 2.5, other 0.45 (SATA); elsewhere 1.5.  STRATA_SSD_GBPS overrides.  `why` says where it came from.
@@ -9070,9 +9084,10 @@ int main(int argc, char** argv) {
                     }
                 }
             } else if (allowed && need > 0 && strata::core::ple_resident_admit(available, need, experts_ram, 8ull << 30)) {
+                const bool copy = strata::core::ple_resident_copy(filesystem_magic(o.ple_gguf), available, need, experts_ram);
                 ple_table.close();
-                pio.mode = strata::kernels::PleIo::Mmap;
-                pio.lock = !halo_ple_unlocked_mmap;
+                pio.mode = copy ? strata::kernels::PleIo::Anon : strata::kernels::PleIo::Mmap;
+                pio.lock = !copy && !halo_ple_unlocked_mmap;
                 pio.keepalive_ms = 0;
                 std::string ram_err;
                 if (ple_table.open(o.ple_gguf, ram_err, pio)) {
@@ -9081,7 +9096,7 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "strata generate: --ple-io %s chosen by the residency policy (the table is "
                                          "%.1f GiB, the expert arena still to fill %.1f GiB and %.1f GiB of RAM is available; "
                                          "STRATA_PLE_AUTO_RAM=0 keeps the direct reads, --ple-io direct forces them)\n",
-                                 pio.lock ? "ram" : "mmap (unlocked, STRATA_HALO_Q4=1)",
+                                 copy ? "anon (FUSE does not hold a locked mapping)" : pio.lock ? "ram" : "mmap (unlocked, STRATA_HALO_Q4=1)",
                                  (double) need / (1ull << 30), (double) experts_ram / (1ull << 30),
                                  (double) *available / (1ull << 30));
                 } else {
