@@ -6,7 +6,14 @@
 //   MXFP4:  pshufb with 2x E2M1 int8 LUT, even/odd halves, skips all-zero 32-element blocks (ReLU^2 sparsity in W2)
 #include "ncx_cpu_expert_impl.hpp"
 
+#include <cstdlib>
+#include <cstring>
 #include <immintrin.h>
+#if defined(_MSC_VER)
+#include <intrin.h>
+#elif defined(__x86_64__) || defined(__i386__)
+#include <cpuid.h>
+#endif
 
 namespace ncx::cpux {
 
@@ -35,6 +42,7 @@ namespace plain {
 #if defined(NCX_CPUX_HAVE_AVXVNNI)
 namespace vnni {
 #define NCX_Q_VNNI 1
+#define NCX_Q_VNNI_INT8 0
 #if defined(__GNUC__) || defined(__clang__)
 #define NCX_Q_FN __attribute__((target("avxvnni")))
 #else
@@ -42,8 +50,63 @@ namespace vnni {
 #endif
 #include "ncx_cpu_expert_avx2q_rows.inc"
 #undef NCX_Q_VNNI
+#undef NCX_Q_VNNI_INT8
 #undef NCX_Q_FN
 }  // namespace vnni
+
+#if (defined(_MSC_VER) && _MSC_VER >= 1938) || (defined(__clang__) && __clang_major__ >= 16) || \
+    (!defined(__clang__) && defined(__GNUC__) && __GNUC__ >= 13)
+#define NCX_Q_HAVE_VNNI_INT8 1
+namespace vnni_int8 {
+#define NCX_Q_VNNI 1
+#define NCX_Q_VNNI_INT8 1
+#if defined(__GNUC__) || defined(__clang__)
+#define NCX_Q_FN __attribute__((target("avxvnni,avxvnniint8")))
+#else
+#define NCX_Q_FN
+#endif
+#include "ncx_cpu_expert_avx2q_rows.inc"
+#undef NCX_Q_VNNI
+#undef NCX_Q_VNNI_INT8
+#undef NCX_Q_FN
+}  // namespace vnni_int8
+
+static bool cpu_avxvnni_int8_ok() {
+    static const bool ok = [] {
+        const char* no_vnni = std::getenv("STRATA_NO_AVXVNNI");
+        if (no_vnni && no_vnni[0] == '1') return false;
+        const char* force_isa = std::getenv("STRATA_FORCE_ISA");
+        if (force_isa && (std::strcmp(force_isa, "avx2") == 0 || std::strcmp(force_isa, "avxvnni") == 0)) return false;
+        unsigned r[4] = {0, 0, 0, 0};
+        auto cpuid = [&](unsigned leaf, unsigned sub) {
+#if defined(_MSC_VER)
+            int x[4];
+            __cpuidex(x, (int)leaf, (int)sub);
+            for (int i = 0; i < 4; ++i) r[i] = (unsigned)x[i];
+#else
+            __cpuid_count(leaf, sub, r[0], r[1], r[2], r[3]);
+#endif
+        };
+        cpuid(0, 0);
+        if (r[0] < 7) return false;
+        cpuid(1, 0);
+        if (!((r[2] >> 27) & 1u) || !((r[2] >> 12) & 1u) || !((r[2] >> 29) & 1u)) return false;
+#if defined(_MSC_VER)
+        const unsigned long long xcr0 = _xgetbv(0);
+#else
+        unsigned lo = 0, hi = 0;
+        __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
+        const unsigned long long xcr0 = ((unsigned long long)hi << 32) | lo;
+#endif
+        if ((xcr0 & 0x6u) != 0x6u) return false;
+        cpuid(7, 0);
+        if (!((r[1] >> 5) & 1u) || r[0] < 1) return false;
+        cpuid(7, 1);
+        return (((r[0] >> 4) & 1u) != 0) && (((r[3] >> 4) & 1u) != 0);
+    }();
+    return ok;
+}
+#endif
 #endif
 
 }  // namespace
@@ -59,6 +122,12 @@ __attribute__((target("avxvnni")))
 #endif
 void rows_dot_q_avxvnni(const Tables& T, int code, const uint8_t* base, int rows, int K, int r0, int nrows,
                         const float* x, const QAct& q, float* out) {
+#if defined(NCX_Q_HAVE_VNNI_INT8)
+    if (code == DC_MX && cpu_avxvnni_int8_ok()) {
+        vnni_int8::rows_dot_q_impl(T, code, base, rows, K, r0, nrows, x, q, out);
+        return;
+    }
+#endif
     vnni::rows_dot_q_impl(T, code, base, rows, K, r0, nrows, x, q, out);
 }
 #endif
