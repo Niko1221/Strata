@@ -703,6 +703,10 @@ struct Engine {
                              (unsigned long long)ssd_w, w_mib, (unsigned long long)ssd_r, r_mib,
                              (unsigned long long)ssd_calls, f_mib, red);
             }
+            for (auto& l : L) {
+                if (l.mixer == 2) l.dsa.kv_stream.release();
+            }
+            kv_stage.release();
             kv_ssd_stage.release();
         }
 #if defined(STRATA_USE_HIP)
@@ -3441,7 +3445,7 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
         const std::string p = "layers." + std::to_string(lid) + ".";
         if (!owns((int)L.size())) {  // the other stage's block: only its expert slot number is counted
             if (tensor(p + "ffn_norm.weight") && !tensor(p + "ffn.ffn.w1.weight")) ++moe_slot;
-            L.push_back(l);
+            L.push_back(std::move(l));
             continue;
         }
         if (tensor(p + "attention_norm.weight")) {
@@ -3658,7 +3662,7 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
                 else l.pf.emplace_back(l.up, (size_t)H * LAT * 2);
             }
         }
-        L.push_back(l);
+        L.push_back(std::move(l));
     }
     if (moe_slot != (int)pack.moe_ids.size()) {
         std::fprintf(stderr, "moe layer count mismatch: found %d, manifest says %d\n", moe_slot, (int)pack.moe_ids.size());
