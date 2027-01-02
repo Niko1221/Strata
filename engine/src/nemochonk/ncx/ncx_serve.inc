@@ -1835,6 +1835,12 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
                 if (last_sampled_temp > 0.f && std::fabs(temp - last_sampled_temp) > 0.15f) {
                     S.mtp_rate_ratio = 1.0;
                     S.since_mtp = 0;
+                    for (int d = 0; d < 2; ++d) {
+                        for (int b = 0; b < Spec2::P_BINS; ++b) {
+                            S.mp[d][b].acc *= 0.25;
+                            S.mp[d][b].dr *= 0.25;
+                        }
+                    }
                 }
                 last_sampled_temp = temp;
             }

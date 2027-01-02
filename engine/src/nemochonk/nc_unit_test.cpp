@@ -10,6 +10,7 @@
 #include "nc_http_server.hpp"
 #include "ncx/ncx_gdp_halo_plan.hpp"
 #include "ncx/ncx_iq_codec.cuh"
+#include "ncx/ncx_arch.hpp"
 #include "ncx/ncx_prefill_clamp.hpp"
 
 #include <algorithm>
@@ -3183,6 +3184,63 @@ static bool test_random_default_seed() {
     return ok;
 }
 
+static bool test_ncx_sampled_spec2_policy() {
+    bool ok = true;
+    auto check_cls = [&](ncx::ArchClass cls, const char* name, bool check_overlap) {
+        auto make_cfg = [&](double gib) {
+            ncx::ArchInfo a;
+            a.cls = cls;
+            a.vram_bytes = static_cast<size_t>(gib * 1073741824.0);
+            ncx::ArchConfig k = ncx::arch_table(cls);
+            ncx::arch_vram_rules(k, a);
+            return k;
+        };
+        const auto k8 = make_cfg(8.0);
+        const auto k12 = make_cfg(12.0);
+        const auto k16 = make_cfg(15.6);
+        const auto k24 = make_cfg(24.0);
+        ok &= (!k8.spec_sampled);
+        ok &= (k12.spec_sampled && k12.spec_gate_sampled == 0.0);
+        ok &= (k16.spec_sampled && k16.spec_gate_sampled == 0.0);
+        ok &= (k24.spec_sampled && k24.spec_gate_sampled == 0.0);
+        if (cls == ncx::ArchClass::ADA) {
+            ok &= (k12.default_tmax == 1024 && k24.default_tmax == 4096);
+        } else if (cls == ncx::ArchClass::BW_SMALL) {
+            ok &= (k12.default_tmax == 1024);
+        }
+        if (check_overlap) {
+            ok &= (!k12.shortcut_overlap && k16.shortcut_overlap && k24.shortcut_overlap);
+        }
+        if (!ok) std::fprintf(stderr, "[FAIL] sampled spec arch_vram_rules for %s\n", name);
+    };
+    check_cls(ncx::ArchClass::BW_SMALL, "BW_SMALL", false);
+    check_cls(ncx::ArchClass::ADA, "ADA", true);
+    check_cls(ncx::ArchClass::AMPERE, "AMPERE", true);
+
+    // Per-request backoff reset stays above gate so a dip in request N never sleeps request N+1.
+    ok &= (ncx::spec2_initial_rate_ratio(0.0) == 1.0);
+    ok &= (ncx::spec2_initial_rate_ratio(1.0) >= 1.05);
+
+    // Winning probe wakes immediately (1.065 >= 1.0) instead of stalling at 0.917 for 5 * 24 cycles.
+    const double wake = ncx::spec2_update_rate_ratio(0.88, 1.25, 1.0, true);
+    ok &= (wake >= 1.0 && std::fabs(wake - 1.065) < 1e-9);
+    // Losing probe remains backed off.
+    const double stay_off = ncx::spec2_update_rate_ratio(0.88, 0.70, 1.0, true);
+    ok &= (stay_off < 1.0 && std::fabs(stay_off - 0.862) < 1e-9);
+    // Normal active step preserves 0.9/0.1 EMA.
+    const double ema = ncx::spec2_update_rate_ratio(0.88, 1.25, 1.0, false);
+    ok &= (std::fabs(ema - 0.917) < 1e-9);
+
+    // Context-shift cost invalidation (>2048 tokens) preserves startup calibration and nearby turns.
+    ok &= (!ncx::spec2_needs_ctx_recalib(-1, 120));
+    ok &= (!ncx::spec2_needs_ctx_recalib(120, 900));
+    ok &= (ncx::spec2_needs_ctx_recalib(120, 3200));
+    ok &= (ncx::spec2_needs_ctx_recalib(4096, 96));
+
+    std::printf("[%s] Sampled DMTP-5 & Spec2 backoff/recalib policy\n", ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 static bool test_ncx_tmax_clamp_11238() {
     bool ok = true;
     // Engine::load() clamped Tmax 512 -> 256 at 128K on tight VRAM; callers holding stale 512 must clamp to 256.
@@ -3555,6 +3613,7 @@ int main() {
     ok &= test_peer_direct_signal_mxfp4();
     ok &= test_serve_hold_bounds();
     ok &= test_random_default_seed();
+    ok &= test_ncx_sampled_spec2_policy();
     ok &= test_ncx_tmax_clamp_11238();
     ok &= test_iq1s_codec_parity();
     ok &= test_gdp_recurrence_block_11642();

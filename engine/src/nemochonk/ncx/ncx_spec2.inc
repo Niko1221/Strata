@@ -207,7 +207,7 @@ struct Spec2Cfg {
     double rho0 = 0.29;          // prior: one more window row costs this fraction of a plain step (measured: Compact on a 5090)
     int mtp_probe_every = 24;    // while MTP loses, try it again this often
     double mtp_gate = 1.0;       // an MTP cycle is tried every cycle while its measured rate ratio vs plain is >= this (0 = always); NCX_SPEC_MTPGATE
-    double mtp_margin = 0.015;   // MTP draft must beat a plain step by this much; NCX_SPEC_MTPMARGIN
+    double mtp_margin = 0.0;     // MTP draft must beat a plain step by this much; NCX_SPEC_MTPMARGIN
 };
 
 struct Spec2 {
@@ -237,6 +237,9 @@ struct Spec2 {
     int last_mtp_len = 0;
     double mtp_rate_ratio = 1.0;  // EMA of (MTP cycle tokens per ms) / (plain tokens per ms)
     int since_mtp = 0;
+    bool last_mtp_was_probe = false;
+    int last_req_ctx = -1;
+    int cal_plain_left = 0;
     struct Stats {
         uint64_t cycles = 0, emitted = 0;
         uint64_t used[3] = {0, 0, 0}, drafted[3] = {0, 0, 0}, accepted[3] = {0, 0, 0};
@@ -295,6 +298,18 @@ struct Spec2 {
         plast = 0;
         prun = 0;
         if (pcur == 0) note_token(y0, true);
+        mtp_rate_ratio = ncx::spec2_initial_rate_ratio(cfg.mtp_gate);
+        since_mtp = 0;
+        last_mtp_was_probe = false;
+        const int req_ctx = (int)prompt.size();
+        if (ncx::spec2_needs_ctx_recalib(last_req_ctx, req_ctx)) {
+            tick += 128;
+            for (int t = 1; t <= MAX_T; ++t) { cn[t] = 0; seen[t] = 0; }
+            cal_plain_left = 3;  // 1 cold + 2 measured plain steps to re-anchor cw[1] after a large context shift
+        } else {
+            cal_plain_left = 0;
+        }
+        last_req_ctx = req_ctx;
         st = Stats();
     }
     // the cursor follows the committed tokens; first==true is the request's first token
@@ -586,13 +601,16 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
     ++S.tick;
     const double td0 = now_s();
     Spec2::Cand c_pred, c_look;
-    const bool calibrating = S.cn[1] < 4 && S.st.cycles <= 8;  // the first cycles run plain: they measure the cost of a step
+    const bool calibrating = (S.cal_plain_left > 0) || (S.cn[1] < 4 && S.st.cycles <= 8);  // the first cycles run plain: they measure the cost of a step
+    if (S.cal_plain_left > 0) --S.cal_plain_left;
     const bool can_draft = !calibrating && budget > 1 && S.cfg.max_t > 1;
     if (can_draft) c_pred = S.cand_pred(plain_rate);
     if (can_draft && c_pred.src < 0) c_look = S.cand_look(plain_rate);
     std::vector<int> chain;
     int src = -1, bin = 0;
     S.last_mtp_len = 0;
+    S.last_mtp_was_probe = false;
+    double mtp_this_dt = 0.0;
     bool mtp_cell_done = false;
     // Only bypass MTP launch for lookup when lookup has a strong, multi-token match (or MTP is unavailable);
     // otherwise evaluate MTP and pick whichever source delivers higher expected tokens/ms.
@@ -610,12 +628,14 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
     } else if (have_mtp && can_draft) {
         ++S.since_mtp;
         if (S.mtp_rate_ratio >= S.cfg.mtp_gate || S.since_mtp >= S.cfg.mtp_probe_every) {
+            const bool was_probe = (S.cfg.mtp_gate > 0.0 && S.mtp_rate_ratio < S.cfg.mtp_gate);
             S.since_mtp = 0;
             std::vector<int> ch;
             std::vector<float> pr;
             const double t0 = now_s();
             mtp_chain(S, y_cur, budget, ch, pr);
             const double dt = 1e3 * (now_s() - t0);
+            mtp_this_dt = dt;
             if (dt < 15.0) S.mtp_draft_ms = 0.8 * S.mtp_draft_ms + 0.2 * dt;  // ignore one-time graph-capture spikes
             mtp_cell_done = true;
             const int mtp_len = (int)ch.size();
@@ -669,10 +689,11 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
                 chain = c_look.toks;
                 src = c_look.src;
                 bin = c_look.bin;
-            } else if (k_best > 0 && best > plain_with_dt) {
+            } else if (k_best > 0 && best > plain_with_dt * (1.0 + S.cfg.mtp_margin)) {
                 chain.assign(ch.begin(), ch.begin() + k_best);
                 src = 2;
                 S.last_mtp_len = std::min(k_best, mtp_len);
+                S.last_mtp_was_probe = was_probe;
             } else {
                 const double ratio = c1 / (c1 + dt);
                 S.mtp_rate_ratio = 0.9 * S.mtp_rate_ratio + 0.1 * ratio;
@@ -783,10 +804,10 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
                 b.acc = 0.98 * b.acc + (k < n_acc ? 1 : 0);
                 b.dr = 0.98 * b.dr + 1;
             }
-            // MTP cycle rate against plain (draft time included)
-            const double cyc_ms = ms + S.mtp_draft_ms;
+            // MTP cycle rate against plain (actual draft time of this cycle included)
+            const double cyc_ms = ms + (mtp_this_dt > 0.0 ? mtp_this_dt : S.mtp_draft_ms);
             const double ratio = ((double)emitted.size() / cyc_ms) / plain_rate;
-            S.mtp_rate_ratio = 0.9 * S.mtp_rate_ratio + 0.1 * ratio;
+            S.mtp_rate_ratio = ncx::spec2_update_rate_ratio(S.mtp_rate_ratio, ratio, S.cfg.mtp_gate, S.last_mtp_was_probe);
         }
     }
     // the next position: history, cursors, SuffixDrafter + MTP dynamic context arena + catch-up

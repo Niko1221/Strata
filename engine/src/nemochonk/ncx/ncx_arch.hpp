@@ -15,6 +15,7 @@
 //   TURING / VOLTA / PASCAL                                                              sm_75 / 70 / 60,61 -> nc-vast2
 //   HOPPER    H100 / H200                                                                sm_90    (not a target, falls back to the AMPERE-like defaults)
 #pragma once
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <cstdio>
@@ -434,19 +435,17 @@ inline void arch_vram_rules(ArchConfig& k, const ArchInfo& a, double vram_cap_gi
     switch (a.cls) {
         case ArchClass::BW_SMALL:
             if (gib <= 12.5) k.default_tmax = 1024;
-            if (gib >= 22.0) { k.spec_sampled = true; k.spec_gate_sampled = 0.0; }
-            else if (gib >= 11.0) { k.spec_sampled = true; k.spec_gate_sampled = 1.0; }
+            if (gib >= 11.0) { k.spec_sampled = true; k.spec_gate_sampled = 0.0; }
             break;
         case ArchClass::ADA:
-            if (gib >= 22.0) { k.default_tmax = 4096; k.spec_sampled = true; k.spec_gate_sampled = 0.0; }
-            else if (gib >= 11.0) { k.spec_sampled = true; k.spec_gate_sampled = 1.0; }
+            if (gib >= 22.0) k.default_tmax = 4096;
+            if (gib >= 11.0) { k.spec_sampled = true; k.spec_gate_sampled = 0.0; }
             if (gib <= 12.5) k.default_tmax = 1024;
             if (gib >= 15.5) k.shortcut_overlap = true;  // P10: +8.7% to +17.2% on 4090; keep OFF on <=12 GB / 8 GB (4060 regressed -3.2% to -4.2%)
             break;
         case ArchClass::AMPERE:
             if (gib <= 8.5) k.default_tmax = 512;
-            if (gib >= 22.0) { k.spec_sampled = true; k.spec_gate_sampled = 0.0; }
-            else if (gib >= 11.0) { k.spec_sampled = true; k.spec_gate_sampled = 1.0; }
+            if (gib >= 11.0) { k.spec_sampled = true; k.spec_gate_sampled = 0.0; }
             if (gib >= 15.5) k.shortcut_overlap = true;  // P10: +8.7% to +16.0% on 3090; keep OFF on <=12 GB / 8 GB
             break;
         case ArchClass::PASCAL: if (a.sm < 61) { k.trunk_dp = false; k.expert_i8 = 0; } break;  // sm_60 (P100) has no hardware __dp4a
@@ -557,6 +556,21 @@ inline void arch_print(const ArchInfo& a, const ArchConfig& k) {
                  k.source, k.measured ? "" : " [UNMEASURED COPY]", k.w1_rows_per_warp, k.w2_passes, k.graphs ? "on" : "off", k.graph_max_t, k.scratch_div,
                  k.scratch_min, k.scratch_max, k.reserve_gib, (k.drafting_default_on || k.spec_mtp) ? "on" : "off", k.default_tmax,
                  k.expert_i8 >= 2 ? "int8 dp4a, 16-bit activations" : (k.expert_i8 == 1 ? "int8 dp4a, int8 activations" : (k.expert_int8 ? "int8 (nc-cuda path)" : "float")));
+}
+
+inline double spec2_initial_rate_ratio(double mtp_gate) {
+    return mtp_gate > 0.0 ? std::max(1.0, mtp_gate + 0.05) : 1.0;
+}
+
+inline bool spec2_needs_ctx_recalib(int last_req_ctx, int req_ctx) {
+    return last_req_ctx >= 0 && std::abs(req_ctx - last_req_ctx) > 2048;
+}
+
+inline double spec2_update_rate_ratio(double prev_ratio, double cycle_ratio, double mtp_gate, bool was_probe) {
+    if (was_probe && mtp_gate > 0.0 && cycle_ratio >= mtp_gate) {
+        return std::max(mtp_gate, 0.5 * prev_ratio + 0.5 * cycle_ratio);
+    }
+    return 0.9 * prev_ratio + 0.1 * cycle_ratio;
 }
 
 }  // namespace ncx
