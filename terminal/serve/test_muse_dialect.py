@@ -1105,6 +1105,88 @@ class UnclosedTagBoundaryTest(unittest.TestCase):
         self.assertEqual("".join(x.text for k, x in evs2 if k == "event" and x.kind == "content"), "Final answer.")
 
 
+class ToolChoiceNoneTest(unittest.TestCase):
+    """tool_choice "none": the tools stay in the prompt and the model may still write a call; the client gets the answer without it."""
+
+    TOOLS = [{"name": "submit_answer", "parameters": {"type": "object", "properties": {"answer": {"type": "string"}}}}]
+    CALL = ('<atem:function_calls>\n<atem:invoke name="submit_answer">\n<atem:parameter name="answer">837</atem:parameter>\n'
+            '</atem:invoke>\n</atem:function_calls>')
+    QWEN = "<tool_call>\n<function=submit_answer>\n<parameter=answer>\n837\n</parameter>\n</function>\n</tool_call>"
+
+    def answer(self, body, want, reason="stop", end="<|eot|>", parse_tools=False):
+        """The answer by character, whole, at every split, and token by token."""
+        text = " to=user" + MSG + body + end
+        for stream in (False, True):
+            for pieces in [list(text), [text]] + [[text[:i], text[i:]] for i in range(1, len(text))]:
+                p = MuseOutputParser(tools=self.TOOLS, stream_tools=stream, parse_tools=parse_tools)
+                ev = [e for x in pieces for e in p.feed(x)] + p.finish(reason)
+                self.assertEqual("".join(e.text for e in ev if e.kind == "content"), want, pieces[0])
+                self.assertEqual([e.kind for e in ev if e.kind.startswith("tool")], [])
+            for step in (1, 3, 7):
+                p = MuseOutputParser(tools=self.TOOLS, stream_tools=stream, parse_tools=parse_tools)
+                ev = p.feed_token(" to=user", is_special=False) + p.feed_token(MSG, is_special=True)
+                for i in range(0, len(body), step):
+                    ev += p.feed_token(body[i:i + step], is_special=False)
+                ev += (p.feed_token(end, is_special=True) if end else []) + p.finish(reason)
+                self.assertEqual("".join(e.text for e in ev if e.kind == "content"), want, step)
+
+    def test_an_answer_keeps_its_text_and_loses_the_call(self):
+        for body, want in (
+            ("31 * 27 = 837" + self.CALL, "31 * 27 = 837"),                      # Burntgogi's case
+            (self.CALL, ""),
+            ("Before. " + self.CALL + "\nAfter.", "Before. \nAfter."),
+            ("837" + self.CALL + self.CALL, "837"),
+            ("837 " + self.QWEN, "837 "),
+            ('837 <atem:invoke name="submit_answer"><atem:parameter name="answer">837</atem:parameter></atem:invoke>', "837 "),
+            ("837" + self.CALL.replace("837", "x</atem:function_calls>y"), "837"),
+        ):
+            with self.subTest(body):
+                self.answer(body, want)
+
+    def test_when_the_result_is_lost_with_the_call(self):
+        """Whether the text before a left-out call holds the result; the question was "31 times 27 in Paris?"."""
+        def call(**kw):
+            return ('<atem:function_calls>\n<atem:invoke name="submit_answer">\n' + "".join(
+                f'<atem:parameter name="{k}">{v}</atem:parameter>\n' for k, v in kw.items()) + "</atem:invoke>\n</atem:function_calls>")
+        for body, lost in (
+            ("837" + self.CALL, False), ("It is **837**." + self.CALL, False), ("31 * 27 = 837" + call(answer=837, of="31"), False),
+            (self.CALL + "837", False), ("Let me see." + self.CALL + " Sure.", False),         # text after the call: the model went on
+            ("837", False), ("", False), ("`" + self.CALL.replace("\n", "") + "`", False),      # no call was left out
+            (self.CALL, True), ("Calculating, then submitting." + self.CALL, True), ("1837 and 8371" + self.CALL, True),
+            ("837" + self.CALL + call(answer="odd"), True),                                    # a second call's result is missing
+            ("I'll look up Paris." + call(city="Paris"), True), ("Let me look." + call(), True),
+            (self.CALL.partition("</atem:invoke>")[0], True),                                  # left open by the model
+        ):
+            with self.subTest(body):
+                p = MuseOutputParser(tools=self.TOOLS, stream_tools=True, parse_tools=False)
+                for c in " to=user" + MSG + body:
+                    p.feed(c)
+                self.assertEqual(p.answer_lost(lambda: "31 times 27 in Paris?"), lost)
+
+    def test_text_about_calls_stays(self):
+        for body in ("```xml\n" + self.CALL + "\n```\nThat is a call.", "Write `" + self.CALL.replace("\n", "") + "` for it.",
+                     "> " + self.CALL.replace("\n", "") + "\nso it says", 'x = "' + self.CALL.replace("\n", "").replace('"', "") + '"',
+                     "The <atem:function_calls> tag opens a call and </atem:function_calls> ends it.",
+                     "Use <tool_call> here.", "a <atem:function_calls>", "if (a < b) { f<T>(); }", "<function> is a word", "837\n"):
+            with self.subTest(body):
+                self.answer(body, body)
+
+    def test_a_call_that_is_not_finished(self):
+        opened = self.CALL.split("</atem:parameter>")[0]
+        self.answer("837" + opened, "837")                                       # left open after its value (#11397)
+        self.answer("837" + opened, "837", reason="length", end="")              # cut by the token limit
+        for body in ('Put <atem:invoke name="x"> first, then its parameters.',
+                     'Write <atem:function_calls><atem:invoke name="x"> first, then its parameters.'):
+            self.answer(body, body)
+
+    def test_with_calls_allowed_nothing_changes(self):
+        for body in ("31 * 27 = 837" + self.CALL,):
+            p = MuseOutputParser(tools=self.TOOLS, stream_tools=False)
+            ev = p.feed(" to=user" + MSG + body + "<|eot|>") + p.finish("stop")
+            self.assertEqual([e.call.arguments for e in ev if e.kind == "tool_call"], [{"answer": "837"}])
+            self.assertEqual("".join(e.text for e in ev if e.kind == "content"), "31 * 27 = 837")
+
+
 class CallEndedAfterItsJsonTest(unittest.TestCase):
     """#11397 / #11545 / #12269: Muse Glimmer 1.5 often ends a call right after its last value without closing tags."""
 

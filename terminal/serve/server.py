@@ -6742,6 +6742,8 @@ def refuse_for_split(engine, req: dict) -> None:
 #: 0 spends the budget once, as 0.2.21 did.
 INKLING_REWRAP_BUDGET = 512
 MUSE_REWRAP_BUDGET = 128
+#: tool_choice "none": a reply that ends in a call is answered in text once more, with at most this many tokens (and the rest of max_tokens).
+MUSE_ANSWER_AFTER_CALL = 2048
 INKLING_ANSWER_OPENER = "<|message_model|><|content_text|>"     # what opens the model's text turn (finish_prompt's, the empty-reply retry's)
 
 
@@ -9968,6 +9970,7 @@ class Service:
             opening, force = parser.feed(force), None
         tail = ""                                       # the last characters written (the newlines before a call)
         ltail = ""                                      # the last characters written (reasoning_soft_landing)
+        answer_reopened = False                         # tool_choice "none": the reply ended in a left-out call
         answered, close_retried = False, False          # #1053: content or a call came out; the thinking was closed
         nf_retried = False                              # #879: the request was sent again after non-finite logits
         timings, before = None, None                    # this request's timings; the engine's `last` before it
@@ -10446,6 +10449,22 @@ class Service:
                                 prompt = prompt + seg + extra
                                 finish = "length"
                                 continue
+                        if (self.muse and not raw and not parse_tools and finish == "stop" and not answer_reopened and not wrap
+                                and not opens and not repeated and not looped and (stops is None or stops.hit is None)
+                                and not cancel.is_set() and parser.answer_lost(
+                                    lambda: self.tok.decode(ids).rpartition("<|start|>user")[2])):
+                            # tool_choice "none": the result stands only in a call the client does not get.  The model reads that
+                            # the call was not run and answers in text, once.
+                            answer_reopened = True
+                            extra = self.tok.encode(parser.reopen_answer(), parse_special=True)
+                            finish = "length"                   # no room left: the answer is missing for want of tokens
+                            if max_new - n - len(extra) >= 16:
+                                print("[strata] tool_choice \"none\", but the reply ended in a tool call: asking for the answer in text, once",
+                                      flush=True)
+                                # the note is prompt: not counted as written, and the reply keeps inside the context
+                                max_new = min(max_new - len(extra), n + MUSE_ANSWER_AFTER_CALL)
+                                prompt = prompt + seg + extra
+                                continue
                         if (was_banned_step and seg and finish != "stop" and not (wrap or opens) and not cancel.is_set()
                                 and not repeated and not looped and (stops is None or stops.hit is None) and n < max_new):
                             # #5839/#9245: the 1-token banned step cleared the EOS position; resume unbiased
@@ -10903,7 +10922,7 @@ class Service:
             prompt_total = None
         # #11349: if the thinking budget fired inside max_tokens and the model stopped with no visible answer or tool call,
         # report finish="length" rather than a misleading "stop" so agent loops know the reply hit a budget.
-        if budget_wrapped and not answered and finish == "stop":
+        if budget_wrapped and not answered and finish == "stop" and not getattr(parser, "left_out_call", False):
             finish = "length"
         done = {"finish": finish, "completion_tokens": n, "reused": (timings or {}).get("cache_n", 0),
                 "timings": timings, "reasoning_tokens": thinking_n,

@@ -775,6 +775,10 @@ class MuseDialect:
         self._tool_channel_prose_chars = 0
         self._tool_channel_md_cleared = False
         self.unread_tool_channel_chars = 0
+        self._shown = ""                   # tool_choice "none": the answer's text so far,
+        self._left_out: list[str] = []     # ... the calls left out since its last word,
+        self.left_out = False              # ... whether any was,
+        self._gap = False                  # ... and a second part of the answer starts (reopen_answer)
 
     def _reset_content_state(self) -> None:
         self._in_fence = False
@@ -791,8 +795,16 @@ class MuseDialect:
         self._tool_channel_md_cleared = False
 
     def _emit_content(self, out: list, text: str, kind: str = "content") -> None:
+        if self._gap:                                           # a paragraph of its own behind the text before the call
+            text = text.lstrip()
+            if text:
+                self._gap, text = False, ("\n\n" if self._shown.strip() else "") + text
         if not text:
             return
+        if not self.parse_tools:
+            self._shown += text
+            if text.strip():
+                self._left_out.clear()
         out.append((kind, text))
         self._prev_char = text[-1]
         self._at_line_start = (text[-1] == "\n")
@@ -1029,24 +1041,21 @@ class MuseDialect:
                 return True
         if len(self.buf) <= MAX_HEADER and _header_ok(self.buf):
             return False                                     # the header is still arriving
-        if self.parse_tools:
-            if _earliest(self.buf, (TOOL_OPEN, CALLS_OPEN))[1] is not None:
-                self.state = "content"                           # no header but a call: the content pass reads it
+        if _earliest(self.buf, (TOOL_OPEN, CALLS_OPEN))[1] is not None:
+            self.state = "content"                               # no header but a call: the content pass reads it
+            return True
+        bare = _OPENS.search(self.buf)
+        if bare is not None:                                     # ... and so does a bare function opener
+            if bare.start():
+                self._emit_content(out, self.buf[:bare.start()])
+                self.buf = self.buf[bare.start():]
                 return True
-            bare = _OPENS.search(self.buf)
-            if bare is not None:                                 # ... and so does a bare function opener
-                if bare.start():
-                    self._emit_content(out, self.buf[:bare.start()])
-                    self.buf = self.buf[bare.start():]
-                    return True
-                self.state = "content"
-                return True
-            cut = _hold(self.buf, (TOOL_OPEN, CALLS_OPEN) if self._in_token_feed else (MSG, EOM, EOT, TOOL_OPEN, CALLS_OPEN))
-            bcut = _hold_opener(self.buf)
-            if bcut >= 0 and (cut < 0 or bcut < cut):
-                cut = bcut
-        else:
-            cut = -1 if self._in_token_feed else _hold(self.buf, (MSG, EOM, EOT))
+            self.state = "content"
+            return True
+        cut = _hold(self.buf, (TOOL_OPEN, CALLS_OPEN) if self._in_token_feed else (MSG, EOM, EOT, TOOL_OPEN, CALLS_OPEN))
+        bcut = _hold_opener(self.buf)
+        if bcut >= 0 and (cut < 0 or bcut < cut):
+            cut = bcut
         if cut >= 0:
             if cut:
                 self._emit_content(out, self.buf[:cut])
@@ -1184,7 +1193,7 @@ class MuseDialect:
                 self.unread_tool_channel_chars += chars
         if tap is not None and tap.announced:
             out.append(("call_abort", block))
-        elif block:
+        elif block and not self._unfinished_call(block):
             is_lit = (from_boundary or in_example or self.state == "tool"
                       or block.startswith((CALLS_OPEN, TOOL_OPEN)) or _OPENS.match(block) is not None)
             self._emit_content(out, block, kind="literal" if is_lit else "content")
@@ -1409,17 +1418,92 @@ class MuseDialect:
             self._emit_content(out, block, kind="literal")
         return True
 
+    def _drop_call(self, out: list, wrapper: str, *, final: bool) -> bool:
+        """tool_choice "none": `self.buf` starts at a call's opener (`wrapper`: its outer tag, "" for a bare one).  A complete call is
+        left out of the answer; the engine has no way to ban it, as its opener is ordinary text.  What is no call stays text."""
+        at = len(wrapper)
+        while at < len(self.buf) and self.buf[at].isspace():
+            at += 1
+        m = _OPENS.match(self.buf, at)
+        if m is None:
+            if not final and (at == len(self.buf) or _hold_opener(self.buf[at:]) == 0):
+                return False                                # the call's name is still arriving
+            self._emit_content(out, wrapper, kind="literal")    # the tag alone: the answer writes about it
+            self.buf = self.buf[len(wrapper):]
+            return True
+        if wrapper:
+            close = TOOL_CLOSE if wrapper == TOOL_OPEN else CALLS_CLOSE
+            j = self._block_end(close, len(wrapper))
+        else:
+            j, close = self._block_end_any(m.end(), _CLOSES_ATEM if m.group(1) is not None else _CLOSES_FUNC)
+        k, tag = (-1, None) if self._in_token_feed else _earliest(self.buf, (EOM, EOT))
+        if k >= 0 and (j < 0 or k < j):
+            if tag == EOT and j < 0:
+                return False                                # as with tools: it may be a value's text, finish() decides
+            self._boundary_out(out, k, tag)
+            return True
+        if j < 0:
+            return False
+        block, self.buf = self.buf[:j + len(close)], self.buf[j + len(close):]
+        if not wrapper and m.group(1) is None and close == "</atem:invoke>":
+            self._pending_calls_close, self._pending_ws = True, ""
+        if calls_in(block, self._call_type_arg(), allow_unclosed=False):
+            self._left_out.append(block)
+            self.left_out = True
+        else:
+            self._emit_content(out, block, kind="literal")
+        return True
+
+    def answer_lost(self, asked=str) -> bool:
+        """tool_choice "none": the reply ends in a call that was left out, and the text before it does not hold the result: every value
+        the call was given, one of them at least not from the question (`asked()`; "I'll look up Paris." is no answer)."""
+        open_end = self.buf.strip()
+        if open_end and not self._unfinished_call(open_end):
+            return False
+        ends = self._left_out + ([open_end] if open_end else [])
+        if not ends:
+            return False
+        todo, values = [], []
+        for block in ends:
+            for call in calls_in(block, self._call_type_arg(), allow_unclosed=block is open_end, string_ok=True):
+                todo += [json.loads(a) for a in _ARGS.findall(call)]
+        while todo:
+            v = todo.pop()
+            todo += v.values() if isinstance(v, dict) else v if isinstance(v, list) else ()
+            if not isinstance(v, (dict, list)) and str(v).strip():
+                values.append(r"(?<!\w)" + r"\s+".join(map(re.escape, str(v).split())) + r"(?!\w)")
+        if not all(re.search(v, self._shown) for v in values):
+            return True
+        question = asked()
+        return all(re.search(v, question) for v in values)
+
+    def reopen_answer(self) -> str:
+        """What follows the left-out call in the model's context: its result, which says that it was not run (without one the model
+        ends at once or makes a result up), and the opening of the answer.  The parser goes on reading at that opening."""
+        name = next(g for g in _OPENS.search((self._left_out or [self.buf])[-1]).groups() if g)
+        self.left_out = self._gap = True
+        self.buf, self.state, self.recipient = "", "content", "user"
+        self._reset_content_state()
+        return (f'{EOT}{START_TOK}tool {name}{MSG}<tool_output name="{name}">\nNot run: tool calls are turned off for this reply. '
+                f'Answer the user in text.\n</tool_output>{EOT}{START_TOK}assistant to=user{MSG}')
+
+    def _unfinished_call(self, block: str) -> bool:
+        """tool_choice "none": the answer ends in `block`, a call without its closing tags (left open by the model, #11397, or cut by the
+        token limit).  Only the wrapper, a named opener and a parameter right after it count: prose does not write them in a row."""
+        if self.parse_tools or self._in_fence or self._in_inline_ticks or self._in_quote or self._in_blockquote:
+            return False
+        wrapper = next((t for t in (CALLS_OPEN, TOOL_OPEN) if block.startswith(t)), None)
+        m = _OPENS.match(block[len(wrapper):].lstrip()) if wrapper else None
+        if m is None:
+            return False
+        rest = m.string[m.end():].lstrip()
+        return not rest or _BARE_P.match(rest) is not None or any(x.startswith(rest) for x in _BARE_P_PREFIXES)
+
     def _pass_content(self, out: list, *, final: bool = False) -> bool:
         """Content up to the next tag; fenced code blocks, inline code, blockquotes, quoted examples,
         and rejected calls emit as 'literal' so frontend recovery never executes them."""
         if not self.buf:
             return False
-        if not self.parse_tools:
-            if self._in_token_feed:
-                self._emit_content(out, self.buf)
-                self.buf = ""
-                return True
-            return self._pass(out, "content", (EOM, EOT))
         fence = "```"
         # Channel boundary ends any open example region.
         if self._in_fence:
@@ -1636,6 +1720,8 @@ class MuseDialect:
                 self._in_inline_ticks = run
             return True
 
+        if not self.parse_tools and (best_kind == "bare" or tag in (TOOL_OPEN, CALLS_OPEN)):
+            return self._drop_call(out, tag if best_kind == "tag" else "", final=final)
         if best_kind == "bare":
             return self._bare_call(out)
 
@@ -1722,7 +1808,7 @@ class MuseDialect:
                     self.unread_tool_channel_chars += chars
             if tap is not None and tap.announced:
                 out.append(("call_abort", text))
-            elif text:
+            elif text and not self._unfinished_call(block):
                 if self._in_fence or self._in_inline_ticks or self._in_quote or self._in_blockquote:
                     self._emit_content(out, text, kind="literal")
                 else:
