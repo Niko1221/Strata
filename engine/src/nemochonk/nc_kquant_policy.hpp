@@ -58,4 +58,10 @@ inline bool nc_gfx90a_q8_r1_wpb6_policy(const char* arch, int M, int N, int K) {
     return M == 1 && K == 768 && N == 3072 && nc_is_gfx90a_arch(arch);
 }
 
+inline bool nc_gfx90a_wide_rmsnorm_b1024_policy(const char* arch, int T, int H, int R,
+                                                 bool prebaked, bool fused_q8) {
+    const bool measured_t = T == 1 || T == 2 || T == 6;
+    return measured_t && H == 3072 && R == 3 && prebaked && fused_q8 && nc_is_gfx90a_arch(arch);
+}
+
 }  // namespace strata::nemochonk

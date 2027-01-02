@@ -8,6 +8,7 @@ using strata::nemochonk::nc_gfx90a_q5k_r2_wpb2_policy;
 using strata::nemochonk::nc_gfx90a_q5k_r3_wpb2_policy;
 using strata::nemochonk::nc_gfx90a_q6k_r1_wpb2_policy;
 using strata::nemochonk::nc_gfx90a_q8_r1_wpb6_policy;
+using strata::nemochonk::nc_gfx90a_wide_rmsnorm_b1024_policy;
 using strata::nemochonk::nc_is_gfx90a_arch;
 
 namespace {
@@ -77,6 +78,23 @@ int main() {
                 "optional Q8_0 3072x256 shape retains the baseline");
     ok &= check(!nc_gfx90a_q8_r1_wpb6_policy("gfx1100", 1, 3072, 768),
                 "Q8_0 other architectures retain the baseline");
+
+    ok &= check(nc_gfx90a_wide_rmsnorm_b1024_policy("gfx90a:sramecc+:xnack-", 1, 3072, 3, true, true),
+                "gfx90a measured H=3072 prebaked fused-Q8 decode selects 1024 threads");
+    ok &= check(nc_gfx90a_wide_rmsnorm_b1024_policy("gfx90a", 2, 3072, 3, true, true),
+                "measured T=2 fused-Q8 mode selects 1024 threads");
+    ok &= check(nc_gfx90a_wide_rmsnorm_b1024_policy("gfx90a", 6, 3072, 3, true, true),
+                "measured T=6 fused-Q8 mode selects 1024 threads");
+    ok &= check(!nc_gfx90a_wide_rmsnorm_b1024_policy("gfx90a", 1, 5632, 3, true, true),
+                "unpromoted hidden sizes retain the baseline");
+    ok &= check(!nc_gfx90a_wide_rmsnorm_b1024_policy("gfx90a", 1, 3072, 3, false, true),
+                "raw-factor path retains the baseline");
+    ok &= check(!nc_gfx90a_wide_rmsnorm_b1024_policy("gfx90a", 1, 3072, 3, true, false),
+                "non-fused path retains the baseline");
+    ok &= check(!nc_gfx90a_wide_rmsnorm_b1024_policy("gfx942", 1, 3072, 3, true, true),
+                "other architectures retain the baseline");
+    ok &= check(!nc_gfx90a_wide_rmsnorm_b1024_policy(nullptr, 1, 3072, 3, true, true),
+                "unknown architecture fails closed");
 
     std::printf("gfx90a K-quant GEMV policy: %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
