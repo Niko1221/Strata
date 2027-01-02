@@ -18,7 +18,9 @@ int main() {
     auto missing = [&](std::string& why) { ++calls; RcclApi api; return rccl_load(api, "", why); };
 
     // FNX_PF_RCCL=0 or unset with the default off: nothing, no open, no line
+#ifndef _WIN32
     unsetenv("FNX_RCCL_LIB");
+#endif
     RcclDecision d = rccl_decide("0", true, true, pass);
     CHECK(!d.use && d.line.empty() && calls == 0);
     d = rccl_decide(nullptr, true, false, pass);
@@ -39,6 +41,13 @@ int main() {
     d = rccl_decide(nullptr, true, true, pass);
     CHECK(d.use && calls == 1);
 
+#ifdef _WIN32
+    // Windows has no RCCL loader. Check the real refusal and the host fallback.
+    calls = 0;
+    d = rccl_decide("1", true, false, missing);
+    CHECK(!d.use && calls == 1);
+    CHECK(d.line == "RCCL is not available here (RCCL is not available on Windows): the prompt sums use the host exchange.");
+#else
     // the library is missing (FNX_RCCL_LIB points nowhere): the host exchange, one plain line naming the library and the loader's reason
     setenv("FNX_RCCL_LIB", "/nonexistent/librccl.so.1", 1);
     calls = 0;
@@ -47,6 +56,7 @@ int main() {
     CHECK(d.line.rfind("RCCL is not available here (cannot load /nonexistent/librccl.so.1", 0) == 0);
     CHECK(d.line.find("): the prompt sums use the host exchange.") != std::string::npos);
     CHECK(d.line.find('\n') == std::string::npos);
+#endif
     // the same through the default
     d = rccl_decide(nullptr, true, true, missing);
     CHECK(!d.use);
@@ -54,11 +64,13 @@ int main() {
     d = rccl_decide("0", true, true, missing);
     CHECK(!d.use && d.line.empty());
 
+#ifndef _WIN32
     // a library that opens but is not RCCL (the C library): no ncclCommInitAll, the same fallback line
     setenv("FNX_RCCL_LIB", "libm.so.6", 1);
     d = rccl_decide("1", true, false, missing);
     CHECK(!d.use && d.line == "RCCL is not available here (libm.so.6 has no ncclCommInitAll): the prompt sums use the host exchange.");
     unsetenv("FNX_RCCL_LIB");
+#endif
     std::printf(bad ? "rccl_policy_test: %d FAILED\n" : "rccl_policy_test: ok\n", bad);
     return bad ? 1 : 0;
 }

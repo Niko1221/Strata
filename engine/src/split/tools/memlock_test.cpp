@@ -5,9 +5,11 @@
 //   4 raise    a soft limit below the need and a hard limit above it is raised (child process)
 #include "../src/memlock.hpp"
 
+#ifndef _WIN32
 #include <sys/mman.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#endif
 
 #include <atomic>
 #include <cstdio>
@@ -29,11 +31,24 @@ int fails = 0;
 constexpr size_t MiB = 1u << 20;
 
 uint8_t* map_pages(size_t n, uint8_t seed) {
+#ifdef _WIN32
+    void* p = VirtualAlloc(nullptr, n, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (!p) std::abort();
+#else
     void* p = mmap(nullptr, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (p == MAP_FAILED) std::abort();
+#endif
     auto* b = (uint8_t*) p;
     for (size_t i = 0; i < n; ++i) b[i] = (uint8_t) (seed + i * 7);
     return b;
+}
+void unmap_pages(uint8_t* p, size_t n) {
+#ifdef _WIN32
+    (void) n;
+    CHECK(VirtualFree(p, 0, MEM_RELEASE));
+#else
+    CHECK(munmap(p, n) == 0);
+#endif
 }
 uint64_t sum(const uint8_t* b, size_t n) {
     uint64_t s = 0;
@@ -79,7 +94,7 @@ void test_plan() {
     CHECK(plan_lock(parts, e, t, &ram) == 3 * MiB && ram);
     e.avail = 4 * MiB;   // below the reserve: nothing
     CHECK(plan_lock(parts, e, t, &ram) == 0 && ram);
-    munmap(a, 2 * MiB); munmap(b, 8 * MiB);
+    unmap_pages(a, 2 * MiB); unmap_pages(b, 8 * MiB);
 }
 
 void test_fake() {
@@ -148,9 +163,10 @@ void test_fake() {
         CHECK(lock_line(parts, o).find("less than") != std::string::npos);
     }
     CHECK(sum(a, 2 * MiB + 100) == sa && sum(b, 8 * MiB + 17) == sb);   // the tables are exactly as they were
-    munmap(a, 2 * MiB + 100); munmap(b, 8 * MiB + 17);
+    unmap_pages(a, 2 * MiB + 100); unmap_pages(b, 8 * MiB + 17);
 }
 
+#ifndef _WIN32
 // runs `f` in a child (limits set there stay there); returns the child's exit code
 template <class F> int in_child(F f) {
     const pid_t pid = fork();
@@ -159,6 +175,7 @@ template <class F> int in_child(F f) {
     waitpid(pid, &st, 0);
     return WIFEXITED(st) ? WEXITSTATUS(st) : 99;
 }
+#endif
 
 // the sentences in the owner's wording of 11-11, at the real sizes
 void test_words() {
@@ -184,6 +201,21 @@ void test_words() {
     CHECK(lock_line(none, o).empty());
 }
 
+#ifdef _WIN32
+// On Windows the engine faults the pages in without requesting a working-set lock.
+void test_real() {
+    uint8_t* a = map_pages(MiB, 5);
+    uint8_t* b = map_pages(MiB, 6);
+    const uint64_t sa = sum(a, MiB), sb = sum(b, MiB);
+    auto parts = two_parts(a, MiB, b, MiB);
+    const LockEnv e = read_lock_env(2 * MiB);
+    CHECK(e.limit == 0 && e.limit_hard == 0);
+    const LockOutcome o = lock_parts(parts, e);
+    CHECK(o.want == 2 * MiB && o.locked == 0 && o.err == 0);
+    CHECK(sum(a, MiB) == sa && sum(b, MiB) == sb);
+    unmap_pages(a, MiB); unmap_pages(b, MiB);
+}
+#else
 void test_real() {
     // the soft AND hard limit are lowered to 256 KiB: the soft limit cannot be raised, the real mlock refuses most of 10 MiB (a process with CAP_IPC_LOCK is not limited: then all locks)
     const int rc = in_child([] {
@@ -223,6 +255,7 @@ void test_raise() {
     });
     CHECK(rc == 0 || rc == 77);
 }
+#endif
 
 }  // namespace
 
@@ -231,7 +264,9 @@ int main() {
     test_fake();
     test_words();
     test_real();
+#ifndef _WIN32
     test_raise();
+#endif
     std::printf("%s\n", fails ? "memlock_test: FAILED" : "memlock_test: all passed");
     return fails ? 1 : 0;
 }
