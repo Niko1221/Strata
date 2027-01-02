@@ -973,6 +973,10 @@ int main() {
         ConversationCache cache(1024, 2);
         check(cache.put(image({1, 2, 3})), "park A");
         check(cache.put(image({9, 8, 7})), "park B");
+        const auto shared = [&](std::vector<int64_t> p, bool cvec) { return cache.longest_shared(p, cvec); };
+        check(shared({1, 2, 8, 9}, true) == 2 && shared({9, 8, 7, 6}, true) == 3 && shared({5}, true) == 0 && shared({}, true) == 0,
+              "tokens shared with the nearest parked conversation");
+        check(shared({1, 2, 8, 9}, false) == 0, "tokens shared under another steering mode do not count");
         auto match = cache.best(a, {}, true);
         check(match.tokens == 3 && match.live, "A/B/A: recover A");
         auto restored = cache.take(match.index);

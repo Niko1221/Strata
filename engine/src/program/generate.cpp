@@ -227,6 +227,7 @@ bool conversation_session_zero_prefix(SessionState& s, const ModelGeometry& g, i
 #endif
 #include "strata/program/prefill_plan.hpp"
 #include "strata/program/draft_kv_plan.hpp"
+#include "strata/program/fork_checkpoint.hpp"   // STRATA_FORK_CKPT
 #include "strata/program/message_boundary.hpp"
 #ifdef STRATA_Q4_LITE
 #include "strata/program/root_boundary.hpp"
@@ -33064,6 +33065,23 @@ int main(int argc, char** argv) {
 #else
             auto parked = conversations.best(ids, req_imgs, want_cvec);   // (found again when the SSD read evicts)
 #endif
+            // STRATA_FORK_CKPT=N (opt-in; text prompts): how far this prompt follows a conversation that is kept (the live one or a
+            // parked one).  Taken here, before the read overwrites the live one; the cuts below save a checkpoint there.
+            static const int64_t fork_ckpt_min = [] {
+                const char* e = ::strata::program::RuntimeConfig::value("STRATA_FORK_CKPT");
+                return e != nullptr ? (int64_t) std::atoll(e) : (int64_t) 0;
+            }();
+            int64_t forked_from = 0;
+            if (fork_ckpt_min > 0 && o.prompt_cache > 0 && req_imgs.empty()) {
+#ifdef STRATA_WITH_LOOP
+                forked_from = conversations.longest_shared(ids, want_cvec, want_loop_key);
+                if (want_cvec == cvec_cached && want_loop_key == loop_key_cached)
+#else
+                forked_from = conversations.longest_shared(ids, want_cvec);
+                if (want_cvec == cvec_cached)
+#endif
+                    forked_from = std::max(forked_from, strata::core::common_tokens(ids, live));
+            }
             // STRATA_SLOT_READ (opt-in, requested with slot_read=1; the server takes DONE and BADM without
             // a token): the next turn of an idle slot's conversation is read IN that slot, in ordinary batch MTP
             // windows on one GPU or in the pipelined groups on a layer split.
@@ -37943,6 +37961,21 @@ int main(int argc, char** argv) {
                 std::sort(cuts.begin(), cuts.end());   // the skipped -1s first, n - 1 still last
             }
 #endif
+            // STRATA_FORK_CKPT: this prompt left a kept conversation after `forked_from` tokens, past every state that was kept:
+            // those tokens are read again now, and a checkpoint there spares the next prompt that shares them
+            int64_t fork_at = -1;
+            if (forked_from > resume && req_ckpt && o.prompt_cache >= 3 && !multi_gpu) {
+                fork_at = strata::program::fork_checkpoint_boundary(cuts, read_from, forked_from, n, fork_ckpt_min,
+                                                                    all_experts_resident ? 0 : o.prefill_chunk);
+                if (fork_at >= 0) {
+                    cuts.push_back(fork_at);
+                    std::sort(cuts.begin(), cuts.end());
+                }
+                std::fprintf(stderr, "strata serve: STRATA_FORK_CKPT: a %lld-token prompt shares %lld tokens with a kept "
+                                     "conversation and resumes at %lld: %s%s\n", (long long) n, (long long) forked_from,
+                             (long long) resume, fork_at >= 0 ? "checkpoint at " : "no checkpoint added",
+                             fork_at >= 0 ? std::to_string(fork_at).c_str() : "");
+            }
             if (strata::prefill::suffix_batch_enabled() && !co_set.empty() && admit_slot >= 0 && req_imgs.empty() &&
                 stages.empty() && !kvg.on && !slot_kv_elastic && !batch_df2) {
                 const auto sb_used = strata::core::co_read_followers(co_set, bs, admit_slot);
@@ -37981,9 +38014,9 @@ int main(int argc, char** argv) {
                 if (!solo_merge && (!admit_merge_first_env() || admit_slot < 0 || max_new != 1 || batch_mtp || pipe)) return -1;
                 if (hist_n > 0 && !pen_prompt) return -1;   // #4590: the merged window's prompt rows would join the reply-only penalty window
 #ifdef STRATA_Q4_LITE
-                if (to != n - 1 || to == turn_at || to == root_at || to == system_at || to == message_at || to == pin_at) return -1;
+                if (to != n - 1 || to == turn_at || to == root_at || to == system_at || to == message_at || to == pin_at || to == fork_at) return -1;
 #else
-                if (to != n - 1 || to == turn_at || to == root_at || to == message_at || to == pin_at) return -1;
+                if (to != n - 1 || to == turn_at || to == root_at || to == message_at || to == pin_at || to == fork_at) return -1;
 #endif
                 if (!req_imgs.empty() || kvg.on || peer.valid() || remote_caches || remote_opt || fs_swap) return -1;
                 if (::strata::program::RuntimeConfig::value("STRATA_LOGPOS") != nullptr) return -1;
@@ -38014,7 +38047,7 @@ int main(int argc, char** argv) {
             for (const int64_t to : cuts) {
                 if (to <= at) continue;
 #if defined(STRATA_GPU_METAL)
-                pp_cut_ckpt = (to == turn_at || to == root_at || to == message_at || to == pin_at) ? to : 0;
+                pp_cut_ckpt = (to == turn_at || to == root_at || to == message_at || to == pin_at || to == fork_at) ? to : 0;
 #endif
                 err.clear();
                 const bool sb_needs_part = strata::prefill::suffix_batch_enabled() && !co_set.empty() && !co_suffix_done &&
@@ -38111,11 +38144,11 @@ int main(int argc, char** argv) {
                 }
                 at = to;
 #ifdef STRATA_Q4_LITE
-                if ((to == turn_at || to == root_at || to == system_at || to == message_at || to == pin_at) &&
+                if ((to == turn_at || to == root_at || to == system_at || to == message_at || to == pin_at || to == fork_at) &&
                     !checkpoint_at(to, nullptr, to == message_at && to != turn_at && to != root_at && to != system_at &&
                                                 to != pin_at)) {   // the tail kind leaves first
 #else
-                if ((to == turn_at || to == root_at || to == message_at || to == pin_at) &&
+                if ((to == turn_at || to == root_at || to == message_at || to == pin_at || to == fork_at) &&
                     !checkpoint_at(to, nullptr, to == message_at && to != turn_at && to != root_at && to != pin_at)) {   // the tail kind leaves first
 #endif
                     if (!ckpt_why.empty() || !checkpoint_failure_is_survivable()) {   // #3350: only an unwell GPU ends the request
