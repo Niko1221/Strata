@@ -9047,8 +9047,21 @@ void Engine::run_gdp(Layer& l, int T, bool skip_wo, bool x_prequant, bool* wo_pr
     static const bool no_wy = std::getenv("NCX_NO_WY") != nullptr;  // nc-fastmtp: deterministic prefill for the identity tests
     static const bool gdp_fast = !std::getenv("NCX_GDP_FAST") || std::atoi(std::getenv("NCX_GDP_FAST")) != 0;
     if (gdp_fast && T > 1 && !rec && !sub_cb && !no_wy && GDP_QK == 128 && GDP_V == 64 && GDP_HH == 3) {
+        void* gdp_ws_ptr = d_gdp_wy;
+        size_t gdp_ws_sz = gdp_wy_bytes;
+#if defined(STRATA_USE_HIP)
+        if (!gdp_ws_ptr) {
+            if (d_wscratch && wscratch_elems > 0) {
+                gdp_ws_ptr = (void*)d_wscratch;
+                gdp_ws_sz = wscratch_elems * sizeof(bf16);
+            } else if (d_dense_inter && Tcap > 0) {
+                gdp_ws_ptr = (void*)d_dense_inter;
+                gdp_ws_sz = (size_t)T * 12288u * sizeof(bf16);
+            }
+        }
+#endif
         ncx::launch_gdp_prefill_fused(d_gdp_fused, state.q_conv, state.k_conv, state.v_conv, g.conv_w, g.A_log, g.dt_bias,
-                                      state.ssm, g.o_norm, d_gdp_o, d_gdp_onorm, d_gdp_wy, gdp_wy_bytes,
+                                      state.ssm, g.o_norm, d_gdp_o, d_gdp_onorm, gdp_ws_ptr, gdp_ws_sz,
                                       T, gh_l, -1e30f, EPS, st);
         pmark("g_fast_pp");
         if (skip_wo) return;
