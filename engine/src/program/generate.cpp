@@ -12923,12 +12923,8 @@ int main(int argc, char** argv) {
     // (--draft-fallback none) the same formula from the vocabulary file, which that drafter never read)
     // DF-05: with the MTP loaded and the same draft-head subset (the plain gather: no --mtp-q4 head, no repack) the DFlash2 shares the MTP's copy at bind
     // (STRATA_DF2_SHARE_HEAD_OFF=1: its own copy, the A/B), and the cache is sized without that second copy
-#ifdef STRATA_Q4_LITE
     // df2_offer_head looks up the primary head. An MTP layer split binds to the last stage's head instead.
     const bool df2_expect_share = !multi_gpu && !df2_solo && !strata::core::Dflash2Drafter::head_native() && !o.mtp.empty() && ::strata::program::RuntimeConfig::value("STRATA_DF2_SHARE_HEAD_OFF") == nullptr && o.mtp_q4 != "all" && o.mtp_q4 != "head" &&
-#else
-    const bool df2_expect_share = !df2_solo && !strata::core::Dflash2Drafter::head_native() && !o.mtp.empty() && ::strata::program::RuntimeConfig::value("STRATA_DF2_SHARE_HEAD_OFF") == nullptr && o.mtp_q4 != "all" && o.mtp_q4 != "head" &&
-#endif
                                   ::strata::program::RuntimeConfig::value("STRATA_MTP_FULL_HEAD") == nullptr && ::strata::program::RuntimeConfig::value("STRATA_Q6_PACKED") == nullptr && ::strata::program::RuntimeConfig::value("STRATA_MTP_Q8_SM60") == nullptr &&
                                   std::filesystem::exists(df2_vocab_path());
     auto df2_offer_head = [&]() {   // after mtp.bind, before df2.bind
@@ -12941,7 +12937,6 @@ int main(int argc, char** argv) {
         }
 #endif
     };
-#ifdef STRATA_Q4_LITE
     auto df2_head_bytes = [&](const strata::core::NativeHead& head) -> int64_t {
         if (df2_expect_share) return 0;   // (its logits are in the 48 MiB the callers add)
         if (strata::core::Dflash2Drafter::head_native()) return (int64_t) 7 * n_vocab * (int64_t) sizeof(float);   // STRATA_DF2_HEAD=native: no pruned copy, the logits of every row
@@ -12952,6 +12947,7 @@ int main(int argc, char** argv) {
             const long size = std::ftell(f);
             std::fclose(f);
             if (size >= 4 && size % 4 == 0) {
+#if defined(STRATA_Q4_LITE)
                 const int64_t n_rows = (int64_t) (size / 4);
                 int64_t est_bytes = n_rows * (int64_t) head.row_bytes();
                 bool hq4_active = false;
@@ -12973,29 +12969,15 @@ int main(int argc, char** argv) {
                 bytes += est_bytes + (int64_t) size;
                 if (!hq4_active && head.type() == 14 && strata::kernels::native_q6_k_packed_enabled() && !strata::core::r9700_q4_draft_active())   // the packed copy, as MtpDrafter::bind_bytes (#11214)
                     bytes += (int64_t) strata::kernels::native_q6_k_packed_bytes((int) g.n_embd, (int) n_rows);
-            }
-        }
-        return bytes;
-    };
 #else
-    auto df2_head_bytes = [&]() -> int64_t {
-        if (df2_expect_share) return 0;   // (its logits are in the 48 MiB the callers add)
-        if (strata::core::Dflash2Drafter::head_native()) return (int64_t) 7 * n_vocab * (int64_t) sizeof(float);   // STRATA_DF2_HEAD=native: no pruned copy, the logits of every row
-        if (!df2_solo) return (int64_t) mtp.bind_bytes(native_head.row_bytes(), n_vocab);
-        int64_t bytes = (int64_t) std::min(o.spec, (int) strata::kernels::kVerifyNarrowT) * n_vocab * (int64_t) sizeof(float);
-        if (FILE* f = std::fopen(df2_vocab_path().c_str(), "rb")) {
-            std::fseek(f, 0, SEEK_END);
-            const long size = std::ftell(f);
-            std::fclose(f);
-            if (size >= 4 && size % 4 == 0) {
-                bytes += (int64_t) (size / 4) * (int64_t) native_head.row_bytes() + (int64_t) size;
-                if (native_head.type() == 14 && strata::kernels::native_q6_k_packed_enabled() && !strata::core::r9700_q4_draft_active())   // the packed copy, as MtpDrafter::bind_bytes (#11214)
+                bytes += (int64_t) (size / 4) * (int64_t) head.row_bytes() + (int64_t) size;
+                if (head.type() == 14 && strata::kernels::native_q6_k_packed_enabled() && !strata::core::r9700_q4_draft_active())   // the packed copy, as MtpDrafter::bind_bytes (#11214)
                     bytes += (int64_t) strata::kernels::native_q6_k_packed_bytes((int) g.n_embd, (int) (size / 4));
+#endif
             }
         }
         return bytes;
     };
-#endif
     float* d_logits = nullptr;
     if (cudaMalloc(&d_logits, (size_t) n_vocab * 4) != cudaSuccess) {
         (void) cudaGetLastError();
@@ -13647,18 +13629,10 @@ int main(int argc, char** argv) {
                         if (hip_win_mtp_prebound) mtp_b = 0;   // already allocated before xcache/pin_by_need
 #endif
 #if defined(STRATA_HAVE_DFLASH2)
-#if defined(STRATA_Q4_LITE)
 #if defined(STRATA_USE_HIP) && defined(_WIN32)
                         if (use_df2 && native_head.loaded()) mtp_b += (hip_win_df2_prebound ? 0 : df2_head_bytes(native_head)) + (48 << 20) + (o.serve ? (112 << 20) : 0);
 #else
                         if (use_df2 && native_head.loaded()) mtp_b += df2_head_bytes(native_head) + (48 << 20) + (o.serve ? (112 << 20) : 0);   // DFlash2's own draft head and logits (serve: and the prompt staging)
-#endif
-#else
-#if defined(STRATA_USE_HIP) && defined(_WIN32)
-                        if (use_df2 && native_head.loaded()) mtp_b += (hip_win_df2_prebound ? 0 : df2_head_bytes()) + (48 << 20) + (o.serve ? (112 << 20) : 0);
-#else
-                        if (use_df2 && native_head.loaded()) mtp_b += df2_head_bytes() + (48 << 20) + (o.serve ? (112 << 20) : 0);   // DFlash2's own draft head and logits (serve: and the prompt staging)
-#endif
 #endif
 #endif
                         if (stages.empty())
@@ -14186,18 +14160,10 @@ int main(int argc, char** argv) {
             for (const auto& d : slot_mtp)
                 mtp_bind += (int64_t) d->bind_bytes(native_head.row_bytes(), n_vocab);
 #if defined(STRATA_HAVE_DFLASH2)
-#if defined(STRATA_Q4_LITE)
 #if defined(STRATA_USE_HIP) && defined(_WIN32)
         if (use_df2 && native_head.loaded()) mtp_bind += (hip_win_df2_prebound ? 0 : df2_head_bytes(native_head)) + (48 << 20) + (o.serve ? (112 << 20) : 0);
 #else
         if (use_df2 && native_head.loaded()) mtp_bind += df2_head_bytes(native_head) + (48 << 20) + (o.serve ? (112 << 20) : 0);   // DFlash2's own draft head and logits (serve: and the prompt staging), bound after this
-#endif
-#else
-#if defined(STRATA_USE_HIP) && defined(_WIN32)
-        if (use_df2 && native_head.loaded()) mtp_bind += (hip_win_df2_prebound ? 0 : df2_head_bytes()) + (48 << 20) + (o.serve ? (112 << 20) : 0);
-#else
-        if (use_df2 && native_head.loaded()) mtp_bind += df2_head_bytes() + (48 << 20) + (o.serve ? (112 << 20) : 0);   // DFlash2's own draft head and logits (serve: and the prompt staging), bound after this
-#endif
 #endif
 #endif
         int64_t reserve = (((int64_t) o.vram_reserve_mib + prefill_mib) << 20) + mtp_bind + pipe_first;
@@ -16030,7 +15996,6 @@ int main(int argc, char** argv) {
         // had no room left for them: "mtp: the draft head does not fit" on two 16 GB cards.  (Strata-DualGPU)
         const int64_t draft_head = (&st == last_st && !o.mtp.empty() && st.head.loaded() && !mtp_first)
                                        ? (int64_t) mtp.bind_bytes(st.head.row_bytes(), n_vocab) : 0;
-#ifdef STRATA_Q4_LITE
         int64_t late_bind = draft_head;
         const strata::core::OnDevice on(st.dev);
 #if defined(STRATA_HAVE_DFLASH2)
@@ -16042,18 +16007,6 @@ int main(int argc, char** argv) {
         }
 #endif
         int64_t room = std::max<int64_t>(stage_room(st.dev, true, false) - late_bind, 0);
-#else
-        int64_t room = stage_room(st.dev, true, false) - draft_head;
-        const strata::core::OnDevice on(st.dev);
-#if defined(STRATA_HAVE_DFLASH2)
-        // DFlash2's own draft head and logits (and, in serve, the prompt staging) are bound on its card AFTER the caches, as the single card prices them (mtp_bind above): without
-        // this term the last stage ended its load with 130-400 MiB less than the plan kept (the serve check's LOW at 8 and 12 GB).  Not under STRATA_DEFAULTS=026.
-        if (use_df2 && &st == last_st && !df2_first && !strata::qwen_defaults_026()) {
-            const int64_t df2_after = df2_head_bytes() + (strata::program::stage_reserve::df2_after_mib(o.serve) << 20);   // (the split search plans the same, stage_room)
-            room = std::max<int64_t>(room - df2_after, 0);
-        }
-#endif
-#endif
         // THE LAYER SPLIT'S SPILL WALK, STEP 5: THE OUTPUT HEAD ON THE HOST, LAST.  The card that holds the head (the last stage) has no room for a working cache beside it: the head
         // (0.41 GiB) moves to mapped pinned host memory and every logits row reads it over PCIe (decode is slower, the start works).  Only a card that would otherwise refuse.
         if (&st == last_st && st.head.loaded() && !st.head.on_host() && !o.vram_reserve_given && ::strata::program::RuntimeConfig::value("STRATA_HEAD_HOST_OFF") == nullptr &&
@@ -16062,11 +16015,7 @@ int main(int argc, char** argv) {
             std::string herr;
             const uint64_t head_mib = st.head.weight_bytes() >> 20;
             if (st.head.to_host(herr)) {
-#ifdef STRATA_Q4_LITE
                 room = std::max<int64_t>(stage_room(st.dev, true, false) - late_bind, 0);
-#else
-                room = stage_room(st.dev, true, false);
-#endif
                 std::fprintf(stderr, "strata generate: short of GPU memory: CUDA%d: the cache would have no room, so the output head (%llu MiB) moves to pinned host memory and is read over "
                                      "PCIe for every logits row: decode is slower; the room for experts is now %.2f GiB\n",
                              st.dev, (unsigned long long) head_mib, (double) room / 1073741824.0);
