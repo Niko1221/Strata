@@ -89,7 +89,7 @@ with the installed release's `strata launch --help` and a plan before a download
 
 - **Multi-GPU & Concurrency:** Auto 2-GPU Tensor Parallelism (`TP=2`) for Qwen4 and NemoChonk on matched NVIDIA GPUs; single-GPU CUDA continuous batching (`--parallel 1..4`) and `512K → 1M` DSA prefill on NemoChonk.
 - **Vision:** Universal ALL-GPU Dynamic Elastic Vision (`--vision-mode auto|gpu|cpu`, `0 MiB` idle VRAM, automatic expert-tail lend/restore) across CUDA, HIP, SYCL, and Metal; native Apple Silicon GPU Pixtral Vision for NemoChonk.
-- **Updates & Security:** `strata update --want-shape SHAPE` for targeted shape-engine installs; opt-in `STRATA_DELTA_UPDATE=1` byte-range GGUF updates; fail-closed `--api-key-env NAME` (`api_key_env`); bundled Node.js `24.24.0`.
+- **Updates & Security:** `strata update --want-shape SHAPE` for targeted shape-engine installs; opt-in `STRATA_DELTA_UPDATE=1` byte-range GGUF updates; fail-closed `--api-key-env NAME` (`api_key_env`); bundled Node.js `26.15.1`.
 - **Structured Output & Adapters:** Optional `llguidance`-backed constrained JSON/tool grammar (`terminal/serve/constrain.py`) and per-request CUDA Output LoRA on NemoChonk.
 
 ## Hardware and sizing

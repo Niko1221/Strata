@@ -83,8 +83,8 @@ test('an Anthropic client that sends a model name of its own gets the one loaded
 });
 
 test('a reply that starts later than fetch\'s header limit (300 s) still reaches the client; a client that leaves before it starts cancels it; a stopped engine is still "fetch failed" (#6756)',{timeout:30000},async()=>{
- // The limit is Node's own: shorten it for this process, and prove below that it is short.
- await fetch('data:,');const key=Symbol.for('undici.globalDispatcher.1'),dispatcher=globalThis[key];globalThis[key]=new dispatcher.constructor({headersTimeout:200});
+ // The limit is Node's own: shorten it for this process, and prove below that it is short. fetch uses the .1 of Node 24; the .1 of Node 26 is a wrapper around the .2 it uses.
+ await fetch('data:,');const key=[1,2].map(n=>Symbol.for(`undici.globalDispatcher.${n}`)).find(k=>globalThis[k]?.constructor.name==='Agent'),dispatcher=globalThis[key];globalThis[key]=new dispatcher.constructor({headersTimeout:200});
  let arrived;const next=()=>new Promise(r=>{arrived=r;});
  const engine=http.createServer(async(req,res)=>{for await(const _ of req);arrived?.(res);});const port=await listen(engine);
  const records=[];const serving={open:value=>{const r={...value,id:records.length};records.push(r);return r;},mark:(id,value)=>Object.assign(records[id],value),finish:(id,value)=>Object.assign(records[id],value)};

@@ -18,21 +18,21 @@
 # The Node version must satisfy the App Host's own `engines.node` (>= 24.12.0).
 set -euo pipefail
 
-NODE_VERSION="${STRATA_NODE_VERSION:-24.24.0}"
+NODE_VERSION="${STRATA_NODE_VERSION:-26.15.1}"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DEST="$HERE/../src-tauri/resources/node"
 
 # Published SHA-256 of each official nodejs.org archive, recorded so a tampered or truncated
 # download is refused rather than shipped. Add a row when bumping the version.
-# Taken from nodejs.org's own SHASUMS256.txt for v24.24.0, which is published over HTTPS beside
+# Taken from nodejs.org's own SHASUMS256.txt for v26.15.1, which is published over HTTPS beside
 # the archives. Recorded here so the fetch is verified against a value that does not come from the
 # same response as the payload.
 digest_for() {
   case "$1" in
-    darwin-arm64) echo "a729e07b7a04780eaf657544ab0a6d6c25a64a06f835cbc4caf50d9fe4126e14" ;;
-    linux-x64)    echo "dde10a3a9dc4b3a942ecd0aef322dd9ed3ad869eebe7988cfba8101efd6ea937" ;;
-    linux-arm64)  echo "b6f6681e3560e4d61ffbcd6686e25640624276f4b6b28015647bbeee0fb9a5a8" ;;
-    win-x64)      echo "97cde0e6f2bfc44422cdb37ea507ca06f257b8bd70852ee532d44684e46561fc" ;;
+    darwin-arm64) echo "61736b6519adcc3142aba5a7cffe0763cd750f96b58a27ea4c95f109d9fe6515" ;;
+    linux-x64)    echo "1866b4e5a0116e006cdffd40c32980429760613406df18fa5e8900efd0a662cd" ;;
+    linux-arm64)  echo "445cbe20f8dd106dabd470c81bcb0f7758684dac81dc2b68dffcb8af6de927b5" ;;
+    win-x64)      echo "d2547f11d5f9b9d227c73ae32ce7c47ea9acfdf1fe77421268909c5e0c37de1e" ;;
     *)            echo "" ;;
   esac
 }

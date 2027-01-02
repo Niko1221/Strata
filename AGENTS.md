@@ -82,7 +82,7 @@ Source setup does not make an unsupported model or backend compatible. Strata's 
   - `STRATA_DELTA_UPDATE=1` enables opt-in byte-range delta updates for pinned GGUF files with full hash verification and atomic rollback.
   - Optional `llguidance`-backed token masking (`terminal/serve/constrain.py`) enforces strict JSON schemas and tool calls while preserving speculative drafting.
   - Per-request CUDA Output LoRA (`#12536`) lets NemoChonk load and blend lightweight output adapters per request with 0% inactive overhead.
-- **Security & Packaging Baseline:** Bundled Desktop/Host **Node.js `24.24.0`**, fail-closed `api_key_env` (`--api-key-env NAME`), loopback browser UI auth alongside native WebView2, and dual Unsloth Dynamic v3.5 + v2 `UD-Q8_K_XL` local pin acceptance.
+- **Security & Packaging Baseline:** Bundled Desktop/Host **Node.js `26.15.1`**, fail-closed `api_key_env` (`--api-key-env NAME`), loopback browser UI auth alongside native WebView2, and dual Unsloth Dynamic v3.5 + v2 `UD-Q8_K_XL` local pin acceptance.
 
 ## Working on the code
 

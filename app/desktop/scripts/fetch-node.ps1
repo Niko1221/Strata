@@ -17,10 +17,10 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 
-$NodeVersion = if ($env:STRATA_NODE_VERSION) { $env:STRATA_NODE_VERSION } else { '24.24.0' }
+$NodeVersion = if ($env:STRATA_NODE_VERSION) { $env:STRATA_NODE_VERSION } else { '26.15.1' }
 $Target = 'win-x64'
-# SHA-256 of node-v24.24.0-win-x64.zip from nodejs.org's SHASUMS256.txt; keep equal to fetch-node.sh.
-$Expected = '97cde0e6f2bfc44422cdb37ea507ca06f257b8bd70852ee532d44684e46561fc'
+# SHA-256 of node-v26.15.1-win-x64.zip from nodejs.org's SHASUMS256.txt; keep equal to fetch-node.sh.
+$Expected = 'd2547f11d5f9b9d227c73ae32ce7c47ea9acfdf1fe77421268909c5e0c37de1e'
 if (-not $Dest) { $Dest = Join-Path $PSScriptRoot '..\src-tauri\resources\node' }
 $Installed = Join-Path $Dest 'node.exe'
 
@@ -49,7 +49,7 @@ try {
         Invoke-WebRequest -UseBasicParsing -Uri $Url -OutFile $Zip
     }
     $Actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $Zip).Hash.ToLowerInvariant()
-    if ($NodeVersion -ne '24.24.0') {
+    if ($NodeVersion -ne '26.15.1') {
         # another version has no recorded digest: say so rather than implying a verification
         [Console]::Error.WriteLine("fetch-node: WARNING - no recorded digest for v$NodeVersion; this download is NOT authenticated.")
         [Console]::Error.WriteLine("fetch-node: computed sha256 $Actual - record it in this script and fetch-node.sh.")

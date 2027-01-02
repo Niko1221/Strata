@@ -38,7 +38,7 @@ class PowerShellTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             archive = Path(directory) / "node.zip"
             with zipfile.ZipFile(archive, "w") as bundle:
-                bundle.writestr("node-v24.12.0-win-x64/node.exe", b"not node")
+                bundle.writestr("node-v26.15.1-win-x64/node.exe", b"not node")
             dest = Path(directory) / "out"
             result = self.run_script("-FromFile", str(archive), "-Dest", str(dest))
             self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
