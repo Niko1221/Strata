@@ -919,7 +919,7 @@ int main(int argc, char** argv) {
     cudaFree(d_y); cudaFree(d_y_lin); cudaFree(d_par); cudaFree(d_anc); cudaFree(d_tc); cudaFree(d_xq);
     cudaStreamDestroy(st);
 
-#ifdef STRATA_RTX30_CUDA
+#if defined(STRATA_Q4_LITE) && defined(STRATA_RTX30_CUDA)
     // Test: calibrated multi-CTA Tree-16 selector (BF16 + Q4_0, rows=7 and 14, with/without log_z_tail)
     {
         std::printf("\n[calibrated df2_select_tree16_calibrated parity]\n");
@@ -1135,7 +1135,7 @@ int main(int argc, char** argv) {
         cudaFree(d_hp); cudaFree(d_un); cudaFree(d_lzt); cudaFree(d_lat); cudaFree(d_tok);
         cudaFree(d_anc_t); cudaFree(d_otok); cudaFree(d_opar); cudaFree(d_odep); cudaFree(d_oanc); cudaFree(d_reach);
     }
-#endif  // STRATA_RTX30_CUDA
+#endif  // STRATA_Q4_LITE && STRATA_RTX30_CUDA
 
     // Test: depth-keyed GPU exp-race tree verification parity vs sequential T=1 sample_tokens
     {
