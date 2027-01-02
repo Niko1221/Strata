@@ -25,6 +25,154 @@ def _rules(src: str, name: str = "test.cu") -> list[tuple[str, int]]:
 
 
 class PortabilityValidatorTests(unittest.TestCase):
+    def test_inverted_windows_include(self) -> None:
+        for condition, expected in [("!defined(_WIN32)", []), ("defined(_WIN32)", [("msvc_posix_header", 4)])]:
+            src = f"""#if defined(__APPLE__)
+#include <crt_externs.h>
+#elif {condition}
+#include <unistd.h>
+#endif"""
+            self.assertEqual(_rules(src), expected)
+
+    def test_branch_direction_for_posix_and_gnu(self) -> None:
+        for statement, rule in [
+            ("#include <unistd.h>", "msvc_posix_header"),
+            ("munmap(ptr, len);", "msvc_posix_api"),
+            ("int x = __builtin_ctz(i);", "msvc_gnu_ext"),
+            ("int v = ({ int y = 1; y; });", "msvc_gnu_stmt_expr"),
+        ]:
+            with self.subTest(rule=rule):
+                self.assertEqual(_rules(f"#ifdef _WIN32\n{statement}\n#endif"), [(rule, 2)])
+                self.assertEqual(_rules(f"#ifndef _WIN32\n{statement}\n#else\n{statement}\n#endif"), [(rule, 4)])
+                self.assertEqual(_rules(f"#if defined(__GNUC__)\n#endif\n// _WIN32\n{statement}"), [(rule, 4)])
+                self.assertEqual(_rules(f"#if OTHER || !defined(_WIN32)\n{statement}"), [(rule, 2)])
+                self.assertEqual(_rules(f"#if !defined(_WIN32) && (A || B)\n{statement}"), [])
+
+    def test_nested_guards_and_continuations(self) -> None:
+        src = """#if defined(_WIN32)
+# if defined(__linux__) || \\
+    defined(__APPLE__)
+#include <unistd.h>
+# elif OTHER
+#include <unistd.h>
+# else
+#include <unistd.h>
+# endif
+#endif"""
+        self.assertEqual(_rules(src), [("msvc_posix_header", 6), ("msvc_posix_header", 8)])
+        ext = "using v = float __attribute__((ext_vector_type(2)));"
+        self.assertEqual(_rules("#if defined(__HIP_DEVICE_COMPILE__) && GFX\n" + ext), [])
+        self.assertEqual(_rules("#if defined(__HIPCC__)\n" + ext + "\n#else\n" + ext), [("msvc_gnu_ext", 4)])
+
+    def test_comments_and_literals_never_supply_evidence(self) -> None:
+        src = '''/*
+#include <unistd.h>
+__builtin_ctz(i);
+*/
+auto message = R"str(
+#include <unistd.h>
+sm_count = 170;
+)str";
+puts("https://server"); munmap(p, size); // _WIN32
+puts("fallback"); cuMemCreate(handle, size, opts, 0);
+'''
+        self.assertEqual(_rules(src), [("msvc_posix_api", 9), ("wddm_cuda_no_fallback", 10)])
+
+    def test_ptx_requires_an_assembly_template(self) -> None:
+        op = "mma.sync.aligned.mxf8f6f4"
+        self.assertEqual(_rules(f'printf("BW ({op})");'), [])
+        self.assertEqual(_rules(f'// asm volatile("{op}");'), [])
+        self.assertEqual(_rules(f'asm volatile(\n"part " /* note */\n"{op}");'), [("cuda_unguarded_arch_ptx", 3)])
+        self.assertEqual(_rules('asm volatile(R"ptx(\ntcgen05.mma;\n)ptx");'), [("cuda_unguarded_arch_ptx", 2)])
+        guarded = '#if __CUDA_ARCH__ >= 1200\nasm("tcgen05.mma");\n#else\nasm("tcgen05.mma");\n#endif'
+        self.assertEqual(_rules(guarded), [("cuda_unguarded_arch_ptx", 4)])
+        self.assertEqual(_rules('#if __CUDA_ARCH__ >= 1200\n#endif\nasm("tcgen05.mma");'),
+                         [("cuda_unguarded_arch_ptx", 3)])
+
+    def test_assignment_and_dispatch_are_different(self) -> None:
+        for line in ("int x = prop.multiProcessorCount;", "// multiProcessorCount", 'puts("multiProcessorCount");'):
+            self.assertEqual(_rules(line + "\nint sm_count = 170;"), [("cuda_hardcoded_5090_sms", 2)])
+        self.assertEqual(_rules("if (card.sm_count == 170) launch();"), [])
+        self.assertEqual(_rules("auto count = 170, other = 0;"), [])
+
+    def test_windows_header_position_and_scope(self) -> None:
+        src = "// header\n#include <windows.h>\nint m = std::min(x, y);"
+        self.assertEqual(_rules(src), [("msvc_windows_minmax", 3)])
+        self.assertEqual(_rules("#define NOMINMAX\n" + src), [])
+        self.assertEqual(_rules("#ifndef NOMINMAX\n#define NOMINMAX\n#endif\n" + src), [])
+        self.assertEqual(_rules(src.replace("std::min(", "std::min<int>(")), [])
+        self.assertEqual(_rules("// NOMINMAX\n" + src), [("msvc_windows_minmax", 4)])
+        self.assertEqual(_rules("#ifndef _WIN32\n" + src + "\n#endif"), [])
+        self.assertEqual(_rules("#ifndef _WIN32\n#define NOMINMAX\n#endif\n" + src),
+                         [("msvc_windows_minmax", 6)])
+
+    def test_windows_crt_header_does_not_imply_posix_io(self) -> None:
+        self.assertEqual(_rules("#include <fcntl.h>\nint flags = O_DIRECT;"), [("msvc_posix_api", 2)])
+
+    def test_wddm_evidence_is_local(self) -> None:
+        src = """void f() {
+    if (enabled) {
+        cuDeviceGetAttribute(&ok, CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED, dev);
+        if (ok) cuMemCreate(&p, size, prop, 0);
+    }
+    cuMemCreate(&p, size, prop, 0);
+}
+void g() { cuMemCreate(&p, size, prop, 0); }"""
+        self.assertEqual(_rules(src), [("wddm_cuda_no_fallback", 6), ("wddm_cuda_no_fallback", 8)])
+
+    def test_conditional_windows_header_protection(self) -> None:
+        guard = "#ifndef NOMINMAX\n#define NOMINMAX\n#endif\n"
+        use = "#include <windows.h>\nint n = std::max(x, y);"
+        self.assertEqual(_rules("#if FEATURE\n" + guard + use + "\n#endif"), [])
+        self.assertEqual(_rules("#if FEATURE\n" + guard + "#endif\n" + use), [("msvc_windows_minmax", 7)])
+        self.assertEqual(_rules("#if FEATURE\n#define NOMINMAX\n#else\n" + use), [("msvc_windows_minmax", 5)])
+
+    def test_device_guards_and_host_alternatives(self) -> None:
+        self.assertEqual(_rules('#if __CUDA_ARCH__ < 1200\n#else\nasm("tcgen05.mma");\n#endif'), [])
+        self.assertEqual(_rules("#if !defined(__HIPCC__)\ncudaFuncAttributes attr;\n#else\ncudaFuncAttributes alt;\n#endif"),
+                         [("hip_cuda_attributes", 4)])
+        self.assertEqual(_rules("#if 0\nint sm_count = 170;\n#endif"), [])
+
+    def test_each_rule_detects_an_isolated_mutation(self) -> None:
+        cases = [
+            ("msvc_posix_header", "#include <fcntl.h>", "#include <unistd.h>"),
+            ("msvc_posix_api", "int x = O_RDONLY;", "int x = O_DIRECT;"),
+            ("msvc_gnu_ext", "int x = f(n);", "int x = __builtin_ctz(n);"),
+            ("msvc_gnu_stmt_expr", "int x = (1);", "int x = ({1;});"),
+            ("msvc_environment", "_putenv_s(k,v);", "setenv(k,v,1);"),
+            ("msvc_atomic", "x.load();", "__atomic_load_n(&x,0);"),
+            ("msvc_initializer_list", "for (int i : list) {}", "for (int i : {1,2}) {}"),
+            ("msvc_windows_minmax", "#define NOMINMAX\n#include <windows.h>\nstd::max(x,y);",
+             "#include <windows.h>\nstd::max(x,y);"),
+            ("hip_cuda_attributes", "#ifndef __HIPCC__\ncudaFuncAttributes a;\n#endif", "cudaFuncAttributes a;"),
+            ("cuda_unguarded_arch_ptx", 'puts("tcgen05.mma");', 'asm volatile("tcgen05.mma");'),
+            ("cuda_hardcoded_5090_sms", "if (sm_count == 170) f();", "sm_count = 170;"),
+            ("wddm_cuda_no_fallback", "void f() {\nif (vmm_supported) cuMemCreate(h,s,p,0);\n}",
+             "void f() {\ncuMemCreate(h,s,p,0);\n}"),
+        ]
+        for rule, clean, broken in cases:
+            with self.subTest(rule=rule):
+                self.assertEqual(_rules(clean), [])
+                self.assertEqual([r for r, _ in _rules(broken)], [rule])
+
+    def test_diff_guard_direction(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            patch = Path(td) / "update.patch"
+            patch.write_text("""--- a/file.cpp
++++ b/file.cpp
+@@ -1,2 +1,3 @@
+ #ifndef _WIN32
++#include <unistd.h>
+ #endif
+@@ -30,2 +31,3 @@
+ #ifdef _WIN32
++#include <unistd.h>
+ #endif
+""")
+            code, result = run_validator([patch])
+            self.assertEqual(code, 1)
+            self.assertEqual([item["line"] for item in result["findings"]], [32])
+
     def test_clean_guarded_cuda_passes(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             src = Path(td) / "clean_kernel.cu"
@@ -217,9 +365,34 @@ class BaselineTests(unittest.TestCase):
         (self.base / "a.cpp").write_text("#ifndef _WIN32\n" + issue + "#endif\n")
         (self.src / "a.cpp").write_text(issue)
         self.assertEqual(self.compare()[0], 1)
+        (self.src / "a.cpp").write_text("#ifdef _WIN32\n" + issue + "#endif\n")
+        self.assertEqual(self.compare("--strict")[0], 1)
         (self.src / "a.cpp").write_text("for (int n : {1, 2}) {}\n")
         self.assertEqual(self.compare()[0], 0)
         self.assertEqual(self.compare("--strict")[0], 1)
+
+    def test_cmake_targets_are_advisory_and_cover_all_findings(self) -> None:
+        (self.base / "ok.cpp").write_text("int ok;")
+        (self.src / "a.h").write_text("#include <unistd.h>\n" * 51)
+        (self.src / "linux.cpp").write_text("#include <unistd.h>\n")
+        database = Path("compile_commands.json")
+        database.write_text(json.dumps([
+            {"directory": str(Path.cwd()), "file": "src/linux.cpp", "command": "unused",
+             "output": f"build/CMakeFiles/{target}.dir/src/linux.cpp.o"} for target in ("second", "first", "first")
+        ] + [{"directory": str(Path.cwd()), "file": "other/linux.cpp",
+              "output": "CMakeFiles/unrelated.dir/linux.cpp.o"}]))
+        rc, report = self.compare("--compile-commands", str(database))
+        self.assertEqual(rc, 1)
+        self.assertEqual(report["comparison"]["added"]["error"], 52)
+        self.assertEqual(len(report["findings"]), 52)
+        coverage = report["compilation"]
+        self.assertEqual(coverage["status"], "unverified")
+        self.assertEqual(coverage["targets"], {"src/linux.cpp": ["first", "second"]})
+        self.assertEqual(coverage["unmapped"], ["src/a.h"])
+        database.write_text("[{}]")
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as exc:
+            self.compare("--compile-commands", str(database))
+        self.assertEqual(exc.exception.code, 2)
 
     def test_overlapping_targets_rejected(self) -> None:
         for tree in self.base, self.src:
