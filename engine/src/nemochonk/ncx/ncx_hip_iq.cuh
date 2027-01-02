@@ -40,6 +40,23 @@ __device__ __forceinline__ float wsum32(float v) {
 #endif
 }
 
+__device__ __forceinline__ float wsum8(float v) {
+#if defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__) || \
+    defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
+    defined(__gfx1150__) || defined(__gfx1151__) || \
+    defined(__gfx1200__) || defined(__gfx1201__)
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x161, 0xf, 0xf, false));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x162, 0xf, 0xf, false));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x164, 0xf, 0xf, false));
+    return v;
+#else
+    v += __shfl_xor_sync(0xffffffffu, v, 4);
+    v += __shfl_xor_sync(0xffffffffu, v, 2);
+    v += __shfl_xor_sync(0xffffffffu, v, 1);
+    return v;
+#endif
+}
+
 __device__ __forceinline__ uint16_t rd16_a2(const uint8_t* p) {
     return __ldg(reinterpret_cast<const uint16_t*>(p));
 }
@@ -861,6 +878,76 @@ __global__ void __launch_bounds__(256) k_gemv_iq_hip_fast3k_grp(
     }
 }
 
+// 128-thread sub8 Q8_0 L0 GEMV (1 lane = 1 full 34-byte Q8_0 block = 8 sdot4/scale, 0-ULP invariant M=1..8).
+template <int MT, int RW, typename OutT>
+__global__ void __launch_bounds__(128) k_gemv_q8_sub8_l0_hip(
+    const uint8_t* __restrict__ raw, const int8_t* __restrict__ xq_g, const float* __restrict__ xsc_g,
+    int M, int N, int K, OutT* __restrict__ y, int ld_y, int y_off) {
+    struct __attribute__((packed)) U4u { int4 v; };
+    const int tid = threadIdx.x;
+    const int row_grp = tid >> 3, ib = tid & 7;
+    const int nsb = K >> 8, nsc_tot = nsb * 8;
+    const int row0 = (static_cast<int>(blockIdx.x) * 16 + row_grp) * RW;
+    if (row0 >= N) return;
+    float acc[RW][MT];
+    #pragma unroll
+    for (int r = 0; r < RW; ++r)
+        #pragma unroll
+        for (int m = 0; m < MT; ++m) acc[r][m] = 0.0f;
+    #pragma unroll 1
+    for (int s = 0; s < nsb; ++s) {
+        const int xoff = s * 256 + ib * 32;
+        const int sc_idx = s * 8 + ib;
+        int4 xv0[MT], xv1[MT];
+        float xsc[MT];
+        #pragma unroll
+        for (int m = 0; m < MT; ++m) {
+            if (MT <= 6 || m < M) {
+                const int8_t* xp = xq_g + static_cast<size_t>(m) * K + xoff;
+                xv0[m] = *reinterpret_cast<const int4*>(xp);
+                xv1[m] = *reinterpret_cast<const int4*>(xp + 16);
+                xsc[m] = xsc_g[static_cast<size_t>(m) * nsc_tot + sc_idx];
+            }
+        }
+        #pragma unroll
+        for (int r = 0; r < RW; ++r) {
+            const int rr = row0 + r;
+            if (rr < N) {
+                const uint8_t* qb = raw + (static_cast<size_t>(rr) * nsb + s) * 272u + ib * 34;
+                const float wsc = iq_fp16(*reinterpret_cast<const uint16_t*>(qb));
+                const int4 w0 = reinterpret_cast<const U4u*>(qb + 2)->v;
+                const int4 w1 = reinterpret_cast<const U4u*>(qb + 18)->v;
+                #pragma unroll
+                for (int m = 0; m < MT; ++m) {
+                    if (MT <= 6 || m < M) {
+                        int id = __builtin_amdgcn_sdot4(w0.x, xv0[m].x, 0, false);
+                        id = __builtin_amdgcn_sdot4(w0.y, xv0[m].y, id, false);
+                        id = __builtin_amdgcn_sdot4(w0.z, xv0[m].z, id, false);
+                        id = __builtin_amdgcn_sdot4(w0.w, xv0[m].w, id, false);
+                        id = __builtin_amdgcn_sdot4(w1.x, xv1[m].x, id, false);
+                        id = __builtin_amdgcn_sdot4(w1.y, xv1[m].y, id, false);
+                        id = __builtin_amdgcn_sdot4(w1.z, xv1[m].z, id, false);
+                        id = __builtin_amdgcn_sdot4(w1.w, xv1[m].w, id, false);
+                        acc[r][m] = __fmaf_rn(wsc * xsc[m], static_cast<float>(id), acc[r][m]);
+                    }
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < RW; ++r) {
+        if (row0 + r < N) {
+            #pragma unroll
+            for (int m = 0; m < MT; ++m) {
+                if (MT <= 6 || m < M) {
+                    const float v = wsum8(acc[r][m]);
+                    if (ib == 0) y[static_cast<size_t>(m) * static_cast<size_t>(ld_y) + y_off + row0 + r] = cvt_out<OutT>(v);
+                }
+            }
+        }
+    }
+}
+
 template <int CODE, bool ACT, typename OutT>
 inline void dispatch_gemv_iq_mt(const uint8_t* raw, const __nv_bfloat16* x, int M, int N, int K, float cs, OutT* y, cudaStream_t st,
                                 int ld_y = 0, int y_off = 0, bool x_prequant = false) {
@@ -874,6 +961,19 @@ inline void dispatch_gemv_iq_mt(const uint8_t* raw, const __nv_bfloat16* x, int 
     auto& ab = cur_act_buf();
     if (preq_on && K <= 12288 && M <= 8 && ab.xq && ab.xsc) {
         if (!x_prequant) k_quant_x_hip<ACT><<<M * (K >> 8), 32, 0, st>>>(x, M, K, cs, ab.xq, ab.xsc);
+        if constexpr (CODE == DC_Q8_0) {
+            if (K >= 768 && (K & 255) == 0 && N >= 256) {
+                const dim3 q8grid(static_cast<unsigned>((N + 15) / 16));
+                if (M == 1) k_gemv_q8_sub8_l0_hip<1, 1, OutT><<<q8grid, 128, 0, st>>>(raw, ab.xq, ab.xsc, M, N, K, y, ldy, y_off);
+                else if (M == 2) k_gemv_q8_sub8_l0_hip<2, 1, OutT><<<q8grid, 128, 0, st>>>(raw, ab.xq, ab.xsc, M, N, K, y, ldy, y_off);
+                else if (M == 3) k_gemv_q8_sub8_l0_hip<3, 1, OutT><<<q8grid, 128, 0, st>>>(raw, ab.xq, ab.xsc, M, N, K, y, ldy, y_off);
+                else if (M == 4) k_gemv_q8_sub8_l0_hip<4, 1, OutT><<<q8grid, 128, 0, st>>>(raw, ab.xq, ab.xsc, M, N, K, y, ldy, y_off);
+                else if (M == 5) k_gemv_q8_sub8_l0_hip<5, 1, OutT><<<q8grid, 128, 0, st>>>(raw, ab.xq, ab.xsc, M, N, K, y, ldy, y_off);
+                else if (M == 6) k_gemv_q8_sub8_l0_hip<6, 1, OutT><<<q8grid, 128, 0, st>>>(raw, ab.xq, ab.xsc, M, N, K, y, ldy, y_off);
+                else k_gemv_q8_sub8_l0_hip<8, 1, OutT><<<q8grid, 128, 0, st>>>(raw, ab.xq, ab.xsc, M, N, K, y, ldy, y_off);
+                return;
+            }
+        }
         const dim3 pgrid(static_cast<unsigned>((persist_on && total_blks > 320) ? 320 : total_blks));
         if (l0_on && M >= 2 && M <= 4 && (K <= 1536 || CODE == DC_Q8_0)) {
             if (M == 2) k_gemv_iq_hip_l0<CODE, 2, RW, OutT><<<pgrid, 256, 0, st>>>(raw, ab.xq, ab.xsc, M, N, K, y, ldy, y_off);
@@ -1135,16 +1235,15 @@ inline bool launch_gemv_iq_hip(int code, const uint8_t* raw, const __nv_bfloat16
     }
 }
 
+// 1-block-per-row split-K BF16 pair GEMV (96 blocks x 128 threads saturates RDNA2 CUs).
 template <int MT>
-__global__ void __launch_bounds__(256) k_gemv_bf16_pair_hip(
+__global__ void __launch_bounds__(128) k_gemv_bf16_pair_hip(
     const __nv_bfloat16* __restrict__ w0, int n0, int off0,
     const __nv_bfloat16* __restrict__ w1, int n1, int off1,
     const __nv_bfloat16* __restrict__ x, int M, int K, int ld_y, __nv_bfloat16* __restrict__ dst) {
-    const int warp = threadIdx.x >> 5;
-    const int lane = threadIdx.x & 31;
-    const int g = static_cast<int>(blockIdx.x) * 8 + warp;
-    const int tot = n0 + n1;
-    if (g >= tot) return;
+    const int g = static_cast<int>(blockIdx.x);
+    if (g >= n0 + n1) return;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const bool is1 = (g >= n0);
     const int r = is1 ? (g - n0) : g;
     const int y_col = is1 ? (off1 + r) : (off0 + r);
@@ -1152,7 +1251,7 @@ __global__ void __launch_bounds__(256) k_gemv_bf16_pair_hip(
     float acc[MT];
     #pragma unroll
     for (int m = 0; m < MT; ++m) acc[m] = 0.0f;
-    for (int k = lane * 8; k < K; k += 256) {
+    for (int k = tid * 8; k < K; k += 1024) {
         const uint4 wv = *reinterpret_cast<const uint4*>(wr + k);
         const __nv_bfloat16* wb = reinterpret_cast<const __nv_bfloat16*>(&wv);
         float wf[8];
@@ -1164,16 +1263,22 @@ __global__ void __launch_bounds__(256) k_gemv_bf16_pair_hip(
                 const uint4 xv = *reinterpret_cast<const uint4*>(x + static_cast<size_t>(m) * K + k);
                 const __nv_bfloat16* xb = reinterpret_cast<const __nv_bfloat16*>(&xv);
                 #pragma unroll
-                for (int j = 0; j < 8; ++j) acc[m] = fmaf(wf[j], __bfloat162float(xb[j]), acc[m]);
+                for (int j = 0; j < 8; ++j) acc[m] = __fmaf_rn(wf[j], __bfloat162float(xb[j]), acc[m]);
             }
         }
     }
+    __shared__ float sm[4][MT];
     #pragma unroll
     for (int m = 0; m < MT; ++m) {
         if (m < M) {
             const float v = wsum32(acc[m]);
-            if (lane == 0) dst[static_cast<size_t>(m) * static_cast<size_t>(ld_y) + y_col] = __float2bfloat16(v);
+            if (lane == 0) sm[warp][m] = v;
         }
+    }
+    __syncthreads();
+    if (tid < M) {
+        const float v = (sm[0][tid] + sm[1][tid]) + (sm[2][tid] + sm[3][tid]);
+        dst[static_cast<size_t>(tid) * static_cast<size_t>(ld_y) + y_col] = __float2bfloat16(v);
     }
 }
 
@@ -1233,14 +1338,14 @@ inline void launch_gdp_in_iq6_hip(
         }
     }
     const int off_d = ns[0] + ns[1] + ns[2] + ns[3];
-    const dim3 g_db(static_cast<unsigned>((n_decay + n_beta + 7) / 8));
-    if (M <= 1)      k_gemv_bf16_pair_hip<1><<<g_db, 256, 0, st>>>(w_decay, n_decay, off_d, w_beta, n_beta, off_d + n_decay, x, M, K, ld_y, dst);
-    else if (M == 2) k_gemv_bf16_pair_hip<2><<<g_db, 256, 0, st>>>(w_decay, n_decay, off_d, w_beta, n_beta, off_d + n_decay, x, M, K, ld_y, dst);
-    else if (M == 3) k_gemv_bf16_pair_hip<3><<<g_db, 256, 0, st>>>(w_decay, n_decay, off_d, w_beta, n_beta, off_d + n_decay, x, M, K, ld_y, dst);
-    else if (M == 4) k_gemv_bf16_pair_hip<4><<<g_db, 256, 0, st>>>(w_decay, n_decay, off_d, w_beta, n_beta, off_d + n_decay, x, M, K, ld_y, dst);
-    else if (M == 5) k_gemv_bf16_pair_hip<5><<<g_db, 256, 0, st>>>(w_decay, n_decay, off_d, w_beta, n_beta, off_d + n_decay, x, M, K, ld_y, dst);
-    else if (M == 6) k_gemv_bf16_pair_hip<6><<<g_db, 256, 0, st>>>(w_decay, n_decay, off_d, w_beta, n_beta, off_d + n_decay, x, M, K, ld_y, dst);
-    else             k_gemv_bf16_pair_hip<8><<<g_db, 256, 0, st>>>(w_decay, n_decay, off_d, w_beta, n_beta, off_d + n_decay, x, M, K, ld_y, dst);
+    const dim3 g_db(static_cast<unsigned>(n_decay + n_beta));
+    if (M <= 1)      k_gemv_bf16_pair_hip<1><<<g_db, 128, 0, st>>>(w_decay, n_decay, off_d, w_beta, n_beta, off_d + n_decay, x, M, K, ld_y, dst);
+    else if (M == 2) k_gemv_bf16_pair_hip<2><<<g_db, 128, 0, st>>>(w_decay, n_decay, off_d, w_beta, n_beta, off_d + n_decay, x, M, K, ld_y, dst);
+    else if (M == 3) k_gemv_bf16_pair_hip<3><<<g_db, 128, 0, st>>>(w_decay, n_decay, off_d, w_beta, n_beta, off_d + n_decay, x, M, K, ld_y, dst);
+    else if (M == 4) k_gemv_bf16_pair_hip<4><<<g_db, 128, 0, st>>>(w_decay, n_decay, off_d, w_beta, n_beta, off_d + n_decay, x, M, K, ld_y, dst);
+    else if (M == 5) k_gemv_bf16_pair_hip<5><<<g_db, 128, 0, st>>>(w_decay, n_decay, off_d, w_beta, n_beta, off_d + n_decay, x, M, K, ld_y, dst);
+    else if (M == 6) k_gemv_bf16_pair_hip<6><<<g_db, 128, 0, st>>>(w_decay, n_decay, off_d, w_beta, n_beta, off_d + n_decay, x, M, K, ld_y, dst);
+    else             k_gemv_bf16_pair_hip<8><<<g_db, 128, 0, st>>>(w_decay, n_decay, off_d, w_beta, n_beta, off_d + n_decay, x, M, K, ld_y, dst);
 }
 
 // ============================================================================
