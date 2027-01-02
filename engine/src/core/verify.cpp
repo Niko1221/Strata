@@ -12,6 +12,7 @@
 #include "strata/core/sm120_series.hpp"
 #include "strata/core/defaults_026.hpp"
 #include "strata/core/device_hits_plan.hpp"
+#include "strata/core/expert_cache.hpp"
 #include "strata/core/pcie_fetch_overlap.hpp"
 #include "strata/core/doorbell_res.hpp"
 #include "strata/kernels/gfx_arch.hpp"
@@ -6712,7 +6713,8 @@ bool Verifier::capture(int T, std::string& err) {
     {   // said before the capture: a process that exits inside it (#1275: Windows, 313 MiB free) leaves this line as the trace
         size_t free_b = 0, total_b = 0;
         if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess)
-            std::fprintf(stderr, "strata verify: capturing the %d-token window (%zu MiB of VRAM free)\n", T, free_b >> 20);
+            std::fprintf(stderr, "strata verify: capturing the %d-token window (%zu MiB of VRAM free)\n", T,
+                         strata::core::sizing_free_bytes(free_b) >> 20);
         else
             (void) cudaGetLastError();
     }
@@ -10364,16 +10366,20 @@ bool Verifier::instantiate_evicting(cudaGraphExec_t& ex, cudaGraph_t graph, cons
         size_t fb_inst = 0, tb_inst = 0;
         constexpr size_t kWddmGraphFloor = 192ULL << 20;
         constexpr size_t kWddmWideSoloFloor = 96ULL << 20;
-        if (cudaMemGetInfo(&fb_inst, &tb_inst) == cudaSuccess && fb_inst < kWddmGraphFloor) {
-            bool ev = true;
+        if (cudaMemGetInfo(&fb_inst, &tb_inst) == cudaSuccess) {
+            fb_inst = strata::core::sizing_free_bytes(fb_inst);
+            bool ev = fb_inst < kWddmGraphFloor;
             while (ev && fb_inst < kWddmGraphFloor) {
                 if (!evict_batch_graph(key, ev, err, keep_single)) return false;
                 if (!ev && keep_t > 4 && fb_inst < kWddmWideSoloFloor) {
                     if (!evict_window_graph(keep_t, ev, err)) return false;
                 }
-                if (ev && cudaMemGetInfo(&fb_inst, &tb_inst) != cudaSuccess) {
-                    (void) cudaGetLastError();
-                    break;
+                if (ev) {
+                    if (cudaMemGetInfo(&fb_inst, &tb_inst) != cudaSuccess) {
+                        (void) cudaGetLastError();
+                        break;
+                    }
+                    fb_inst = strata::core::sizing_free_bytes(fb_inst);
                 }
             }
         } else {
