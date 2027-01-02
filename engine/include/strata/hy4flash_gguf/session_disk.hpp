@@ -691,6 +691,38 @@ public:
         return std::filesystem::path(dir_) / fname;
     }
 
+    /// Enforce `min_free_bytes_` free-disk floor before writing `total_bytes`, optionally reclaiming
+    /// oldest unpinned `.stpark` files. When called under `tier_mu_` with live restore pins, prevents
+    /// unlocked Phase-2 writes from unlinking files pinned after Phase-1 preparation.
+    bool ensure_free_floor(uint64_t total_bytes, bool* rejected_for_floor = nullptr,
+                           std::vector<std::filesystem::path>* evicted_out = nullptr,
+                           const std::vector<std::filesystem::path>* extra_protected = nullptr,
+                           bool allow_reclaim = true) const {
+        if (rejected_for_floor) *rejected_for_floor = false;
+        if (min_free_bytes_ == 0) return true;
+        std::error_code ec;
+        std::filesystem::create_directories(dir_, ec);
+        if (ec) return false;
+        uint64_t avail = 0;
+        if (!query_free_space(avail)) return false;
+        if (avail < total_bytes || avail - total_bytes < min_free_bytes_) {
+            uint64_t avail_after = avail;
+            if (allow_reclaim) {
+                const uint64_t need_free = total_bytes + min_free_bytes_;
+                const uint64_t deficit = need_free > avail ? (need_free - avail) : 0;
+                const uint64_t reclaimed = reclaim_oldest_bytes(deficit, evicted_out, extra_protected);
+                avail_after = avail + reclaimed;
+                uint64_t re_avail = 0;
+                if (query_free_space(re_avail)) avail_after = re_avail;
+            }
+            if (avail_after < total_bytes || avail_after - total_bytes < min_free_bytes_) {
+                if (rejected_for_floor) *rejected_for_floor = true;
+                return false;
+            }
+        }
+        return true;
+    }
+
     /// Atomically write a checked STHY4PK2 parked session file directly from any record-like struct
     /// (`SessionDiskRecord` or `SessionPayload`, avoiding multi-GB intermediate copies).
     /// When `skip_dir_supersede_scan` is true (used by `Session3TierManager` which maintains an
@@ -701,7 +733,8 @@ public:
                      std::vector<std::filesystem::path>* evicted_out = nullptr,
                      bool skip_dir_supersede_scan = false,
                      const std::vector<std::filesystem::path>* extra_protected = nullptr,
-                     bool skip_prune = false) const {
+                     bool skip_prune = false,
+                     bool skip_floor_reclaim = false) const {
         if (rejected_for_floor) *rejected_for_floor = false;
         if (!enabled() || rec.ids.empty() || rec.ids.size() > session_disk_detail::kMaxTokens ||
             rec.image_spans.size() > session_disk_detail::kMaxImageSpans) {
@@ -716,22 +749,8 @@ public:
         if (ec) return false;
 
         // Enforce >= min_free_bytes_ free-disk floor before creating the temp file.
-        if (min_free_bytes_ > 0) {
-            uint64_t avail = 0;
-            if (!query_free_space(avail)) return false;
-            if (avail < total_bytes || avail - total_bytes < min_free_bytes_) {
-                // Try evicting oldest parked files to reclaim disk headroom before refusing.
-                const uint64_t need_free = total_bytes + min_free_bytes_;
-                const uint64_t deficit = need_free > avail ? (need_free - avail) : 0;
-                const uint64_t reclaimed = reclaim_oldest_bytes(deficit, evicted_out, extra_protected);
-                uint64_t avail_after = avail + reclaimed;
-                uint64_t re_avail = 0;
-                if (query_free_space(re_avail)) avail_after = re_avail;
-                if (avail_after < total_bytes || avail_after - total_bytes < min_free_bytes_) {
-                    if (rejected_for_floor) *rejected_for_floor = true;
-                    return false;
-                }
-            }
+        if (!ensure_free_floor(total_bytes, rejected_for_floor, evicted_out, extra_protected, !skip_floor_reclaim)) {
+            return false;
         }
 
         SessionDiskHeaderV2 hdr{};

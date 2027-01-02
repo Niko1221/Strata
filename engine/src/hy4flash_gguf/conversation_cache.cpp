@@ -179,6 +179,27 @@ uint64_t compute_geometry_key(const ServeState& s) {
     return h;
 }
 
+size_t estimate_capture_bytes(const ServeState& s, int capture, int group,
+                              const std::vector<ImageSpanHash>& live_images,
+                              size_t group_bytes, size_t ring_bytes) {
+    size_t n_spans = 0;
+    for (const auto& ih : live_images) {
+        if (ih.start + ih.rows <= capture) ++n_spans;
+    }
+    size_t heat_bytes = 0;
+    if (s.g && s.fo && s.fo->dense && s.g->n_experts > 0) {
+        size_t n_moe_layers = 0;
+        for (const auto& l : s.g->layers) {
+            if (l.expert_ordinal >= 0) ++n_moe_layers;
+        }
+        heat_bytes = n_moe_layers * static_cast<size_t>(s.g->n_experts) * sizeof(uint16_t);
+    }
+    return size_t(capture) * sizeof(int32_t) +
+           n_spans * sizeof(SessionImageSpan) +
+           size_t(capture / group) * group_bytes +
+           ring_bytes + heat_bytes;
+}
+
 void capture_device_payload(const ServeState& s, const std::vector<Region>& regions,
                             const std::vector<RingRegion>& ring_regions,
                             const std::vector<int32_t>& live,
@@ -604,7 +625,9 @@ int ConversationCache::resume(const ServeState& s, float* hidden, const std::vec
                     need_reconcile = mgr.ssd_over_quota();
                     path.clear();
                 }
-                if (need_reconcile) writer.request_quota_reconcile();
+                if (need_reconcile) {
+                    try { writer.request_quota_reconcile(); } catch (...) {}
+                }
             }
         }
     } ssd_pin_guard{tier_mu_, tier_, bg_writer_, pinned_ssd_path};
@@ -704,8 +727,7 @@ int ConversationCache::resume(const ServeState& s, float* hidden, const std::vec
             deferred_direct = {0, nullptr};
         };
         try {
-            const size_t est_bytes = size_t(capture) * sizeof(int32_t) +
-                                     size_t(capture / group) * group_bytes + ring_bytes;
+            const size_t est_bytes = estimate_capture_bytes(s, capture, group, live_images, group_bytes, ring_bytes);
             auto resident_with_detached_donor = [&]() -> size_t {
                 std::lock_guard<std::mutex> tlk(tier_mu_);
                 size_t r = tier_.ram_resident_bytes();
@@ -713,13 +735,14 @@ int ConversationCache::resume(const ServeState& s, float* hidden, const std::vec
                 return r;
             };
             bg_writer_.wait_for_write_budget(est_bytes, resident_with_detached_donor());
-            // Keep peak transient DRAM <= ram_budget + 1 payload when a detached/in-flight RAM donor is retained:
-            // skip capturing another large outgoing conversation if both would coexist past the transient bound.
+            // Keep peak transient DRAM <= ram_budget + 1 payload (including SSD-only budget == 0!) when a
+            // detached/in-flight RAM donor is retained: skip capturing another outgoing conversation if both
+            // would coexist past the transient bound.
             const bool exceeds_donor_bound = [&]() -> bool {
                 if (!ram_donor) return false;
                 std::lock_guard<std::mutex> tlk(tier_mu_);
+                if (tier_.contains_resident_ram_id(match.ram_id)) return false;
                 const size_t budget = tier_.ram_budget_bytes();
-                if (budget == 0 || tier_.contains_resident_ram_id(match.ram_id)) return false;
                 const size_t d_bytes = ram_donor->memory_bytes();
                 const size_t res_bytes = tier_.ram_resident_bytes();
                 return res_bytes + std::min(d_bytes, est_bytes) > budget;
@@ -985,8 +1008,7 @@ bool ConversationCache::park_live_to_disk(const ServeState& s, float* hidden, co
     for (const auto& ring : ring_regions) ring_bytes += ring.bytes;
 
     if (bg_writer_.running()) {
-        const size_t est_bytes = size_t(capture) * sizeof(int32_t) +
-                                 size_t(capture / group) * group_bytes + ring_bytes;
+        const size_t est_bytes = estimate_capture_bytes(s, capture, group, live_images, group_bytes, ring_bytes);
         size_t resident_now = 0;
         {
             std::lock_guard<std::mutex> tlk(tier_mu_);
@@ -1046,8 +1068,7 @@ bool ConversationCache::schedule_background_disk_save(const ServeState& s, float
     size_t ring_bytes = 0;
     for (const auto& ring : ring_regions) ring_bytes += ring.bytes;
 
-    const size_t est_bytes = size_t(capture) * sizeof(int32_t) +
-                             size_t(capture / group) * group_bytes + ring_bytes;
+    const size_t est_bytes = estimate_capture_bytes(s, capture, group, live_images, group_bytes, ring_bytes);
     size_t resident_now = 0;
     {
         std::lock_guard<std::mutex> tlk(tier_mu_);

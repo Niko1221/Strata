@@ -787,17 +787,34 @@ public:
             ssd_index_.erase(oldest);
             ++stats_.ssd_evictions;
         }
-        if (protected_out) *protected_out = pinned_ssd_snapshot();
+        const auto live_pins = pinned_ssd_snapshot();
+        bool floor_rej = false;
+        std::vector<std::filesystem::path> floor_evicted;
+        if (!ssd_.ensure_free_floor(need_disk, &floor_rej, &floor_evicted, &live_pins, /*allow_reclaim=*/true)) {
+            for (const auto& ep : floor_evicted) {
+                if (remove_ssd_index_path(ep)) ++stats_.ssd_evictions;
+            }
+            if (floor_rej) ++stats_.ssd_floor_rejects;
+            sync_counters();
+            return false;
+        }
+        for (const auto& ep : floor_evicted) {
+            if (remove_ssd_index_path(ep)) ++stats_.ssd_evictions;
+        }
+        if (!floor_evicted.empty()) sync_counters();
+        if (protected_out) *protected_out = live_pins;
         return true;
     }
 
     /// Phase 2 (UNLOCKED): write `SessionPayload` directly to SSD with zero copy and no directory scan.
-    /// Pruning is deferred to Phase 3 (`commit_ssd_write`) under `tier_mu_` so live restore pins are honored.
+    /// Free-floor reclamation ran under `tier_mu_` in Phase 1 and quota pruning runs under `tier_mu_`
+    /// in Phase 3 (`commit_ssd_write`), so unlocked execution never deletes files against stale pins.
     bool execute_ssd_write(const SessionPayload& payload, std::string& out_path_str,
                            bool& floor_rejected, std::vector<std::filesystem::path>& fs_evicted,
                            const std::vector<std::filesystem::path>* protected_paths = nullptr) const {
         return ssd_.save_record(payload, &out_path_str, &floor_rejected, &fs_evicted,
-                                /*skip_dir_supersede_scan=*/true, protected_paths, /*skip_prune=*/true);
+                                /*skip_dir_supersede_scan=*/true, protected_paths,
+                                /*skip_prune=*/true, /*skip_floor_reclaim=*/true);
     }
 
     /// Phase 3 (locked): commit SSD index metadata, supersede older same-chat prefixes, and release
@@ -883,7 +900,11 @@ public:
         }
         if (count_direct_park) ++stats_.ssd_direct_parks;
         if (count_evict_to_ssd) ++stats_.ram_evict_to_ssd;
-        reconcile_ssd_quota(&final_path);
+        try {
+            reconcile_ssd_quota(&final_path);
+        } catch (...) {
+            sync_counters();
+        }
         return true;
     }
 

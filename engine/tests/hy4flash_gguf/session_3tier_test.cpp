@@ -1325,6 +1325,107 @@ void test_donor_pins_serialization_clear_accounting_and_multivictim_cap() {
                   mgr_inj.ssd_entry_count() == 1 && mgr_inj.ram_used_bytes() == mgr_inj.ram_resident_bytes(),
               "PartialBadAlloc: accepted job drained cleanly and unqueued IDs released without hang");
     }
+
+    // 5. SSD-only (ram_budget == 0) detached-donor bound + live-pin free-floor reclamation under tier_mu_.
+    {
+        DirGuard dg{make_temp_dir("ssd_only_donor_and_floor_pin")};
+        Session3TierConfig cfg{};
+        cfg.ram_budget_bytes = 0;
+        cfg.ram_max_slots = 0;
+        cfg.ssd_dir = dg.path.string();
+        cfg.ssd_max_bytes = 64ull << 20;
+        cfg.ssd_max_files = 8;
+        cfg.ssd_min_free_bytes = 0;
+
+        std::mutex tier_mu;
+        Session3TierManager mgr(cfg);
+        AsyncSessionSpillWriter writer(tier_mu, mgr);
+
+        std::mutex bmu;
+        std::condition_variable bcv;
+        bool hold = true;
+        bool active_entered = false;
+        writer.set_before_execute_hook([&](const SessionPayload&, uint64_t) {
+            std::unique_lock<std::mutex> lk(bmu);
+            active_entered = true;
+            bcv.notify_all();
+            bcv.wait(lk, [&] { return !hold; });
+        });
+        writer.start(cfg.ram_budget_bytes, /*debounce_ms=*/0);
+
+        SessionPayload pA = make_session(401, mkey, gkey, kvfmt, 32, 8192, 0);
+        SessionPayload pB = make_session(402, mkey, gkey, kvfmt, 32, 8192, 0);
+        Session3TierManager::DeferredSpillList evs;
+        std::pair<uint64_t, std::shared_ptr<const SessionPayload>> dir;
+        {
+            std::lock_guard<std::mutex> lk(tier_mu);
+            const auto out = mgr.park_shared_defer_evicts(
+                std::make_shared<SessionPayload>(pA), 0, nullptr, evs, dir, /*allow_sync_fallback=*/false);
+            check(out == Session3TierManager::ParkOutcome::SpilledDirectSsd && dir.second != nullptr,
+                  "SsdOnlyDonor: direct spill A queued in inflight_ram under budget=0");
+        }
+        writer.enqueue_urgent(evs, &dir);
+        {
+            std::unique_lock<std::mutex> lk(bmu);
+            bcv.wait(lk, [&] { return active_entered; });
+        }
+
+        // Rescue in-flight A under tier_mu_, then let A finish writing so it detaches from inflight_ram_.
+        std::vector<int32_t> qA = pA.ids;
+        qA.push_back(999);
+        Session3TierManager::Match mA;
+        std::shared_ptr<const SessionPayload> donorA;
+        {
+            std::lock_guard<std::mutex> lk(tier_mu);
+            mA = mgr.find_best(mkey, gkey, kvfmt, qA, {}, 4, 0);
+            check(mA.tier == Session3TierManager::Tier::Ram, "SsdOnlyDonor: rescued in-flight direct spill A");
+            donorA = mgr.restore_ram_shared(mA.ram_id, /*count_restore=*/false);
+        }
+        {
+            std::lock_guard<std::mutex> lk(bmu);
+            hold = false;
+        }
+        bcv.notify_all();
+        writer.wait_for_write_budget(pB.memory_bytes(), donorA->memory_bytes());
+        writer.flush();
+
+        // With budget == 0 and detached donorA live, the transient bound (res + min(donor, est) > budget)
+        // MUST trigger so outgoing B is skipped rather than coexisting with donorA.
+        {
+            std::lock_guard<std::mutex> lk(tier_mu);
+            check(!mgr.contains_resident_ram_id(mA.ram_id),
+                  "SsdOnlyDonor: rescued direct spill A is not counted as resident RAM");
+            const std::size_t bound_lhs =
+                mgr.ram_resident_bytes() + std::min(donorA->memory_bytes(), pB.memory_bytes());
+            check(bound_lhs > mgr.ram_budget_bytes(),
+                  "SsdOnlyDonor: detached-donor bound rejects coexisting B under ram_budget == 0");
+        }
+
+        // Verify prepare_ssd_write honors live restore pins during free-floor reclamation under tier_mu_.
+        const auto pathA = mgr.ssd_store().path_for_record(pA);
+        check(std::filesystem::exists(pathA), "FloorPin: A persisted on disk");
+        uint64_t fake_free = 1000;
+        // Configure a tight floor that would require reclaiming A unless A is pinned.
+        Session3TierConfig cfg_floor = cfg;
+        cfg_floor.ssd_min_free_bytes = 1ull << 20;
+        Session3TierManager mgr_floor(cfg_floor);
+        mgr_floor.ssd_store_mut().set_free_space_probe([&](const std::filesystem::path&, uint64_t& out) {
+            out = fake_free;
+            return true;
+        });
+        {
+            std::lock_guard<std::mutex> lk(tier_mu);
+            // Discover A into index, pin A, then prepare B under low free space: A MUST NOT be unlinked!
+            (void) mgr_floor.find_best(mkey, gkey, kvfmt, qA, {}, 4, 0);
+            mgr_floor.pin_ssd_restore(pathA);
+            std::vector<std::filesystem::path> prot;
+            const bool prep_ok = mgr_floor.prepare_ssd_write(pB, &prot);
+            check(!prep_ok && std::filesystem::exists(pathA) && mgr_floor.stats().ssd_floor_rejects == 1,
+                  "FloorPin: prepare_ssd_write rejects under floor without unlinking live-pinned A");
+            mgr_floor.unpin_ssd_restore(pathA);
+        }
+        writer.stop();
+    }
 }
 
 }  // namespace
