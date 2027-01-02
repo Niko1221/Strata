@@ -44,7 +44,9 @@ MXK_ATTR inline __m256 group_dw(const uint8_t* p, const float* e8) {
 // ---------------------------------------------------------------- 256-bit: a pair of blocks a step
 // a pair's codes (a1: values 0..15 of both blocks, a2: 16..31) times x1 / x2: 8 int32 lanes, block A's 4 then B's 4
 MXK_ATTR inline __m256i pair_dot(__m256i a1, __m256i a2, __m256i x1, __m256i x2) {
-#if defined(MXK_VNNI)
+#if defined(MXK_VNNI_INT8)
+    return _mm256_dpbssd_epi32(_mm256_dpbssd_epi32(_mm256_setzero_si256(), a1, x1), a2, x2);
+#elif defined(MXK_VNNI)
     return _mm256_dpbusd_avx_epi32(_mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), a1, x1), a2, x2);
 #else
     const __m256i p = _mm256_add_epi16(_mm256_maddubs_epi16(a1, x1), _mm256_maddubs_epi16(a2, x2));
@@ -55,18 +57,27 @@ MXK_ATTR inline __m256i pair_dot(__m256i a1, __m256i a2, __m256i x1, __m256i x2)
 template <int N>
 MXK_ATTR inline void rows_n(const uint8_t* w, size_t rb, int k, int r0, int r1, const void* const* act, float* const* y,
                             const float* e8, int pf) {
+#if defined(MXK_VNNI_INT8)
+    const __m256i lut = _mm256_setr_epi8(0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12,
+                                         0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);
+#else
     const __m256i lut = _mm256_setr_epi8(12, 13, 14, 15, 16, 18, 20, 24, 12, 11, 10, 9, 8, 6, 4, 0,   //
                                          12, 13, 14, 15, 16, 18, 20, 24, 12, 11, 10, 9, 8, 6, 4, 0);
+#endif
     const __m256i m4 = _mm256_set1_epi8(0x0f);
     const int ng = k / 256;
     const int8_t* xq[N];
     const float* xd[N];
+#if !defined(MXK_VNNI_INT8)
     const int32_t* xc[N];
+#endif
     for (int i = 0; i < N; ++i) {
         const uint8_t* a = (const uint8_t*) act[i];
         xq[i] = (const int8_t*) a;
         xd[i] = (const float*) (a + k);
+#if !defined(MXK_VNNI_INT8)
         xc[i] = (const int32_t*) (a + k + k / 8);
+#endif
     }
     for (int r = r0; r < r1; ++r) {
         const uint8_t* p = w + (size_t) r * rb;
@@ -98,7 +109,11 @@ MXK_ATTR inline void rows_n(const uint8_t* w, size_t rb, int k, int r0, int r1, 
                 const __m256i s3 = pair_dot(a1[3], a2[3], _mm256_loadu_si256((const __m256i*) (x + 160)),
                                             _mm256_loadu_si256((const __m256i*) (x + 224)));
                 const __m256i u = _mm256_hadd_epi32(_mm256_hadd_epi32(s0, s1), _mm256_hadd_epi32(s2, s3));
+#if defined(MXK_VNNI_INT8)
+                const __m256i tot = u;
+#else
                 const __m256i tot = _mm256_add_epi32(u, _mm256_loadu_si256((const __m256i*) (xc[i] + 8 * G)));
+#endif
                 acc[i] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(tot), _mm256_mul_ps(dw, _mm256_loadu_ps(xd[i] + 8 * G)), acc[i]);
             }
         }
@@ -106,7 +121,7 @@ MXK_ATTR inline void rows_n(const uint8_t* w, size_t rb, int k, int r0, int r1, 
     }
 }
 
-#if !defined(MXK_VNNI)
+#if !defined(MXK_VNNI) && !defined(MXK_VNNI_INT8)
 // blocks [b0, b1) of x (x at block b0's first value) into act, the bytes of quant_scalar (ds4_gguf_cpu.cpp): the same
 // IEEE division and round-half-even conversion, the same max
 MXK_ATTR inline void quant(const float* x, int b0, int b1, uint8_t* act, int k) {
@@ -249,3 +264,4 @@ MXK_ATTR inline void rows(const uint8_t* w, size_t rb, int k, int r0, int r1, co
 #undef MXK_256
 #undef MXK_512
 #undef MXK_VNNI
+#undef MXK_VNNI_INT8

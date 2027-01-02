@@ -66,7 +66,7 @@ void gg_cpu_down(const IqCpu& f, const uint8_t* down, const void* const* hq, int
 /// blocks' sums.  The vector tiers (ds4_mx_kern.inc): AVX2 vpmaddubsw, AVX-VNNI and AVX-512 (VNNI) vpdpbusd; the CPU's
 /// fastest is taken at run time (DS4_MX_TIER=<name> picks another one it runs).  Every tier, the scalar one included,
 /// sums in the same order: they give the same bits, so the choice never changes an answer.
-enum MxTier { kMxScalar = 0, kMxAvx2, kMxAvxVnni, kMxAvx512, kMxAvx512Vnni, kMxTiers };
+enum MxTier { kMxScalar = 0, kMxAvx2, kMxAvxVnni, kMxAvxVnniInt8, kMxAvx512, kMxAvx512Vnni, kMxTiers };
 /// Bytes of an activation of k values (k % 32 == 0) for mx_rows: the int8 values in quads of blocks, then a scale and
 /// an offset correction a block in groups of 8 (ds4_mx_kern.inc) - 1.25 k for k % 256 == 0.
 inline size_t mx_act_bytes(int k) {
