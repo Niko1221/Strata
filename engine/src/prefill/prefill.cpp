@@ -1078,6 +1078,19 @@ static void handoff_piece(int64_t T, int P, int i, int64_t& r0, int64_t& nr) {
     r0 = std::min<int64_t>(T, (int64_t) i * per);
     nr = std::min<int64_t>(T, r0 + per) - r0;
 }
+// A layer split hands a chunk on beside the compute: the copies to host memory and up to the next GPU run on streams of
+// their own, so neither GPU's compute stream waits for the bus (a 256-token chunk of Qwen4 35B is 8.4 MB: 21 ms each way on PCIe
+// 2.0 x1).  Up to three chunks wait at the next stage, so one slow chunk does not stop the whole line.  The same FP32
+// rows arrive as before.  The buffers take VRAM that is free at the first prompt; without room the plain hand-off runs.
+#if defined(__HIPCC__) || defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL) || defined(STRATA_USE_SYCL)
+static constexpr bool kBeltBuilt = false;   // (measured on CUDA only)
+#else
+static constexpr bool kBeltBuilt = true;
+#endif
+static constexpr int kBeltPieces = 4;    // a chunk's two copies overlap in this many pieces
+static constexpr int kBeltIn = 3;        // receive buffers: the chunks that may be with the next stage
+static constexpr uint64_t kBeltMaxBytes = 24ull << 20;    // a buffer's largest size; larger chunks gained 1-3% for up to 800 MB of VRAM
+static constexpr uint64_t kBeltKeepFree = 256ull << 20;   // VRAM that stays free on each GPU
 // STRATA_HANDOFF_PIPE: the next stage's chunks run on one thread of the stage's own, started once and pinned once
 // (std::async started a thread per chunk: ~1 ms from the hand-off to the next stage's first call, measured with nsys).
 // The futures are the same (run_impl's result, or what it threw), so the chain's waits do not change.
@@ -2201,7 +2214,19 @@ struct Prefill::Impl {
     cudaEvent_t hand_done[2] = {};
     cudaEvent_t hand_ev[2][kHandPiecesMax] = {};
     cudaEvent_t p2p_ev = nullptr;         // layer split: async NVLink P2P hand-off completion event
-    std::unique_ptr<HandWorker> hand_worker;   // STRATA_HANDOFF_PIPE: the next stage's chunks' thread (lazily)
+    std::unique_ptr<HandWorker> hand_worker;   // the next stage's chunks' thread (lazily)
+    // the hand-off beside the compute (Prefill::belt_ready): this stage as the sender and as the receiver
+    struct Belt {
+        int64_t rows = 0;                            // rows a buffer holds (0: not set up)
+        bool no_room = false;
+        int n_in = 0;                                // the receiver's buffers in use (2..kBeltIn)
+        cudaStream_t down = nullptr, up = nullptr;
+        float *out[2] = {}, *in[kBeltIn] = {};
+        cudaEvent_t packed[2] = {};                  // sender, compute stream: the rows are in out[i]
+        cudaEvent_t landed[2][kBeltPieces] = {};     // sender, down stream: a piece is in hand[i]
+        cudaEvent_t sent[2] = {};                    // receiver, up stream: hand[i] has been read
+        cudaEvent_t ready[kBeltIn] = {}, freed[kBeltIn] = {};   // receiver: in[b] is filled / copied out
+    } belt;
     // C-4: the chunk's token ids on the device, for one batched embedding gather
     int32_t* tok_dev = nullptr;
     std::vector<int32_t> tok_host;
@@ -2417,6 +2442,7 @@ void Prefill::release() {
         if (impl_->copied[i]) cudaEventDestroy(impl_->copied[i]);
         if (impl_->used[i]) cudaEventDestroy(impl_->used[i]);
     }
+    belt_free(true, true);
     for (int b = 0; b < 2; ++b) {
         if (impl_->hand[b]) cudaFreeHost(impl_->hand[b]);
 #ifdef STRATA_WITH_LOOP
@@ -5575,6 +5601,127 @@ void Prefill::prestart_ngram(const int64_t* tokens, int64_t n, int32_t prev0, in
 }
 #endif
 
+// The buffers, streams and events of the hand-off beside the compute.  Called on the sender's thread while the receiver may
+// be computing: it only allocates.  false: no room (said once), the plain hand-off runs.
+bool Prefill::belt_ready(int64_t T) {
+    if (!kBeltBuilt || next_ == nullptr || next_->impl_ == nullptr || next_->impl_->device == impl_->device) return false;
+    Impl::Belt &a = impl_->belt, &z = next_->impl_->belt;
+    if (a.rows > 0 && z.n_in == 0) belt_free(true, false);   // the next stage was set up again
+    if (a.rows > 0) return T <= a.rows;
+    if (a.no_room) return false;
+    const int64_t rows = std::min<int64_t>(impl_->T_max, next_->impl_->T_max);
+    const uint64_t bytes = (uint64_t) rows * (uint64_t) D * sizeof(float);
+    if (bytes > kBeltMaxBytes) return false;
+    auto room = [](int device) {
+        const core::OnDevice d(device);
+        size_t free_b = 0, total = 0;
+        return cudaMemGetInfo(&free_b, &total) == cudaSuccess && free_b > kBeltKeepFree ? (uint64_t) free_b - kBeltKeepFree : (uint64_t) 0;
+    };
+    auto event = [](cudaEvent_t& e) { return cudaEventCreateWithFlags(&e, cudaEventDisableTiming) == cudaSuccess; };
+    auto stream = [](cudaStream_t& s) { return cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking) == cudaSuccess; };
+    auto buffer = [bytes](float*& p) { return cudaMalloc((void**) &p, bytes) == cudaSuccess; };
+    const int n_in = (int) std::min<uint64_t>(kBeltIn, room(next_->impl_->device) / std::max<uint64_t>(bytes, 1));
+    bool ok = rows > 0 && n_in >= 2 && room(impl_->device) >= 2 * bytes;
+    if (ok) {
+        const core::OnDevice d(impl_->device);
+        ok = stream(a.down);
+        for (int i = 0; ok && i < 2; ++i) {
+            ok = buffer(a.out[i]) && event(a.packed[i]);
+            for (cudaEvent_t& e : a.landed[i]) ok = ok && event(e);
+        }
+    }
+    if (ok) {
+        const core::OnDevice d(next_->impl_->device);
+        ok = stream(z.up) && event(z.sent[0]) && event(z.sent[1]);
+        for (int b = 0; ok && b < n_in; ++b) ok = buffer(z.in[b]) && event(z.ready[b]) && event(z.freed[b]);
+    }
+    if (!ok) {
+        (void) cudaGetLastError();
+        belt_free(true, false);
+        next_->belt_free(false, true);
+        a.no_room = true;
+        std::fprintf(stderr, "strata prefill: layer split: GPU %d -> %d hands prompt chunks on one at a time (no free VRAM for the buffers, %.0f MiB each)\n",
+                     impl_->device, next_->impl_->device, (double) bytes / 1048576.0);
+        return false;
+    }
+    z.n_in = n_in;
+    a.rows = rows;
+    return T <= rows;
+}
+
+void Prefill::belt_free(bool sender, bool receiver) {
+    Impl::Belt& l = impl_->belt;
+    auto drop = [](cudaEvent_t& e) { if (e) cudaEventDestroy(e); e = nullptr; };
+    auto end = [](cudaStream_t& s) { if (s) { cudaStreamSynchronize(s); cudaStreamDestroy(s); } s = nullptr; };
+    if (sender) {
+        end(l.down);
+        for (int i = 0; i < 2; ++i) {
+            if (l.out[i]) cudaFree(l.out[i]);
+            l.out[i] = nullptr;
+            drop(l.packed[i]);
+            for (cudaEvent_t& e : l.landed[i]) drop(e);
+        }
+        l.rows = 0;
+    }
+    if (receiver) {
+        end(l.up);
+        for (cudaEvent_t& e : l.sent) drop(e);
+        for (int b = 0; b < kBeltIn; ++b) {
+            if (l.in[b]) cudaFree(l.in[b]);
+            l.in[b] = nullptr;
+            drop(l.ready[b]);
+            drop(l.freed[b]);
+        }
+        l.n_in = 0;
+    }
+}
+
+// Queue chunk number belt_no_ (T rows of R): a copy on the GPU, down to host memory, up to the next GPU.  The host waits for
+// nothing here.  (An event that was never recorded does not hold a stream.)
+bool Prefill::belt_send(int64_t T) {
+    Impl& m = *impl_;
+    Impl::Belt &a = m.belt, &z = next_->impl_->belt;
+    const int i = (int) (belt_no_ % 2), b = (int) (belt_no_ % z.n_in);
+    bool ok = true;
+    auto wait = [&ok](cudaStream_t s, cudaEvent_t e) { ok = ok && cudaStreamWaitEvent(s, e, 0) == cudaSuccess; };
+    auto mark = [&ok](cudaEvent_t e, cudaStream_t s) { ok = ok && cudaEventRecord(e, s) == cudaSuccess; };
+    auto copy = [&ok](float* to, const float* from, int64_t rows, auto kind, cudaStream_t s) {
+        ok = ok && cudaMemcpyAsync(to, from, (size_t) rows * (size_t) D * sizeof(float), kind, s) == cudaSuccess;
+    };
+    wait(m.cs, a.landed[i][kBeltPieces - 1]);   // out[i] has left
+    copy(a.out[i], m.R, T, cudaMemcpyDeviceToDevice, m.cs);
+    mark(a.packed[i], m.cs);
+    wait(a.down, a.packed[i]);
+    wait(a.down, z.sent[i]);                    // hand[i] has been read
+    wait(z.up, z.freed[b]);                     // in[b] has been copied out
+    for (int p = 0; p < kBeltPieces; ++p) {
+        int64_t r0 = 0, nr = 0;
+        handoff_piece(T, kBeltPieces, p, r0, nr);
+        const size_t at = (size_t) r0 * (size_t) D;
+        if (nr > 0) copy(m.hand[i] + at, a.out[i] + at, nr, cudaMemcpyDeviceToHost, a.down);
+        mark(a.landed[i][p], a.down);
+        const core::OnDevice d(next_->impl_->device);
+        wait(z.up, a.landed[i][p]);
+        if (nr > 0) copy(z.in[b] + at, m.hand[i] + at, nr, cudaMemcpyHostToDevice, z.up);
+    }
+    const core::OnDevice d(next_->impl_->device);
+    mark(z.sent[i], z.up);
+    mark(z.ready[b], z.up);
+    return ok;
+}
+
+// Wait until at most `keep` chunks are still with the next stage.  false: one of them failed (err), and none is left.
+bool Prefill::belt_wait(size_t keep, std::string& err) {
+    bool ok = true;
+    while (!belt_runs_.empty() && (belt_runs_.size() > keep || !ok)) {
+        std::future<bool> f = std::move(belt_runs_.front());
+        belt_runs_.pop_front();
+        ok = f.get() && ok;
+    }
+    if (!ok) { err = next_err_; belt_bad_.store(false); }
+    return ok;
+}
+
 bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err) {
     err.clear();
 #if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
@@ -6063,7 +6210,16 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         const auto tsetup = Clock::now();
         // ---- embeddings, broadcast to the four streams - or, in a later stage of a layer split, the rows the
         // previous stage handed on
-        if (hand_in_ != nullptr && hand_ev_ != nullptr && hand_pieces_ > 0) {
+        if (hand_in_ != nullptr && belt_in_ >= 0) {
+            // the rows came up beside the chunk before: wait for them on the GPU, and give the buffer back
+            const Impl::Belt& z = m.belt;
+            if (cudaStreamWaitEvent(m.cs, z.ready[belt_in_], 0) != cudaSuccess ||
+                cudaMemcpyAsync(m.R, hand_in_ + (size_t) c0 * D, (size_t) T * D * 4, cudaMemcpyDeviceToDevice, m.cs) != cudaSuccess ||
+                cudaEventRecord(z.freed[belt_in_], m.cs) != cudaSuccess) {
+                err = std::string("prefill: the layer split's hand-off: ") + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+        } else if (hand_in_ != nullptr && hand_ev_ != nullptr && hand_pieces_ > 0) {
             // STRATA_HANDOFF_PIPE: each piece's upload waits on the GPU for its download on the stage before.  The
             // stage before split the chunk it handed on (n rows); one chunk here is all of it, otherwise (a smaller
             // chunk here) every piece is waited for before the one copy.
@@ -11602,7 +11758,16 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     (void) cudaGetLastError();
                 }
             }
-            if (hp > 0) {
+            const bool belt = hp == 0 && !p2p_stage && belt_ready(T);
+            if (!belt_wait(belt ? (size_t) next_->impl_->belt.n_in - 1 : 0, err)) return false;
+            if (belt) {
+                // the host waits for the chunk's own work only (the state on_stage_chunk saves, the error check)
+                if (next_run_.valid() && !next_run_.get()) { err = next_err_; return false; }
+                if (!belt_send(T) || cudaEventSynchronize(m.belt.packed[belt_no_ % 2]) != cudaSuccess) {
+                    err = std::string("prefill: the layer split's hand-off: ") + cudaGetErrorString(cudaGetLastError());
+                    return false;
+                }
+            } else if (hp > 0) {
                 // STRATA_HANDOFF_PIPE: the pieces' downloads stay queued; the host waits for the chunk's work only (the
                 // state on_stage_chunk saves, the error check), the next stage's uploads wait on the pieces' events
                 bool ok = cudaEventRecord(m.hand_done[hand_buf_], m.cs) == cudaSuccess;
@@ -11642,6 +11807,35 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             // Wait only for the DIRECT successor's previous chunk. That successor
             // may already have forwarded its older chunk to later GPUs.
             if (on_stage_chunk && !on_stage_chunk(p0 + T, err)) return false;
+            if (belt) {
+                // the next stage may still compute an earlier chunk: what it must know about this one travels in the job
+                if (belt_runs_.empty()) next_err_.clear();
+                if (!m.hand_worker) m.hand_worker = std::make_unique<HandWorker>();
+#ifdef STRATA_WITH_LOOP
+                const bool think = chunk_think_before;
+#endif
+                belt_runs_.push_back(m.hand_worker->submit(std::packaged_task<bool()>([=, this, b = (int) (belt_no_ % next_->impl_->belt.n_in)] {
+                    if (belt_bad_.load()) return false;   // nothing runs after a chunk that failed
+                    Prefill& nx = *next_;
+                    nx.hand_in_ = nx.impl_->belt.in[b];
+                    nx.hand_ev_ = nullptr;
+                    nx.hand_pieces_ = 0;
+                    nx.belt_in_ = b;
+                    nx.single_chunk_ = single_chunk;
+                    nx.pipe_chunked_ = pipe_chunked;
+#ifdef STRATA_WITH_LOOP
+                    nx.loop_cd_in_thinking_ = think;
+#endif
+                    std::string e;
+                    bool r = false;
+                    try { r = nx.run_impl(tokens + c0, T, p0, e); } catch (const std::exception& ex) { e = ex.what(); }
+                    (void) cudaGetLastError();   // clear what a thread's end cleared (std::async)
+                    if (!r) { next_err_ = e; belt_bad_.store(true); }
+                    return r;
+                })));
+                ++belt_no_;
+                continue;   // the last stage reports the chunk (on_chunk)
+            }
             if (next_run_.valid() && !next_run_.get()) { err = next_err_; return false; }
             next_err_.clear();
             if (p2p_stage) {
@@ -11661,6 +11855,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             next_->hand_ev_ = hp > 0 ? static_cast<const void*>(m.hand_ev[hand_buf_])
                                      : (p2p_stage ? static_cast<const void*>(&m.p2p_ev) : nullptr);
             next_->hand_pieces_ = hp;
+            next_->belt_in_ = -1;
             next_->single_chunk_ = single_chunk;
             next_->pipe_chunked_ = pipe_chunked;
 #ifdef STRATA_WITH_LOOP
@@ -12398,11 +12593,12 @@ int64_t Prefill::lm_prepare_chain(int64_t n, std::string& why, bool has_img) {
     // with no hand-off in flight that is stale, not in use (a short prompt first would otherwise turn layer-major off
     // for every later prompt)
     for (Prefill* p = this; p->next_ != nullptr; p = p->next_)
-        if (p->next_run_.valid()) { why = "a layer split's chunk hand-off is in flight"; return 0; }
+        if (p->next_run_.valid() || !p->belt_runs_.empty()) { why = "a layer split's chunk hand-off is in flight"; return 0; }
     for (Prefill* p = next_; p != nullptr; p = p->next_) {
         p->hand_in_ = nullptr;
         p->hand_ev_ = nullptr;
         p->hand_pieces_ = 0;
+        p->belt_in_ = -1;
     }
     int64_t cap = 0;
     for (int round = 0; round < 4; ++round) {
@@ -14940,6 +15136,7 @@ bool Prefill::run_cyclic(const int64_t* tokens, int64_t n, int64_t pos0, std::st
                 P.hand_in_ = v.embed ? nullptr : prev->hand[pb];
                 P.hand_ev_ = nullptr;
                 P.hand_pieces_ = 0;
+                P.belt_in_ = -1;
                 P.cyc_mprev_in_ = v.mprev_in == 2 ? prev->hand_mp[pb] : nullptr;
                 P.cyc_out_ = v.head ? nullptr : P.impl_->hand[pb];
                 P.cyc_mprev_out_ = v.mprev_out ? P.impl_->hand_mp[pb] : nullptr;
@@ -15001,7 +15198,7 @@ bool Prefill::run_cyclic(const int64_t* tokens, int64_t n, int64_t pos0, std::st
 
 #endif
 bool Prefill::drain_pipeline(std::string& err) {
-    bool ok = true;
+    bool ok = belt_wait(0, err);
 
     if (next_run_.valid()) {
         if (!next_run_.get()) {

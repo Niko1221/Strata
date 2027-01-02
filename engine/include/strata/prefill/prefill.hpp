@@ -13,6 +13,8 @@
 #include "strata/execution/qwen4_engine.hpp"
 
 #include <array>
+#include <atomic>
+#include <deque>
 
 #include "strata/core/expert_cache.hpp"
 #include "strata/core/expert_source.hpp"
@@ -564,6 +566,16 @@ private:
     /// on its device) when it copies the chunk in pieces without a host wait; null with the one-copy hand-off
     const void* hand_ev_ = nullptr;
     int hand_pieces_ = 0;
+
+    // ... and the hand-off beside the compute (prefill.cpp, belt_ready)
+    bool belt_ready(int64_t T);
+    bool belt_send(int64_t T);
+    bool belt_wait(size_t keep, std::string& err);
+    void belt_free(bool sender, bool receiver);
+    int belt_in_ = -1;                             ///< the receive buffer with the chunk being read (-1: the plain hand-off)
+    int64_t belt_no_ = 0;                          ///< chunks sent so far
+    std::deque<std::future<bool>> belt_runs_;      ///< the chunks with the next stage, oldest first
+    std::atomic<bool> belt_bad_{false};            ///< one of them failed
 
     std::string next_err_;
     std::future<bool> next_run_;
