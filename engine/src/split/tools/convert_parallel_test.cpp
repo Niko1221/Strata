@@ -7,8 +7,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 #include <string>
 #include <vector>
+#include <unistd.h>
 
 #include "../src/gguf.hpp"
 
@@ -73,7 +75,8 @@ Spec raw(const std::string& name, uint32_t type, uint64_t cols, uint64_t rows, s
 void put32(std::vector<uint8_t>& o, uint32_t v) { o.insert(o.end(), (uint8_t*) &v, (uint8_t*) &v + 4); }
 void put64(std::vector<uint8_t>& o, uint64_t v) { o.insert(o.end(), (uint8_t*) &v, (uint8_t*) &v + 8); }
 
-bool write_gguf(const std::string& path, const std::vector<Spec>& ts) {
+bool write_and_close_gguf(std::FILE* f, const std::vector<Spec>& ts) {
+    if (!f) return false;
     std::vector<uint8_t> o;
     put32(o, 0x46554747u);
     put32(o, 3);
@@ -94,18 +97,13 @@ bool write_gguf(const std::string& path, const std::vector<Spec>& ts) {
         o.insert(o.end(), t.data.begin(), t.data.end());
         while (o.size() % 32) o.push_back(0);
     }
-    std::FILE* f = std::fopen(path.c_str(), "wb");
-    if (!f) return false;
     const bool ok = std::fwrite(o.data(), 1, o.size(), f) == o.size();
-    std::fclose(f);
-    return ok;
+    return std::fclose(f) == 0 && ok;
 }
 
 }  // namespace
 
 int main() {
-    const char* tmp = std::getenv("TMPDIR");
-    const std::string path = std::string(tmp ? tmp : "/tmp") + "/convert_parallel_test_" + std::to_string((long long) std::rand()) + ".gguf";
     std::vector<Spec> ts;
     ts.push_back(raw("blk.0.ffn_gate_exps.weight", fnx::T_IQ3_S, 256, 8, 256, 110));   // the routed experts: IQ3_S, left as they are
     for (int l = 0; l < 24; ++l) {
@@ -117,7 +115,27 @@ int main() {
     ts.push_back(raw("blk.3.ffn_down_exps.weight", fnx::T_Q2_0, 64, 6, 64, 18));      // Q2_0 -> Q4_0 blocks
     ts.push_back(raw("blk.4.attn_v.weight", fnx::T_Q8_0, 32, 4, 32, 34));             // already Q8_0: not converted
     ts.push_back(bf16_matrix("token_embd.weight", 128, 400));                         // the big one: BF16 -> Q8_0
-    check(write_gguf(path, ts), "the test file is written");
+    const char* tmp = std::getenv("TMPDIR");
+    std::string path = std::string(tmp && *tmp ? tmp : "/tmp") + "/convert_parallel_test_XXXXXX";
+    const int fd = mkstemp(path.data());
+    if (fd < 0) {
+        std::perror("mkstemp");
+        return 2;
+    }
+    // Write through the reservation instead of closing and reopening it by name.
+    std::FILE* fixture = fdopen(fd, "wb");
+    if (!fixture) {
+        std::perror("fdopen");
+        ::close(fd);
+        std::remove(path.c_str());
+        return 2;
+    }
+    const bool written = write_and_close_gguf(fixture, ts);
+    check(written, "the test file is written");
+    if (!written) {
+        std::remove(path.c_str());
+        return 2;
+    }
 
     setenv("STRATA_CONVERT_THREADS", "1", 1);
     fnx::Gguf serial(path);
@@ -150,7 +168,7 @@ int main() {
 
     // a tensor that cannot be converted ends the load with the error, on one thread and on eight
     ts.push_back(bf16_matrix("blk.9.attn_output.weight", 30, 4));   // 30 columns: not a whole number of Q8_0 blocks
-    check(write_gguf(path, ts), "the second test file is written");
+    check(write_and_close_gguf(std::fopen(path.c_str(), "wb"), ts), "the second test file is written");
     for (const char* n : {"1", "8"}) {
         setenv("STRATA_CONVERT_THREADS", n, 1);
         bool threw = false;
