@@ -6,6 +6,7 @@ launch-aware extras: a Connect view (key 7) and a quit question (keep serving in
 
 from __future__ import annotations
 
+import os
 import sys
 import threading
 from dataclasses import dataclass, field
@@ -708,10 +709,28 @@ def _info_for(result: Result, s: S.LaunchSettings) -> dict:
         cfg = read_config(Path(result.config))
     except (OSError, ValueError):
         pass
+    api_key_env = getattr(s, "api_key_env", None) or cfg.get("api_key_env")
     return {"url": result.urls[0] if result.urls else f"http://127.0.0.1:{s.port}", "urls": result.urls, "key": result.key,
+            "api_key_env": api_key_env.strip() if isinstance(api_key_env, str) and api_key_env.strip() else None,
             "model": cfg.get("model_name") or "strata", "context": s.context, "name": s.name, "profile": result.profile, "running": True,
             "lan_url": result.urls[1] if s.access == "lan" and len(result.urls) > 1 else None,
             "tunnel": result.tunnel, "last_run": getattr(result, "last_run", "")}
+
+
+def _monitor_key(info: dict) -> str | None:
+    """Resolve the telemetry credential for the auto-opened monitor using serve/server.py's precedence."""
+    env_key = os.environ.get("STRATA_API_KEY")
+    if env_key and env_key.strip():
+        return env_key.strip()
+    key = info.get("key")
+    if isinstance(key, str) and key.strip() and key.strip().lower() != "none":
+        return key.strip()
+    env_name = info.get("api_key_env")
+    if isinstance(env_name, str) and env_name.strip():
+        val = os.environ.get(env_name.strip())
+        if val and val.strip():
+            return val.strip()
+    return None
 
 
 def run_monitor(info: dict, *, keep_default: bool = True, color: str = "auto") -> int:
@@ -720,7 +739,7 @@ def run_monitor(info: dict, *, keep_default: bool = True, color: str = "auto") -
     from strata_cli.launch.monitor_ext import LaunchMonitor
     local = next((u for u in info.get("urls", []) if "127.0.0.1" in u), None) or \
         (info.get("urls") or [None])[0] or f"http://127.0.0.1:{info.get('port', S.DEFAULT_PORT)}"    # (One address only: its own URL, #5917)
-    endpoint = Endpoint(local, info.get("key"), 3.0, "")
+    endpoint = Endpoint(local, _monitor_key(info), 3.0, "")
     app = LaunchMonitor(endpoint, None, info={**info, "daily_check": True}, color=color)     # (the quiet once-a-day check for a newer engine: this monitor only)
     app.run()
     if app.stop_requested:
