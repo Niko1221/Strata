@@ -12313,6 +12313,12 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, bool has_img, int64_t c
             return 0;
         }
     }
+    if (s_use > 0 && s_use <= 4096 && m.T <= 2048 && lm_by_default_ && !rtx30_lm) {
+        // Guard against auto layer-major hijacking borrow_tail for a 2-chunk S<=4096 super-chunk (40-layer sweep
+        // overhead outweighs saving 1 pass vs chunk-major; explicit STRATA_PREFILL_LAYER_MAJOR=1 still allowed).
+        why = "auto layer-major super-chunk S<=4096 saves too little vs chunk-major";
+        return 0;
+    }
     if (s_use <= 0) {
         // the need side too, so a user can see how far off it is and free that much (--vram-reserve-mib,
         // --vram-reserve-later-mib, a smaller --max-context): the smallest super-chunk fit() tried, in the cheaper of
