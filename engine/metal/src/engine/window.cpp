@@ -3057,7 +3057,16 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         const bool ct = metal_ctab();
         mtl::Constants ac = stream_ ? mtl::Constants().b(20, true) : mtl::Constants();
         ac.b(23, ct);
-        const std::string ak = std::string(stream_ ? "#arena" : "") + (ct ? "#ct" : "");
+        std::string ak = std::string(stream_ ? "#arena" : "") + (ct ? "#ct" : "");
+        static const bool share6 = [] {
+            const char* v = std::getenv("STRATA_METAL_TQ_SHARE6");
+            return v && v[0] == '1' && v[1] == '\0';
+        }();
+        if (share6 && (ntok == 5 || ntok == 6) && !stream_ && ct && !gu_user_ov && !dn_user_ov &&
+            N == 2560 && NFF == 640 && tg_.type == ref::TQ2_T && td.type == ref::TQ2_T) {
+            ac.b(57, true);
+            ak += "#share6";
+        }
         g.p = (m16 && !stream_) ? P(lib_, gun, {}, gun) : P(lib_, gun, ac, gun + ak);
         const bool hg = had_gu(l), hd = had_dn(l);
         if (hg) had_rows(ds, lib_, "d:", XF_.b, 0, XR_, 0, ntok, N, hsx_.handle ? &hsx_ : nullptr, false);

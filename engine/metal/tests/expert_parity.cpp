@@ -233,6 +233,7 @@ int main(int argc, char** argv) {
     Cfg cgu{32, 2, 4}, cdn{8, 2, 4};
     bool bench = false, sweep = false, had_test = false, decode_check = false;
     double share = 0.0;
+    bool share_set = false;
     std::string gguf_path, had_pack;
     int real_layer = 0, experts_first = 0;
     uint64_t seed = 1;
@@ -249,7 +250,7 @@ int main(int argc, char** argv) {
         else if (a == "--sweep") sweep = true;
         else if (a == "--layers") layers = std::atoi(nx());
         else if (a == "--reps") reps = std::atoi(nx());
-        else if (a == "--share") share = std::atof(nx());
+        else if (a == "--share") { share = std::atof(nx()); share_set = true; }
         else if (a == "--dn-prep") g_dn_prep = true;
         else if (a == "--gguf") gguf_path = nx();
         else if (a == "--layer") real_layer = std::atoi(nx());
@@ -435,8 +436,16 @@ int main(int argc, char** argv) {
         K.plan = cx.pipeline(lib, "moe_plan");
         K.prep = cx.pipeline(lib, "xprep");
         K.comb = cx.pipeline(lib, "moe_combine");
-        K.gu = cx.pipeline(lib, kname(g_f16 ? "moe_gu16" : "moe_gu", gu, a), mtl::Constants().i(22, std::getenv("MOE_PROBE") ? std::atoi(std::getenv("MOE_PROBE")) : 0).b(23, std::getenv("QUANT_CTAB") != nullptr));
-        K.dn = cx.pipeline(lib, kname(g_f16 ? "moe_down16" : "moe_down", dn == ref::Q2_0 && !g_dn_prep ? 142 : dn, b));
+        mtl::Constants gc, dc;
+        gc.i(22, std::getenv("MOE_PROBE") ? std::atoi(std::getenv("MOE_PROBE")) : 0).b(23, std::getenv("QUANT_CTAB") != nullptr);
+        const char* share6 = std::getenv("STRATA_METAL_TQ_SHARE6");
+        if (dn == ref::TQ2_T && std::getenv("QUANT_CTAB")) dc.b(23, true);
+        if (std::getenv("QUANT_CTAB") && share6 && std::string(share6) == "1" && (ntok == 5 || ntok == 6) && gu == ref::TQ2_T && dn == ref::TQ2_T) {
+            gc.b(57, true);
+            dc.b(57, true);
+        }
+        K.gu = cx.pipeline(lib, kname(g_f16 ? "moe_gu16" : "moe_gu", gu, a), gc);
+        K.dn = cx.pipeline(lib, kname(g_f16 ? "moe_down16" : "moe_down", dn == ref::Q2_0 && !g_dn_prep ? 142 : dn, b), dc);
         K.cgu = a;
         K.cdn = b;
         if (std::getenv("PIPE_INFO"))
@@ -517,7 +526,7 @@ int main(int argc, char** argv) {
         }
         std::vector<int> ids;
         std::vector<float> w;
-        random_routing(rng, ntok, NE, ids, w, 0.3);
+        random_routing(rng, ntok, NE, ids, w, share_set ? share : 0.3);
         mtl::Buffer bid = cx.alloc(4 * ids.size()), bw = cx.alloc(4 * w.size()), plan = cx.alloc(4 * P_INTS);
         std::memcpy(bid.ptr, ids.data(), 4 * ids.size());
         std::memcpy(bw.ptr, w.data(), 4 * w.size());

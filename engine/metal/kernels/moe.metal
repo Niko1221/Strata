@@ -448,6 +448,8 @@ static inline void gu_body(device const uchar* g0, device const uchar* u0, devic
         }
 }
 
+constant bool TQ_SHARE6 [[function_constant(57)]];
+constant bool tq_share6 = is_function_constant_defined(TQ_SHARE6) && TQ_SHARE6;
 // bench probe (function constant 22): 1 = no table load (wrong values for the i-quants)
 constant int MOE_PROBE [[function_constant(22)]];
 constant int moe_probe = is_function_constant_defined(MOE_PROBE) ? MOE_PROBE : 0;
@@ -476,6 +478,12 @@ kernel void moe_gu(device const uchar* W [[buffer(0)]], device const float* x [[
     device const uchar* E = kArena ? arena_slot(smap[ex], W, W1, W2, W3) : W + ex * a.gu_stride;
     device const uchar* g0 = E + a.gate_off + (ulong)row0 * a.gu_row;
     device const uchar* u0 = E + a.up_off + (ulong)row0 * a.gu_row;
+    // Keep a five- or six-way hit in one decode of the trellis weights.
+    if (F == T_TQ2T && tq_share6 && (ne == 5 || ne == 6)) {
+        if (ne == 5) gu_body<F, LPR, NR, 5>(g0, u0, x, xs16, h, etok, c, row0, li, a, tab);
+        else gu_body<F, LPR, NR, 6>(g0, u0, x, xs16, h, etok, c, row0, li, a, tab);
+        return;
+    }
     switch (ne) {
         case 1: gu_body<F, LPR, NR, 1>(g0, u0, x, xs16, h, etok, c, row0, li, a, tab); break;
         case 2: gu_body<F, LPR, NR, 2>(g0, u0, x, xs16, h, etok, c, row0, li, a, tab); break;
@@ -550,6 +558,12 @@ kernel void moe_down(device const uchar* W [[buffer(0)]], device const float* h 
     const ulong ex = (ulong)plan[P_GEXP + g];
     const int c = plan[P_GSTART + g], ne = plan[P_GSTART + g + 1] - c;
     device const uchar* d0 = (kArena ? arena_slot(smap[ex], W, W1, W2, W3) : W + ex * a.d_stride) + a.down_off + (ulong)row0 * a.d_row;
+    // Keep a five- or six-way hit in one decode of the trellis weights.
+    if (F == T_TQ2T && tq_share6 && (ne == 5 || ne == 6)) {
+        if (ne == 5) dn_body<F, LPR, NR, 5>(d0, h, hs16, ye, plan, c, row0, li, a, tab);
+        else dn_body<F, LPR, NR, 6>(d0, h, hs16, ye, plan, c, row0, li, a, tab);
+        return;
+    }
     switch (ne) {
         case 1: dn_body<F, LPR, NR, 1>(d0, h, hs16, ye, plan, c, row0, li, a, tab); break;
         case 2: dn_body<F, LPR, NR, 2>(d0, h, hs16, ye, plan, c, row0, li, a, tab); break;
