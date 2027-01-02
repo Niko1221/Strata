@@ -148,6 +148,7 @@ def check_service_tier(req) -> None:
 
 
 HOLD_KEY = "_strata_hold"
+HOLD_BRAKE_KEY = "_strata_hold_brake"
 KEEP_CKPT_KEY = "_strata_keep_ckpt"     # Inkling: a later pass of one request - the engine keeps the slot's prompt-end checkpoint (ckpt=0; the server sets it)
 
 
