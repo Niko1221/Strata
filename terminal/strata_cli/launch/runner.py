@@ -1703,6 +1703,11 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
         cfg[EFFORT_BASE_KEY] = stamp                            # what the installed config said when this copy was made (effort_moved)
     else:
         cfg.pop(EFFORT_BASE_KEY, None)
+    recovery = s.reasoning_loop_recovery
+    if recovery is not None:
+        if recovery not in ("false", "stop", "recover"):
+            raise LaunchError("Invalid reasoning loop recovery mode.", "Choose false, stop or recover.")
+        cfg["reasoning_loop_recovery"] = False if recovery == "false" else recovery
     for key, value in server_set.items():                    # an explicit value from this command line beats what an earlier start saved
         if value is None:
             cfg.pop(key, None)

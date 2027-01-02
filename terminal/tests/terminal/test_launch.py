@@ -328,6 +328,16 @@ class RunConfig(unittest.TestCase):
     BASE = {"exe": "component:strata-engine", "args": ["--native", "x.gguf", "--max-context", "32768", "--kv", "int8", "--prefill", "auto"],
             "port": 8095, "model_name": "m", "env": {}}
 
+    def test_recovery_is_a_server_choice(self):
+        key = "reasoning_loop_recovery"
+        for mode, expected in (("false", False), ("stop", "stop"), ("recover", "recover")):
+            s = S.LaunchSettings(reasoning_loop_recovery=mode)
+            cfg = derive_config({**self.BASE, key: "stop"}, s, bool_flags=frozenset())
+            self.assertEqual(cfg[key], expected)
+            self.assertNotIn("--reasoning-loop-recovery", cfg["args"])
+        with self.assertRaises(LaunchError):
+            derive_config(self.BASE, S.LaunchSettings(reasoning_loop_recovery="bad"), bool_flags=frozenset())
+
     def test_derive_applies_access_key_and_advanced(self):
         s = S.LaunchSettings(access="lan", port=9001, api_key="sk-k", extra={"--prefill": "65536", "--kv-grow": "", "STRATA_PIN_BY_NEED": "1"})
         cfg = derive_config(self.BASE, s, bool_flags=frozenset({"--kv-grow"}))

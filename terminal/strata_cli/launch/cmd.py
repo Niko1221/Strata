@@ -311,6 +311,9 @@ def add_parsers(sp: argparse._SubParsersAction) -> list[argparse.ArgumentParser]
     o.add_argument("--yes", action="store_true", help="do not ask questions (for one: whether to download the model on a computer with no engine yet)")
     o.add_argument("--plan", action="store_true", help="show what would happen and exit; nothing is changed")
     o.add_argument("--feed", metavar="URL|DIR", help="where the signed update feed (engine downloads) is; default: STRATA_UPDATE_FEED or the project's")
+    o.add_argument("--progress", action="store_true", help="With --output json, print live launch progress to stderr")
+    o.add_argument("--reasoning-loop-recovery", choices=("false", "stop", "recover"),
+                   help="Set the server's response to a reasoning loop before startup")
     o.add_argument("--output", choices=("human", "json"), default="human")
     m = p.add_argument_group("manage")
     m.add_argument("--list-presets", action="store_true", help="list saved presets")
@@ -462,6 +465,8 @@ def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSet
         s.thinking = a.thinking
     if getattr(a, "effort", None):                           # Qwen4-35B-A3B: the thinking effort (strata_control/qwen4_family.py EFFORTS)
         s.effort = a.effort
+    if getattr(a, "reasoning_loop_recovery", None):
+        s.reasoning_loop_recovery = a.reasoning_loop_recovery
     if getattr(a, "loop", None):
         s.loop = a.loop                                              # (whether it counts is decided per build and backend: check_qwen4 says "coming", derive_config leaves it out)
     if getattr(a, "ple", None):                              # Qwen4-35B-A3B (strata_control/qwen4_family.py): the PLE table, q4 or q8
@@ -935,10 +940,11 @@ def _interrupted_move_notice() -> None:
         _say("A move of your models was interrupted. Finish it with `strata models move --resume`, or keep them where they are with `strata models move --leave`.")
 
 
-def _printer(quiet: bool = False):
+def _printer(quiet: bool = False, *, stream=None):
     """An emit callback that prints readable lines: new text once, progress in steps of 10% when not on a terminal."""
     state = {"last": None, "pct": -10, "stage": None, "key": None}
-    isatty = sys.stdout.isatty()
+    stream = sys.stdout if stream is None else stream
+    isatty = stream.isatty()
 
     def emit(ev) -> None:
         if quiet:
@@ -946,8 +952,8 @@ def _printer(quiet: bool = False):
         text = ev.text
         if ev.pct is not None and ev.stage in ("model", "engine", "tune"):
             if isatty:
-                sys.stdout.write(f"\r  {text}  {ev.pct:.0f}%   " + ("\n" if ev.pct >= 100 else ""))
-                sys.stdout.flush()
+                stream.write(f"\r  {text}  {ev.pct:.0f}%   " + ("\n" if ev.pct >= 100 else ""))
+                stream.flush()
                 return
             key = text.rsplit(":", 1)[0]                     # the sentence without its figure: a new sentence is always shown
             if ev.pct < 100 and ev.pct < state["pct"] + 10 and state["stage"] == ev.stage and key == state["key"]:
@@ -959,7 +965,7 @@ def _printer(quiet: bool = False):
                 return                                       # one line every 15 seconds when nobody is watching a live screen
         if ev.stage != state["stage"] or text != state["last"]:
             marker = {"warn": "[!] ", "error": "[X] "}.get(ev.level, "    ")
-            _say(f"{marker}{text}")
+            print(f"{marker}{text}", file=stream, flush=True)
         state["last"], state["stage"] = text, ev.stage
     return emit
 
@@ -1351,7 +1357,8 @@ def run_launch(a: argparse.Namespace) -> int:
             return fail("This Terminal does not carry the model list. Install it again with the one-line installer.", 5)
         if getattr(a, "retune", False) and s.tune == "skip":
             s.tune = "quick"
-        runner = Runner(s, catalog=catalog, emit=_printer(machine), feed=a.feed, assume_yes=bool(a.yes or machine), confirm=_ask_yes,
+        emit = _printer(stream=sys.stderr) if machine and a.progress else _printer(machine)
+        runner = Runner(s, catalog=catalog, emit=emit, feed=a.feed, assume_yes=bool(a.yes or machine), confirm=_ask_yes,
                         retune=bool(getattr(a, "retune", False)), restart=bool(getattr(a, "restart", False)))
         try:
             runner.check_own_files()                         # the person's own files: a wrong path is said now, and the files name the model

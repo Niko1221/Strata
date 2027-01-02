@@ -227,6 +227,7 @@ class LaunchSettings:
     ram_budget: float | None = None            # Ling-3.2-Air: GiB of RAM the engine may hold (None = the available RAM less 6 GiB)
     expert_skip: str | None = None             # Ling-3.2-Air expert skip: None = as installed (off), "off", "medium" (--skip-tau 0.05: faster, slightly less exact; every Ling engine except the Mac's)
     turbo_ssd: bool = False                    # Ling-3.2-Air tier C: skip cold experts once memory covers enough of the routing weight: faster, may change answers (off unless asked)
+    reasoning_loop_recovery: str | None = None
     effort: str | None = None                  # Qwen4-35B-A3B: off | low | high | xhigh (None = the model's default, off; `--thinking on|off` is read as high | off)
     loop: str | None = None                    # Qwen4-35B-A3B Loop adapter (2 steps: thinks each word twice, slower, a little closer to the original model): on | off (None = off)
     ple: str | None = None                     # Qwen4-35B-A3B: q4 | q8 (None = the fit rule: Q4, Q8_0 when the RAM holds it; strata_control/qwen4_fit.py)
@@ -255,6 +256,8 @@ class LaunchSettings:
 
     def to_dict(self, *, with_key: bool = True) -> dict[str, Any]:
         d = {"schema": SCHEMA, **asdict(self)}
+        if self.reasoning_loop_recovery is None:
+            d.pop("reasoning_loop_recovery")
         if self.vision_tokens is None:
             d.pop("vision_tokens")
         if self.api_key_env is None:
@@ -1110,6 +1113,8 @@ def flags_text(s: LaunchSettings, *, preset: str | None = None) -> str:
             parts.append(f"--tp {s.tp}")
         if s.thinking:
             parts.append(f"--thinking {s.thinking}")
+        if s.reasoning_loop_recovery:
+            parts.append(f"--reasoning-loop-recovery {s.reasoning_loop_recovery}")
         if s.effort:
             parts.append(f"--effort {s.effort}")
         if s.loop:
