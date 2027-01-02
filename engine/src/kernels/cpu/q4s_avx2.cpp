@@ -18,6 +18,62 @@ namespace strata::kernels::cpu::q4s {
 namespace {
 #include "q4s_unpack.inl"
 
+// Eight lanes of eight signed bytes (a: lanes 0-3, b: lanes 4-7) -> q[j][lane], sign-extended.
+static inline void q4s_store_bytes8(__m256i a, __m256i b, int32_t q[8][32], int l0) {
+    const __m256 fa = _mm256_castsi256_ps(a), fb = _mm256_castsi256_ps(b);
+    const __m256i lo = _mm256_permute4x64_epi64(_mm256_castps_si256(_mm256_shuffle_ps(fa, fb, 0x88)), 0xD8);
+    const __m256i hi = _mm256_permute4x64_epi64(_mm256_castps_si256(_mm256_shuffle_ps(fa, fb, 0xDD)), 0xD8);
+    for (int j = 0; j < 4; ++j) {
+        _mm256_store_si256(reinterpret_cast<__m256i*>(&q[j][l0]), _mm256_srai_epi32(_mm256_slli_epi32(lo, 24 - 8 * j), 24));
+        _mm256_store_si256(reinterpret_cast<__m256i*>(&q[4 + j][l0]), _mm256_srai_epi32(_mm256_slli_epi32(hi, 24 - 8 * j), 24));
+    }
+}
+
+// Code 7: four lanes of codebook magnitudes with bit j of the lane's sign byte negating weight j.
+static inline __m256i q4s_e8p_lanes4(const uint8_t* p, const uint8_t* book) {
+    const __m256i pair = _mm256_cvtepu16_epi64(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(p)));
+    const __m256i mag = _mm256_i64gather_epi64(reinterpret_cast<const long long*>(book),
+                                               _mm256_and_si256(pair, _mm256_set1_epi64x(255)), 8);
+    const __m256i sign = _mm256_shuffle_epi8(pair, _mm256_setr_epi8(1, 1, 1, 1, 1, 1, 1, 1, 9, 9, 9, 9, 9, 9, 9, 9,
+                                                                     1, 1, 1, 1, 1, 1, 1, 1, 9, 9, 9, 9, 9, 9, 9, 9));
+    const __m256i bit = _mm256_set1_epi64x(static_cast<long long>(0x8040201008040201ull));
+    const __m256i neg = _mm256_cmpeq_epi8(_mm256_and_si256(sign, bit), bit);
+    return _mm256_sub_epi8(_mm256_xor_si256(mag, neg), neg);
+}
+
+// Codes 1, 2, 3, 7 and 8: the same integers as q4s_unpack_sb_transposed, eight lanes at a time.
+static inline void q4s_unpack_sb_avx2(int code, const uint8_t* pl, const strata::q4lite::cpu::Rdna23Tables& tab,
+                                      const uint8_t* book, int32_t qt[8][32]) {
+    if (code == 2 || code == 3) {
+        const __m256i m3 = _mm256_set1_epi32(3), m4 = _mm256_set1_epi32(4);
+        for (int l0 = 0; l0 < 32; l0 += 8) {
+            const __m256i u = _mm256_cvtepu16_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(pl + 2 * l0)));
+            __m256i hi = _mm256_setzero_si256();
+            if (code == 3)   // bit j of a lane's high byte is the third bit of weight j
+                hi = _mm256_slli_epi32(_mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(pl + 64 + l0))), 2);
+            for (int j = 0; j < 8; ++j)
+                _mm256_store_si256(reinterpret_cast<__m256i*>(&qt[j][l0]),
+                                   _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi32(u, 2 * j), m3),
+                                                   _mm256_and_si256(_mm256_srli_epi32(hi, j), m4)));
+        }
+    } else if (code == 7) {
+        for (int l0 = 0; l0 < 32; l0 += 8)
+            q4s_store_bytes8(q4s_e8p_lanes4(pl + 2 * l0, book), q4s_e8p_lanes4(pl + 2 * l0 + 8, book), qt, l0);
+    } else if (code == 1 || code == 8) {
+        alignas(32) uint8_t trits[264];
+        if (code == 1) {   // five trits per byte; the next store overwrites the three spare bytes
+            for (int k = 0; k < 52; ++k)
+                _mm_storel_epi64(reinterpret_cast<__m128i*>(trits + 5 * k), _mm_loadl_epi64(reinterpret_cast<const __m128i*>(&tab.s15_u64[pl[k]])));
+            pl = trits;
+        }
+        for (int l0 = 0; l0 < 32; l0 += 8)
+            q4s_store_bytes8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(pl + 8 * l0)),
+                             _mm256_loadu_si256(reinterpret_cast<const __m256i*>(pl + 8 * l0 + 32)), qt, l0);
+    } else {
+        q4s_unpack_sb_transposed(code, pl, tab, book, qt);
+    }
+}
+
 static float q4s_reduce_avx2(const __m256* v) {
     const __m256 v16_lo = _mm256_add_ps(v[0], v[2]);
     const __m256 v16_hi = _mm256_add_ps(v[1], v[3]);
@@ -175,8 +231,8 @@ void avx2_dot_rows(int code, int sbb, float half, const uint8_t* wbase, int r0, 
     alignas(32) int32_t qt[8][32];
     __m256 acc[16][4];
 
-    // SIMD unpack for the three codes the Qwen4 native pack actually uses (4, 5, 6 - see native_experts.txt:
-    // gu codes {4,5,6}, dn codes {4,5,6,8}).  Produces the SAME integers as q4s_unpack_sb_transposed, so the
+    // SIMD unpack: codes 4, 5 and 6 here, 1, 2, 3, 7 and 8 in q4s_unpack_sb_avx2.
+    // Produces the SAME integers as q4s_unpack_sb_transposed, so the
     // cvt + FMA chain below is untouched and 0-ULP parity with the scalar reference holds; only the
     // byte->nibble extraction moves from ~20 scalar ops per lane to ~2 vector ops per 8 lanes.
     const __m256i m15 = _mm256_set1_epi32(15);
@@ -242,7 +298,7 @@ void avx2_dot_rows(int code, int sbb, float half, const uint8_t* wbase, int r0, 
                     }
                 }
             } else {
-                q4s_unpack_sb_transposed(code, pl, tab, e8p, qt);
+                q4s_unpack_sb_avx2(code, pl, tab, e8p, qt);
             }
 
             __m256 qf[4][8];
