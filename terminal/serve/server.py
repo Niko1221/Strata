@@ -755,6 +755,7 @@ def popen(what: str, args: list, role: str = "engine", **kw):
 
 # How long close() gives the engine at each step of ending it (seconds). Module values so that a test can shorten them.
 ENGINE_QUIT_WAIT_S, ENGINE_TERM_WAIT_S, ENGINE_KILL_WAIT_S = 20, 5, 20
+CLOSE_WLOCK_WAIT_S = 5.0          # close(): how long to wait for another thread's stdin write
 ENGINE_QUIT_WAIT_WSL2_S = 60.0
 
 
@@ -2158,8 +2159,12 @@ class StrataEngine:
         if device is not None and reserve_mib is None:   # per-GPU (#533): a device only makes sense with an explicit reserve.
             raise ValueError("VRAM with a device needs an explicit reserve_mib")
         cmd = "VRAM" + ("" if reserve_mib is None else f" {int(reserve_mib)}" + (f" {int(device)}" if device is not None else ""))
-        self.proc.stdin.write(cmd + "\n")
-        self.proc.stdin.flush()
+        try:                                             # a pipe that is gone (or a close() on another thread) is the engine ending, not a 500
+            with (getattr(self, "wlock", None) or contextlib.nullcontext()):
+                self.proc.stdin.write(cmd + "\n")
+                self.proc.stdin.flush()
+        except (OSError, ValueError, AttributeError):
+            raise EngineDied("the engine ended before the VRAM command") from None
         deadline = time.time() + timeout
         while True:
             try:
@@ -2207,9 +2212,10 @@ class StrataEngine:
         drafts = [int(w) for w in line.split()[1:] if w.lstrip("-").isdigit()]
         line = "MF" if c is None else c.reply(drafts=drafts or None)
         try:
-            self.proc.stdin.write(line + "\n")
-            self.proc.stdin.flush()
-        except OSError:                                  # the pipe is gone: the engine died (not the client)
+            with (getattr(self, "wlock", None) or contextlib.nullcontext()):
+                self.proc.stdin.write(line + "\n")
+                self.proc.stdin.flush()
+        except (OSError, ValueError, AttributeError):    # the pipe is gone: the engine died (not the client)
             raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})") from None
     def pen_from_key(self, orig_len: int, prompt_len: int) -> str:
         """` pen_from=N` for a leg that continues a request (prompt + what it generated): where the reply began, Strata's penalty window start. The all-cards split engine
@@ -4401,8 +4407,9 @@ class StrataEngine:
         line = f"{self._with_rid(head)} {id_text}\n"
         rid = self._rid_want                              # nothing is this request's before the engine repeated its id
         try:
-            self.proc.stdin.write(line)
-            self.proc.stdin.flush()
+            with (getattr(self, "wlock", None) or contextlib.nullcontext()):
+                self.proc.stdin.write(line)
+                self.proc.stdin.flush()
         except (OSError, ValueError, AttributeError, EngineDied):   # the pipe is gone: the engine died (not the client)
             if getattr(self, "closing", False):         # #6055: or close() closed it (a write then raises ValueError)
                 raise EngineClosing("this instance is draining; retry against the next instance") from None
@@ -4525,9 +4532,10 @@ class StrataEngine:
                     proc = None
                 if self.can_stop and proc is not None:
                     try:
-                        proc.stdin.write(stop_line)
-                        proc.stdin.flush()
-                    except (OSError, ValueError):
+                        with (getattr(self, "wlock", None) or contextlib.nullcontext()):
+                            proc.stdin.write(stop_line)
+                            proc.stdin.flush()
+                    except (OSError, ValueError, AttributeError):
                         pass
                 # #481: never an untimed wait here - it holds the request FIFO, and an engine that lost step never
                 # answers.  An engine that honours STOP gets the current allowance in all (a STOP during a prompt
@@ -4657,9 +4665,10 @@ class StrataEngine:
         if action not in ("save", "restore") or any(c in path for c in "\r\n\0"):
             raise ValueError("invalid session command")
         try:
-            self.proc.stdin.write(f"{'SAVE' if action == 'save' else 'RESTORE'} {path}\n")
-            self.proc.stdin.flush()
-        except OSError:
+            with (getattr(self, "wlock", None) or contextlib.nullcontext()):
+                self.proc.stdin.write(f"{'SAVE' if action == 'save' else 'RESTORE'} {path}\n")
+                self.proc.stdin.flush()
+        except (OSError, ValueError, AttributeError):     # (ValueError / AttributeError: close() took the pipe on another thread)
             raise self._engine_died() from None
         silence = float(self.silence_s or 0)
         heard = time.monotonic()
@@ -4755,9 +4764,16 @@ class StrataEngine:
                     # engine reads stdin on its own thread; QUIT behind a long answer would sit in its queue).
                     # #6055: marked first, so that request fails (EngineClosing) instead of ending as a reply
                     self.closing = True
-                    self.proc.stdin.write("STOP\nQUIT\n")
-                    self.proc.stdin.flush()
-                    self.proc.stdin.close()  # Windows' detached stdin reader must see EOF before shutdown
+                    # a writer stuck on a full pipe must not hang close(): after the timeout, write without the lock
+                    lock = getattr(self, "wlock", None)
+                    held = lock is not None and lock.acquire(timeout=CLOSE_WLOCK_WAIT_S)
+                    try:
+                        self.proc.stdin.write("STOP\nQUIT\n")
+                        self.proc.stdin.flush()
+                        self.proc.stdin.close()  # Windows' detached stdin reader must see EOF before shutdown
+                    finally:
+                        if held:
+                            lock.release()
                     quit_wait = getattr(self, "quit_wait_s", None)
                     self.proc.wait(timeout=quit_wait if quit_wait is not None else engine_quit_wait_s())
                 except (OSError, ValueError, subprocess.TimeoutExpired):
