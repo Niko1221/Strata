@@ -1104,6 +1104,22 @@ GIT_BASH_ENV = {"MSYSTEM": "MINGW64", "CI": "", "STRATA_NO_PROMPT": ""}
 
 
 class FlagsCommand(unittest.TestCase):
+    def test_launch_json_progress_is_opt_in_and_only_on_stderr(self):
+        def run(runner):
+            runner.emit("model", "preparing model", 20)
+            self.assertEqual(sys.stdout.getvalue(), "")
+            return Result("launch-test", [], None, None, [], "test")
+
+        args = ["launch", "--family", "qwen4-35b-a3b", "--model", "Ultra",
+                "--yes", "--no-tui", "--output", "json"]
+        with mock.patch.object(Runner, "run", run):
+            for flags in ([], ["--progress"]):
+                with self.subTest(flags=flags):
+                    code, out, err = run_cli(args + flags)
+                    self.assertEqual(code, 0, err)
+                    self.assertTrue(json.loads(out)["ok"])
+                    self.assertEqual("preparing model" in err, bool(flags))
+
     """Every `strata launch` flag, run through the real parser with the computer faked and nothing installed."""
 
     def test_explicit_vram_reserve_reaches_the_launch_plan(self):
