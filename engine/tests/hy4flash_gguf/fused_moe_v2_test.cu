@@ -6,13 +6,17 @@
 // pointer-table & contiguous-blob modes, partial-VRAM slot_of remapping, and Q3_K extreme fold corners.
 //
 // Standalone build command (Blackwell sm_120a with register-spill check):
-//   nvcc -O3 -std=c++20 -arch=sm_120a -Xptxas=-v \
+//   nvcc -O3 -std=c++20 --generate-code=arch=compute_120a,code=sm_120a -Xptxas=-v \
 //     -Iengine/include -Iengine/src/hy4flash_gguf -Iengine/src/hy4flash_gguf/pgemm \
 //     engine/tests/hy4flash_gguf/fused_moe_v2_test.cu \
 //     engine/src/hy4flash_gguf/pgemm/fused_moe_v2.cu \
 //     engine/src/hy4flash_gguf/pgemm/moe_mxfp8_sm120.cu \
 //     engine/src/hy4flash_gguf/pgemm/prompt_gemm.cu \
-//     -o fused_moe_v2_test
+//     engine/src/hy4flash_gguf/pgemm/pgemm_tc_legacy.cu \
+//     engine/src/hy4flash_gguf/pgemm/pascal_dp4a_moe.cu \
+//     engine/src/hy4flash_gguf/pgemm/pascal_sm60_hfma2.cu \
+//     -lcublas -o fused_moe_v2_test
+//   ./fused_moe_v2_test --no-bench
 //
 // Copyright (c) 2026 Niko1221 and the Strata contributors (MIT).
 #include "fused_moe_v2.cuh"
