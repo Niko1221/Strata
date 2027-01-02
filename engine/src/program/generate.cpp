@@ -9751,8 +9751,32 @@ int main(int argc, char** argv) {
             : 0;
     if (split_ring_mib > 0) strata::prefill::Prefill::set_ring_override(96);
     if (o.prefill_pipe >= 0.0) strata::prefill::Prefill::set_pipe(o.prefill_pipe);
+#ifdef STRATA_Q4_TP2
+    auto tp2_pf_spec = [&](int64_t max_cells, bool has_src) -> strata::core::Tp2PrefillBudgetSpec {
+        strata::core::Tp2PrefillBudgetSpec sp_cfg{};
+        sp_cfg.max_cells = max_cells;
+        sp_cfg.max_blob_bytes = strata::kernels::cpu::expert_layout().max_blob;
+        sp_cfg.has_src = has_src;
+#if defined(STRATA_PREFILL_FUSED)
+        sp_cfg.fused = true;
+#endif
+#if defined(STRATA_HAVE_Q4S)
+        sp_cfg.q4s_sk = strata::kernels::cpu::expert_layout().sk;
+#endif
+        return sp_cfg;
+    };
+    const int64_t split_pf_mib =
+        (o.prefill_chunk > 0 && !pf_borrow)
+            ? (tp2_active
+                   ? strata::core::tp2_prefill_est_mib(
+                         g_tp, strata::core::tp2_prefill_cap_chunk(o.prefill_chunk, o.serve),
+                         tp2_pf_spec(o.max_context, !o.no_pool))
+                   : (160 + (o.prefill_chunk * 680) / 1024 + split_ring_mib))
+            : 0;
+#else
     const int64_t split_pf_mib =
         (o.prefill_chunk > 0 && !pf_borrow) ? 160 + (o.prefill_chunk * 680) / 1024 + split_ring_mib : 0;
+#endif
     // ---- WHAT A STAGE RESERVES, AND ON WHICH STAGE.  The flat 1 GiB this used to withhold from EVERY stage
     // after the first was booked "for its windows and the drafter", but the windows measure 75 MiB ("window up
     // to 6 tokens, 74.1 MiB of device buffers", on every boot) and the drafter is loaded on ONE stage - the
@@ -13640,7 +13664,17 @@ int main(int argc, char** argv) {
                     if (o.expert_cache > 0) {
                         cap_bytes = (uint64_t) o.expert_cache * nibble_max_slot_bytes();
                     } else {
+#ifdef STRATA_Q4_TP2
+                        const int64_t pf_mib = (o.prefill_chunk > 0 && !pf_borrow)
+                            ? (tp2_active
+                                   ? strata::core::tp2_prefill_est_mib(
+                                         g_tp, strata::core::tp2_prefill_cap_chunk(o.prefill_chunk, o.serve),
+                                         tp2_pf_spec(ss.max_cells > 0 ? ss.max_cells : o.max_context, !o.no_pool))
+                                   : (160 + (o.prefill_chunk * 680) / 1024))
+                            : 0;
+#else
                         const int64_t pf_mib = (o.prefill_chunk > 0 && !pf_borrow) ? 160 + (o.prefill_chunk * 680) / 1024 : 0;
+#endif
                         int64_t mtp_b = (!o.mtp.empty() && native_head.loaded())
                                             ? (int64_t) mtp.bind_bytes(native_head.row_bytes(), n_vocab) : 0;
 #if defined(STRATA_USE_HIP) && defined(_WIN32)
@@ -13959,6 +13993,23 @@ int main(int argc, char** argv) {
     int64_t post_cache_extra_b = 0;   // prefill_mib + mtp_bind + late_alloc_b (added to reserve + pipe_first)
     int64_t post_cache_late_b = 0;    // the late_alloc_b part of it (0 when it was not priced)
     int64_t post_cache_non_pf_b = 0;  // mtp_bind + late_alloc_b (non-prefill post-cache needs)
+#ifdef STRATA_Q4_TP2
+    int64_t tp2_late1_mib = strata::core::kLateAllocMib;
+    int64_t tp2_non_pf_extra0_mib = strata::core::kLateAllocMib + (pipe_first >> 20);
+    int64_t tp2_keep1_extra_mib = 512;
+    if (tp2_active) {
+        int64_t tp2_mtp_est = (!o.mtp.empty() && native_head.loaded())
+            ? (int64_t) mtp.bind_bytes(native_head.row_bytes(), n_vocab) : 0;
+#if defined(STRATA_HAVE_DFLASH2)
+        if (use_df2 && native_head.loaded())
+            tp2_mtp_est += df2_head_bytes(native_head) + (48 << 20) + (o.serve ? (112 << 20) : 0);
+#endif
+        tp2_non_pf_extra0_mib += (tp2_mtp_est >> 20);
+        const auto pf_spec_init = tp2_pf_spec(ss.max_cells > 0 ? ss.max_cells : o.max_context, srcp != nullptr);
+        tp2_keep1_extra_mib = strata::core::tp2_rank1_keep_extra_mib(
+            g_tp, o.prefill_chunk, o.serve, pf_spec_init, tp2_late1_mib);
+    }
+#endif
     bool pf_alias_nb_ring_set = false;
     bool auto_nb_engaged = false;
     bool auto_nb_saved_auto = false;
@@ -14173,6 +14224,57 @@ int main(int argc, char** argv) {
             }
         }
         int64_t prefill_mib = owned_prefill_mib();
+#ifdef STRATA_Q4_TP2
+        const auto tp2_spec_auto = tp2_pf_spec(ss.max_cells > 0 ? ss.max_cells : o.max_context, srcp != nullptr);
+        if (tp2_active && o.prefill_chunk > 0 && !pf_borrow) {
+            const int64_t late1_est = strata::core::wddm_late_alloc_mib(
+                wddm_discrete, strata::qwen_defaults_026(), strata::core::kLateAllocMib);
+            tp2_keep1_extra_mib = strata::core::tp2_rank1_keep_extra_mib(
+                g_tp, o.prefill_chunk, o.serve, tp2_spec_auto, late1_est);
+            const int64_t cap_chunk = strata::core::tp2_prefill_cap_chunk(o.prefill_chunk, o.serve);
+            int64_t planned_chunk = cap_chunk;
+            if (o.serve && cap_chunk > 64 && native_pack && srcp != nullptr && !o.no_pool) {
+                size_t free1 = 0;
+                {
+                    const strata::core::OnDevice on1(tp2_dev1);
+                    free1 = strata::core::device_free_bytes();
+                }
+                const auto& lay1 = strata::kernels::cpu::expert_layout();
+                uint64_t exp1_bytes = 0;
+                if (!profile.empty()) {
+                    for (size_t i = 1; i < profile.size(); i += 2) {
+                        const auto [l, e] = profile[i];
+#if defined(STRATA_HAVE_Q4S)
+                        const int64_t sb = lay1.sk ? (int64_t) lay1.blob_bytes(l, e) : (int64_t) lay1.blob_bytes(l);
+#else
+                        const int64_t sb = (int64_t) lay1.blob_bytes(l);
+#endif
+                        exp1_bytes += (uint64_t) strata::core::ExpertCache::slot_stride(sb, 0);
+                    }
+                } else {
+                    size_t idx = 0;
+                    for (int64_t l = 0; l < g.n_layers; ++l) {
+                        for (int64_t e = 0; e < g.n_expert; ++e, ++idx) {
+                            if ((idx & 1u) == 0u) continue;
+#if defined(STRATA_HAVE_Q4S)
+                            const int64_t sb = lay1.sk ? (int64_t) lay1.blob_bytes(l, e) : (int64_t) lay1.blob_bytes(l);
+#else
+                            const int64_t sb = (int64_t) lay1.blob_bytes(l);
+#endif
+                            exp1_bytes += (uint64_t) strata::core::ExpertCache::slot_stride(sb, 0);
+                        }
+                    }
+                }
+                const int64_t pred_f1_mib = strata::core::tp2_pred_rank1_free_mib(
+                    (uint64_t) free1, exp1_bytes, o.vram_reserve_mib, tp2_keep1_extra_mib);
+                const int64_t keep1_post_mib = (int64_t) std::max(o.vram_reserve_mib, 0) + late1_est;
+                const int64_t fit1 = strata::core::tp2_prefill_fit_chunk(
+                    g_tp, cap_chunk, tp2_spec_auto, /*free0_mib=*/-1, 0, pred_f1_mib, keep1_post_mib);
+                planned_chunk = fit1 > 0 ? fit1 : std::min<int64_t>(cap_chunk, 64);
+            }
+            prefill_mib = strata::core::tp2_prefill_est_mib(g_tp, planned_chunk, tp2_spec_auto);
+        }
+#endif
         // the draft layer's head and logits are allocated when it binds, after this: 0.1.27's CJK subset made them
         // ~110-180 MiB larger, and out of the reserve they left 16 GB cards below the stall line (#199)
         int64_t mtp_bind = (!o.mtp.empty() && native_head.loaded())
@@ -14287,14 +14389,29 @@ int main(int argc, char** argv) {
             const int64_t prev_pf_mib = prefill_mib;
             const int64_t prev_chunk = o.prefill_chunk;
             auto reprice_owned = [&](int64_t chunk) {
+#ifdef STRATA_Q4_TP2
+                if (tp2_active) {
+                    prefill_mib = strata::core::tp2_prefill_est_mib(
+                        g_tp, strata::core::tp2_prefill_cap_chunk(chunk, o.serve), tp2_spec_auto);
+                } else {
+                    const int64_t exact_mib = ((int64_t) strata::prefill::Prefill::bytes_needed_owned(g, ss, chunk, srcp != nullptr) + (1 << 20) - 1) >> 20;
+                    prefill_mib = exact_mib + 64;
+                }
+#else
                 const int64_t exact_mib = ((int64_t) strata::prefill::Prefill::bytes_needed_owned(g, ss, chunk, srcp != nullptr) + (1 << 20) - 1) >> 20;
                 prefill_mib = exact_mib + 64;
+#endif
                 reserve = (((int64_t) o.vram_reserve_mib + prefill_mib) << 20) + mtp_bind + pipe_first;
                 auto_slots = strata::core::auto_cache_slots((int64_t) free_b, reserve, blob, min_slots, late_mib);
             };
             reprice_owned(o.prefill_chunk);
-            while (auto_slots.slots < min_slots && o.prefill_chunk > 256) {
-                o.prefill_chunk = std::max<int64_t>(256, o.prefill_chunk / 2);
+#ifdef STRATA_Q4_TP2
+            const int64_t min_reprice_chunk = tp2_active ? int64_t{64} : int64_t{256};
+#else
+            const int64_t min_reprice_chunk = int64_t{256};
+#endif
+            while (auto_slots.slots < min_slots && o.prefill_chunk > min_reprice_chunk) {
+                o.prefill_chunk = std::max<int64_t>(min_reprice_chunk, o.prefill_chunk / 2);
                 reprice_owned(o.prefill_chunk);
             }
             if (prefill_mib != prev_pf_mib || o.prefill_chunk != prev_chunk) {
@@ -14308,6 +14425,14 @@ int main(int argc, char** argv) {
         post_cache_late_b = auto_slots.late_priced ? (late_mib << 20) : 0;
         post_cache_non_pf_b = mtp_bind + post_cache_late_b;
         post_cache_extra_b = (prefill_mib << 20) + post_cache_non_pf_b;
+#ifdef STRATA_Q4_TP2
+        if (tp2_active) {
+            tp2_late1_mib = late_mib;
+            tp2_non_pf_extra0_mib = ((pipe_first + mtp_bind) >> 20) + late_mib;
+            tp2_keep1_extra_mib = strata::core::tp2_rank1_keep_extra_mib(
+                g_tp, o.prefill_chunk, o.serve, tp2_spec_auto, late_mib);
+        }
+#endif
         const int64_t model_experts = (g.n_layers > 0 && g.n_expert > 0)
             ? (int64_t) g.n_layers * (int64_t) g.n_expert : 0;
         int64_t slots = strata::core::cap_auto_cache_slots(auto_slots.slots, (int64_t) profile.size(), model_experts);
@@ -14736,7 +14861,11 @@ int main(int argc, char** argv) {
         const uint64_t budget = (uint64_t) o.expert_cache * ((nibble_max_slot_bytes() + 255) / 256 * 256);
         uint64_t used = 0;
         const size_t keep_free = ((size_t) o.vram_reserve_mib << 20) + (size_t) pipe_first +
-                                 (auto_cache && post_cache_extra_b > 0 ? (size_t) post_cache_extra_b : 0);
+                                 (auto_cache && post_cache_extra_b > 0 ? (size_t) post_cache_extra_b : 0)
+#ifdef STRATA_Q4_TP2
+                                 + (tp2_active && auto_cache ? ((size_t) strata::core::kTp2CacheAlignMib << 20) : size_t{0})
+#endif
+                                 ;
         size_t free_room = free_b > keep_free ? free_b - keep_free : 0;
         // #8724: with auto the room is the device's free figure again, the GTT pool on an integrated GPU: keep the UMA sizing's bytes there
         const uint64_t cap = strata::core::native_cache_cap_bytes(auto_cache, budget, (uint64_t) free_room, uma_cache_cap_b);
@@ -15676,7 +15805,7 @@ int main(int argc, char** argv) {
             const auto tp_fill_t0 = std::chrono::steady_clock::now();
             const auto& lay1 = strata::kernels::cpu::expert_layout();
             const size_t free1 = strata::core::device_free_bytes();
-            const size_t keep1 = ((size_t) std::max(o.vram_reserve_mib, 0) << 20) + (512ull << 20);
+            const size_t keep1 = ((size_t) (std::max(o.vram_reserve_mib, 0) + tp2_keep1_extra_mib)) << 20;
             const uint64_t room1 = free1 > keep1 ? (uint64_t) (free1 - keep1) : 0;
             std::vector<int64_t> slots1;
             uint64_t used1 = 0;
@@ -20549,9 +20678,10 @@ int main(int argc, char** argv) {
 #ifdef STRATA_Q4_TP2
             if (tp2_active) {
                 // #12807: lift the hardcoded 512-token TP=2 prefill cap up to the requested chunk (<= 4096),
-                // dynamically stepping down only when free VRAM on either rank cannot fit the larger workspace
-                // while keeping >= 1.25 GiB headroom for verify graph capture and drafter state.
-                const int64_t req_chunk = std::min<int64_t>(o.prefill_chunk > 0 ? o.prefill_chunk : 2048, 4096);
+                // dynamically stepping down when free VRAM on either rank cannot fit the workspace
+                // alongside each rank's post-prefill headroom (reserve + verify/graphs + GPU0 drafter bind).
+                const int64_t req_chunk = strata::core::tp2_prefill_cap_chunk(
+                    o.prefill_chunk > 0 ? o.prefill_chunk : 2048, /*serve=*/true);
                 size_t f0 = 0, t0 = 0, f1 = 0, t1 = 0;
                 {
                     const strata::core::OnDevice on0(primary_device);
@@ -20561,18 +20691,26 @@ int main(int argc, char** argv) {
                     const strata::core::OnDevice on1(tp2_dev1);
                     if (cudaMemGetInfo(&f1, &t1) != cudaSuccess) { (void) cudaGetLastError(); f1 = 0; }
                 }
-                const uint64_t min_free = (uint64_t) std::min(f0, f1);
-                const uint64_t keep_vram = 1280ull << 20;
-                // Tp2PrefillQ4 allocates ~300 KiB per token per rank + ~90 MiB fixed overhead.
-                constexpr uint64_t kTp2PerTokB = 320ull << 10;
-                constexpr uint64_t kTp2FixedB = 96ull << 20;
-                const int64_t cands[] = {req_chunk, 4096, 2048, 1024, 512};
-                int64_t tp2_chunk = 512;
+                const auto pf_spec = tp2_pf_spec(ss.max_cells > 0 ? ss.max_cells : o.max_context, prefill_src != nullptr);
+                const int64_t keep0_mib = (int64_t) std::max(o.vram_reserve_mib, 0) + tp2_non_pf_extra0_mib;
+                const int64_t keep1_mib = (int64_t) std::max(o.vram_reserve_mib, 0) + tp2_late1_mib;
+                const int64_t fit_chunk = strata::core::tp2_prefill_fit_chunk(
+                    g_tp, req_chunk, pf_spec, (int64_t) (f0 >> 20), keep0_mib, (int64_t) (f1 >> 20), keep1_mib);
+                if (fit_chunk <= 0) {
+                    const int64_t min_est = strata::core::tp2_prefill_est_mib(
+                        g_tp, std::min<int64_t>(req_chunk, 64), pf_spec);
+                    err = "[strata-tp2] insufficient VRAM for serve prefill alongside verifier/MTP/reserve headroom "
+                          "(CUDA" + std::to_string(primary_device) + " free=" + std::to_string(f0 >> 20) +
+                          " MiB, need>=" + std::to_string(min_est + keep0_mib) + " MiB; CUDA" +
+                          std::to_string(tp2_dev1) + " free=" + std::to_string(f1 >> 20) +
+                          " MiB, need>=" + std::to_string(min_est + keep1_mib) + " MiB)";
+                    return 1;
+                }
+                const int64_t cands[] = {fit_chunk, 4096, 2048, 1024, 512, 256, 128, 64};
+                int64_t tp2_chunk = 0;
                 bool ok_tp2_pf = false;
                 for (int64_t cand : cands) {
-                    if (cand <= 0 || cand > req_chunk) continue;
-                    const uint64_t est = kTp2FixedB + (uint64_t) cand * kTp2PerTokB;
-                    if (cand > 512 && min_free > 0 && min_free < est + keep_vram) continue;
+                    if (cand <= 0 || cand > fit_chunk) continue;
                     std::string e0, e1;
                     if (tp2_pf0.init(0, primary_device, &tp2_comm, wt, g_tp, ss, prefill_src, &tp2_src_mu, &xcache,
                                      host_res.data(), tp2_host_res1.data(), cand, main_cs, e0) &&
@@ -20585,7 +20723,7 @@ int main(int argc, char** argv) {
                     tp2_pf0.release();
                     tp2_pf1.release();
                     err = !e0.empty() ? e0 : e1;
-                    if (cand == 512) break;
+                    if (cand <= 64) break;
                 }
                 if (!ok_tp2_pf) return 1;
                 o.prefill_chunk = tp2_chunk;
