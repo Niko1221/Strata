@@ -54,6 +54,7 @@ struct CpuMoePolicyThresholds {
 struct CpuMoeActivationInput {
     CpuExpertsConfig cfg{};
     double pool_frac           = 1.0;   ///< live_gpu_slots / total_expert_pairs in [0.0, 1.0]
+    bool   vram_elastic        = false; ///< --vram-elastic: experts can leave VRAM later, so a full cache is planned like a spill (#12834)
     double link_gbs            = 0.0;   ///< measured pinned H2D link speed (GB/s; <= 0 if unprobed)
     int    cpu_workers         = 0;     ///< participating CPU threads (pool workers + host if host_works)
     int    batch_slots         = 0;     ///< configured --batch slots (0/1 = single-slot, >= 2 = concurrent batch)
@@ -140,6 +141,14 @@ private:
     int64_t acc_rows_  = 0;
     int     acc_win_   = 0;
     int     updates_   = 0;
+    // A10 (#11311): require 2 consecutive slow readings before switching to pure DMA, and periodically
+    // re-probe the CPU share so transient RAM pressure never disables CPU-miss workers permanently.
+    int     slow_dma_streak_   = 0;
+    bool    dma_reprobe_wait_  = false;
+    bool    dma_reprobe_trial_ = false;
+    int     reprobe_countdown_ = 0;
+    int     reprobe_interval_  = 256;
+    double  prev_hybrid_frac_  = 0.55;
 };
 
 }  // namespace strata::core

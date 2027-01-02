@@ -22,6 +22,143 @@ const kfmt = (n) => (n == null ? "–" : n >= 1000 ? `${fmt(n / 1000, n >= 10000
 const ctxfmt = (n) => (n && n % 1024 === 0 ? `${fmt(n / 1024)}K` : kfmt(n));
 const gb = (b, d = 1) => (b == null ? "–" : fmt(b / 1073741824, d));   // memory: binary GB, as Windows shows it
 
+// Interactive popover card for caller attribution and live queue inspection.
+const tipBox = document.createElement("div"); tipBox.id = "caller-pop"; tipBox.setAttribute("role", "tooltip"); tipBox.hidden = true; document.body.append(tipBox);
+let tipOn = null, tipX = -1, tipY = -1, tipHover = false, tipHideTimer = null, tipPlacement = null, tipPinned = false;
+let lastTipContent = null;
+let expandedTaskKey = null;
+const tipCards = new Map();
+const reqCallers = new Map();
+function resolveTipCardHtml(key) {
+  if (!key) return "";
+  if (tipCards.has(key)) return tipCards.get(key);
+  if (reqCallers.has(key)) return renderCallerCardHtml(reqCallers.get(key));
+  return "";
+}
+function tipHasContent(el) {
+  return Boolean(el && el.dataset.callerCard && (tipCards.has(el.dataset.callerCard) || reqCallers.has(el.dataset.callerCard)));
+}
+function cancelHideTip() {
+  if (tipHideTimer != null) { clearTimeout(tipHideTimer); tipHideTimer = null; }
+}
+function scheduleHideTip(ms = 180) {
+  if (tipPinned) return;
+  cancelHideTip();
+  tipHideTimer = setTimeout(() => { tipHideTimer = null; if (!tipHover && !tipPinned) hideTip(); }, ms);
+}
+function showTip(el, keepPlacement = false) {
+  cancelHideTip();
+  const sameEl = el === tipOn;
+  if (tipOn && tipOn !== el) tipOn.removeAttribute("aria-describedby");
+  tipOn = el;
+  el.setAttribute("aria-describedby", "caller-pop");
+  const cardHtml = resolveTipCardHtml(el.dataset.callerCard);
+  if (!cardHtml) { hideTip(); return; }
+  if (cardHtml !== lastTipContent) {
+    tipBox.innerHTML = cardHtml;
+    lastTipContent = cardHtml;
+  }
+  tipBox.hidden = false;
+  const r = el.getBoundingClientRect(), w = tipBox.offsetWidth, h = tipBox.offsetHeight;
+  const left = Math.max(8, Math.min(r.left + (r.width - w) / 2, innerWidth - w - 8));
+  let below;
+  if (keepPlacement && sameEl && tipPlacement) {
+    below = tipPlacement === "below";
+  } else {
+    below = r.top - h - 8 < 8;
+    tipPlacement = below ? "below" : "above";
+  }
+  let top = below ? r.bottom + 6 : r.top - h - 6;
+  top = Math.max(8, Math.min(top, innerHeight - h - 8));
+  tipBox.style.left = `${left}px`; tipBox.style.top = `${top}px`;
+}
+function refreshTip() {
+  if (!tipOn) return;
+  if (!tipOn.isConnected && !tipHover && tipX >= 0 && tipY >= 0) {
+    const under = document.elementFromPoint(tipX, tipY);
+    const next = under && under.closest ? under.closest("[data-caller-card]") : null;
+    if (tipHasContent(next)) { showTip(next, true); return; }
+  }
+  if (!tipOn.isConnected || !tipHasContent(tipOn)) { hideTip(); return; }
+  showTip(tipOn, true);
+}
+const hideTip = () => {
+  cancelHideTip();
+  if (tipOn) tipOn.removeAttribute("aria-describedby");
+  tipOn = null; tipHover = false; tipPlacement = null; tipPinned = false; expandedTaskKey = null;
+  lastTipContent = null;
+  tipBox.hidden = true;
+};
+tipBox.addEventListener("mouseenter", () => { tipHover = true; cancelHideTip(); });
+tipBox.addEventListener("mouseleave", () => { tipHover = false; scheduleHideTip(180); });
+tipBox.addEventListener("click", (e) => {
+  const row = e.target.closest && e.target.closest("[data-expand-key]");
+  if (!row) return;
+  e.stopPropagation();
+  const k = row.dataset.expandKey;
+  expandedTaskKey = expandedTaskKey === k ? null : k;
+  if (lastMetrics) render(lastMetrics);
+});
+const imeKey = StrataIme.watch(document);
+tipBox.addEventListener("keydown", (e) => {
+  if (imeKey(e)) return;
+  if (e.key !== "Enter" && e.key !== " ") return;
+  const row = e.target.closest && e.target.closest("[data-expand-key]");
+  if (!row) return;
+  e.preventDefault();
+  e.stopPropagation();
+  const k = row.dataset.expandKey;
+  expandedTaskKey = expandedTaskKey === k ? null : k;
+  if (lastMetrics) render(lastMetrics);
+});
+document.addEventListener("pointermove", (e) => { tipX = e.clientX; tipY = e.clientY; }, {passive: true});
+document.addEventListener("mouseover", (e) => {
+  tipX = e.clientX; tipY = e.clientY;
+  if (tipPinned) return;
+  if (e.target === tipBox || tipBox.contains(e.target)) {
+    tipHover = true; cancelHideTip(); return;
+  }
+  const el = e.target.closest && e.target.closest("[data-caller-card]");
+  if (!tipHasContent(el)) {
+    if (tipOn) scheduleHideTip(180);
+    return;
+  }
+  cancelHideTip();
+  if (el === tipOn) return;
+  expandedTaskKey = null;
+  showTip(el, false);
+});
+document.addEventListener("click", (e) => {
+  if (e.target === tipBox || tipBox.contains(e.target)) return;
+  const trigger = e.target.closest && e.target.closest("#pill[data-caller-card], #state-badges[data-caller-card]");
+  if (trigger && tipHasContent(trigger)) {
+    e.stopPropagation();
+    if (tipPinned && tipOn === trigger) { hideTip(); return; }
+    tipPinned = true;
+    showTip(trigger, false);
+    return;
+  }
+  if (tipPinned) hideTip();
+});
+document.addEventListener("keydown", (e) => {
+  if (imeKey(e)) return;
+  if (e.key === "Escape" && tipOn) { hideTip(); return; }
+  if (e.key !== "Enter" && e.key !== " ") return;
+  const trigger = e.target && e.target.closest && e.target.closest("#pill[data-caller-card], #state-badges[data-caller-card]");
+  if (trigger && tipHasContent(trigger)) {
+    e.preventDefault();
+    if (tipPinned && tipOn === trigger) { hideTip(); return; }
+    tipPinned = true;
+    showTip(trigger, false);
+  }
+});
+document.addEventListener("mouseleave", () => { tipHover = false; if (!tipPinned) hideTip(); });
+addEventListener("scroll", (e) => {
+  if (e.target === tipBox || (e.target && tipBox.contains && tipBox.contains(e.target))) return;
+  if (!tipPinned) hideTip();
+}, true);
+addEventListener("blur", hideTip);
+
 const store = {
   get(k, d) { try { const v = localStorage.getItem("strata." + k); return v === null ? d : JSON.parse(v); } catch (e) { return d; } },
   set(k, v) { try { localStorage.setItem("strata." + k, JSON.stringify(v)); return true; } catch (e) { return false; } },
@@ -36,6 +173,13 @@ function expertsInVramPct(eng, hw) {
 }
 
 // ------------------------------------------------------------------ toasts
+// Inside chat the stack takes its own space between navigation and the transcript.
+function placeToasts() {
+  const stack = $("toasts"), scroll = $("chat-scroll");
+  if (!$("view-chat").hidden) {
+    if (stack.nextElementSibling !== scroll) scroll.before(stack);
+  } else if (stack.parentElement !== document.body) document.body.append(stack);
+}
 function toast(kind, title, text = "", ms = 3500, action = null) {
   const names = {info: "info", success: "check", warn: "warning", error: "error"};
   const el = document.createElement("div");
@@ -47,7 +191,7 @@ function toast(kind, title, text = "", ms = 3500, action = null) {
     const b = document.createElement("button");
     b.className = "st-btn st-btn--secondary";
     b.style.height = "32px";
-    b.style.marginLeft = "auto";
+    b.style.marginInlineStart = "auto";
     b.textContent = action.label;
     b.onclick = () => { action.run(); el.remove(); };
     el.appendChild(b);
@@ -58,6 +202,7 @@ function toast(kind, title, text = "", ms = 3500, action = null) {
   close.setAttribute("aria-label", tr("close", "Close"));
   close.innerHTML = icon("x", "st-icon st-icon--sm");
   close.onclick = () => el.remove();
+  placeToasts();
   const stack = $("toasts");
   el.append(close);
   for (const prior of stack.children) {
@@ -143,6 +288,7 @@ function showTab(name) {
     b.tabIndex = b.dataset.tab === tab ? 0 : -1;
     $(b.getAttribute("aria-controls")).hidden = b.dataset.tab !== tab;
   }
+  placeToasts();
   connectExperts();
   if (location.hash.slice(1) !== tab) history.replaceState(null, "", location.pathname + location.search + (tab === "chat" ? "" : `#${tab}`));
   if (tab === "monitor") { loadMcp(); refreshMetrics(); }
@@ -210,6 +356,12 @@ $("api-key").onkeydown = e => {
 
 const unknownModel = {model:"strata", family:null, images:false, image_generation:false, max_context:0};
 let health = unknownModel;
+// A successful Qwen health response has family:null. Keep the last open drawer's family across reconnects.
+let drawerFamily, drawerThinking;
+function lockThinking(locked) {
+  $("s-thinking").inert = locked;
+  $("s-reset").disabled = $("s-apply").disabled = locked;
+}
 function resetModelInfo() {
   // A queued follow-up was meant for the previous model and credentials.
   if (pending) { if (busy) busy.cutAfterTool = false; pending.mode = "manual"; renderPending(); }
@@ -218,6 +370,8 @@ function resetModelInfo() {
   clearTimeout(healthRetry);
   clearTimeout(mcpRetry);
   health = unknownModel;
+  lockThinking(true);
+  if (!$("scrim").hidden) outputs();
   mcpInfo = {};
   renderMcp();
   renderEmptyChat();
@@ -228,28 +382,75 @@ function resetModelInfo() {
   $("s-share").setAttribute("aria-checked", "false");
   drawerVersion++;
 }
-function thinkingForFamily(v, family = health && health.family) {
+const FAMILY_THINKING = {
+  hy4: ["none", "high", "max"],
+  "hy4-flash": ["none", "low", "high", "max"],
+  deepseek41: ["none", "low", "medium", "high", "max"],
+  qwen4: ["none", "low", "high", "max"],
+  nemochonk: ["none", "low", "high", "max"],
+  muse: ["low", "medium", "high", "max"],
+};
+function hy4EffortsFromHealth(family = typeof health !== "undefined" && health ? health.family : null) {
+  if (family !== "hy4-flash" && family !== "hy4") return null;
+  const raw = typeof health !== "undefined" && health && Array.isArray(health.reasoning_efforts) ? health.reasoning_efforts : null;
+  if (!raw || !raw.length) return null;
+  return raw.map(e => e === "no_think" ? "none" : e);
+}
+function savedThinking(value) {
+  const v = typeof value === "string" ? value.trim() : "";
+  return ["none", "off", "no_think", "low", "medium", "high", "max", "xhigh"].includes(v) ? v : undefined;
+}
+function thinkingForFamily(v, family = typeof health !== "undefined" && health ? health.family : null) {
+  const off = v === "none" || v === "no_think" || v === "off";
+  const max = v === "max" || v === "xhigh";
   if (family === "hy4") {
-    if (v === "none" || v === "no_think" || v === "off") return "none";
-    if (v === "max" || v === "xhigh") return "max";
-    return "high";
+    const allowed = hy4EffortsFromHealth(family);
+    if (off) return "none";
+    if (allowed) return max && allowed.includes("max") ? "max" : "high";
+    return max ? "max" : "high";
   }
-  if (family === "inkling2") return v === "max" ? "high" : (v || "low");     // the model's own levels: none (0), low (0.2), medium (0.7), high (0.9)
-  return v === "max" ? "high" : (v || "high");
+  if (family === "hy4-flash") {
+    const allowed = hy4EffortsFromHealth(family);
+    if (off) return "none";
+    if (allowed) {
+      if (v === "low" && allowed.includes("low")) return "low";
+      if (max && allowed.includes("max")) return "max";
+      return "high";
+    }
+    return v === "low" ? "low" : max ? "max" : "high";
+  }
+  if (family === "nemochonk") return off ? "none" : v === "low" ? "low" : max ? "max" : "high";
+  if (family === "deepseek41") return off ? "none" : max ? "max" : (v === "low" || v === "medium" ? v : "high");
+  if (family === "qwen4") return off ? "none" : v === "low" ? "low" : max ? "xhigh" : "high";
+  if (family === "muse") return off || v === "low" ? "low" : v === "medium" ? "medium" : max ? "xhigh" : "high";
+  if (family === "inkling2") return max ? "high" : (v || "low");     // the model's own levels: none (0), low (0.2), medium (0.7), high (0.9)
+  return max ? "high" : (v || "high");
+}
+function thinkingRadioValue(v, family = typeof health !== "undefined" && health ? health.family : null) {
+  const eff = thinkingForFamily(v, family);
+  return eff === "xhigh" ? "max" : eff;
+}
+function effortForFamily(s, shared = false) {
+  const family = typeof health !== "undefined" && health ? health.family : null;
+  const raw = family === "muse" ? s.museThinking : s.thinking;
+  return thinkingForFamily(raw, family);
+}
+function loadThinking(s) {
+  drawerFamily = health === unknownModel ? undefined : health.family ?? null;
+  drawerThinking = drawerFamily === "muse" ? s.museThinking : s.thinking;
+  const current = thinkingRadioValue(drawerThinking);
+  for (const b of $("s-thinking").children) b.setAttribute("aria-checked", String(b.dataset.v === current));
 }
 function syncThinkingUI() {
-  const fam = health && health.family;
-  const isHy4 = fam === "hy4";
+  const fam = typeof health !== "undefined" && health ? health.family : null;
+  const levels = hy4EffortsFromHealth(fam) || FAMILY_THINKING[fam] || ["none", "low", "medium", "high"];
   if ($("thinking-field")) $("thinking-field").hidden = false;
   if ($("show-thinking-row")) $("show-thinking-row").hidden = false;
   const seg = $("s-thinking");
   if (seg) {
-    seg.classList.toggle("seg--3", isHy4);
-    for (const b of seg.children) {
-      const v = b.dataset.v;
-      if (v === "low" || v === "medium") b.hidden = isHy4;
-      else if (v === "max") b.hidden = !isHy4;
-    }
+    seg.classList.toggle("seg--2", levels.length === 2);
+    seg.classList.toggle("seg--3", levels.length === 3);
+    for (const b of seg.children) b.hidden = !levels.includes(b.dataset.v);
   }
 }
 // the texts that depend on what this server offers: the empty chat's line and the attach button's hint
@@ -271,16 +472,14 @@ async function loadHealth() {
     if (!r.ok) throw new Error("Health unavailable");
     const result = await r.json();
     if (request !== healthEpoch || authBlocked) return;
-    if (!result || typeof result !== "object" || result.error) throw new Error("No model information");
+    if (!result || typeof result !== "object" || Array.isArray(result) || result.error) throw new Error("No model information");
     health = {...result, model:result.model || "strata"};
-    // Inkling-2-Mini: a page that never saved a thinking level starts at the server's own default level (low), not at the Qwen default (high)
-    if (health.family === "inkling2" && typeof settings !== "undefined" && !(store.get("sampling", {}) || {}).thinking) settings.thinking = "low";
     renderEmptyChat();
     syncThinkingUI();
+    lockThinking(false);
     if (!$("scrim").hidden) {
-      // A late family change can hide the previously checked radio. Keep a visible tab stop.
-      const current = thinkingForFamily(segValue("s-thinking") || settings.thinking);
-      for (const b of $("s-thinking").children) b.setAttribute("aria-checked", String(b.dataset.v === current));
+      // Preserve an unsaved edit on reconnect, but never carry a clamped radio into another family.
+      if (drawerFamily !== (health.family ?? null)) loadThinking(settings);
       $("esp-row").hidden = !projectionLoaded();
       outputs();
     }
@@ -664,10 +863,24 @@ function render(m) {
   } else {
     setPill("idle", tr("pill.idle", "Idle"));
   }
+  const pillEl = $("pill");
+  const hasQueue = !metricsFailures && !modelOp && !localLoad && live.queued > 0;
+  const hasActive = !metricsFailures && !modelOp && !localLoad && !hasQueue
+    && (live.state === "reading" || live.state === "generating") && Boolean(live.caller);
+  const hasLastDone = !metricsFailures && !modelOp && !localLoad && !hasQueue && !hasActive
+    && live.state === "idle" && Boolean(last && last.caller);
+  setTipCard(
+    pillEl,
+    hasQueue ? "live:queue" : (hasActive ? "live:active" : (hasLastDone ? "live:last" : "")),
+    hasQueue ? renderQueueCardHtml(live) : (hasActive ? renderActiveCardHtml(live) : (hasLastDone ? renderLastDoneCardHtml(last) : ""))
+  );
+  setMarch(pillEl, hasQueue || hasActive);
+  pillEl.classList.toggle("st-solid-hi", hasLastDone);
   modelButton(live);
   if (tab === "monitor") renderMonitor(live, hw, st, eng, h, last, m.requests || [], m.totals, m.requests_kept);
   if (tab === "monitor") renderConvCache(m.conversation_cache);
   if (tab === "about") renderAbout(eng, hw, st);
+  refreshTip();
 }
 
 // #596: the conversation cache - the prompt's state the engine keeps between requests (always), and the whole
@@ -919,8 +1132,12 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
   $("state-detail").textContent = detail;
   $("state-bar").style.width = `${Number.isFinite(pct) ? Math.min(100, Math.max(0, pct)) : 0}%`;
   prog.hidden = !(pct > 0 || (label === "Reading prompt" && pct === 0));
-  $("state-badges").hidden = !live.queued;
-  $("state-badges").textContent = live.queued > 0 ? `${live.queued} queued` : "";
+  const qBadge = $("state-badges");
+  const qCardHtml = !modelOp && live.queued > 0 ? renderQueueCardHtml(live) : "";
+  qBadge.hidden = !live.queued;
+  qBadge.textContent = live.queued > 0 ? tr("pill.queued", "{n} queued", {n: live.queued}) : "";
+  setTipCard(qBadge, qCardHtml ? "live:queue" : "", qCardHtml);
+  setMarch(qBadge, Boolean(qCardHtml));
 
   const {speed, prefill, speedLabel, prefillLabel} = monitorRates(live, totals, last);
   setMetric("speed", speed == null ? null : fmt(speed, 1), "t/s", speedLabel);
@@ -1045,16 +1262,35 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
 
   // recent requests
   const body = $("req-body");
+  const filterEl = $("req-filter");
+  const activeFilter = typeof callerFilter !== "undefined" ? callerFilter : null;
+  if (filterEl) {
+    if (activeFilter) {
+      filterEl.hidden = false;
+      const filterText = tr("caller.filtered", "Filtered: {label}", {label: activeFilter.label});
+      const clearLabel = tr("caller.clearFilter", "Clear caller filter");
+      const filterSig = `${filterText}\0${clearLabel}`;
+      if (filterEl.dataset && filterEl.dataset.sig !== filterSig) {
+        filterEl.dataset.sig = filterSig;
+        filterEl.innerHTML = `${esc(filterText)} <button type="button" id="req-filter-clear" aria-label="${esc(clearLabel)}">&times;</button>`;
+      }
+    } else if (!filterEl.hidden) {
+      filterEl.hidden = true;
+      if (filterEl.dataset) delete filterEl.dataset.sig;
+      filterEl.textContent = "";
+    }
+  }
   // #5484: the VRAM hit rate column only when a request has one (a Mac and a model wholly in VRAM have no expert cache to hit)
-  const anyHit = (reqShowAll ? requests : requests.slice(0, 12)).some((r) => r.hit_rate != null);
+  const visible = reqShowAll ? requests : requests.slice(0, 12);
+  const anyHit = visible.some((r) => r.hit_rate != null);
   $("req-hit").hidden = !anyHit;
   // Retain focus, selections and scroll positions when a poll repeats the same rows.
-  const visible = reqShowAll ? requests : requests.slice(0, 12);
-  const tableKey = JSON.stringify([visible, anyHit]);
+  const tableKey = JSON.stringify([visible, anyHit, activeFilter ? activeFilter.key : "", typeof StrataI18n !== "undefined" ? StrataI18n.lang : "en"]);
   if (body._snapshot !== tableKey) {
     body._snapshot = tableKey;
+    if (typeof reqCallers !== "undefined") reqCallers.clear();
     if (!requests.length) {
-      body.innerHTML = `<tr><td colspan="${anyHit ? 9 : 8}" class="muted">No requests yet</td></tr>`;
+      body.innerHTML = `<tr><td colspan="${anyHit ? 10 : 9}" class="muted">No requests yet</td></tr>`;
     } else {
       const badge = {stop: ["", "Done"], length: ["", "Max tokens"], cancel: ["st-badge--queued", "Stopped"],
                      disconnect: ["st-badge--queued", "Closed"], error: ["st-badge--error", "Error"],
@@ -1069,7 +1305,10 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
         // Reused tokens are not prefetched again. Match the Monitor's existing Prefill metric.
         const fresh = r.prompt_tokens == null ? null : Math.max(0, r.prompt_tokens - (r.reused || 0));
         const prefillRate = fresh > 0 && r.prompt_ms > 0 ? fresh / (r.prompt_ms / 1000) : null;
-        return `<tr><td>${esc(t)}</td><td><span class="st-badge ${cls}">${esc(text)}</span>${proj}</td><td class="num">${fmt(r.prompt_tokens)}</td>
+        const cKey = typeof callerKeyOf === "function" ? callerKeyOf(r.caller) : "";
+        const rowCls = activeFilter ? (cKey === activeFilter.key ? "row-hi" : "row-dim") : "";
+        const callerHtml = typeof renderCallerCell === "function" ? renderCallerCell(r.caller, r.id) : `<span class="muted">–</span>`;
+        return `<tr${rowCls ? ` class="${rowCls}"` : ""}><td>${esc(t)}</td><td>${callerHtml}</td><td><span class="st-badge ${cls}">${esc(text)}</span>${proj}</td><td class="num">${fmt(r.prompt_tokens)}</td>
           <td class="num">${fmt(r.reused)}</td><td class="num">${fmt(r.output_tokens)}</td><td class="num">${fmt(prefillRate)}</td><td class="num">${fmt(r.output_tokens > 1 ? r.decode_tok_s : null, 1)}</td>
           ${anyHit ? `<td class="num">${hit}</td>` : ""}<td class="num">${fmt(r.duration_s, 1)} s</td></tr>`;
       }).join("");
@@ -1082,6 +1321,208 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
   $("req-wrap").classList.toggle("all", reqShowAll);
   $("req-totals").textContent = renderTotals(totals);
 }
+
+// Distinct thread-dot colors intentionally excluding error red / warning amber.
+const CALLER_PALETTE = ["#10b981", "#3b82f6", "#8b5cf6", "#06b6d4", "#6366f1", "#14b8a6", "#0ea5e9", "#84cc16"];
+// Shorten verbose third-party X-Title / X-Client-Name header values to fit the compact pill.
+const CALLER_SHORT_NAMES = {
+  "DeepSeek Harness": "DSH",
+  "Claude Code": "Claude",
+  "Codex CLI": "Codex",
+  "Kimi Code": "Kimi",
+  "Cherry Studio": "Cherry",
+};
+let callerFilter = null;
+function callerDisplayName(c) {
+  if (!c || !c.client) return "";
+  return CALLER_SHORT_NAMES[c.client] || c.client;
+}
+function callerKeyOf(c) {
+  const name = callerDisplayName(c);
+  return name ? `${name}|${c.thread || ""}` : "";
+}
+function callerColor(key) {
+  let h = 2166136261;
+  for (let i = 0; i < key.length; i++) h = Math.imul(h ^ key.charCodeAt(i), 16777619);
+  return CALLER_PALETTE[(h >>> 0) % CALLER_PALETTE.length];
+}
+function setMarch(el, on) {
+  if (!el) return;
+  const wasOn = el.classList.contains("st-march");
+  el.classList.toggle("st-march", Boolean(on));
+  if (!on) { delete el.dataset.marchKey; return; }
+  let svg = el.querySelector(":scope > .st-march-svg");
+  let created = false;
+  if (!svg) {
+    const ns = "http://www.w3.org/2000/svg";
+    svg = document.createElementNS(ns, "svg");
+    svg.setAttribute("class", "st-march-svg");
+    svg.setAttribute("aria-hidden", "true");
+    const rect = document.createElementNS(ns, "rect");
+    rect.setAttribute("class", "st-march-rect");
+    rect.setAttribute("x", "1");
+    rect.setAttribute("y", "1");
+    svg.append(rect);
+    el.append(svg);
+    created = true;
+  }
+  const key = el.textContent || "";
+  if (!created && wasOn && el.dataset.marchKey === key) return;
+  el.dataset.marchKey = key;
+  const rect = svg.firstChild;
+  const w = Math.max(4, Math.round(el.offsetWidth));
+  const h = Math.max(4, Math.round(el.offsetHeight));
+  if (w > 4 && h > 4) {
+    rect.setAttribute("width", String(w));
+    rect.setAttribute("height", String(h));
+    const r = String(Math.round(h / 2));
+    rect.setAttribute("rx", r);
+    rect.setAttribute("ry", r);
+  }
+}
+addEventListener("resize", () => {
+  for (const el of document.querySelectorAll(".st-march")) {
+    delete el.dataset.marchKey;
+    setMarch(el, true);
+  }
+}, {passive: true});
+function setTipCard(el, key, html) {
+  if (!el) return;
+  const prevKey = el.dataset.callerCard;
+  if (!("origRole" in el.dataset)) el.dataset.origRole = el.getAttribute("role") || "";
+  if (key && html) {
+    if (prevKey && prevKey !== key) tipCards.delete(prevKey);
+    tipCards.set(key, html);
+    el.dataset.callerCard = key;
+    if (el.dataset.origRole !== "status") el.setAttribute("role", "button");
+    el.setAttribute("tabindex", "0");
+    el.setAttribute("aria-haspopup", "true");
+  } else {
+    if (prevKey) tipCards.delete(prevKey);
+    if (key) tipCards.delete(key);
+    delete el.dataset.callerCard;
+    if (el.dataset.origRole) el.setAttribute("role", el.dataset.origRole);
+    else el.removeAttribute("role");
+    el.removeAttribute("tabindex");
+    el.removeAttribute("aria-haspopup");
+  }
+}
+function renderTaskRowHtml(c, opts = {}) {
+  const name = callerDisplayName(c) || tr("caller.unknown", "Unknown");
+  const key = callerKeyOf(c) || name;
+  const color = callerColor(key);
+  const cwd = c && c.cwd ? `<span class="tip-row__cwd">${esc(c.cwd)}</span>` : "";
+  const rawMsg = c ? (c.hint || c.topic || c.label || "") : "";
+  const msgText = rawMsg.trim() || (c && c.transport === "lan" && c.ip ? `${tr("caller.lan", "LAN")} ${c.ip}` : (c && c.pid ? `PID ${c.pid}` : ""));
+  const idxHtml = opts.idx != null ? `<span class="tip-row__idx">#${opts.idx}</span>` : "";
+  const waitHtml = opts.waitS != null ? `<span class="tip-row__wait">${esc(fmt(opts.waitS, 1))}s</span>` : "";
+  const ek = opts.expandKey && c ? opts.expandKey : "";
+  const isOpen = Boolean(ek && expandedTaskKey === ek);
+  const chevHtml = ek ? `<span class="tip-row__chev" aria-hidden="true">&#9656;</span>` : "";
+  const clickAttrs = ek ? ` data-expand-key="${esc(ek)}" role="button" tabindex="0" aria-expanded="${isOpen}"` : "";
+  const detailHtml = isOpen ? `<div class="tip-row__detail">${renderCallerCardHtml(c)}</div>` : "";
+  return `<div class="tip-item${opts.live ? " tip-item--live" : ""}${isOpen ? " is-open" : ""}"><div class="tip-row${ek ? " tip-row--clickable" : ""}"${clickAttrs}>${idxHtml}<span class="tip-row__src"><span class="caller-dot" style="background:${color}"></span>${esc(name)}</span>${cwd}<span class="tip-row__msg">${esc(msgText || "–")}</span>${waitHtml}${chevHtml}</div>${detailHtml}</div>`;
+}
+function renderQueueCardHtml(live) {
+  if (!live || !(live.queued > 0)) return "";
+  const sections = [];
+  if (live.caller) {
+    const stateLabel = live.state === "reading"
+      ? tr("caller.reading", "Reading")
+      : tr("caller.generating", "Generating");
+    const elapsed = live.elapsed_s != null ? ` · ${fmt(live.elapsed_s, 1)}s` : "";
+    const runningLabel = tr("caller.running", "Running");
+    sections.push(`<div class="tip-sec"><div class="tip-sec__head"><span class="tip-sec__title"><span class="caller-dot" style="background:var(--st-accent)"></span>${esc(runningLabel)}</span><span class="tip-sec__meta">${esc(stateLabel + elapsed)}</span></div>${renderTaskRowHtml(live.caller, {live: true, expandKey: "live:run"})}</div>`);
+  }
+  const items = Array.isArray(live.queue) ? live.queue : [];
+  const count = live.queued || items.length;
+  const rowsHtml = items.length
+    ? items.map((q, idx) => renderTaskRowHtml(q.caller, {idx: idx + 1, waitS: q.wait_s, expandKey: `live:q:${q.id || idx}`})).join("")
+    : `<div class="tip-item"><div class="tip-row"><span class="tip-row__msg">${esc(tr("caller.waitingSlot", "Waiting for slot…"))}</span></div></div>`;
+  sections.push(`<div class="tip-sec"><div class="tip-sec__head"><span class="tip-sec__title">${esc(tr("caller.queue", "Queue"))}</span><span class="tip-sec__count">${esc(count)}</span></div>${rowsHtml}</div>`);
+  return sections.join("");
+}
+function renderActiveCardHtml(live) {
+  if (!live || !live.caller) return "";
+  const title = live.state === "reading"
+    ? tr("caller.reading", "Reading")
+    : tr("caller.generating", "Generating");
+  const elapsed = live.elapsed_s != null ? `${fmt(live.elapsed_s, 1)}s` : "";
+  return `<div class="tip-sec"><div class="tip-sec__head"><span class="tip-sec__title"><span class="caller-dot" style="background:var(--st-accent)"></span>${esc(title)}</span>${elapsed ? `<span class="tip-sec__meta">${esc(elapsed)}</span>` : ""}</div>${renderTaskRowHtml(live.caller, {live: true, expandKey: "live:run"})}</div>`;
+}
+function renderLastDoneCardHtml(last) {
+  if (!last || !last.caller) return "";
+  const meta = [last.output_tokens != null ? `${fmt(last.output_tokens)} tok` : "", last.duration_s != null ? `${fmt(last.duration_s, 1)}s` : ""].filter(Boolean).join(" · ");
+  return `<div class="tip-sec"><div class="tip-sec__head"><span class="tip-sec__title">${esc(tr("caller.lastCompleted", "Last completed"))}</span>${meta ? `<span class="tip-sec__meta">${esc(meta)}</span>` : ""}</div>${renderTaskRowHtml(last.caller, {expandKey: "live:last"})}</div>`;
+}
+function callerSub(c) {
+  if (!c) return "";
+  const title = c.label || c.topic || c.hint || "";
+  if (c.cwd && title) return `${c.cwd} · ${title}`;
+  if (title) return title;
+  if (c.cwd) return c.cwd;
+  if (c.transport === "lan" && c.ip) return c.ip;
+  if (c.transport === "strata-web") return tr("caller.sameOrigin", "same-origin");
+  if (c.pid) return `PID ${c.pid}`;
+  return "";
+}
+function renderCallerCardHtml(c) {
+  if (!c) return "";
+  const name = callerDisplayName(c) || tr("caller.unknown", "Unknown");
+  const key = callerKeyOf(c) || name;
+  const localLabel = tr("caller.local", "local");
+  const lanLabel = tr("caller.lan", "LAN");
+  const rows = [];
+  if (c.cwd) rows.push([tr("caller.cwd", "Workspace"), c.cwd, true]);
+  if (c.topic) rows.push([tr("caller.topic", "Topic"), `"${c.topic}"`, false]);
+  if (c.hint && c.hint !== c.topic) rows.push([tr("caller.latest", "Latest"), `"${c.hint}"`, false]);
+  if (c.thread) rows.push([tr("caller.thread", "Thread"), `${c.thread}${c.thread_source ? ` (${c.thread_source})` : ""}`, true]);
+  if (c.transport === "lan") rows.push([tr("caller.source", "Source"), `${lanLabel} ${c.ip || ""}`.trim(), true]);
+  else if (c.transport === "strata-web") rows.push([tr("caller.source", "Source"), tr("caller.webUi", "Strata Web UI (same-origin)"), false]);
+  else if (c.pid) rows.push([tr("caller.source", "Source"), `${localLabel} ${c.ip || "127.0.0.1"} · ${c.proc || "process"} (PID ${c.pid})`, true]);
+  else if (c.ip) rows.push([tr("caller.source", "Source"), `${c.transport || localLabel} ${c.ip}`, true]);
+  if (c.parent) rows.push([tr("caller.parent", "Parent"), c.parent, true]);
+  if (c.dialect) rows.push([tr("caller.endpoint", "Endpoint"), `POST ${c.dialect}`, true]);
+  if (c.shape) rows.push([tr("caller.shape", "Shape"), c.shape, true]);
+  if (c.ua) rows.push([tr("caller.ua", "User-Agent"), c.ua, true]);
+  const head = `<div class="tip-head"><span class="caller-dot" style="background:${callerColor(key)}"></span><span>${esc(name)}</span>${c.thread ? `<span class="caller-thread">${esc(c.thread)}</span>` : ""}</div>`;
+  const grid = `<div class="tip-kv">${rows.map(([k, v, mono]) => `<span class="tip-kv__k">${esc(k)}</span><span class="tip-kv__v${mono ? " tip-kv__v--mono" : ""}">${esc(v)}</span>`).join("")}</div>`;
+  return head + grid;
+}
+function renderCallerCell(c, reqId) {
+  if (!c || !c.client) return `<span class="muted">–</span>`;
+  const name = callerDisplayName(c);
+  const key = callerKeyOf(c);
+  const label = c.thread ? `${name} ${c.thread}` : name;
+  const active = callerFilter && callerFilter.key === key ? " caller-pill--active" : "";
+  const sub = callerSub(c);
+  const cardKey = `req:${reqId || key}`;
+  reqCallers.set(cardKey, c);
+  return `<div class="caller-cell"><button type="button" class="caller-pill${active}" data-caller-key="${esc(key)}" data-caller-label="${esc(label)}" data-caller-card="${esc(cardKey)}"><span class="caller-dot" style="background:${callerColor(key)}"></span><span>${esc(name)}</span>${c.thread ? `<span class="caller-thread">${esc(c.thread)}</span>` : ""}</button>${sub ? `<span class="caller-cell__sub" data-caller-card="${esc(cardKey)}">${esc(sub)}</span>` : ""}</div>`;
+}
+$("req-body").addEventListener("click", (e) => {
+  const btn = e.target.closest && e.target.closest("[data-caller-key]");
+  if (!btn) return;
+  const key = btn.dataset.callerKey;
+  callerFilter = (callerFilter && callerFilter.key === key) ? null : {key, label: btn.dataset.callerLabel || key};
+  if (lastMetrics) render(lastMetrics);
+});
+$("req-body").addEventListener("focusin", (e) => {
+  if (tipPinned) return;
+  const el = e.target.closest && e.target.closest("[data-caller-card]");
+  if (tipHasContent(el)) showTip(el, false);
+});
+$("req-body").addEventListener("focusout", (e) => {
+  if (tipPinned) return;
+  if (e.relatedTarget && (e.relatedTarget === tipBox || tipBox.contains(e.relatedTarget))) return;
+  scheduleHideTip(120);
+});
+$("req-filter").addEventListener("click", (e) => {
+  if (e.target.closest && e.target.closest("#req-filter-clear")) {
+    callerFilter = null;
+    if (lastMetrics) render(lastMetrics);
+  }
+});
 
 function facts(el, rows) {
   const key = JSON.stringify(rows);
@@ -1264,18 +1705,30 @@ $("cfg-save").addEventListener("click", async () => {
 // ------------------------------------------------------------------ Markdown (escaped first, then formatted)
 // Treat code, escapes and HTTP(S) links as opaque while formatting text and splitting table cells.
 // Slot delimiters cannot come from the answer, and no slot can become part of a URL.
-function inline(s, row = false) {
+function referenceKey(label) { return label.trim().replace(/\s+/g, " ").toLowerCase(); }
+function inline(s, row = false, refs) {
   if (!row && !/[`*_\[~\\\0]/.test(s)) return esc(s);
   const slots = [];
   const keep = html => "\0" + (slots.push(html) - 1) + "\0";
+  const link = (url, label) => keep('<a href="' + esc(url) + '" target="_blank" rel="noopener noreferrer">' + inline(label) + '</a>');
   s = s.replace(/\0/g, "\uFFFD").replace(
-    /\\([`*_~|\\])|``((?:[^`]|`(?!`))+)``|`([^`]+)`|\[([^[\]]+)\]\((https?:\/\/(?:[^\s"'<>`\\()]|\([^\s"'<>`\\()]*\))+)\)/g,
+    /\\([`*_~|\\[\]])|``((?:[^`]|`(?!`))+)``|`([^`]+)`|\[([^\[\]]+)\]\((https?:\/\/(?:[^\s"'<>`\\()]|\([^\s"'<>`\\()]*\))+)\)/g,
     (raw, escaped, wide, code, label, url) => {
       if (escaped) return keep(esc(escaped));
       if (!url) return keep('<code class="inline">' + esc(wide || code) + '</code>');
-      if (url.includes("STRATAMATHPLACEHOLDER")) return raw;
-      return keep('<a href="' + esc(url) + '" target="_blank" rel="noopener noreferrer">' + inline(label) + '</a>');
+      return url.includes("STRATAMATHPLACEHOLDER") ? raw : link(url, label);
     });
+  if (refs?.size) s = s.replace(/\[([^\[\]\0]+)\](?!\()(?:\[([^\[\]\0]*)\])?/g, (raw, title, id) => {
+    const ref = refs.get(referenceKey(id || title));
+    if (!ref) return raw;
+    if (ref.url) {
+      ref.used = true;
+      return link(ref.url, id === undefined ? raw : title);
+    }
+    if (id !== undefined) return raw;
+    const name = esc(tr("note.visit", "Footnote {n}", {n: ref.label}));
+    return keep(`<sup><a data-note-link id="${ref.note}-ref-${++ref.count}" href="#${ref.note}" aria-label="${name}">${esc(ref.label)}</a></sup>`);
+  });
   const format = part => {
     let html = esc(part);
     if (/[*_~]/.test(html)) html = html
@@ -1310,26 +1763,41 @@ function fillPreview(fr, scripts, blank) {
   }
 }
 function refreshPreviews() { for (const fr of document.querySelectorAll("iframe[data-opened]")) fillPreview(fr, fr.dataset.scripts === "1"); }
-function codeBlock(lang, code, complete) {
+function codeBlock(lang, code, complete, streaming) {
   const ok = complete && StrataPreview.canPreview(lang || "", code);
   const kind = ok ? StrataPreview.kindOf(lang) : null;
   const label = kind === "svg" ? tr("preview.showSvg", "Preview the picture") : tr("preview.showPage", "Preview the page");
-  const head = `<div class="st-code__head"><span>${esc(lang || tr("code.label", "code"))}</span><span class="st-code__btns">` +
+  const copy = complete ? tr("code.copy", "Copy code") : streaming ? tr("code.copySoFar", "Copy code so far") : tr("code.copyPartial", "Copy partial code");
+  const status = complete ? "" : streaming ? tr("code.writing", "Writing…") : tr("code.partial", "Partial");
+  const head = `<div class="st-code__head"><span>${esc(lang || tr("code.label", "code"))}</span>` +
+    (status ? `<span class="st-code__status">${esc(status)}</span>` : "") + '<span class="st-code__btns">' +
     (kind === "page" ? `<button class="st-btn st-btn--icon" data-preview-scripts aria-label="${esc(tr("preview.runScripts", "Run scripts"))}" aria-pressed="false" title="${esc(tr("preview.runScripts", "Run scripts"))}">${icon("warning")}</button>` : "") +
     (ok ? `<button class="st-btn st-btn--icon" data-preview-toggle data-preview-label="${esc(label)}" aria-label="${esc(label)}" title="${esc(label)}" aria-pressed="false">${icon("image")}</button>` : "") +
-    `<button class="st-btn st-btn--icon" data-code-copy aria-label="${esc(tr("code.copy", "Copy code"))}">${icon("copy")}</button></span></div>`;
+    `<button class="st-btn st-btn--icon" data-code-copy aria-label="${esc(copy)}" title="${esc(copy)}">${icon("copy")}</button></span></div>`;
   const prev = ok ? `<div class="st-code__preview"><iframe sandbox="" title="${esc(kind === "svg" ? tr("preview.titleSvg", "Picture preview") : tr("preview.titlePage", "Page preview"))}" data-lang="${esc(lang)}"></iframe></div>` : "";
   return `<div class="st-code">${head}<pre tabindex="0"><code>${esc(code)}</code></pre>${prev}</div>`;
 }
-function blocks(text, depth = 0) {
+// Index only explicit top-level definitions. Use the same block boundaries for the
+// index and the output so that a snippet cannot define a link for the prose.
+function definition(line) {
+  const match = line.match(/^ {0,3}\[([^\[\]]{1,999})\]:[ \t]+(\S.*)$/);
+  if (!match || !match[1].trim() || match[1].includes("STRATAMATHPLACEHOLDER")) return;
+  const label = match[1], body = match[2].trimEnd();
+  if (label.startsWith("^") && label.length > 1) return {label: label.slice(1), body};
+  if (!/^https?:\/\/[^\s"'<>`\\\x00-\x1f]+$/i.test(body) || body.includes("STRATAMATHPLACEHOLDER")) return;
+  try { new URL(body); } catch { return; }
+  return {label, url: body};
+}
+function blocks(text, ctx, depth = 0) {
+  const format = (s, row) => ctx.collect ? (row ? inline(s, true) : "") : inline(s, row, ctx.refs);
   const out = [], lines = text.split("\n");
-  let para = [];
+  let para = [], ones = 0;  // ones: the number shown for the last list item, when every item so far says "1." with a blank line between
   function flush() {
     if (para.length) out.push("<p>" + para.join("<br>") + "</p>");
     para = [];
   }
   // Limit nesting work even on an unfinished or unusually deeply indented reply.
-  const nested = body => depth < 8 ? blocks(body.join("\n"), depth + 1) : body.map(line => inline(line)).join("<br>");
+  const nested = body => ctx.collect ? "" : depth < 8 ? blocks(body.join("\n"), ctx, depth + 1) : body.map(line => format(line)).join("<br>");
   const rule = /^ {0,3}([*_-])(?:[ \t]*\1){2,}[ \t]*$/;
   const item = /^([ \t]*)(?:[-*+]|(\d{1,9})[.)])[ \t]+(.*)$/;
   const quote = /^ {0,3}> ?/;
@@ -1337,6 +1805,8 @@ function blocks(text, depth = 0) {
     const line = lines[i];
     let m;
     if (!line.trim()) { flush(); continue; }
+    const previous = ones;
+    ones = 0;
 
     // Only the same marker, at least as wide as the opener, can finish a code block.
     if ((m = line.match(/^( {0,3})(`{3,}|~{3,})(.*)$/)) && i + 1 < lines.length &&
@@ -1348,13 +1818,22 @@ function blocks(text, depth = 0) {
         if (close && close[1][0] === marker[0] && close[1].length >= marker.length) break;
         code.push(indent ? part.slice(Math.min(indent, part.match(/^ */)[0].length)) : part);
       }
-      out.push(codeBlock(m[3].trim(), code.join("\n"), i < lines.length));
+      if (!ctx.collect) out.push(codeBlock(m[3].trim(), code.join("\n"), i < lines.length, ctx.streaming));
+      continue;
+    }
+    if (!depth && ctx.refs && line.includes("]:") && (m = definition(line))) {
+      flush();
+      const key = referenceKey(m.body ? "^" + m.label : m.label);
+      if (ctx.collect && !ctx.refs.has(key)) {
+        if (m.body) { m.note = `answer-${ctx.index}-note-${ctx.refs.size}`; m.count = 0; }
+        ctx.refs.set(key, m);
+      }
       continue;
     }
     if ((m = line.match(/^ {0,3}(#{1,6})[ \t]+(.*)$/))) {
       flush();
       const tag = m[1].length <= 2 ? "h3" : "h4";
-      out.push("<" + tag + ">" + inline(m[2].replace(/[ \t]+#+[ \t]*$/, "")) + "</" + tag + ">");
+      out.push("<" + tag + ">" + format(m[2].replace(/[ \t]+#+[ \t]*$/, "")) + "</" + tag + ">");
       continue;
     }
     if (rule.test(line)) {
@@ -1376,31 +1855,47 @@ function blocks(text, depth = 0) {
         const tableRow = (cells, tag) => "<tr>" + cells.map((cell, j) =>
           "<" + tag + (tag === "th" ? ' scope="col"' : "") + (align[j] ? ' style="text-align:' + align[j] + '"' : "") +
           ">" + cell + "</" + tag + ">").join("") + "</tr>";
-        out.push('<table tabindex="0"><thead>', tableRow(head, "th"), "</thead><tbody>");
+        out.push('<table tabindex="0"><thead>', tableRow(ctx.refs?.size ? format(line, true) : head, "th"), "</thead><tbody>");
         i++;
-        while (i + 1 < lines.length && lines[i + 1].includes("|")) out.push(tableRow(inline(lines[++i], true), "td"));
+        while (i + 1 < lines.length && lines[i + 1].includes("|")) out.push(tableRow(format(lines[++i], true), "td"));
         out.push("</tbody></table>");
         continue;
       }
     }
     if ((m = line.match(item))) {
       flush();
-      const indent = m[1].length, start = m[2] == null ? null : Number(m[2]);
+      const indent = m[1].length, one = /^[ \t]*1\./.test(line), start = m[2] == null ? null : one ? previous + 1 : Number(m[2]);
       const tag = start == null ? "ul" : "ol";
       out.push("<" + tag + (start != null && start !== 1 ? ' start="' + start + '"' : "") + ">");
-      for (;;) {
-        out.push("<li>", inline(m[3]));
+      for (let first = true; ; first = false) {
+        const leadingTilde = /^~{3,}.*$/.test(m[3]);
         // A blank line inside an indented snippet belongs to the item when its next line does.
-        const body = [], padding = m[0].length - m[3].length;
+        const body = leadingTilde ? [m[3]] : [], padding = m[0].length - m[3].length;
         for (let next = i + 1; next < lines.length; next++) {
           const offset = lines[next].search(/\S/);
           if (offset < 0) continue;
           if (offset <= indent) break;
-          while (i + 1 < next) { body.push(""); i++; }
+          while (i + 1 < next) body.push(lines[++i].slice(padding));
           body.push(lines[++i].slice(Math.min(offset, padding)));
         }
+        // Preserve the last newline of a still-streaming indented snippet.
+        if (body.length && i + 1 < lines.length && !lines[i + 1].trim()) {
+          let end = i + 1;
+          while (end < lines.length && !lines[end].trim()) end++;
+          if (end === lines.length) while (i + 1 < end) body.push(lines[++i].slice(padding));
+        }
+        // "1. Install: ```bash": a code block that starts on the item's own line and is closed inside the item (#11203).
+        const fence = !leadingTilde && m[3].match(/^(|.*[:：][*_]*[ \t]*)(```[^`\s]*)[ \t]*$/);
+        const close = fence && body.find(part => /^ {0,3}```/.test(part));
+        const boxed = Boolean(close && close.trim() === "```");
+        const streamingLeadingFence = Boolean(!boxed && !leadingTilde && ctx.streaming && /^`{3,}[^`]*$/.test(m[3]) && body.length);
+        if (boxed) body.unshift(" ".repeat(close.indexOf("`")) + fence[2]);
+        else if (streamingLeadingFence) body.unshift(m[3]);
+        out.push("<li>");
+        if (!leadingTilde && !streamingLeadingFence) out.push(format(boxed ? fence[1] : m[3]));
         if (body.length) out.push(nested(body));
         out.push("</li>");
+        ones = one && first ? start : 0;
         m = i + 1 < lines.length && lines[i + 1].match(item);
         if (!m || rule.test(lines[i + 1]) || m[1].length !== indent || (m[2] == null) !== (start == null)) break;
         i++;
@@ -1408,13 +1903,35 @@ function blocks(text, depth = 0) {
       out.push("</" + tag + ">");
       continue;
     }
-    para.push(inline(line));
+    para.push(format(line));
   }
   flush();
   return out.join("");
 }
-function markdown(text) {
-  return blocks(text.replace(/\r\n?/g, "\n"));
+function renderMarkdown(source, render, streaming = false, index = 0) {
+  const ctx = {streaming, index};
+  if (/^ {0,3}\[[^\[\]\n]+\]:[ \t]/m.test(source)) {
+    ctx.refs = new Map();
+    ctx.collect = true;
+    render(ctx);
+    ctx.collect = false;
+  }
+  let html = render(ctx);
+  if (ctx.refs) for (const ref of ctx.refs.values()) {
+    if (ref.url) {
+      // Keep standalone source lists readable even if no inline citation used them.
+      if (!ref.used) html += `<p>[${esc(ref.label)}]: <a href="${esc(ref.url)}" target="_blank" rel="noopener noreferrer">${esc(ref.url)}</a></p>`;
+      continue;
+    }
+    const back = esc(tr("note.return", "Back to reference {n}", {n: ref.label}));
+    const link = ref.count ? ` <a data-note-link href="#${ref.note}-ref-1" aria-label="${back}">↩</a>` : "";
+    html += `<p class="answer-note" tabindex="-1" id="${ref.note}">${esc(ref.label)}. ${inline(ref.body)}${link}</p>`;
+  }
+  return html;
+}
+function markdown(text, ctx) {
+  const normalized = text.replace(/\r\n?/g, "\n");
+  return ctx ? blocks(normalized, ctx) : renderMarkdown(normalized, options => blocks(normalized, options));
 }
 
 // ------------------------------------------------------------------ Chat
@@ -1429,7 +1946,15 @@ function samplingUntouched(s) {
   const t = +s.temperature;
   return t === DEFAULTS.temperature && +s.top_p === DEFAULTS.top_p && +s.top_k === DEFAULTS.top_k;
 }
-let settings = {...DEFAULTS, ...store.get("sampling", {})};
+const rawSampling = store.get("sampling", {});
+const savedSampling = rawSampling && typeof rawSampling === "object" && !Array.isArray(rawSampling) ? rawSampling : {};
+const legacyThinking = savedThinking(savedSampling.thinking);
+let settings = {
+  ...DEFAULTS, ...savedSampling,
+  // An absent value stays absent on Muse Apply. Inkling defaults to low and Qwen to high, even in the same tab.
+  thinking: legacyThinking,
+  museThinking: thinkingRadioValue(savedThinking(savedSampling.museThinking) || legacyThinking, "muse"),
+};
 // Only unversioned settings can contain the old automatic 0.6 default.
 if (!settings.samplingVersion && +settings.temperature === OLD_DEFAULT_TEMPERATURE &&
     samplingUntouched({...settings, temperature:DEFAULTS.temperature})) settings.temperature = DEFAULTS.temperature;
@@ -1451,7 +1976,8 @@ function msgEl(m, i) {
         const c = document.createElement("span");
         c.className = "chip";
         c.innerHTML = icon("attach", "st-icon st-icon--sm");
-        c.append(node("span", "chip-name", f.name));
+        c.append(node("bdi", "chip-name", f.name));
+        if (typeof f.text !== "string") c.append(node("small", "name-only", tr("file.nameOnly", "Name only")));
         c.title = f.name;
         wrap.appendChild(c);
       }
@@ -1474,6 +2000,7 @@ function msgEl(m, i) {
     const meta = document.createElement("div");
     meta.className = "st-msg__meta";
     meta.textContent = `${m.imageTask ? tr("image.create", "Create image") : tr("chat.you", "You")} · ${timeStr(m.time)}`;
+    if (m.unconfirmed) meta.textContent += " · " + tr("chat.unconfirmed", "Interrupted · delivery unknown");
     el.appendChild(meta);
   } else if (m.imageTask) {
     renderImageResult(el, m, messages[i-1]?.text || "");
@@ -1495,6 +2022,7 @@ function msgEl(m, i) {
 // the result as the model read it.  Its body is built only while open: a result can be 20,000 characters.
 const TOOL_STATE = {writing: ["st-badge--reading", () => tr("tool.writing", "Writing")], running: ["st-badge--generating", () => tr("tool.running", "Running")],
                     done: ["", () => tr("tool.done", "Done")], error: ["st-badge--error", () => tr("tool.error", "Error")],
+                    unknown: ["st-badge--queued", () => tr("tool.unknown", "Outcome unknown")],
                     skipped: ["st-badge--queued", () => tr("tool.skipped", "Not run")]};
 function toolHtml(t, k) {
   const [cls, labelOf] = TOOL_STATE[t.state] || ["", () => t.state];
@@ -1553,19 +2081,20 @@ function hydrateToolImages(root) {
 }
 // the answer's text with the tool blocks where the model called them
 // math (opt-in, serve/web/math.js): formulas become placeholders before the Markdown runs and are drawn after it
-function answerMarkdown(text) {
-  return settings.math ? StrataMath.markdown(text, markdown) : markdown(text);
-}
-function answerHtml(m) {
-  if (!m.tools || !m.tools.length) return answerMarkdown(m.text || "");
-  let html = "", pos = 0;
-  m.tools.forEach((t, k) => {
-    const at = Math.min(Math.max(t.at || 0, pos), m.text.length);
-    if (at > pos) html += answerMarkdown(m.text.slice(pos, at));
-    pos = at;
-    html += toolHtml(t, k) + toolImages(t);
-  });
-  return html + answerMarkdown(m.text.slice(pos));
+function answerHtml(m, streaming = false, index = 0) {
+  const text = m.text || "";
+  return renderMarkdown(text, ctx => {
+    const format = part => markdown(part, ctx);
+    const answerMarkdown = part => settings.math && !ctx.collect ? StrataMath.markdown(part, format) : format(part);
+    let html = "", pos = 0;
+    m.tools?.forEach((t, k) => {
+      const at = Math.min(Math.max(t.at || 0, pos), text.length);
+      if (at > pos) html += answerMarkdown(text.slice(pos, at));
+      pos = at;
+      if (!ctx.collect) html += toolHtml(t, k) + toolImages(t);
+    });
+    return html + answerMarkdown(text.slice(pos));
+  }, streaming, index);
 }
 // a tool event from the stream (the `strata_mcp` field of a chunk)
 function onTool(m, x) {
@@ -1586,18 +2115,43 @@ function paintAnswer(bubble, html) {
   if (!bubble.childNodes.length) { bubble.innerHTML = html; return; }
   const template = document.createElement("template");
   template.innerHTML = html;
+  patchAnswerChildren(bubble, template.content);
+}
+function patchAnswerChildren(bubble, content) {
   let previous = bubble.firstChild;
-  for (const next of Array.from(template.content.childNodes)) {
+  for (const next of Array.from(content.childNodes)) {
     if (!previous) { bubble.append(next); continue; }
     const current = previous;
     previous = current.nextSibling;
     if (current.isEqualNode(next)) continue;
+    // Keep the return destination selected by the reader across later chunks.
+    if (current.matches?.(".answer-note a[data-note-link]") && next.matches?.(".answer-note a[data-note-link]") &&
+        current.getAttribute("aria-label") === next.getAttribute("aria-label")) continue;
     if (current.classList?.contains("tool-image") && next.classList?.contains("tool-image") &&
         current.querySelector("img")?.dataset.toolImage === next.querySelector("img")?.dataset.toolImage) continue;
-    if (current.classList?.contains("st-code") && next.classList?.contains("st-code") &&
-        current.querySelector("pre").textContent === next.querySelector("pre").textContent &&
-        current.querySelector("iframe")?.dataset.lang === next.querySelector("iframe")?.dataset.lang &&
-        current.querySelector(".st-code__head span").textContent === next.querySelector(".st-code__head span").textContent) continue;
+    if (current.tagName === next.tagName && current.matches?.("ol, ul, li, blockquote, p, h3, h4") &&
+        current.id === next.id && current.className === next.className && current.start === next.start &&
+        (current.childElementCount || next.childElementCount)) {
+      patchAnswerChildren(current, next);
+      continue;
+    }
+    if (current.classList?.contains("st-code") && next.classList?.contains("st-code")) {
+      const copy = current.querySelector("[data-code-copy]");
+      if (current.querySelector("iframe")?.dataset.lang === next.querySelector("iframe")?.dataset.lang &&
+          current.querySelector(".st-code__head span").textContent === next.querySelector(".st-code__head span").textContent &&
+          copy.getAttribute("aria-label") === next.querySelector("[data-code-copy]").getAttribute("aria-label")) {
+        const code = current.querySelector("pre code"), source = next.querySelector("pre code").textContent;
+        if (code.textContent === source) continue;
+        if (current.querySelector(".st-code__status")) {
+          code.textContent = source;
+          continue;
+        }
+      }
+      const focused = document.activeElement === copy;
+      current.replaceWith(next);
+      if (focused) next.querySelector("[data-code-copy]").focus({preventScroll: true});
+      continue;
+    }
     if (current.tagName === next.tagName && current.childNodes.length === 1 && next.childNodes.length === 1 &&
         current.firstChild.nodeType === 3 && next.firstChild.nodeType === 3 &&
         current.attributes.length === 0 && next.attributes.length === 0 &&
@@ -1612,7 +2166,7 @@ function updateAssistant(el, m, streaming) {
   const det = el.querySelector("details.think");
   if (m.reasoning) {
     det.hidden = false;
-    const thinkingNow = streaming && !m.text && !m.fromThinking;   // finishing a stopped reply thinks no further (#5508)
+    const thinkingNow = streaming && busy?.msg === m && busy.thinking && !m.fromThinking;   // finishing a stopped reply thinks no further (#5508)
     el.querySelector(".think-title").textContent = thinkingNow ? tr("think.now", "Thinking…") :
       m.thinkSecs != null ? tr("think.for", "Thought for {s} s", {s: fmt(m.thinkSecs, 1)}) : tr("think.done", "Thoughts");
     // open while it streams (if wanted), closed once the answer starts - unless the user toggled it themselves
@@ -1635,7 +2189,7 @@ function updateAssistant(el, m, streaming) {
       bubble.append(status);
     }
   } else {
-    paintAnswer(bubble, answerHtml(m));
+    paintAnswer(bubble, answerHtml(m, streaming, +el.dataset.i));
     if (m.error) {
       const error = node("div", "msg-error", m.error);
       error.setAttribute("role", "alert");
@@ -1644,7 +2198,7 @@ function updateAssistant(el, m, streaming) {
     hydrateToolImages(bubble);
     if (!streaming && settings.math) StrataMath.hydrate(bubble);
   }
-  bubble.classList.toggle("cursor", streaming && !!m.text);
+  bubble.classList.toggle("cursor", streaming && !!m.text && !busy?.thinking);
   el.querySelector(".meta-text").textContent = m.meta || (streaming ? "" : m.stopped ? tr("chat.stopped", "Stopped") : "");
   el.querySelector("[data-msg-copy]").hidden = streaming || !m.text;
   const finish = el.querySelector("[data-msg-finish]");
@@ -1663,6 +2217,7 @@ function renderChat() {
   renderSidebar();
   renderParent();
   renderUndoBar();
+  renderFileNotice();
   scrollDown(true);
 }
 // Follow the answer while the reader has not left (#4014). Asking "am I within 120 px of the bottom?" on every frame pulled
@@ -1700,6 +2255,18 @@ $("jump-latest").onclick = () => { scrollDown(true); $("chat-scroll").focus({pre
 })();
 
 $("chat").addEventListener("click", (e) => {
+  const note = e.target.closest("[data-note-link]");
+  if (note) {
+    e.preventDefault();
+    const target = document.getElementById(note.hash.slice(1));
+    if (!target || !note.closest(".st-bubble").contains(target)) return;
+    if (note.id) target.querySelector("[data-note-link]").setAttribute("href", "#" + note.id);
+    stickToBottom = false;
+    lastReaderInput = Date.now();
+    target.focus({preventScroll: true});
+    target.scrollIntoView({block: "nearest"});
+    return;
+  }
   const cc = e.target.closest("[data-code-copy]");
   if (cc) { copyText(cc.closest(".st-code").querySelector("pre").textContent, cc); return; }
   // an svg/html block: flip between its code and its sandboxed preview. Closing the preview also turns scripts off.
@@ -1751,11 +2318,12 @@ $("chat").addEventListener("toggle", (e) => {
 // tool-free replies from this in-memory session to the same model and effort.
 const qwen4CacheReplies = new WeakMap();
 function qwen4CacheKey(family, model, effort) {
-  return family === "qwen4" && model && ["low", "high", "xhigh"].includes(effort) ? JSON.stringify([model, effort]) : "";
+  const norm = effort === "medium" ? "high" : effort === "max" ? "xhigh" : effort;
+  return family === "qwen4" && model && ["low", "high", "xhigh"].includes(norm) ? JSON.stringify([model, norm]) : "";
 }
 function canReplayQwen4Reply(m) {
   const prev = qwen4CacheReplies.get(m);
-  const key = qwen4CacheKey(health && health.family, health && health.model, thinkingForFamily(settings.thinking));
+  const key = qwen4CacheKey(health && health.family, health && health.model, effortForFamily(settings));
   return !!prev && !!key && prev.key === key && prev.text === m.text && prev.reasoning === m.reasoning &&
          !m.stopped && !m.interrupted && !m.error && !m.fromThinking && !(m.tools || []).length;
 }
@@ -1818,8 +2386,8 @@ function setBusy(on) {
   $("stop-btn").hidden = !on;
   $("stop-btn").querySelector("span").textContent = busy?.image ? tr("image.stop", "Stop waiting") : tr("composer.stop", "Stop");
   syncSend();
-  $("input").disabled = !!panel;
-  $("attach-btn").disabled = !!panel || imageMode;
+  $("input").disabled = chatsLoading || !!panel;
+  $("attach-btn").disabled = chatsLoading || !!panel || imageMode;
   $("composer-hint").textContent = panel ? tr("composer.finishOpen", "Save or cancel what is open above to continue")
                                          : on ? busyHint() : tr("composer.newline", "Shift+Enter: new line");
   for (const b of $("chat").querySelectorAll("[data-msg-finish]:not([hidden])")) {
@@ -1840,6 +2408,7 @@ function park(p, own) {
   if (pending) { toast("warn", tr("pending.one", "A message is already waiting"), tr("pending.oneText", "Take it back or wait until it is sent.")); return; }
   pending = {...p, mode: settings.whileBusy};
   if (own) { attachments = []; renderAttachments(); $("input").value = ""; autosize(); }
+  saveDraft();
   if (pending.mode === "interject") requestCut();
   setBusy(!!busy);
 }
@@ -1862,48 +2431,71 @@ function renderPending() {
     el.querySelector("[data-pending-back]").onclick = releasePending;
     $("composer-notices").prepend(el);
   }
-  const quote = (pending.text || (pending.files[0] || pending.images[0] || {}).name || "").replace(/\s+/g, " ").slice(0, 70);
+  const file = (pending.files[0] || pending.images[0])?.name;
+  const quote = (pending.text || file || "").replace(/\s+/g, " ").slice(0, 70);
   const text = !busy || pending.mode === "manual" ? tr("pending.ready", "Not sent yet: “{text}”", {text: quote})
     : pending.mode === "queue" ? tr("pending.queued", "Sends when this answer is done: “{text}”", {text: quote})
     : busy.cutAfterTool ? tr("pending.afterTool", "Waiting for the tool to finish, then sending: “{text}”", {text: quote})
     : tr("pending.cutting", "Stopping the answer, then sending: “{text}”", {text: quote});
-  el.querySelector(".pending__text").textContent = text;
+  // Previously rejected uploads can sit in front of an independent waiting draft.
+  let extra = 0;
+  for (let next = pending.next; next; next = next.next) extra++;
+  const summary = pending.text && file ? text + " · " + file : text;
+  el.querySelector(".pending__text").textContent = extra ? summary + " · +" + extra : summary;
   const now = el.querySelector("[data-pending-now]");
   now.textContent = busy ? tr("pending.sendNow", "Send now") : tr("pending.send", "Send");
   now.hidden = !!busy && pending.mode === "interject";            // already on its way
-  el.querySelector("[data-pending-back]").textContent = tr("pending.takeBack", "Take back");
+  updatePendingAction();
+}
+function updatePendingAction() {
+  const back = $("pending")?.querySelector("[data-pending-back]");
+  if (!back) return;
+  const label = $("input").value || attachments.length ? tr("pending.swap", "Swap") : tr("pending.takeBack", "Take back");
+  if (back.textContent !== label) back.textContent = label;
+  back.disabled = readingFiles() || hasFileIssue() || chatsLoading;
 }
 function pendingNow() {
-  if (!pending) return;
+  if (!pending || chatsLoading || busy?.settling) return;
   if (busy) { pending.mode = "interject"; requestCut(); setBusy(true); return; }
-  const p = pending;
-  pending = null;
-  setBusy(false);
-  send(p);
+  // Keep the draft until send accepts it. A rejected follow-up must never ride on a later reply.
+  pending.mode = "manual";
+  send(pending);
 }
-// the waiting message goes back into the message box (a chat switch or a new chat must not lose it)
-function releasePending() {
+// A switch or a settings change cancels automatic delivery. Restored work stays separate until the user chooses what to do.
+function suspendPending() {
   if (!pending) return;
+  if (!pending.restored && !$("input").value && !attachments.length && !imageMode && !hasFileIssue()) return releasePending();
+  if (busy) busy.cutAfterTool = false;
+  pending.mode = "manual";
+  renderPending();
+}
+function releasePending() {
+  if (!pending || readingFiles() || hasFileIssue()) return;
   if (busy) busy.cutAfterTool = false;
   const p = pending;
-  pending = null;
+  // Exchange two independent payloads. Taking one back must never append a
+  // private file or a second prompt to the message already in the editor.
+  pending = $("input").value || attachments.length
+    ? {...composerPayload(), text:$("input").value, mode:"manual", restored:true, next:p.next}
+    : p.next ?? null;
   returnToComposer(p);
+  saveDraft();
   setBusy(!!busy);
 }
+function composerPayload() {
+  return {text:$("input").value.trim(), images:attachments.filter(a => a.kind !== "file"),
+    files:attachments.filter(a => a.kind === "file")};
+}
 function returnToComposer(p) {
-  if (!$("input").value.trim()) $("input").value = p.text;
-  else $("input").value = `${p.text}\n\n${$("input").value}`;
-  attachments.unshift(...p.images, ...p.files);
+  $("input").value = p.text;
+  attachments = [...p.images, ...p.files];
   renderAttachments(); autosize();
 }
 // after an answer: an interrupted one sends an interjection, a finished one sends a queued message
 function settlePending(cut, finished) {
   if (!pending) return;
   if ((pending.mode === "interject" && cut) || (pending.mode === "queue" && finished)) {
-    const p = pending;
-    pending = null;
-    setBusy(false);
-    send(p);
+    pendingNow();
   } else {
     // A stopped or interrupted turn must never release its queue after an unrelated future reply.
     pending.mode = "manual";
@@ -1915,43 +2507,49 @@ function settlePending(cut, finished) {
 const readingFiles = () => attachments.some(a => a.reading);
 function syncSend() {
   const reading = readingFiles();
+  if (pending) updatePendingAction();
   $("composer").setAttribute("aria-busy", String(reading));
-  $("image-mode").disabled = chatsLoading || !!panel || !!pending || !!busy || !!attachments.length;
-  $("send-btn").disabled = chatsLoading || (imageMode && !health.image_generation) || reading || !!panel || (!!busy && (busy.image || !parksWhileBusy())) ||
+  $("image-mode").disabled = chatsLoading || hasFileIssue() || !!panel || !!pending || !!busy || !!attachments.length;
+  $("send-btn").disabled = health === unknownModel || chatsLoading || !!busy?.settling || hasFileIssue() || (imageMode && !health.image_generation) || reading || !!panel || (!!busy && (busy.image || !!pending || !parksWhileBusy())) ||
     (!$("input").value.trim() && !attachments.length);
+  syncFileAction();
 }
 async function send(payload) {
-  if (chatsLoading || busy?.image || (!payload && readingFiles())) return;
+  if (health === unknownModel) {
+    if (payload) returnToComposer(payload);
+    return;
+  }
+  if (chatsLoading || busy?.image || (!payload && (readingFiles() || hasFileIssue())) || busy?.settling) return;
   if (!payload && imageMode) return generateImage();
   const own = !payload;
-  const p = payload || {text: $("input").value.trim(), images: attachments.filter((a) => a.kind !== "file"),
-                        files: attachments.filter((a) => a.kind === "file")};
+  const p = payload || composerPayload();
   if (!p.text && !p.images.length && !p.files.length) return;
   if (p.images.length && !health.images) {
-    if (!own) returnToComposer(p);
+    if (!own) suspendPending();
     toast("warn", tr("file.picturesOff", "Pictures are off"), tr("file.picturesOffText", "This model can't read pictures. You can still attach text files."));
     return;
   }
   if (panel) return;                                  // something is open above (an edit): finish it first
   if (busy) { park(p, own); return; }
   clearUndo();
-  const user = {role: "user", text: p.text, images: p.images, files: p.files, time: Date.now()};
+  const user = {role: "user", text: p.text, images: p.images, files: p.files, time: Date.now(), turnId:H.newChat().id};
   messages.push(user);
-  saveChat();  // Commit the question before waiting for the server.
+  if (p === pending) pending = p.next ?? null;
+  submitting = {...p, token:user.turnId};
   if (own) {
     attachments = [];
     renderAttachments();
     $("input").value = "";
     autosize();
   }
-  return generateReply({user});
+  return generateReply({user, own});
 }
 // #5508: Stop stays a plain stop. When it left thinking but no answer, the reply offers "Answer from this thinking": one new request,
 // with thinking off, that hands the model what it worked out and asks for the answer only (history.js finishTurn).
 const canFinishFromThinking = (m) => StrataHistory.canFinishFromThinking(messages, m, !!busy);
 const finishMessages = (m) => [...apiMessages(), StrataHistory.finishTurn(m.reasoning)];
 function finishFromThinking(m) {
-  if (panel || pending || chatsLoading || !canFinishFromThinking(m)) return;
+  if (health === unknownModel || panel || pending || chatsLoading || !canFinishFromThinking(m)) return;
   clearUndo();
   return generateReply({into: m});
 }
@@ -1969,6 +2567,21 @@ function appendReply(user, m) {
   return thread.lastElementChild;
 }
 // an answer for the messages as they are: the last one is a user turn (opts.into: the stopped reply to finish, see finishFromThinking)
+// Per open conversation, scoped to this tab. Never transmit the saved chat ID.
+const reasoningScopes = new WeakMap();
+function reasoningScope(turns) {
+  if (!reasoningScopes.has(turns)) {
+    const bytes = crypto.getRandomValues(new Uint8Array(16));
+    reasoningScopes.set(turns, Array.from(bytes, b => b.toString(16).padStart(2, "0")).join(""));
+  }
+  return reasoningScopes.get(turns);
+}
+function copyReasoningScope(fromTurns, toTurns) {
+  if (!fromTurns || !toTurns || fromTurns === toTurns) return;
+  const id = reasoningScopes.get(fromTurns);
+  if (id) reasoningScopes.set(toTurns, id);
+}
+
 async function generateReply(opts = {}) {
   const finishing = !!opts.into;
   const m = opts.into || {role: "assistant", text: "", reasoning: "", time: Date.now()};
@@ -1980,9 +2593,37 @@ async function generateReply(opts = {}) {
   setBusy(true);
   paintLive();
 
+  // Keep the exact outgoing payload in the tab's journal until the
+  // conditional history write commits. No completion starts speculatively.
+  const staged = submitting;
+  let admitted = false;
+  try {
+    if (!staged || !journalEnabled || await saveDraft(undefined, true)) {
+      admitted = await saveChat({interrupted:true, reserve:true});
+    }
+  } catch { warnStorage("failed", listOn ? chatId : ""); }
+  submitting = null;
+  if (!admitted) {
+    busy.release?.();
+    if (opts.user) {
+      messages.splice(-2);
+      if (opts.own && !$("input").value && !attachments.length && !imageMode) returnToComposer(staged);
+      else pending = {...staged, token:undefined, mode:"manual", restored:true, next:pending};
+      if (pending) pending.mode = "manual";
+      saveDraft();
+    } else if (finishing) { m.stopped = true; delete m.fromThinking; }
+    else if (undoState) { setMessages(undoState.messages); clearUndo(); }
+    else messages.pop();
+    if (listOn && failures.get(chatId) === "conflict") await protectDeletedDraft();
+    busy = null;
+    setBusy(false); renderChat(); storageWarning();
+    return;
+  }
+  if (staged) saveDraft();
+
   const body = {model: health.model, messages: finishing ? finishMessages(m) : apiMessages(), stream: true,
-                reasoning_effort: finishing ? "none" : settings.thinking};
-  if (!finishing) body.reasoning_effort = thinkingForFamily(settings.thinking);
+                reasoning_effort: finishing ? "none" : effortForFamily(settings)};
+  body.strata_conversation_id = reasoningScope(messages);
   if (!(settings.temperature > 0)) {
     body.temperature = 0;
   } else if (!samplingUntouched(settings)) {
@@ -2000,7 +2641,12 @@ async function generateReply(opts = {}) {
   const cacheKey = qwen4CacheKey(health.family, body.model, body.reasoning_effort);
   let finishReason = null, streamDone = false;
   let firstAt = null, thinkStart = null, usage = null, frame = 0;
-  let previousPaint = 0, checkpointAt = Date.now(), changed = false;
+  const endThinking = () => {
+    if (thinkStart !== null) m.thinkSecs = (m.thinkSecs || 0) + (performance.now() - thinkStart) / 1000;
+    thinkStart = null;
+    busy.thinking = false;
+  };
+  let previousPaint = 0, checkpointTimer, checkpointed = 0, changed = false;
   const paint = now => {
     if (now - previousPaint < (m.text.length > 8192 ? 80 : 34)) { frame = requestAnimationFrame(paint); return; }
     previousPaint = now;
@@ -2010,11 +2656,13 @@ async function generateReply(opts = {}) {
   };
   const checkpoint = () => {
     if (!changed || busy?.msg !== m) return;
-    saveChat({interrupted: true});
+    clearTimeout(checkpointTimer); checkpointTimer = null;
     changed = false;
-    checkpointAt = Date.now();
+    checkpointed++;
+    saveChat({interrupted:true});
   };
   const onHidden = () => { if (document.hidden) checkpoint(); };
+  window.addEventListener("beforeunload", checkpoint);   // pagehide is too late for the chat list: it reads before it writes
   window.addEventListener("pagehide", checkpoint);
   document.addEventListener("visibilitychange", onHidden);
   updateAssistant(el, m, true);
@@ -2034,13 +2682,20 @@ async function generateReply(opts = {}) {
       if ((tooLarge || badPicture) && messages.at(-2) === user) {
         // An attachment rejected by the server would block every subsequent request if left in history.
         messages.splice(-2);
+        const turn = busy;
         busy = null;
+        // Never attach rejected files to a newer draft. Any message parked
+        // while the request was in flight also needs a deliberate send.
+        if (pending) pending.mode = "manual";
+        if ($("input").value || attachments.length) {
+          pending = {...user, mode: "manual", next: pending};
+        } else returnToComposer(user);
+        saveDraft();
         setBusy(false);
-        returnToComposer(user);
-        if (pending) { pending.mode = "manual"; renderPending(); }
         renderChat();
         paintLive();
-        saveChat();
+        await saveChat();
+        turn.release?.();
         toast("error", tr("toast.requestFailed", "The request failed"),
               r.status === 413 ? tr("file.payload", "This request is too large. Remove a file or try a smaller picture.") :
               tr("toast.pictureDraft", "Remove the unreadable picture from the message box, then send again."), 6000);
@@ -2066,34 +2721,49 @@ async function generateReply(opts = {}) {
         if (j.error) throw new Error(j.error.message || tr("toast.engineError", "the engine reported an error"));
         if (j.usage) usage = j.usage;
         if (j.strata_mcp) {
+          endThinking();
           onTool(m, j.strata_mcp);
           // an interjection waited for a running tool: it has its result now, so the answer can stop
           if (busy.cutAfterTool && !busy.cut && !(m.tools || []).some((t) => t.state === "running")) { busy.cut = true; controller.abort(); }
         }
         const choice = j.choices && j.choices[0];
         if (choice && choice.finish_reason) finishReason = choice.finish_reason;
-        const d = (choice && choice.delta) || {};
+        const d = choice?.delta ?? {};
+        if ((d.content != null && typeof d.content !== "string") ||
+            (d.reasoning_content != null && typeof d.reasoning_content !== "string") ||
+            typeof d !== "object" || Array.isArray(d)) throw new Error(tr("chat.interrupted", "Interrupted"));
         const lastTool = m.tools && m.tools.length ? m.tools[m.tools.length - 1] : null;   // a new round after a tool
         if (d.reasoning_content) {
           if (!firstAt) firstAt = performance.now();
-          if (!thinkStart) thinkStart = performance.now();
+          if (thinkStart === null) thinkStart = performance.now();
+          busy.thinking = true;
           if (lastTool && m.reasoning && lastTool.rat === m.reasoning.length) m.reasoning += "\n\n";
           m.reasoning += d.reasoning_content;
         }
         if (d.content) {
           if (!firstAt) firstAt = performance.now();
-          if (thinkStart && m.thinkSecs == null) m.thinkSecs = (performance.now() - thinkStart) / 1000;
+          endThinking();
           if (lastTool && m.text && lastTool.at === m.text.length) m.text += "\n\n";
           m.text += d.content;
         }
-        changed = true;
-        if (Date.now() - checkpointAt >= 5000) checkpoint();
+        if (d.content || d.reasoning_content || j.strata_mcp) {
+          changed = true;
+          if (!checkpointed || ["call","result"].includes(j.strata_mcp?.event)) checkpoint();
+          else if (!checkpointTimer) checkpointTimer = setTimeout(checkpoint, checkpointed === 1 ? 180 : 2500);
+        }
         if (!frame) frame = requestAnimationFrame(paint);
       }
       if (done) break;
     }
-    if (!streamDone || ["error", "cancel", "cancelled", "timeout", "disconnect"].includes(finishReason)) throw new Error(tr("chat.interrupted", "Interrupted"));
-    if (!m.text?.trim() && !m.reasoning?.trim() && !m.tools?.length) throw new Error(tr("chat.noAnswer", "The model returned an empty reply. Try sending your message again."));
+    // A terminal marker ends the transport. Verify the result before
+    // treating it as complete or allowing an automatic follow-up.
+    const hasResult = m.tools?.some(t => t.state === "done");
+    const incomplete = m.tools?.some(t => t.state === "running" || t.state === "writing");
+    if (finishReason === "length") throw new Error(tr("chat.replyLimit", "Reply limit reached. The answer may be incomplete."));
+    if (!streamDone || incomplete || (finishReason !== "stop" && !(finishReason === "tool_calls" && hasResult))) {
+      throw new Error(tr("chat.interrupted", "Interrupted"));
+    }
+    if (!m.text?.trim() && !hasResult) throw new Error(tr("chat.noAnswer", "The model returned an empty reply. Try sending your message again."));
     reader.cancel().catch(() => {});
   } catch (e) {
     if (controller.signal.aborted) m.stopped = true;
@@ -2104,6 +2774,8 @@ async function generateReply(opts = {}) {
       toast("error", tr("toast.requestFailed", "The request failed"), m.error, 6000);
     }
   } finally {
+    clearTimeout(checkpointTimer);
+    window.removeEventListener("beforeunload", checkpoint);
     window.removeEventListener("pagehide", checkpoint);
     document.removeEventListener("visibilitychange", onHidden);
   }
@@ -2113,7 +2785,7 @@ async function generateReply(opts = {}) {
       !m.error && m.text && m.reasoning && !(m.tools || []).length) {
     qwen4CacheReplies.set(m, {key: cacheKey, text: m.text, reasoning: m.reasoning});
   }
-  if (thinkStart && m.thinkSecs == null) m.thinkSecs = (performance.now() - thinkStart) / 1000;
+  endThinking();
   const n = usage ? usage.completion_tokens : null;
   const ended = m.interrupted ? tr("chat.interruptedLower", "interrupted") : tr("chat.stoppedLower", "stopped");
   if (n && firstAt) {
@@ -2123,19 +2795,25 @@ async function generateReply(opts = {}) {
   } else if (m.stopped) {
     m.meta = m.interrupted ? tr("chat.interrupted", "Interrupted") : tr("chat.stopped", "Stopped");
   }
-  for (const t of m.tools || []) if (t.state === "writing" || t.state === "running") { t.state = "skipped"; t.ms = null; }
+  for (const t of m.tools || []) if (t.state === "writing" || t.state === "running") { t.state = t.state === "running" ? "unknown" : "skipped"; t.ms = null; }
   const ran = (m.tools || []).filter((t) => t.state === "done" || t.state === "error").length;
   if (ran) m.meta = `${m.meta ? `${m.meta} · ` : ""}${tr("chat.toolCalls", {one: "{n} tool call", other: "{n} tool calls"}, {n: ran})}`;
   if (m.limit) m.meta = `${m.meta || ""} · ${tr("chat.toolLimit", "stopped at the limit of {n} tool rounds (mcp.max_rounds)", {n: m.limit})}`;
   if (m.fromThinking) m.meta = `${m.meta ? `${m.meta} · ` : ""}${tr("chat.fromStoppedThinking", "answer from the stopped thinking")}`;
+  if (frame) cancelAnimationFrame(frame);
+  busy.settling = true;
+  updateAssistant(el, m, false);
+  const committed = (!finishing || !m.error || m.text.trim() || m.tools?.length) ? await saveChat() : true;
+  busy.release?.();
+  if (!committed && listOn && failures.get(chatId) === "conflict") await preserveConflict(true);
   busy = null;
   setBusy(false);
   refreshAfterReply();
-  if (frame) cancelAnimationFrame(frame);
-  updateAssistant(el, m, false);
-  saveChat();
   scrollDown();
-  settlePending(cut, streamDone && (!finishReason || ["stop", "length"].includes(finishReason)) && !m.stopped && !m.error && !m.limit);
+  const deliver = streamDone && !m.stopped && !m.interrupted && !m.error && !m.limit &&
+    (m.tools || []).every(t => t.state === "done");
+  if (!committed) storageWarning();
+  settlePending(committed && cut, committed && deliver);
 }
 
 $("composer").onsubmit = (e) => { e.preventDefault(); send(); };
@@ -2154,9 +2832,12 @@ function autosize() {
 }
 $("input").addEventListener("input", () => {
   if (requestedView === "images") requestedView = "chat";  // do not reinterpret typing when a slow capability check finishes
-  if (requestedView === "images") requestedView = "chat";
+  editDraft();
   autosize();
 });
+$("input").addEventListener("blur", flushDraft);
+$("img-size").addEventListener("change", () => saveDraft());
+$("img-seed").addEventListener("input", editDraft);
 function resizePage() {
   const height = Math.round(window.visualViewport?.height || innerHeight);
   document.documentElement.style.setProperty("--viewport", `${height}px`);
@@ -2178,31 +2859,119 @@ $("new-btn").onclick = () => {
     return;
   }
   clearUndo();
-  releasePending();
-  const backup = messages, draft = {attachments, text:$("input").value, image:imageDraft()};
+  suspendPending();
+  const oldOwner = draftOwner();
+  const backup = messages, draft = composerDraft();
+  pending = null;
+  renderPending();
   resetImageDraft();
-  if (!messages.length && !attachments.length && !$("input").value && !draft.image) return;
+  if (!messages.length && !hasDraftWork(draft)) return;
   attachments = [];
   $("input").value = "";
   renderAttachments(); autosize();
   clearToolMedia();
   messages = [];
   saveChat();
+  newSingleOwner();
+  store.set("freshOwner",singleOwner);
+  saveDraft(oldOwner);
   renderChat();
-  toast("info", tr("chat.newToast", "New chat"), tr("chat.clearedToast", "The last one was cleared."), 6000, {label: tr("undo", "Undo"), run: () => {
-    if (busy || messages.length || listOn || chatsLoading || imageMode || $("input").value || attachments.length) return;                         // a new question since: the cleared chat is not put back over it
+  toast("info", tr("chat.newToast", "New chat"), store.get("chatId","") ? tr("chat.emptyFresh","Started fresh. Saved chats stay in this browser.") : tr("chat.clearedToast", "The last one was cleared."), 6000, {label: tr("undo", "Undo"), run: () => {
+    if (busy || messages.length || listOn || chatsLoading || panel) return;
+    if (hasDraftWork(composerDraft())) keepAside(composerDraft());
+    store.set("freshOwner","");
     attachments = draft.attachments; $("input").value = draft.text;
+    pending = draft.pending;
+    renderPending();
     resetImageDraft(draft.image);
-    messages = backup; renderAttachments(); autosize(); saveChat(); renderChat();
+    messages = backup; renderAttachments(); autosize(); saveChat(); saveDraft(); renderChat();
   }});
 };
-$("export-btn").onclick = () => {
+// Use the native focus trap and Escape behavior, including over the mobile sidebar.
+function markdownDialog(title, content, action, opener) {
+  const dialog = node("dialog", "snapshot snapshot-text");
+  dialog.setAttribute("aria-label", title);
+  dialog.onkeydown = (e) => e.stopPropagation();
+  const head = node("div", "snapshot-head");
+  head.append(node("h2", "", title));
+  const buttons = node("div", "snapshot-actions");
+  const cancel = node("button", "st-btn st-btn--secondary", tr("cancel", "Cancel"));
+  const accept = node("button", "st-btn snapshot-primary", action);
+  cancel.onclick = () => dialog.close();
+  accept.onclick = () => dialog.close("accept");
+  buttons.append(cancel, accept);
+  dialog.append(head, content, buttons);
+  document.body.append(dialog);
+  return new Promise((resolve) => {
+    dialog.onclose = () => {
+      dialog.remove();
+      opener.focus({preventScroll: true});
+      resolve(dialog.returnValue === "accept");
+    };
+    dialog.showModal();
+  });
+}
+
+async function reviewLegacyChat(c) {
+  const content = node("div");
+  content.append(node("p", "", c.title), node("p", "", tr("import.check",
+    "Older files use headings for speakers and sections. Check each heading before importing.")));
+  const choices = [
+    ["user", tr("chat.you", "You")],
+    ["assistant", tr("import.assistant", "Assistant")],
+    ["section", tr("import.section", "Keep in previous message")]
+  ];
+  for (const [i, section] of c.review.entries()) {
+    const label = node("label");
+    label.style.display = "block";
+    const role = node("select", "st-input");
+    role.style.width = "100%";
+    for (const [value, text] of choices) {
+      if (i || value !== "section") role.add(new Option(text, value));
+    }
+    role.value = section.role;
+    role.onchange = () => { section.role = role.value; };
+    const heading = node("p", "", section.heading);
+    heading.dir = "auto";
+    label.append(heading, role);
+    const body = node("p", "", section.body.trim());
+    body.dir = "auto";
+    body.style.whiteSpace = "pre-wrap";
+    content.append(label, body);
+  }
+  if (!await markdownDialog(tr("import.review", "Review speakers"), content,
+      tr("import.confirm", "Import chat"), $("sidebar-import"))) return false;
+  c.messages = H.legacyMessages(c.review, c.time);
+  delete c.review;
+  return true;
+}
+
+$("export-btn").onclick = async () => {
   if (!messages.length) { toast("info", tr("export.nothing", "Nothing to save yet")); return; }
-  const tools = (m) => (m.tools || []).filter((t) => t.result != null).map((t) =>
-    `<details><summary>Tool ${t.server ? `${t.server} / ` : ""}${t.tool || t.name}${t.ok ? "" : " (error)"}</summary>\n\n` +
-    `\`\`\`json\n${JSON.stringify(t.arguments || {}, null, 2)}\n\`\`\`\n\n\`\`\`\n${t.result}\n\`\`\`\n\n</details>\n\n`).join("");
-  const md = messages.map((m) => m.role === "user" ? `## You\n\n${m.text}\n` :
-    `## ${health.model}\n\n${m.reasoning ? `<details><summary>Thinking</summary>\n\n${m.reasoning}\n\n</details>\n\n` : ""}${tools(m)}${m.text || m.error || ""}\n`).join("\n");
+  // Freeze scope at the click even if a reply is still arriving during the choice.
+  const snapshot = messages.map((m) => m === busy?.msg
+    ? {...m, stopped: true, interrupted: true, tools: m.tools?.map((t) => ({...t}))} : m);
+  const model = health.model;
+  let includeDetails = false;
+  if (snapshot.some((m) => m.reasoning || m.tools?.length)) {
+    const content = node("div");
+    for (const [details, text] of [[false, tr("export.messages", "Messages only")],
+        [true, tr("export.details", "Include thinking and tool inputs and results")]]) {
+      const label = node("label");
+      const radio = node("input");
+      radio.type = "radio";
+      radio.name = "export-scope";
+      radio.checked = !details;
+      radio.onchange = () => { includeDetails = details; };
+      label.append(radio, text);
+      content.append(label);
+    }
+    content.append(node("p", "", tr("export.privacy",
+      "These details may contain private data. Import restores messages only. The download excludes attachments.")));
+    if (!await markdownDialog(tr("composer.saveLabel", "Save this chat"), content,
+        tr("export.download", "Download Markdown"), $("export-btn"))) return;
+  }
+  const md = H.chatMarkdown(snapshot, model, includeDetails);
   const a = document.createElement("a");
   a.href = URL.createObjectURL(new Blob([md], {type: "text/markdown"}));
   a.download = `strata-chat-${new Date().toISOString().slice(0, 16).replace(/[:T]/g, "-")}.md`;
@@ -2217,26 +2986,99 @@ function isTextFile(f) {
   return f.type.startsWith("text/") || /json|xml|javascript|yaml|toml|x-sh|x-python/.test(f.type) ||
          TEXT_EXT.test(f.name) || /(^|[\\/])(makefile|dockerfile|readme|license)$/i.test(f.name);
 }
+// Rejections belong to this draft, never to the page or a request. Only names and reasons are journaled.
+const fileIssues = new WeakMap();
+function hasFileIssue() { return !!fileIssues.get(attachments)?.length; }
+function rejectFile(target, name, reason) {
+  const others = (fileIssues.get(target) || []).filter(issue => issue.name !== name);
+  fileIssues.set(target, [...others, {name, reason}]);
+}
+function markMissingFiles(source) {
+  for (const f of source.files || []) if (typeof f.text !== "string") rejectFile(attachments, f.name, "missing");
+  for (const im of source.images || []) if (!im.url) rejectFile(attachments, im.name, "missing");
+}
+function issueText({name, reason}) {
+  const data = {name:"\u2068" + name + "\u2069"};
+  switch (reason) {
+    case "missing": return tr("file.missing", "Add {name} again to include it.", data);
+    case "encoding": return tr("file.encoding", "Save {name} as UTF-8 and attach it again.", data);
+    case "binary": return tr("file.binaryText", "{name} looks like a binary file.", data);
+    case "pictureBig": return tr("file.pictureBigText", "{name} is over 20 MB.", data);
+    case "big": return tr("file.bigText", "{name} is over 512 KB.", data);
+    case "off": return data.name + " · " + tr("file.picturesOffText", "This model can't read pictures. You can still attach text files.");
+    case "type": return health.images ? tr("file.unsupported", "Couldn't attach {name}. Paste the text or attach a screenshot.", data)
+      : tr("file.unsupportedText", "Couldn't attach {name}. Paste the text or attach a text file.", data);
+    default: return tr("file.failed", "Couldn't read {name}", data);
+  }
+}
+function syncFileAction() {
+  const action = $("send-without-file");
+  if (action) action.disabled = !!busy || !!panel || chatsLoading || readingFiles() ||
+    (!$("input").value.trim() && !attachments.length);
+}
+function renderFileNotice() {
+  const issues = fileIssues.get(attachments) || [];
+  const previous = $("file-notice");
+  // A restored name is informational. Only an attempted attachment or an edited turn blocks Send.
+  const earlier = !imageMode && !issues.length && messages.some(m => m.role === "user" &&
+    m.files?.some(f => typeof f.text !== "string" && !attachments.some(a => a.name === f.name)));
+  if (!issues.length && !earlier) { previous?.remove(); return; }
+  const notice = node("div", "history-undo file-notice" + (issues.length ? " st-toast--warn" : ""));
+  notice.id = "file-notice";
+  notice.setAttribute("role", "status");
+  const description = node("span", "file-description", issues.length ? issues.map(issueText).join(" ")
+    : tr("file.earlier", "Earlier files are unavailable. Attach them again to ask about their contents."));
+  const picker = node("button", "st-btn st-btn--secondary", tr("file.replace", "Attach again"));
+  picker.type = "button";
+  picker.onclick = () => $("file").click();
+  notice.append(description, picker);
+  if (issues.length) {
+    const sendAnyway = node("button", "st-btn st-btn--secondary", issues.length === 1 ?
+      tr("file.without", "Send without file") : tr("file.withoutMany", "Send without these files"));
+    sendAnyway.type = "button";
+    sendAnyway.id = "send-without-file";
+    const clear = node("button", "st-btn st-btn--icon");
+    clear.type = "button";
+    clear.innerHTML = icon("x");
+    clear.setAttribute("aria-label", tr("file.remove", "Remove") + " · " + issues.map(i => i.name).join(", "));
+    clear.onclick = () => {
+      fileIssues.delete(attachments);
+      renderAttachments();
+      saveDraft();
+      $("input").focus({preventScroll:true});
+    };
+    sendAnyway.onclick = () => { clear.click(); $("composer").requestSubmit(); };
+    notice.append(sendAnyway, clear);
+  }
+  if (previous) previous.replaceWith(notice);
+  else $("composer-notices").append(notice);
+  syncFileAction();
+}
 // Reserve the draft slot immediately. Asynchronous reads fill that same slot even after a chat switch.
 // Two workers bound simultaneous image decodes when dropping multiple files.
 const fileJobs = [];
 let readers = 0;
 function runFileJobs() {
   while (readers < 2 && fileJobs.length) {
-    const {file, target, entry} = fileJobs.shift();
+    const {file, target, entry, replacement} = fileJobs.shift();
     if (!target.includes(entry)) continue;
     readers++;
-    readAttachment(file, entry).catch(error => {
+    readAttachment(file, entry).then(() => {
+      if (!target.includes(entry)) return;
+      const issues = fileIssues.get(target);
+      if (issues) fileIssues.set(target, issues.filter(issue => issue !== replacement));
+    }).catch(error => {
       const index = target.indexOf(entry);
       if (index < 0) return;
       target.splice(index, 1);
-      const binary = error?.message === "binary";
-      toast("warn", binary ? tr("file.notText", "Not a text file") : tr("file.failed", "Couldn't read {name}", {name: entry.name}),
-            binary ? tr("file.binaryText", "{name} looks like a binary file.", {name: entry.name}) : "");
+      rejectFile(target, entry.name, error?.message === "binary" || error?.message === "encoding" ? error.message : "read");
     }).finally(() => {
       delete entry.reading;
       readers--;
-      if (target === attachments) renderAttachments();
+      if (target === attachments) {
+        renderAttachments();
+        if (!readingFiles()) saveDraft();
+      }
       runFileJobs();
     });
   }
@@ -2247,11 +3089,19 @@ async function readAttachment(file, entry) {
     reader.onerror = reader.onabort = reject;
     reader.onload = () => resolve(reader.result);
     if (entry.kind === "image") reader.readAsDataURL(file);
-    else reader.readAsText(file);
+    else reader.readAsArrayBuffer(file);
   });
   if (entry.kind === "file") {
-    if (data.includes("\u0000")) throw new Error("binary");
-    entry.text = data;
+    // Match FileReader's BOM handling but reject malformed input instead of inserting replacement characters.
+    const bytes = new Uint8Array(data);
+    const encoding = bytes[0] === 255 && bytes[1] === 254 ? "utf-16le"
+      : bytes[0] === 254 && bytes[1] === 255 ? "utf-16be" : "utf-8";
+    let text;
+    try { text = new TextDecoder(encoding, {fatal:true}).decode(bytes); }
+    catch { throw new Error("encoding"); }
+    if (text.includes("\u0000")) throw new Error("binary");
+    if (!text) throw new Error("empty");
+    entry.text = text;
     return;
   }
   let invalid = false;
@@ -2268,28 +3118,32 @@ function addFiles(files) {
   if (chatsLoading || panel) return;
   if (imageMode) return toast("warn", tr("image.files", "Switch back to a message to attach files."));
   if (requestedView === "images") requestedView = "chat";
+  const previous = fileIssues.get(attachments) || [];
   for (const f of files) {
     // Files dragged from a phone or a network volume can lack a MIME type.
     const ext = /\.(png|jpe?g|gif|webp|bmp|avif|heic|tiff?)$/i.exec(f.name)?.[1].toLowerCase();
     const inferred = (!f.type || f.type === "application/octet-stream") && ext;
     const picture = f.type.startsWith("image/") || !!inferred;
-    if (picture) {
-      if (!health.images) { toast("warn", tr("file.picturesOff", "Pictures are off"), tr("file.picturesOffText", "This model can't read pictures. You can still attach text files.")); continue; }
-      if (f.size > 20e6) { toast("warn", tr("file.pictureBig", "Picture too large"), tr("file.pictureBigText", "{name} is over 20 MB.", {name: f.name})); continue; }
-    } else {
-      if (!isTextFile(f)) { toast("warn", tr("file.notText", "Not a text file"), health.images ? tr("file.notTextPictures", "{name}: attach text files (code, notes, logs, data) or pictures.", {name: f.name})
-                                                                : tr("file.notTextOnly", "{name}: attach text files (code, notes, logs, data).", {name: f.name})); continue; }
-      if (f.size > MAX_TEXT_FILE) { toast("warn", tr("file.big", "File too large"), tr("file.bigText", "{name} is over 512 KB.", {name: f.name})); continue; }
-    }
     const name = f.name || tr("file.pasted", "pasted image");
-    if (!f.size) { toast("warn", tr("file.failed", "Couldn't read {name}", {name})); continue; }
+    if (picture) {
+      if (!health.images) { rejectFile(attachments, name, "off"); continue; }
+      if (f.size > 20e6) { rejectFile(attachments, name, "pictureBig"); continue; }
+    } else {
+      if (!isTextFile(f)) { rejectFile(attachments, name, "type"); continue; }
+      if (f.size > MAX_TEXT_FILE) { rejectFile(attachments, name, "big"); continue; }
+    }
+    if (!f.size) { rejectFile(attachments, name, "read"); continue; }
     const entry = {kind:picture ? "image" : "file", name, size:f.size, reading:true};
     attachments.push(entry);
     const type = ext === "jpg" ? "jpeg" : ext === "tif" ? "tiff" : ext;
-    fileJobs.push({file:inferred ? f.slice(0, f.size, `image/${type}`) : f, target:attachments, entry});
+    const file = inferred ? f.slice(0, f.size, `image/${type}`) : f;
+    StrataDrafts.sources.set(entry, file);
+    const replacement = previous.find(issue => issue.name === name);
+    fileJobs.push({file, target:attachments, entry, replacement});
   }
   renderAttachments();
   $("attachments").scrollTop = $("attachments").scrollHeight;
+  saveDraft();
   runFileJobs();
 }
 // a file's text in the message, fenced with more backticks than it contains itself
@@ -2351,6 +3205,7 @@ picture.onclose = () => {
   pictureOrigin = null;
 };
 function renderAttachments() {
+  renderFileNotice();
   syncSend();
   const box = $("attachments");
   const focus = box.contains(document.activeElement) ? document.activeElement : null;
@@ -2370,6 +3225,7 @@ function renderAttachments() {
         if (i < 0) return;
         const next = c.nextElementSibling || c.previousElementSibling;
         attachments.splice(i, 1);
+        saveDraft();
         renderAttachments();
         (next?.querySelector(".st-btn") || $("attach-btn")).focus({preventScroll:true});
       };
@@ -2522,8 +3378,8 @@ const checked = (id) => $(id).getAttribute("aria-checked") === "true";
 const segValue = (id) => { const b = [...$(id).children].find((x) => x.getAttribute("aria-checked") === "true"); return b ? b.dataset.v : null; };
 function loadDrawer(s = settings) {
   syncThinkingUI();
-  const curThink = thinkingForFamily(s.thinking);
-  for (const b of $("s-thinking").children) b.setAttribute("aria-checked", String(b.dataset.v === curThink));
+  lockThinking(health === unknownModel);
+  loadThinking(s);
   $("s-temp").value = s.temperature; $("s-topp").value = s.top_p; $("s-topk").value = s.top_k;
   $("s-max").value = s.max; $("s-seed").value = s.seed;
   $("s-math").setAttribute("aria-checked", String(!!s.math));
@@ -2554,10 +3410,9 @@ async function loadShared() {
 }
 function sharedDefaults(s) {
   const fam = typeof health !== "undefined" && health ? health.family : null;
-  const eff = fam === "hy4"
-    ? (s.thinking === "none" || s.thinking === "no_think" || s.thinking === "off" ? "none"
-       : (s.thinking === "max" || s.thinking === "xhigh") ? "max" : "high")
-    : (s.thinking === "max" ? "high" : s.thinking);
+  const eff = typeof effortForFamily === "function" ? effortForFamily(s, true)
+    : typeof thinkingForFamily === "function" ? thinkingForFamily(fam === "muse" ? s.museThinking ?? s.thinking : s.thinking, fam)
+    : (s.thinking === "max" ? "high" : (s.thinking || "high"));
   const d = {reasoning_effort: eff};
   if (!(+s.temperature > 0)) d.temperature = 0;
   else if (!samplingUntouched(s)) Object.assign(d, {temperature: +s.temperature, top_p: +s.top_p, top_k: +s.top_k});
@@ -2590,8 +3445,9 @@ function outputs() {
   $("o-topp").textContent = (+$("s-topp").value).toFixed(2);
   $("o-topk").textContent = $("s-topk").value;
   const sel = segValue("s-thinking");
-  $("o-thinking").textContent = sel ? {none: tr("drawer.thinkNone", "answers right away"), low: tr("drawer.thinkLow", "short"),
-    medium: tr("drawer.thinkMedium", "medium"), high: tr("drawer.thinkHigh", "thorough (default)"),
+  $("o-thinking").textContent = health === unknownModel ? tr("model.waiting", "Waiting for the server") : sel ? {none: tr("drawer.thinkNone", "answers right away"), low: tr("drawer.thinkLow", "short"),
+    medium: tr("drawer.thinkMedium", "medium"),
+    high: health.family === "inkling2" ? tr("drawer.high", "High") : tr("drawer.thinkHigh", "thorough (default)"),
     max: tr("drawer.thinkMax", "maximum")}[sel] : "";
   const busyMode = segValue("s-busy");
   $("o-busy").textContent = {wait: tr("drawer.busyWaitNote", "Send is off until the answer is done, as before."),
@@ -2605,6 +3461,7 @@ function outputs() {
 for (const group of [$("s-thinking"), $("s-busy")]) {
   group.onclick = e => {
     if (e.target.getAttribute("role") !== "radio") return;
+    if (group === $("s-thinking")) drawerThinking = e.target.dataset.v;
     for (const x of group.children) x.setAttribute("aria-checked", String(x === e.target));
     outputs();
   };
@@ -2627,25 +3484,37 @@ for (const id of ["s-temp", "s-topp", "s-topk"]) $(id).oninput = outputs;
 for (const id of ["s-math", "s-show", "s-esp", "s-mcp", "s-share", "s-list", "s-edit"]) {
   $(id).onclick = () => $(id).setAttribute("aria-checked", String($(id).getAttribute("aria-checked") !== "true"));
 }
-$("s-reset").onclick = () => loadDrawer(DEFAULTS);
+$("s-reset").onclick = () => {
+  // Clearing the shared override restores each family's own default on subsequent switches.
+  if (health !== unknownModel) loadDrawer({...DEFAULTS, thinking: undefined, museThinking: DEFAULTS.thinking});
+};
 $("s-apply").onclick = async () => {
-  if (chatsLoading || !$("s-max").reportValidity() || !$("s-seed").reportValidity()) return;
+  if (health === unknownModel || chatsLoading || !$("s-max").reportValidity() || !$("s-seed").reportValidity()) return;
   const prev = settings;
   // the list and the edit controls change the messages on the screen: not while an answer is written or something is open
   const locked = !!busy || !!panel;
-  settings = {thinking: segValue("s-thinking") || "high", temperature: +$("s-temp").value, top_p: +$("s-topp").value,
+  const generation = healthEpoch;
+  const muse = health.family === "muse";
+  // Keep an unedited legacy effort even if this family's radio group can only display a lower level.
+  settings = {thinking: muse ? prev.thinking : drawerThinking, museThinking: muse ? drawerThinking : prev.museThinking,
+              temperature: +$("s-temp").value, top_p: +$("s-topp").value,
               top_k: +$("s-topk").value, max: $("s-max").value.trim(), seed: $("s-seed").value.trim(),
               math: checked("s-math"), show: checked("s-show"), esp: checked("s-esp"), mcp: checked("s-mcp"),
               chatList: locked ? !!prev.chatList : checked("s-list"), chatEdit: locked ? !!prev.chatEdit : checked("s-edit"),
               whileBusy: segValue("s-busy") || "wait"};
+  if (settings.chatList !== !!prev.chatList && await setChatList(settings.chatList,true) === false) {
+    settings = prev;
+    loadDrawer(prev);
+    return;
+  }
   const saved = store.set("sampling", {...settings, samplingVersion:1});
   const feedback = saved ? tr("drawer.saved", "Chat settings saved") :
     tr("drawer.temporary", "This browser couldn't save your settings. Changes apply in this tab until reload.");
   const mathChanged = settings.math !== prev.math;
   if (mathChanged) StrataMath.reset();
-  if (settings.chatList !== !!prev.chatList) await setChatList(settings.chatList, true);
+
   if (settings.chatEdit !== !!prev.chatEdit) { clearUndo(); syncActions(); }
-  if (settings.whileBusy === "wait" && pending) releasePending();    // "wait" parks nothing: a waiting message goes back to the box
+  if (settings.whileBusy === "wait") suspendPending();
   setBusy(!!busy);
   // Slider and preference edits should not parse a long conversation again.
   if (mathChanged && settings.chatList === !!prev.chatList) {
@@ -2659,9 +3528,8 @@ $("s-apply").onclick = async () => {
   }
   const share = checked("s-share");
   openDrawer(false);
-  if (!$("s-share").disabled && (share || sharedOn)) {
+  if (generation === healthEpoch && !$("s-share").disabled && (share || sharedOn)) {
     savingShared = true;
-    const generation = healthEpoch;
     try {
       const current = await saveShared(share, settings);
       if (authBlocked || generation !== healthEpoch) return;
@@ -2690,6 +3558,7 @@ const urlLang = new URLSearchParams(location.search).get("lang");
 $("lang").innerHTML = StrataI18n.LANGUAGES.map(([code, name]) => `<option value="${esc(code)}">${esc(name)}</option>`).join("");
 function showLanguage() {
   $("lang").value = StrataI18n.lang;
+  lastTipContent = null;
   renderEmptyChat();
   setImageMode(imageMode);
   setSidebar(sidebarOpen, false);
@@ -2710,8 +3579,12 @@ async function start() {
   await StrataI18n.setLanguage(urlLang || store.get("lang", "en"));
   $("lang").value = StrataI18n.lang;
   renderEmptyChat();
+  await startDrafts();
   initChats();
   if (settings.chatList) await setChatList(true, false);       // the saved-chats list is read before the first draw
+  await restoreDraft();
+  draftReady = true;
+  resumePurges(); reviewDrafts();
   setBusy(false);
   renderChat();
   // /?q=... fills the question in and focuses the box; it is never sent from the address (#4221): any page can link here,
@@ -2719,11 +3592,13 @@ async function start() {
   const startQuestion = new URLSearchParams(location.search).get("q");
   if (startQuestion) {
     history.replaceState(null, "", location.pathname + location.hash);
-    $("input").value = startQuestion;
-    autosize();
+    if (!$("input").value && !attachments.length && !pending && !imageMode) {
+      $("input").value = startQuestion;
+      autosize();
+    }
   }
   loadHealth().then(loadMcp);
-  showTab(location.hash.slice(1) || "chat");
+  showTab(location.hash === "#images" && StrataDrafts.has(draftOwner()) ? "chat" : location.hash.slice(1) || "chat");
   if (startQuestion && tab === "chat" && !matchMedia("(pointer: coarse)").matches) $("input").focus();
   poll();
   requestAnimationFrame(fitHeader);
@@ -2739,7 +3614,8 @@ function resetImageDraft(draft) {
 }
 function setImageMode(on) {
   const button = $("image-mode"), input = $("input");
-  imageMode = !!on && !attachments.length;
+  imageMode = !!on && !attachments.length && !hasFileIssue();
+  renderFileNotice();
   button.hidden = !health.image_generation && !imageMode;
   $("image-unavailable").hidden = !imageMode || !!health.image_generation;
   button.setAttribute("aria-pressed", String(imageMode));
@@ -2757,12 +3633,14 @@ function setImageMode(on) {
 }
 $("image-mode").onclick = () => {
   setImageMode(!imageMode);
+  saveDraft();
   $("input").focus({preventScroll:true});
 };
 $("composer").addEventListener("keydown", e => {
   if (e.key !== "Escape" || !imageMode || e.isComposing || e.defaultPrevented) return;
   e.preventDefault();
   setImageMode(false);
+  saveDraft();
   $("input").focus({preventScroll:true});
 });
 function renderImageResult(el, m, prompt) {
@@ -2804,6 +3682,7 @@ function renderImageResult(el, m, prompt) {
         if (imageMode) return toast("info", tr("image.files", "Switch back to a message to attach files."));
         if (!attachments.some(a => a.url === images[0].url)) attachments.push({kind:"image", ...images[0]});
         renderAttachments();
+        saveDraft();
         $("attachments").scrollTop = $("attachments").scrollHeight;
         $("input").focus({preventScroll:true});
       };
@@ -2828,6 +3707,7 @@ function renderImageResult(el, m, prompt) {
     if ($("input").value || attachments.length) return toast("info", tr("image.draft", "Finish your draft before reusing a prompt."));
     $("input").value = prompt;
     resetImageDraft(task);
+    saveDraft();
     $("input").focus({preventScroll:true});
   };
   controls.append(reuse);
@@ -2852,9 +3732,15 @@ async function generateImage() {
   clearUndo();
   messages.push(user, m);
   busy = {controller, msg:m, image:true};
-  saveChat();  // A reload will show an interrupted turn instead of an endless progress indicator.
+  setBusy(true);
+  if (!await saveChat({reserve:true}).catch(() => false)) {
+    messages.splice(-2); busy.release?.();
+    if (listOn && failures.get(chatId) === "conflict") await protectDeletedDraft();
+    busy = null; setBusy(false); renderChat(); saveDraft(); storageWarning(); return;
+  }
   $("input").value = "";
   resetImageDraft();
+  saveDraft();
   setBusy(true);
   paintLive();
   const el = appendReply(user, m);
@@ -2893,11 +3779,15 @@ async function generateImage() {
     else m.text = m.error = e.message ? `${failed} · ${e.message}` : failed;
   } finally {
     clearInterval(clock);
+    busy.settling = true;
+    const saved = await saveChat();
+    busy.release?.();
+    if (!saved && listOn && failures.get(chatId) === "conflict") await preserveConflict(true);
     busy = null;
     renderImageResult(el, m, prompt);
     setBusy(false);
     refreshAfterReply();
-    saveChat();
+    if (!saved) storageWarning();
     scrollDown();
   }
 }

@@ -5,8 +5,10 @@ import { tr } from '../lib/i18n';
  * Every row is a switch in the existing Field pattern. Nothing here is a new component: switches, selects, dialogs and buttons are
  * the ones the other Settings panels use. The host owns the truth (GET/PUT /api/agent/tools); a change applies from the next message.
  */
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useImeKeys } from '../lib/ime-keys';
+import { useSettingsDraft } from '../lib/settings-drafts';
+import '../styles/settings-connections.css';
 import { api } from '../lib/client';
 import { pushToast } from '../lib/store';
 import { Btn, Dialog, ErrorNotice, Field, Icon, Select } from './ui';
@@ -32,17 +34,31 @@ export interface CustomTool {
   command?: string;
   address?: string;
   args?: string[];
+  /** Saved environment variable names for stdio MCP servers (values never leave the host; #8933). */
+  envNames?: string[];
+  /** Saved custom HTTP header names for URL MCP servers (values never leave the host; #8933). */
+  headerNames?: string[];
+  /** Why the running assistant cannot reach this tool server. */
+  fault?: string;
 }
 export interface ToolsState {
   groups: ToolGroup[];
   search: { provider: 'builtin' | 'exa' | 'perplexity' | 'deepseek'; keySet: boolean };
   /** Skip the once-per-chat question before the first web search or page in Manual mode. Off unless the person turned it on. */
   webWithoutAsking: boolean;
+  /** Lets a chat on an own model start helpers on an online model. Off unless the person turned it on. */
+  paidHelpers?: boolean;
   browser: { enabled: boolean; found: boolean; name: string | null; missing?: 'component' };
   /** #5968: Run as administrator, Windows only (`available`). Off unless the person turned it on. */
   runAsAdmin?: { enabled: boolean; available: boolean };
+  /** #12270: Windows agent shell selector (auto = Direct-Exec / cmd.exe + PowerShell fallback, git-bash, or cmd). */
+  agentShell?: { value: 'auto' | 'git-bash' | 'cmd'; available: boolean };
   /** #5737: the folders the assistant may not touch, as the person entered them (the server cleans them). */
   blockedFolders?: string[];
+  /** #7541 (G-21): folders where the assistant may write/edit files without asking in Ask first mode. */
+  trustedFolders?: string[];
+  /** #7935, #8924, #11206 (G-19): opt-in per-chat MCP tool toggles + token cost panel under Performance sidebar. */
+  perChatMcpToggles?: boolean;
   custom: CustomTool[];
 }
 
@@ -63,7 +79,17 @@ const KIND_CHOICES = [
   { value: 'server', label: 'Connect a tool server (MCP)' },
 ];
 const KIND_NAMES: Record<CustomTool['kind'], string> = { instructions: 'Instructions', command: 'Command', server: 'Tool server' };
+const AGENT_SHELL_CHOICES: { value: 'auto' | 'git-bash' | 'cmd'; label: string }[] = [
+  { value: 'auto', label: 'Automatic (recommended)' },
+  { value: 'git-bash', label: 'Git Bash (when installed)' },
+  { value: 'cmd', label: 'Command Prompt (cmd.exe)' },
+];
 
+interface KvDraftRow {
+  name: string;
+  value: string;
+  keep?: boolean;
+}
 interface Draft {
   id?: string;
   name: string;
@@ -73,162 +99,454 @@ interface Draft {
   command: string;
   address: string;
   args: string;
+  envRows: KvDraftRow[];
+  headerRows: KvDraftRow[];
 }
-const blank = (): Draft => ({ name: '', about: '', kind: 'instructions', instructions: '', command: '', address: '', args: '' });
+const blank = (): Draft => ({ name: '', about: '', kind: 'instructions', instructions: '', command: '', address: '', args: '', envRows: [], headerRows: [] });
+const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const HEADER_NAME_RE = /^[A-Za-z0-9-]+$/;
 
 export function SettingsTools({ preview }: { preview?: ToolsState }) {
   const [state, setState] = useState<ToolsState | null>(preview ?? null);
   const [error, setError] = useState('');
-  const [key, setKey] = useState('');
+  const [searchOpen, setSearchOpen] = useState(false);
   const [draft, setDraft] = useState<Draft | null>(null);
   const [formError, setFormError] = useState('');
+  const [invalidField, setInvalidField] = useState('');
+  const original = useRef<Draft | null>(null);
+  const fields = useRef<HTMLFieldSetElement>(null);
+  const addTool = useRef<HTMLDivElement>(null);
   const [remove, setRemove] = useState<CustomTool | null>(null);
   const [busy, setBusy] = useState(false);
+  const [saveTarget, setSaveTarget] = useState('');
+  const failure = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const notice = failure.current;
+    if (!error || !notice) return;
+    // Escape can leave the saving dialog above Settings for another commit.
+    // Wait for the parent to become interactive before focusing the error.
+    let observer: MutationObserver | undefined;
+    const reveal = () => {
+      observer?.disconnect();
+      if (!notice.isConnected || notice.closest('[hidden]')) return;
+      const blocked = notice.closest('[inert]');
+      if (blocked) {
+        observer ??= new MutationObserver(reveal);
+        observer.observe(blocked, { attributeFilter: ['inert'] });
+        return;
+      }
+      notice.scrollIntoView({ block: 'nearest' });
+      notice.focus({ preventScroll: true });
+    };
+    const frame = requestAnimationFrame(reveal);
+    return () => { cancelAnimationFrame(frame); observer?.disconnect(); };
+  }, [error]);
   const [blockedDraft, setBlockedDraft] = useState('');
+  const [trustedDraft, setTrustedDraft] = useState('');
   const ime = useImeKeys();
-
-  async function load() {
-    try { setState(await api.get<ToolsState>('/api/agent/tools')); setError(''); }
-    catch (e) { setError(e instanceof Error ? e.message : 'The tool list could not be loaded.'); }
+  useSettingsDraft(!!blockedDraft || !!trustedDraft, busy && !draft, !!error);
+  const dirty = draft && JSON.stringify(draft) !== JSON.stringify(original.current);
+  const confirmDiscard = useSettingsDraft(!!dirty, busy && !!draft, !!formError);
+  const cancel = () => confirmDiscard(() => { setDraft(null); original.current = null; });
+  function start(next: Draft) {
+    original.current = next;
+    setFormError('');
+    setDraft(next);
+    setInvalidField('');
   }
-  useEffect(() => { if (!preview) void load(); }, []);
-
-  async function save(change: Record<string, unknown>) {
-    if (preview) return;
-    setBusy(true);
-    try { setState(await api.put<ToolsState>('/api/agent/tools', change)); setError(''); }
-    catch (e) { setError(e instanceof Error ? e.message : 'The change could not be saved.'); void load(); }
-    finally { setBusy(false); }
-  }
-  const toggle = (id: string, on: boolean) => {
-    setState(s => s && { ...s, groups: s.groups.map(g => g.id === id ? { ...g, enabled: on } : g) });
-    void save({ groups: { [id]: on } });
-  };
-
-  async function submit() {
+  function change(patch: Partial<Draft>) {
     if (!draft) return;
-    if (!/^[A-Za-z][A-Za-z0-9 _-]{0,39}$/.test(draft.name.trim())) { setFormError('Give the tool a short name: letters, numbers, spaces or hyphens.'); return; }
-    if (!draft.about.trim()) { setFormError('Say what the tool does, in a sentence. The assistant reads this to decide when to use it.'); return; }
-    if (draft.kind === 'instructions' && !draft.instructions.trim()) { setFormError('Write the instructions the assistant should follow when it uses this tool.'); return; }
-    if (draft.kind === 'command' && !draft.command.trim()) { setFormError('Enter the command to run.'); return; }
-    if (draft.kind === 'server' && !draft.address.trim()) { setFormError('Enter the tool server’s web address, or the program that starts it.'); return; }
+    setFormError('');
+    setDraft({ ...draft, ...patch });
+    setInvalidField('');
+  }
+  function invalid(name: string, message: string) {
+    setFormError(message);
+    setInvalidField(name);
+    fields.current?.querySelector<HTMLElement>('[name="' + name + '"]')?.focus();
+  }
+
+  const fieldError = (name: string) => invalidField === name && formError &&
+    <small role="alert" className="inline-error">{tr(formError)}</small>;
+
+  async function load(signal?: AbortSignal) {
+    setError('');
+    try {
+      const tools = await api.get<ToolsState>('/api/agent/tools', signal);
+      if (!signal?.aborted) setState(tools);
+    } catch (e) {
+      if (!signal?.aborted) setError(e instanceof Error ? e.message : 'The tool list could not be loaded.');
+    }
+  }
+  useEffect(() => {
+    if (preview) return;
+    const controller = new AbortController();
+    void load(controller.signal);
+    return () => controller.abort();
+  }, []);
+
+  // A failed save must leave both the last confirmed choices and any typed
+  // value intact. Reloading here used to erase the error before it was read.
+  async function save(change: Record<string, unknown>, target = Object.keys(change)[0]) {
+    if (preview || busy) return false;
+    setSaveTarget(target);
+    setError('');
     setBusy(true);
     try {
-      const body = { name: draft.name.trim(), about: draft.about.trim(), kind: draft.kind, instructions: draft.instructions, command: draft.command.trim(), address: draft.address.trim(), args: draft.args.split('\n').map(a => a.trim()).filter(Boolean) };
+      setState(await api.put<ToolsState>('/api/agent/tools', change));
+      return true;
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'The change could not be saved.');
+      return false;
+    } finally { setBusy(false); }
+  }
+
+  async function removeTool() {
+    if (!remove || busy || preview) return;
+    setFormError('');
+    setBusy(true);
+    try {
+      setState(await api.del<ToolsState>(`/api/agent/tools/custom/${encodeURIComponent(remove.id)}`));
+      setRemove(null);
+      requestAnimationFrame(() => addTool.current?.querySelector('button')?.focus());
+    } catch (e) { setFormError(e instanceof Error ? e.message : 'The tool could not be removed.'); }
+    finally { setBusy(false); }
+  }
+
+  async function submit() {
+    if (!draft || busy || preview) return;
+    if (!/^[A-Za-z][A-Za-z0-9 _-]{0,39}$/.test(draft.name.trim()))
+      return invalid('name', 'Start with a letter. Use up to 40 letters, numbers, spaces, underscores or hyphens.');
+    if (!draft.about.trim()) return invalid('about', 'Describe when to use this tool.');
+    if (draft.kind === 'instructions' && !draft.instructions.trim()) return invalid('instructions', 'Write the instructions the assistant should follow when it uses this tool.');
+    if (draft.kind === 'command' && !draft.command.trim()) return invalid('command', 'Enter the command to run.');
+    if (draft.kind === 'server' && !draft.address.trim()) return invalid('address', 'Enter the tool server’s web address, or the program that starts it.');
+    const args = draft.args.split('\n').map(a => a.trim()).filter(Boolean);
+    if (draft.kind === 'server' && (args.length > 50 || args.some(a => a.length > 1000)))
+      return invalid('args', 'Use up to 50 extra settings, each at most 1,000 characters.');
+    const envRows = draft.envRows.map(r => ({ name: r.name.trim(), value: r.value, keep: r.keep === true })).filter(r => r.name || r.value);
+    const headerRows = draft.headerRows.map(r => ({ name: r.name.trim(), value: r.value, keep: r.keep === true })).filter(r => r.name || r.value);
+    if (draft.kind === 'server') {
+      for (const row of envRows) {
+        if (!ENV_NAME_RE.test(row.name)) return invalid('env', 'Environment variable names must start with a letter or underscore and contain only letters, numbers and underscores.');
+      }
+      for (const row of headerRows) {
+        if (!HEADER_NAME_RE.test(row.name)) return invalid('headers', 'HTTP header names can contain only letters, numbers and hyphens.');
+      }
+    }
+    setBusy(true);
+    setFormError('');
+    setInvalidField('');
+    try {
+      const config = draft.kind === 'instructions' ? { instructions: draft.instructions } :
+        draft.kind === 'command' ? { command: draft.command.trim() } : { address: draft.address.trim(), args, env: envRows, headers: headerRows };
+      const body = { name: draft.name.trim(), about: draft.about.trim(), kind: draft.kind, ...config };
       setState(draft.id ? await api.patch<ToolsState>(`/api/agent/tools/custom/${encodeURIComponent(draft.id)}`, body) : await api.post<ToolsState>('/api/agent/tools/custom', body));
-      setDraft(null); setFormError('');
+      setDraft(null); setFormError(''); original.current = null;
+      pushToast('success', tr('Tool saved'));
     } catch (e) { setFormError(e instanceof Error ? e.message : 'The tool could not be saved.'); }
     finally { setBusy(false); }
   }
 
-  if (!state) return <div className="stack stack--lg settings-models">{error ? <ErrorNotice message={tr(error)} onRetry={() => void load()} /> : <p className="small muted">{tr('Loading the tool list…')}</p>}</div>;
-  const keyed = state.search.provider !== 'builtin';
-  // #5737: blocked folders. A full path only (a drive, a folder on one, a network share; from / elsewhere): the server checks it again.
+  if (!state) return <div className="stack settings-tools">
+    <h2 className="h3">{tr('Tools')}</h2>
+    {error ? <ErrorNotice message={tr('The tool list could not be loaded.')} detail={error} onRetry={() => void load()} /> : <>
+      <p className="small muted" role="status">{tr('Loading the tool list…')}</p>
+      <div className="st-card st-card--flush" aria-hidden="true">
+        {[0, 1, 2].map(n => <div key={n} className="field settings-tool-placeholder"><i/><i/></div>)}
+      </div>
+    </>}
+  </div>;
+  const currentProvider = SEARCH_CHOICES.find(p => p.value === state.search.provider);
+  // #5737: blocked folders, #7541: trusted folders. A full path only (a drive, a folder on one, a network share; from / elsewhere): the server checks it again.
   const blockedList = state.blockedFolders ?? [];
+  const trustedList = state.trustedFolders ?? [];
   const isWindowsPath = state.runAsAdmin?.available === true;
+  const pathValid = (text: string) => isWindowsPath ? /^([A-Za-z]:([\\/].*)?|\\\\[^\\]+\\[^\\]+.*)$/.test(text) : text.startsWith('/');
   const blockedText = blockedDraft.trim().replace(/^"(.*)"$/, '$1');
-  const blockedOk = isWindowsPath ? /^([A-Za-z]:([\\/].*)?|\\\\[^\\]+\\[^\\]+.*)$/.test(blockedText) : blockedText.startsWith('/');
-  const addBlocked = async () => { await save({ blockedFolders: { add: blockedText } }); setBlockedDraft(''); };
+  const blockedOk = pathValid(blockedText);
+  const addBlocked = async () => {
+    if (blockedOk && await save({ blockedFolders: { add: blockedText } })) setBlockedDraft('');
+  };
+  const trustedText = trustedDraft.trim().replace(/^"(.*)"$/, '$1');
+  const trustedOk = pathValid(trustedText);
+  const addTrusted = async () => {
+    if (trustedOk && await save({ trustedFolders: { add: trustedText } })) setTrustedDraft('');
+  };
+  const saveError = (target: string) => error && saveTarget === target &&
+    <div className="settings-save-error" ref={failure} tabIndex={-1}><ErrorNotice message={tr('The change could not be saved.')} detail={error} onDismiss={() => setError('')} /></div>;
 
-  return <div className="stack stack--lg settings-tools">
-    <div><h2 className="h3">{tr('Tools')}</h2><p className="small muted settings-models__intro">{tr('Choose what the assistant may use in your chats. A change applies from your next message. In Manual mode, anything that changes your computer still asks you first.')}</p></div>
-    {error ? <ErrorNotice message={tr(error)} onRetry={() => void load()} /> : null}
-    {AREAS.map(area => <section className="settings-section" key={area.id}>
-      <h2 className="h4" style={{ marginBottom: 10 }}>{tr(area.title)}</h2>
+  const groups = AREAS.map(area => <section className="settings-section" key={area.id}>
+      <h3 className="h4">{tr(area.title)}</h3>
       <div className="st-card st-card--flush">
-        {state.groups.filter(g => g.area === area.id).map(g => <Field key={g.id} label={tr(g.name)} hint={tr(g.about)}>
-          <button className="st-toggle" role="switch" aria-checked={g.enabled} aria-label={tr(g.name)} disabled={busy} onClick={() => toggle(g.id, !g.enabled)} />
+        {state.groups.filter(g => g.area === area.id).map(g => [<Field key={g.id} label={tr(g.name)} hint={tr(g.about)}>
+          <button className="st-toggle" role="switch" data-settings-target={`tool-${g.id}`} aria-checked={g.enabled} aria-label={tr(g.name)} aria-disabled={busy} onClick={() => void save({ groups: { [g.id]: !g.enabled } }, area.id)} />
+        </Field>, g.id === 'helpers' && <Field key="paidHelpers" label={tr('Helpers on online models')} hint={tr('Lets a chat that runs on your own model start helpers on an online model. The task and the files they read are sent there, and it can cost money.')}>
+          <button className="st-toggle" role="switch" data-settings-target="paidHelpers" aria-checked={!!state.paidHelpers} aria-label={tr('Helpers on online models')} aria-disabled={busy} onClick={() => void save({ paidHelpers: !state.paidHelpers }, area.id)} />
+        </Field>])}
+      </div>
+      {saveError(area.id)}
+    </section>);
+
+  return <>
+    <div className="settings-saving" role="status">{busy && !draft && !remove &&
+      <span className="small"><Icon name="clock" size={15}/>{tr('Saving…')}</span>}</div>
+  <div className="stack stack--lg settings-tools settings-body">
+    <div><h2 className="h3">{tr('Tools')}</h2><p className="small muted settings-models__intro">{tr('Changes apply from your next message. In Ask first, Strata needs your permission to make changes on your computer.')}</p></div>
+    {groups.slice(0, 2)}
+
+    <section className="settings-section">
+      <h3 className="h4">{tr('Web search')}</h3>
+      <div className="st-card st-card--flush">
+        <Field label={tr('Search provider')} hint={tr(state.search.provider === 'builtin'
+            ? 'Results come from DuckDuckGo, or from Bing when DuckDuckGo is busy. You do not need an account or a key.'
+            : state.search.keySet ? 'Searches use your own account with this service.' : 'Add a key to use this search provider.')}>
+          <Btn size="sm" iconRight="chevron" data-settings-target="web" disabled={busy}
+            aria-label={tr('Search provider · {0}', [tr(currentProvider?.label)])} onClick={() => setSearchOpen(true)}>
+            {tr(currentProvider?.label)}
+          </Btn>
+        </Field>
+        <Field label={tr('Let the assistant search the web without asking')} hint={tr('In Ask first, Strata asks once per chat before searching or reading pages. Turn this on to skip that question. Browser control has separate permissions.')}>
+          <button className="st-toggle" role="switch" data-settings-target="webAsk" aria-checked={state.webWithoutAsking} aria-label={tr('Let the assistant search the web without asking')} aria-disabled={busy} onClick={() => void save({ webWithoutAsking: !state.webWithoutAsking })} />
+        </Field>
+      </div>
+      {saveError('webWithoutAsking')}
+    </section>
+
+    <section className="settings-section">
+      <h3 className="h4">{tr('Web browser')}</h3>
+      <div className="st-card st-card--flush">
+        <Field label={tr('Control a browser')} hint={state.browser.found ? tr('Strata can open pages, click and type in {0}. In Ask first, each browser action needs your permission.', [state.browser.name ?? tr('your browser')]) : tr(state.browser.missing === 'component' ? 'Browser control isn’t installed. Web search and page reading have separate settings above.' : 'Chrome or Edge was not found on this computer. Install one, then come back and turn this on.')}>
+          <button className="st-toggle" role="switch" data-settings-target="browser" aria-checked={state.browser.enabled && state.browser.found} aria-label={tr('Control a browser')} aria-disabled={busy || !state.browser.found} disabled={!state.browser.found} onClick={() => void save({ browser: { enabled: !state.browser.enabled } })} />
+        </Field>
+      </div>
+      {saveError('browser')}
+    </section>
+
+    <section className="settings-section">
+      <h3 className="h4">{tr('Your own tools')}</h3>
+
+      <div className="st-card st-card--flush" ref={addTool}>
+        <Field label={tr('Custom tools')} hint={tr('Give instructions, run a command or connect a server.')}>
+          <Btn icon="plus" size="sm" data-settings-target="custom" disabled={busy} onClick={() => start(blank())}>{tr('Add a tool')}</Btn>
+        </Field>
+        {state.custom.map(t => <Field key={t.id} label={<span>{t.name}</span>} hint={<>{t.about} <span className="muted">· {tr(KIND_NAMES[t.kind])}</span>{t.fault && <><br/><span className="inline-error">{tr('The tool server did not answer. Check that it is running.')} ({t.fault})</span></>}</>}>
+          <div className="row">
+            <Btn size="sm" disabled={busy} aria-label={tr('Edit {0}', [t.name])} onClick={() => start({ id: t.id, name: t.name, about: t.about, kind: t.kind, instructions: t.instructions ?? '', command: t.command ?? '', address: t.address ?? '', args: (t.args ?? []).join('\n'), envRows: (t.envNames ?? []).map(name => ({ name, value: '', keep: true })), headerRows: (t.headerNames ?? []).map(name => ({ name, value: '', keep: true })) })}>{tr('Edit')}</Btn>
+            <Btn size="sm" disabled={busy} aria-label={tr('Remove {0}', [t.name])} onClick={() => { setFormError(''); setRemove(t); }}>{tr('Remove')}</Btn>
+            <button className="st-toggle" role="switch" aria-checked={t.enabled} aria-label={t.name} aria-disabled={busy} onClick={() => void save({ custom: { [t.id]: !t.enabled } })} />
+          </div>
         </Field>)}
       </div>
-    </section>)}
-
-    <section className="settings-section">
-      <h2 className="h4" style={{ marginBottom: 10 }}>{tr('Web search')}</h2>
-      <div className="st-card st-card--flush">
-        <Field label={tr('Where results come from')} hint={tr(keyed ? 'Searches use your own account with this service.' : 'Results come from DuckDuckGo, or from Bing when DuckDuckGo is busy. You do not need an account or a key.')}>
-          <Select ariaLabel={tr('Where results come from')} value={state.search.provider} options={SEARCH_CHOICES} onChange={value => { setKey(''); void save({ search: { provider: value } }); }} />
-        </Field>
-        {keyed ? <Field label={tr('Your key')} hint={tr(state.search.keySet ? 'A key is saved on this computer. Enter a new one to replace it.' : 'Saved on this computer only. Strata never shows it again.')}>
-          <div className="row">
-            <input className="st-input" style={{ width: 190 }} type="password" aria-label={tr('Your key')} autoComplete="new-password" spellCheck={false} placeholder={tr(state.search.keySet ? 'Leave blank to keep the saved key' : 'Paste your key')} value={key} onChange={e => setKey(e.target.value)} />
-            <Btn size="sm" disabled={busy || !key.trim()} onClick={() => { void save({ search: { provider: state.search.provider, key: key.trim() } }); setKey(''); pushToast('success', tr('Key saved')); }}>{tr('Save key')}</Btn>
-          </div>
-        </Field> : null}
-        <Field label={tr('Let the assistant search the web without asking')} hint={tr('In Manual mode the assistant asks once per chat before it searches the web or opens a web page. Turn this on to skip that question.')}>
-          <button className="st-toggle" role="switch" aria-checked={state.webWithoutAsking} aria-label={tr('Let the assistant search the web without asking')} disabled={busy} onClick={() => void save({ webWithoutAsking: !state.webWithoutAsking })} />
-        </Field>
-      </div>
+      {saveError('custom')}
     </section>
 
-    <section className="settings-section">
-      <h2 className="h4" style={{ marginBottom: 10 }}>{tr('Web browser')}</h2>
+    <details className="disclosure"><summary><Icon name="chevron" size={15}/>{tr('Safety & advanced')}</summary><div className="stack stack--lg" style={{ marginTop: 12 }}>
+    {state.agentShell?.available ? <section className="settings-section">
+      <h3 className="h4">{tr('Command shell')}</h3>
       <div className="st-card st-card--flush">
-        <Field label={tr('Use a web browser')} hint={state.browser.found ? tr('The assistant can open pages, click and type in {0}. In Manual mode every action asks first.', [state.browser.name ?? tr('your browser')]) : tr(state.browser.missing === 'component' ? 'The browser tool is not part of this installation.' : 'Chrome or Edge was not found on this computer. Install one, then come back and turn this on.')}>
-          <button className="st-toggle" role="switch" aria-checked={state.browser.enabled && state.browser.found} aria-label={tr('Use a web browser')} disabled={busy || !state.browser.found} onClick={() => void save({ browser: { enabled: !state.browser.enabled } })} />
+        <Field label={tr('Command shell')} hint={tr('How the assistant runs commands on Windows. Automatic runs developer tools directly or via cmd.exe and falls back to PowerShell when needed.')}>
+          <Select ariaLabel={tr('Command shell')} value={state.agentShell.value} options={AGENT_SHELL_CHOICES} disabled={busy}
+            onChange={value => void save({ agentShell: { value } }, 'agentShell')} />
         </Field>
       </div>
-    </section>
+      {saveError('agentShell')}
+    </section> : null}
 
-    <details className="disclosure"><summary>{tr('Safety & advanced')}</summary><div className="stack stack--lg" style={{ marginTop: 12 }}>
     {state.runAsAdmin?.available ? <section className="settings-section">
-      <h2 className="h4" style={{ marginBottom: 10 }}>{tr('Run as administrator')}</h2>
+      <h3 className="h4">{tr('Run as administrator')}</h3>
       <div className="st-card st-card--flush">
         <Field label={tr('Run as administrator')} hint={tr('Lets the assistant run one command with administrator rights. Windows asks you each time; nothing runs if you choose No.')}>
-          <button className="st-toggle" role="switch" aria-checked={state.runAsAdmin.enabled} aria-label={tr('Run as administrator')} disabled={busy} onClick={() => void save({ runAsAdmin: { enabled: !state.runAsAdmin?.enabled } })} />
+          <button className="st-toggle" role="switch" data-settings-target="admin" aria-checked={state.runAsAdmin.enabled} aria-label={tr('Run as administrator')} aria-disabled={busy} onClick={() => void save({ runAsAdmin: { enabled: !state.runAsAdmin?.enabled } })} />
         </Field>
       </div>
+      {saveError('runAsAdmin')}
     </section> : null}
 
     <section className="settings-section">
-      <h2 className="h4" style={{ marginBottom: 10 }}>{tr('Blocked folders')}</h2>
-      <p className="small muted" style={{ marginBottom: 10 }}>{tr('Strata refuses any request from the assistant that names a file or folder inside these folders, in every mode, until you remove them here. A program the assistant starts could still reach them without naming them, because Strata doesn\'t change Windows permissions.')}</p>
+      <h3 className="h4">{tr('Trusted folders')}</h3>
+      <p className="small muted" style={{ marginBottom: 10 }}>{tr('The assistant may write and edit files in these folders without asking in Ask first mode. Shell commands still ask, and blocked folders always apply.')}</p>
+      <div className="st-card st-card--flush">
+        {trustedList.length ? trustedList.map(f => <Field key={f} label={<code className="blocked-folder">{f}</code>}>
+          <Btn size="sm" aria-disabled={busy} aria-label={tr('Remove {0}', [f])} onClick={() => void save({ trustedFolders: { remove: f } })}>{tr('Remove')}</Btn>
+        </Field>) : <p className="small muted" style={{ padding: '12px 16px' }}>{tr('No folders are trusted yet.')}</p>}
+      </div>
+      <div className="row" style={{ marginTop: 12 }}>
+        <input className="st-input" style={{ flex: 1 }} data-settings-target="trusted" aria-label={tr('Add trusted folder')} spellCheck={false} placeholder={isWindowsPath ? 'D:\\Projects' : '/home/you/projects'} value={trustedDraft} readOnly={busy} onChange={e => setTrustedDraft(e.target.value)} {...ime.events}
+          onKeyDown={e => { if (ime.owns(e)) return; if (e.key === 'Enter' && trustedOk) void addTrusted(); }} />
+        <Btn size="sm" icon="plus" disabled={busy || !trustedOk} onClick={() => void addTrusted()}>{tr('Add folder')}</Btn>
+      </div>
+      {trustedText && !trustedOk && <p className="small muted" role="status">{tr('Enter a full folder path.')}</p>}
+      {saveError('trustedFolders')}
+    </section>
+
+    <section className="settings-section">
+      <h3 className="h4">{tr('Blocked folders')}</h3>
+      <p className="small muted" style={{ marginBottom: 10 }}>{tr('Calls that name one of these folders are refused in every mode. A program that was allowed to run can still open them.')}</p>
       <div className="st-card st-card--flush">
         {blockedList.length ? blockedList.map(f => <Field key={f} label={<code className="blocked-folder">{f}</code>}>
-          <Btn size="sm" disabled={busy} onClick={() => void save({ blockedFolders: { remove: f } })}>{tr('Remove')}</Btn>
+          <Btn size="sm" aria-disabled={busy} aria-label={tr('Remove {0}', [f])} onClick={() => void save({ blockedFolders: { remove: f } })}>{tr('Remove')}</Btn>
         </Field>) : <p className="small muted" style={{ padding: '12px 16px' }}>{tr('No folders are blocked.')}</p>}
       </div>
       <div className="row" style={{ marginTop: 12 }}>
-        <input className="st-input" style={{ flex: 1 }} aria-label={tr('Add folder')} spellCheck={false} placeholder={isWindowsPath ? 'D:\\Private' : '/home/you/private'} value={blockedDraft} onChange={e => setBlockedDraft(e.target.value)} {...ime.events}
+        <input className="st-input" style={{ flex: 1 }} data-settings-target="blocked" aria-label={tr('Add folder')} spellCheck={false} placeholder={isWindowsPath ? 'D:\\Private' : '/home/you/private'} value={blockedDraft} readOnly={busy} onChange={e => setBlockedDraft(e.target.value)} {...ime.events}
           onKeyDown={e => { if (ime.owns(e)) return; if (e.key === 'Enter' && blockedOk) void addBlocked(); }} />
         <Btn size="sm" icon="plus" disabled={busy || !blockedOk} onClick={() => void addBlocked()}>{tr('Add folder')}</Btn>
       </div>
+      {blockedText && !blockedOk && <p className="small muted" role="status">{tr('Enter a full folder path.')}</p>}
+      {saveError('blockedFolders')}
     </section>
     </div></details>
 
-    <section className="settings-section">
-      <h2 className="h4" style={{ marginBottom: 10 }}>{tr('Your own tools')}</h2>
-      <p className="small muted" style={{ marginBottom: 10 }}>{tr('Teach the assistant something new: give it instructions to follow, a command to run, or connect a tool server. Commands and servers ask first in Manual mode.')}</p>
-      {state.custom.length ? <div className="st-card st-card--flush">
-        {state.custom.map(t => <Field key={t.id} label={tr(t.name)} hint={<>{tr(t.about)} <span className="muted">· {tr(KIND_NAMES[t.kind])}</span></>}>
-          <div className="row">
-            <Btn size="sm" disabled={busy} onClick={() => { setFormError(''); setDraft({ id: t.id, name: t.name, about: t.about, kind: t.kind, instructions: t.instructions ?? '', command: t.command ?? '', address: t.address ?? '', args: (t.args ?? []).join('\n') }); }}>{tr('Edit')}</Btn>
-            <Btn size="sm" disabled={busy} onClick={() => setRemove(t)}>{tr('Remove')}</Btn>
-            <button className="st-toggle" role="switch" aria-checked={t.enabled} aria-label={tr(t.name)} disabled={busy} onClick={() => void save({ custom: { [t.id]: !t.enabled } })} />
-          </div>
-        </Field>)}
-      </div> : <div className="provider-empty"><Icon name="tool" size={26} /><strong>{tr('No tools of your own yet')}</strong><p className="small muted">{tr('For example: “Write release notes in our house style”, or a command that checks your website is up.')}</p></div>}
-      <div style={{ marginTop: 12 }}><Btn icon="plus" block onClick={() => { setFormError(''); setDraft(blank()); }}>{tr('Add a tool')}</Btn></div>
-    </section>
-
-    <Dialog open={draft !== null} title={tr(draft?.id ? 'Edit tool' : 'Add a tool')} compact onClose={() => setDraft(null)} actions={<><Btn onClick={() => setDraft(null)}>{tr('Cancel')}</Btn><Btn variant="primary" disabled={busy} onClick={() => void submit()}>{tr('Save tool')}</Btn></>}>
-      {draft ? <div className="stack">
-        <label className="input-field"><span>{tr('Name')}</span><input className="st-input" aria-label={tr('Name')} value={draft.name} placeholder={tr('For example: Release notes')} spellCheck={false} onChange={e => setDraft({ ...draft, name: e.target.value })} /></label>
-        <label className="input-field"><span>{tr('What it does')}</span><input className="st-input" aria-label={tr('What it does')} value={draft.about} placeholder={tr('One sentence. The assistant reads it to decide when to use the tool.')} onChange={e => setDraft({ ...draft, about: e.target.value })} /></label>
-        <div className="input-field"><span>{tr('How it works')}</span><Select ariaLabel={tr('How it works')} value={draft.kind} options={KIND_CHOICES} onChange={value => setDraft({ ...draft, kind: value as Draft['kind'] })} /></div>
-        {draft.kind === 'instructions' ? <label className="input-field"><span>{tr('Instructions')}</span><textarea className="st-input" rows={6} aria-label={tr('Instructions')} value={draft.instructions} placeholder={tr('Write what the assistant should do when it uses this tool.')} onChange={e => setDraft({ ...draft, instructions: e.target.value })} /></label> : null}
-        {draft.kind === 'command' ? <>
-          <label className="input-field"><span>{tr('Command to run')}</span><input className="st-input" aria-label={tr('Command to run')} value={draft.command} placeholder={tr('For example: curl -I https://example.com')} spellCheck={false} onChange={e => setDraft({ ...draft, command: e.target.value })} /></label>
+    {groups.slice(2)}
+    {searchOpen && <SearchEditor current={state.search} preview={!!preview} close={() => setSearchOpen(false)}
+      onSave={tools => { setState(tools); setSearchOpen(false); pushToast('success', tr('Search settings saved')); }}/>}
+    <Dialog open={draft !== null} className="settings-editor" title={tr(draft?.id ? 'Edit tool' : 'Add a tool')} onClose={cancel}
+      actions={<><Btn disabled={busy} onClick={cancel}>{tr('Cancel')}</Btn>
+        <Btn variant="primary" disabled={busy || !!preview} onClick={() => void submit()}>{tr(busy ? 'Saving…' : 'Save tool')}</Btn></>}>
+      {draft && <fieldset ref={fields} disabled={busy} className="provider-fields" {...ime.events}
+        onKeyDown={e => {
+          if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && !e.defaultPrevented && !ime.owns(e)) {
+            e.preventDefault();
+            void submit();
+          }
+        }}>
+        <label className="input-field"><span>{tr('Name')}</span>
+          <input className="st-input" data-initial-focus name="name" value={draft.name} maxLength={40}
+            placeholder={tr('For example: Release notes')} spellCheck={false} onChange={e => change({ name: e.target.value })}/>
+            {fieldError('name')}
+        </label>
+        <label className="input-field"><span>{tr('What it does')}</span>
+          <input className="st-input" name="about" value={draft.about} maxLength={300}
+            placeholder={tr('Describe when to use this tool.')} onChange={e => change({ about: e.target.value })}/>
+            {fieldError('about')}
+        </label>
+        <div className="input-field"><span>{tr('How it works')}</span>
+          <Select ariaLabel={tr('How it works')} value={draft.kind} options={KIND_CHOICES}
+            onChange={value => change({ kind: value as Draft['kind'] })}/>
+        </div>
+        {draft.kind === 'instructions' && <label className="input-field"><span>{tr('Instructions')}</span>
+          <textarea className="st-input" name="instructions" rows={5} value={draft.instructions} maxLength={20000}
+            placeholder={tr('Write what the assistant should do when it uses this tool.')} onChange={e => change({ instructions: e.target.value })}/>
+            {fieldError('instructions')}
+        </label>}
+        {draft.kind === 'command' && <>
+          <label className="input-field"><span>{tr('Command to run')}</span>
+            <input className="st-input" name="command" value={draft.command} maxLength={2000}
+              placeholder={tr('For example: curl -I https://example.com')} spellCheck={false} onChange={e => change({ command: e.target.value })}/>
+            {fieldError('command')}
+          </label>
           <p className="small muted">{tr('The assistant can pass text to the command. The command reads it from the STRATA_INPUT setting. Its printed output goes back to the assistant.')}</p>
-        </> : null}
-        {draft.kind === 'server' ? <>
-          <label className="input-field"><span>{tr('Web address or program')}</span><input className="st-input" aria-label={tr('Web address or program')} value={draft.address} placeholder={tr('https://… or the program that starts the server')} spellCheck={false} onChange={e => setDraft({ ...draft, address: e.target.value })} /></label>
-          <label className="input-field"><span>{tr('Extra settings for the program ')}<span className="muted">{tr('(optional, one per line)')}</span></span><textarea className="st-input" rows={3} aria-label={tr('Extra settings for the program')} value={draft.args} spellCheck={false} onChange={e => setDraft({ ...draft, args: e.target.value })} /></label>
-        </> : null}
-        {formError ? <p className="small inline-error" role="alert">{tr(formError)}</p> : null}
-      </div> : null}
+        </>}
+        {draft.kind === 'server' && <>
+          <label className="input-field"><span>{tr('Web address or program')}</span>
+            <input className="st-input" name="address" value={draft.address} maxLength={2000}
+              placeholder={tr('https://… or the program that starts the server')} spellCheck={false} onChange={e => change({ address: e.target.value })}/>
+            {fieldError('address')}
+          </label>
+          <label className="input-field"><span>{tr('Extra settings for the program ')}<span className="muted">{tr('(optional, one per line)')}</span></span>
+            <textarea className="st-input" name="args" rows={3} value={draft.args} spellCheck={false} onChange={e => change({ args: e.target.value })}/>
+            {fieldError('args')}
+          </label>
+          <div className="input-field mcp-kv-group" data-field="env">
+            <div className="mcp-kv-head">
+              <span>{tr('Environment variables')} <span className="muted">{tr('(for program servers)')}</span></span>
+              <Btn size="sm" icon="plus" disabled={busy || draft.envRows.length >= 50} onClick={() => change({ envRows: [...draft.envRows, { name: '', value: '' }] })}>{tr('Add variable')}</Btn>
+            </div>
+            {draft.envRows.map((row, i) => <div key={i} className="mcp-kv-row">
+              <input className="st-input" name={i === 0 ? 'env' : undefined} dir="ltr" spellCheck={false} placeholder="API_KEY" aria-label={tr('Variable name')}
+                value={row.name} onChange={e => change({ envRows: draft.envRows.map((r, idx) => idx === i ? { ...r, name: e.target.value, keep: r.keep && e.target.value === row.name } : r) })}/>
+              <input className="st-input" type="password" dir="ltr" autoComplete="new-password" spellCheck={false}
+                placeholder={row.keep ? tr('Saved (leave blank to keep)') : tr('Value')} aria-label={tr('Variable value')}
+                value={row.value} onChange={e => change({ envRows: draft.envRows.map((r, idx) => idx === i ? { ...r, value: e.target.value, keep: e.target.value === '' ? r.keep : false } : r) })}/>
+              <Btn size="sm" variant="ghost" aria-label={tr('Remove variable')} onClick={() => change({ envRows: draft.envRows.filter((_, idx) => idx !== i) })}><Icon name="x" size={14}/></Btn>
+            </div>)}
+            {fieldError('env')}
+          </div>
+          <div className="input-field mcp-kv-group" data-field="headers">
+            <div className="mcp-kv-head">
+              <span>{tr('Custom HTTP headers')} <span className="muted">{tr('(for web address servers)')}</span></span>
+              <Btn size="sm" icon="plus" disabled={busy || draft.headerRows.length >= 50} onClick={() => change({ headerRows: [...draft.headerRows, { name: '', value: '' }] })}>{tr('Add header')}</Btn>
+            </div>
+            {draft.headerRows.map((row, i) => <div key={i} className="mcp-kv-row">
+              <input className="st-input" name={i === 0 ? 'headers' : undefined} dir="ltr" spellCheck={false} placeholder="Authorization" aria-label={tr('Header name')}
+                value={row.name} onChange={e => change({ headerRows: draft.headerRows.map((r, idx) => idx === i ? { ...r, name: e.target.value, keep: r.keep && e.target.value === row.name } : r) })}/>
+              <input className="st-input" type="password" dir="ltr" autoComplete="new-password" spellCheck={false}
+                placeholder={row.keep ? tr('Saved (leave blank to keep)') : tr('Value')} aria-label={tr('Header value')}
+                value={row.value} onChange={e => change({ headerRows: draft.headerRows.map((r, idx) => idx === i ? { ...r, value: e.target.value, keep: e.target.value === '' ? r.keep : false } : r) })}/>
+              <Btn size="sm" variant="ghost" aria-label={tr('Remove header')} onClick={() => change({ headerRows: draft.headerRows.filter((_, idx) => idx !== i) })}><Icon name="x" size={14}/></Btn>
+            </div>)}
+            {fieldError('headers')}
+            <small className="muted">{tr('Values are saved on the Strata host and passed only to this tool server.')}</small>
+          </div>
+        </>}
+        <p className="small muted">{tr('In Ask first, commands and servers need your permission.')}</p>
+        {formError && !invalidField && <p className="small inline-error" role="alert">{tr(formError)}</p>}
+      </fieldset>}
     </Dialog>
-    <Dialog open={remove !== null} title={tr('Remove this tool?')} compact onClose={() => setRemove(null)} actions={<><Btn onClick={() => setRemove(null)}>{tr('Keep it')}</Btn><Btn variant="danger" onClick={() => { const id = remove!.id; setRemove(null); void (async () => { try { setState(await api.del<ToolsState>(`/api/agent/tools/custom/${encodeURIComponent(id)}`)); } catch (e) { setError(e instanceof Error ? e.message : 'The tool could not be removed.'); } })(); }}>{tr('Remove')}</Btn></>}>
+    <Dialog open={remove !== null} title={tr('Remove this tool?')} compact onClose={() => !busy && setRemove(null)}
+      actions={<><Btn data-initial-focus disabled={busy} onClick={() => setRemove(null)}>{tr('Keep it')}</Btn>
+        <Btn disabled={busy || !!preview} variant="danger" icon="trash" onClick={() => void removeTool()}>{tr(busy ? 'Working…' : 'Remove')}</Btn></>}>
       <p>{remove ? tr('“{0}” will no longer be available to the assistant.', [remove.name]) : null}</p>
+      {formError && <ErrorNotice message={tr('The tool could not be removed.')} detail={formError}/>}
     </Dialog>
-  </div>;
+  </div>
+  </>;
+}
+
+// The host replaces the previous service's key on a provider change. Submit both values
+// together and keep the confirmed provider visible until that request has succeeded.
+function SearchEditor({ current, preview, close, onSave }: {
+  current: ToolsState['search'];
+  preview: boolean;
+  close: () => void;
+  onSave: (state: ToolsState) => void;
+}) {
+  const [provider, setProvider] = useState(current.provider);
+  const [key, setKey] = useState('');
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+  const ime = useImeKeys();
+  const switching = current.provider !== provider;
+  const keyed = provider !== 'builtin';
+  const dirty = switching || !!key;
+  const confirmDiscard = useSettingsDraft(dirty, busy, !!error);
+  const cancel = () => confirmDiscard(close);
+  const canSave = !preview && !busy && dirty && (!keyed || !!key.trim());
+  async function save() {
+    if (!canSave) return;
+    setBusy(true);
+    setError('');
+    try {
+      const search = keyed ? { provider, key: key.trim() } : { provider };
+      onSave(await api.put<ToolsState>('/api/agent/tools', { search }));
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'The change could not be saved.');
+    } finally { setBusy(false); }
+  }
+  return <Dialog open title={tr('Web search')} className="settings-editor" onClose={cancel}
+    actions={!keyed && !switching ? <Btn onClick={cancel}>{tr('Done')}</Btn> : <><Btn disabled={busy} onClick={cancel}>{tr('Cancel')}</Btn>
+      <Btn variant="primary" disabled={!canSave} onClick={() => void save()}>{tr(busy ? 'Saving…' : switching ? 'Save and switch' : 'Save key')}</Btn></>}>
+    <fieldset className="provider-fields" disabled={busy}>
+      <div className="input-field"><span>{tr('Search provider')}</span>
+        <Select initialFocus ariaLabel={tr('Search provider')} value={provider} options={SEARCH_CHOICES}
+          onChange={value => {
+            if (value === provider) return;
+            function choose() { setError(''); setKey(''); setProvider(value as typeof provider); }
+            if (key) confirmDiscard(choose); else choose();
+          }}/>
+      </div>
+      {keyed ? <label className="input-field"><span>{tr('Your key')}</span>
+        <input className="st-input" type="password" dir="ltr" autoComplete="new-password" spellCheck={false}
+          placeholder={tr(!switching && current.keySet ? 'Leave blank to keep the saved key' : 'Paste your key')}
+          value={key} readOnly={busy} onChange={e => { setError(''); setKey(e.target.value); }} {...ime.events}
+          onKeyDown={e => { if (!ime.owns(e) && e.key === 'Enter') { e.preventDefault(); void save(); } }}/>
+        <small className="muted">{tr('Saved on the Strata host, never in browser storage.')}</small>
+      </label> : <p className="small muted">{tr('Results come from DuckDuckGo, or from Bing when DuckDuckGo is busy. You do not need an account or a key.')}</p>}
+      {switching && <p className="small" role="status">{tr(current.keySet ?
+        'Switching providers removes the previous key. Your current provider stays active until you save.' :
+        'Your current provider stays active until you save.')}</p>}
+      {error && <ErrorNotice message={tr('The change could not be saved.')} detail={error}/>}
+    </fieldset>
+  </Dialog>;
 }

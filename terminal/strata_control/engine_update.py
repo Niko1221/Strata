@@ -478,7 +478,10 @@ def summary(out: dict) -> str:
             parts.append(f"{name} is now {r.get('installed_after') if isinstance(r.get('installed_after'), str) else (r.get('installed_after') or {}).get('version', 'new')}")
         elif status == "failed":
             parts.append(f"{name} was not changed: {str(r.get('error', '')).rstrip('.')}")
-    text = "; ".join(parts) or "Nothing needed updating."
+    text = "; ".join(parts)
+    if not text:
+        rc = out.get("exit_code")
+        text = f"Update did not finish (exit code {rc})." if rc else "Nothing needed updating."
     if restart:                                          # the new engine is beside the old one: a model that was serving during the update keeps the old one
         from strata_control import shape_engine
         text += ". " + shape_engine.WORDS["restart"]
@@ -487,7 +490,7 @@ def summary(out: dict) -> str:
     return text
 
 
-def _flow_control_handoff(ctx: "updater.Context", say: Callable[[str], None], emit: Callable[[dict], None], *, feed: str | None) -> Callable[[dict], dict]:
+def _flow_control_handoff(ctx: "updater.Context", say: Callable[[str], None], emit: Callable[[dict], None], *, feed: str | None, allow_stop: bool = False) -> Callable[[dict], dict]:
     """Run the engine portion of a monitor/TUI `run_flow` update under the newly installed Control in one pass."""
     def handoff(out: dict) -> dict:
         import os
@@ -497,7 +500,9 @@ def _flow_control_handoff(ctx: "updater.Context", say: Callable[[str], None], em
         info = out.get("control_handoff") or {}
         ver = info.get("version") or "new"
         say(f"Control {ver} installed; finishing engine update with Control {ver}...")
-        folder = updater.control_dir(ctx.components) / str(ver)
+        active = updater.active_control(ctx.components) or {}
+        folder_name = active.get("folder") if isinstance(active.get("folder"), str) else str(ver)
+        folder = updater.control_dir(ctx.components) / folder_name
         entry = folder / "strata.py"
         if not entry.is_file():
             return {"exit_code": 6, "results": [{"component": "engine", "status": "failed", "changed": False,
@@ -506,6 +511,10 @@ def _flow_control_handoff(ctx: "updater.Context", say: Callable[[str], None], em
         interpreter = str(py) if py.is_file() else sys.executable
         cmd = [interpreter, str(entry), "update", update_cmd.FLAG_AFTER_CONTROL_UPDATE, "--no-control", "--yes", "--output", "jsonl",
                "--components-dir", str(ctx.components)]
+        if allow_stop:
+            cmd.append("--stop-model")
+        if getattr(ctx, "force", False):
+            cmd.append("--force")
         if feed or ctx.source:
             cmd += ["--feed", str(feed or ctx.source)]
         env = handover._child_env(ctx.environ)
@@ -517,6 +526,7 @@ def _flow_control_handoff(ctx: "updater.Context", say: Callable[[str], None], em
             return {"exit_code": 6, "results": [{"component": "engine", "status": "failed", "changed": False,
                                                  "error": f"Control {ver} was installed, but could not start automatically ({exc}). Run `strata update` again."}]}
         final = None
+        err_msg = None
         for raw in (done.stdout or "").splitlines():
             raw = raw.strip()
             if not raw:
@@ -527,12 +537,17 @@ def _flow_control_handoff(ctx: "updater.Context", say: Callable[[str], None], em
                 continue
             if "results" in ev:
                 final = ev
+            elif ev.get("ok") is False and isinstance(ev.get("error"), dict):
+                err_msg = str(ev["error"].get("message") or ev["error"].get("detail") or ev["error"].get("code") or "").strip() or err_msg
             elif ev.get("event"):
                 emit(ev)
                 if ev.get("event") == "phase" and ev.get("message"):
                     say(str(ev["message"]))
         if isinstance(final, dict):
             return {"exit_code": int(final.get("exit_code", done.returncode)), "results": list(final.get("results") or [])}
+        if done.returncode != 0 or err_msg:
+            msg = err_msg or ((done.stderr or "").strip().splitlines()[-1] if (done.stderr or "").strip() else f"exit code {done.returncode}")
+            return {"exit_code": done.returncode or 1, "results": [{"component": "engine", "status": "failed", "changed": False, "error": msg}]}
         return {"exit_code": done.returncode, "results": []}
     return handoff
 
@@ -546,5 +561,5 @@ def run_flow(*, ask, say, emit: Callable[[dict], None] = lambda event: None, all
     ctx = build_context(root, feed, emit)
     gate = ModelGate(ask=ask, say=say, emit=emit, allow_stop=allow_stop, start_again=start_again)
     want_handoff = bool(engine and control and os.environ.get(update_cmd.ENV_AFTER_CONTROL_UPDATE) != "1" and not os.environ.get(handover.ENV_OFF))
-    return update_with_models(ctx, gate, on_control_handoff=_flow_control_handoff(ctx, say, emit, feed=feed) if want_handoff else None,
+    return update_with_models(ctx, gate, on_control_handoff=_flow_control_handoff(ctx, say, emit, feed=feed, allow_stop=allow_stop) if want_handoff else None,
                               engine=engine, control=control)

@@ -3,12 +3,18 @@
 #include "strata/core/conversation_cache.hpp"
 #include "strata/core/host_ranges.hpp"
 #include "strata/core/progress.hpp"
+#if defined(STRATA_Q4_LITE) && (defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906))
+#include "strata/kernels/gfx_arch.hpp"
+#endif
 #include "strata/platform/aux_cpus.hpp"
 #include "strata/platform/home_cpus.hpp"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#if defined(STRATA_Q4_LITE)
+#include <array>
+#endif
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -43,8 +49,13 @@ struct CopyHandlePool {
     std::mutex mu;
     std::vector<std::vector<cudaStream_t>> streams;   // free ones, by device
     std::vector<std::vector<cudaEvent_t>> events;
-#if defined(STRATA_USE_HIP)
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
+#if defined(STRATA_Q4_LITE)
+    std::vector<std::array<void*, 2>> hip_bounces;                         // pooled 2x8 MiB pinned ping-pong bounce rings (#10402, PR #10741)
+    std::vector<std::vector<std::array<hipEvent_t, 2>>> hip_bounce_events; // per-device completion events for bounce slots
+#else
     std::vector<void*> hip_bounces;                   // pooled 2 MiB pinned bounce buffers for pageable host <-> GPU copies (#10402)
+#endif
 #endif
     long streams_created = 0, events_created = 0;
 };
@@ -64,16 +75,62 @@ inline long copy_events_created() {
     std::lock_guard<std::mutex> lk(p.mu);
     return p.events_created;
 }
+#if (defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)) && defined(STRATA_Q4_LITE)
+struct HipD2hPending {
+    uint8_t* dst = nullptr;
+    size_t off = 0;
+    size_t n = 0;
+};
+#endif
 struct ThreadCopyHandles {
     std::vector<cudaStream_t> streams;   // by device, nullptr = none yet
     std::vector<cudaEvent_t> events;
-#if defined(STRATA_USE_HIP)
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
+#if defined(STRATA_Q4_LITE)
+    std::array<void*, 2> hip_bounce = {nullptr, nullptr};
+    std::vector<std::array<hipEvent_t, 2>> hip_bounce_events;   // by device
+    std::array<bool, 2> hip_slot_busy = {false, false};
+    std::array<int, 2> hip_slot_dev = {-1, -1};
+    std::array<std::vector<HipD2hPending>, 2> hip_d2h_pending;
+    int hip_active_dir = 0;   // 0 = idle, 1 = H2D open slot, 2 = D2H open slot
+    int hip_active_slot = 0;
+    int hip_active_dev = -1;
+    size_t hip_active_used = 0;
+    int hip_batch_depth = 0;
+#else
     void* hip_bounce = nullptr;
+#endif
 #endif
     ThreadCopyHandles() = default;
     ThreadCopyHandles(const ThreadCopyHandles&) = delete;
     ThreadCopyHandles& operator=(const ThreadCopyHandles&) = delete;
     ~ThreadCopyHandles() {
+#if (defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)) && defined(STRATA_Q4_LITE)
+        // Drain any bounce slot that still has GPU DMA in flight before returning buffers/events to the pool.
+        int cur_dev = -1;
+        const bool have_cur = (hipGetDevice(&cur_dev) == hipSuccess);
+        if (hip_active_used > 0 && hip_active_dir != 0) {
+            const int d = hip_active_dev;
+            if (d >= 0 && (size_t) d < streams.size() && streams[(size_t) d] != nullptr) {
+                if (!have_cur || cur_dev != d) (void) hipSetDevice(d);
+                (void) hipStreamSynchronize(streams[(size_t) d]);
+            }
+            hip_active_used = 0;
+            hip_active_dir = 0;
+            hip_d2h_pending[hip_active_slot].clear();
+        }
+        for (int k = 0; k < 2; ++k) {
+            if (!hip_slot_busy[k]) continue;
+            const int d = hip_slot_dev[k];
+            if (d >= 0 && (size_t) d < hip_bounce_events.size() && hip_bounce_events[(size_t) d][k] != nullptr) {
+                if (!have_cur || cur_dev != d) (void) hipSetDevice(d);
+                (void) hipEventSynchronize(hip_bounce_events[(size_t) d][k]);
+            }
+            hip_slot_busy[k] = false;
+            hip_d2h_pending[k].clear();
+        }
+        if (have_cur) (void) hipSetDevice(cur_dev);
+#endif
         CopyHandlePool& p = copy_handle_pool();
         std::lock_guard<std::mutex> lk(p.mu);
         if (p.streams.size() < streams.size()) p.streams.resize(streams.size());
@@ -82,8 +139,17 @@ struct ThreadCopyHandles {
             if (streams[d]) p.streams[d].push_back(streams[d]);
         for (size_t d = 0; d < events.size(); ++d)
             if (events[d]) p.events[d].push_back(events[d]);
-#if defined(STRATA_USE_HIP)
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
+#if defined(STRATA_Q4_LITE)
+        if (hip_bounce[0] && hip_bounce[1]) p.hip_bounces.push_back(hip_bounce);
+        if (p.hip_bounce_events.size() < hip_bounce_events.size())
+            p.hip_bounce_events.resize(hip_bounce_events.size());
+        for (size_t d = 0; d < hip_bounce_events.size(); ++d)
+            if (hip_bounce_events[d][0] && hip_bounce_events[d][1])
+                p.hip_bounce_events[d].push_back(hip_bounce_events[d]);
+#else
         if (hip_bounce) p.hip_bounces.push_back(hip_bounce);
+#endif
 #endif
     }
 };
@@ -108,13 +174,17 @@ inline cudaError_t private_stream(cudaStream_t& s) {
     if ((size_t) dev >= streams.size()) streams.resize((size_t) dev + 1, nullptr);
     if (!streams[(size_t) dev]) {
         CopyHandlePool& p = copy_handle_pool();
-        std::lock_guard<std::mutex> lk(p.mu);
+        std::unique_lock<std::mutex> lk(p.mu);
         if ((size_t) dev < p.streams.size() && !p.streams[(size_t) dev].empty()) {
             streams[(size_t) dev] = p.streams[(size_t) dev].back();
             p.streams[(size_t) dev].pop_back();
         } else {
+            // #9114 / #11313: create the handle with the pool's lock released: on HIP under Windows a create can wait
+            // for other threads' queued copies while those threads wait for this lock, deadlocking the pool.
+            lk.unlock();
             e = cudaStreamCreateWithFlags(&streams[(size_t) dev], cudaStreamNonBlocking);
             if (e != cudaSuccess) { streams[(size_t) dev] = nullptr; return e; }
+            lk.lock();
             ++p.streams_created;
         }
     }
@@ -153,7 +223,184 @@ inline void background_thread_placement() {
 #endif
 }
 
-#if defined(STRATA_USE_HIP)
+#if (defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)) && defined(STRATA_Q4_LITE)
+/// #10402 + Perry-style double-buffered pinned bounce ring (arXiv:2612.29939, PR #10741):
+/// ROCm 7.x multi-GPU SDMA1 faults (PERMISSION_FAULTS: 0x3) when hipMemcpyAsync(..., hipMemcpyDefault)
+/// copies directly between unregistered pageable host memory (e.g. parked ConversationBuffer mmap/heap) and a
+/// non-zero GPU (or across 2 MiB VMM elastic KV chunks). Stage pageable host <-> device transfers through a
+/// pooled 2 x 8 MiB pinned ping-pong bounce ring, still splitting every device transfer at 2 MiB VMM boundaries
+/// while overlapping CPU std::memcpy with asynchronous GPU SDMA and coalescing multi-span batches into single
+/// slot syncs instead of per-chunk hipStreamSynchronize stalls.
+constexpr size_t kHipBounceSlotBytes = 8u << 20;
+constexpr size_t kHipVmmStepBytes = 2u << 20;
+
+/// #12888: On RDNA2 (gfx103x: RX 6600/6700/6800/6900 XT), pipelined 2x8 MiB ping-pong bounce rings using
+/// hipEventDisableTiming + hipEventSynchronize on hipStreamNonBlocking can randomly hang SDMA/AQL queues
+/// during 64K conversation park/restore (~25% rate, #10741). Default RDNA2 to the proven 2 MiB
+/// hipStreamSynchronize bounce path while keeping the 2x8 MiB ring on RDNA3/RDNA4 (STRATA_HIP_BOUNCE_RING=1/0 overrides).
+inline bool hip_bounce_ring_allowed(int dev) {
+    static const int env_override = [] {
+        const char* v = std::getenv("STRATA_HIP_BOUNCE_RING");
+        if (!v || !v[0]) return -1;
+        return v[0] != '0' ? 1 : 0;
+    }();
+    if (env_override >= 0) return env_override != 0;
+    if (dev < 0 || dev >= 64) return false;
+    static std::atomic<int> cached[64]{};
+    int st = cached[dev].load(std::memory_order_acquire);
+    if (st != 0) return st == 1;
+    hipDeviceProp_t prop{};
+    bool allow = true;
+    if (hipGetDeviceProperties(&prop, dev) == hipSuccess) {
+        if (strata::kernels::gfx_arch_is_gfx103x(prop.gcnArchName)) allow = false;
+    } else {
+        (void) hipGetLastError();
+    }
+    cached[dev].store(allow ? 1 : -1, std::memory_order_release);
+    return allow;
+}
+
+inline cudaError_t hip_bounce_ring(std::array<void*, 2>& out) {
+    auto& slots = thread_copy_handles().hip_bounce;
+    if (!slots[0] || !slots[1]) {
+        CopyHandlePool& p = copy_handle_pool();
+        {
+            std::lock_guard<std::mutex> lk(p.mu);
+            if (!p.hip_bounces.empty()) {
+                slots = p.hip_bounces.back();
+                p.hip_bounces.pop_back();
+            }
+        }
+        if (!slots[0] || !slots[1]) {
+            void* a = nullptr;
+            void* b = nullptr;
+            hipError_t e = hipHostMalloc(&a, kHipBounceSlotBytes, hipHostMallocDefault);
+            if (e != hipSuccess) return e;
+            e = hipHostMalloc(&b, kHipBounceSlotBytes, hipHostMallocDefault);
+            if (e != hipSuccess) { (void) hipHostFree(a); return e; }
+            slots = {a, b};
+        }
+    }
+    out = slots;
+    return cudaSuccess;
+}
+
+inline cudaError_t hip_bounce_events_for(int dev, std::array<hipEvent_t, 2>& out) {
+    if (dev < 0) dev = 0;
+    auto& by_dev = thread_copy_handles().hip_bounce_events;
+    if ((size_t) dev >= by_dev.size()) by_dev.resize((size_t) dev + 1, {nullptr, nullptr});
+    auto& pair = by_dev[(size_t) dev];
+    if (!pair[0] || !pair[1]) {
+        CopyHandlePool& p = copy_handle_pool();
+        {
+            std::lock_guard<std::mutex> lk(p.mu);
+            if ((size_t) dev < p.hip_bounce_events.size() && !p.hip_bounce_events[(size_t) dev].empty()) {
+                pair = p.hip_bounce_events[(size_t) dev].back();
+                p.hip_bounce_events[(size_t) dev].pop_back();
+            }
+        }
+        if (!pair[0] || !pair[1]) {
+            hipEvent_t e0 = nullptr, e1 = nullptr;
+            hipError_t e = hipEventCreateWithFlags(&e0, hipEventDisableTiming);
+            if (e != hipSuccess) return e;
+            e = hipEventCreateWithFlags(&e1, hipEventDisableTiming);
+            if (e != hipSuccess) { (void) hipEventDestroy(e0); return e; }
+            pair = {e0, e1};
+        }
+    }
+    out = pair;
+    return cudaSuccess;
+}
+
+inline cudaError_t hip_bounce_drain_slot(ThreadCopyHandles& t, int slot, bool apply_d2h) {
+    if (!t.hip_slot_busy[slot]) {
+        if (!apply_d2h) t.hip_d2h_pending[slot].clear();
+        return cudaSuccess;
+    }
+    const int d = t.hip_slot_dev[slot];
+    int cur = -1;
+    const bool have_cur = (hipGetDevice(&cur) == hipSuccess);
+    if (have_cur && cur != d && d >= 0) (void) hipSetDevice(d);
+    cudaError_t e = hipSuccess;
+    if (d >= 0 && (size_t) d < t.hip_bounce_events.size() && t.hip_bounce_events[(size_t) d][slot] != nullptr) {
+        e = hipEventSynchronize(t.hip_bounce_events[(size_t) d][slot]);
+    }
+    if (have_cur && cur != d && d >= 0) (void) hipSetDevice(cur);
+    t.hip_slot_busy[slot] = false;
+    if (e == cudaSuccess && apply_d2h && !t.hip_d2h_pending[slot].empty()) {
+        const auto* base = static_cast<const uint8_t*>(t.hip_bounce[slot]);
+        for (const auto& p : t.hip_d2h_pending[slot]) {
+            std::memcpy(p.dst, base + p.off, p.n);
+        }
+    }
+    t.hip_d2h_pending[slot].clear();
+    core::progress_beat();
+    return e;
+}
+
+inline cudaError_t hip_bounce_close_active(ThreadCopyHandles& t) {
+    if (t.hip_active_used == 0 || t.hip_active_dir == 0) return cudaSuccess;
+    const int d = t.hip_active_dev;
+    const int slot = t.hip_active_slot;
+    int cur = -1;
+    const bool have_cur = (hipGetDevice(&cur) == hipSuccess);
+    if (have_cur && cur != d && d >= 0) (void) hipSetDevice(d);
+    cudaStream_t s = nullptr;
+    cudaError_t e = private_stream(s);
+    std::array<hipEvent_t, 2> evs = {nullptr, nullptr};
+    if (e == cudaSuccess) e = hip_bounce_events_for(d, evs);
+    if (e == cudaSuccess) e = hipEventRecord(evs[slot], s);
+    if (have_cur && cur != d && d >= 0) (void) hipSetDevice(cur);
+    if (e != cudaSuccess) {
+        t.hip_active_used = 0;
+        t.hip_active_dir = 0;
+        t.hip_d2h_pending[slot].clear();
+        return e;
+    }
+    t.hip_slot_busy[slot] = true;
+    t.hip_slot_dev[slot] = d;
+    t.hip_active_used = 0;
+    t.hip_active_dir = 0;
+    t.hip_active_slot = slot ^ 1;
+    return cudaSuccess;
+}
+
+inline cudaError_t hip_bounce_flush(bool apply_d2h = true) {
+    ThreadCopyHandles& t = thread_copy_handles();
+    const int prev_slot = t.hip_active_slot;
+    cudaError_t first_err = hip_bounce_close_active(t);
+    const int order[2] = {prev_slot ^ 1, prev_slot};
+    for (int k : order) {
+        const cudaError_t e = hip_bounce_drain_slot(t, k, apply_d2h && first_err == cudaSuccess);
+        if (first_err == cudaSuccess && e != cudaSuccess) first_err = e;
+    }
+    return first_err;
+}
+
+class ScopedHipCopyBatch {
+public:
+    ScopedHipCopyBatch() { ++thread_copy_handles().hip_batch_depth; }
+    ScopedHipCopyBatch(const ScopedHipCopyBatch&) = delete;
+    ScopedHipCopyBatch& operator=(const ScopedHipCopyBatch&) = delete;
+    cudaError_t flush() {
+        if (flushed_) return cudaSuccess;
+        flushed_ = true;
+        ThreadCopyHandles& t = thread_copy_handles();
+        if (t.hip_batch_depth > 0) --t.hip_batch_depth;
+        if (t.hip_batch_depth == 0) return hip_bounce_flush(true);
+        return cudaSuccess;
+    }
+    ~ScopedHipCopyBatch() {
+        if (!flushed_) {
+            ThreadCopyHandles& t = thread_copy_handles();
+            if (t.hip_batch_depth > 0) --t.hip_batch_depth;
+            if (t.hip_batch_depth == 0) (void) hip_bounce_flush(false);
+        }
+    }
+private:
+    bool flushed_ = false;
+};
+#elif defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
 /// #10402: ROCm 7.x multi-GPU SDMA1 faults (PERMISSION_FAULTS: 0x3) when hipMemcpyAsync(..., hipMemcpyDefault)
 /// copies directly between unregistered pageable host memory (e.g. parked ConversationBuffer mmap/heap) and a
 /// non-zero GPU (or across 2 MiB VMM elastic KV chunks). Stage pageable host <-> device transfers through a
@@ -163,11 +410,12 @@ inline cudaError_t hip_bounce_buffer(void*& out) {
     void*& slot = thread_copy_handles().hip_bounce;
     if (!slot) {
         CopyHandlePool& p = copy_handle_pool();
-        std::lock_guard<std::mutex> lk(p.mu);
+        std::unique_lock<std::mutex> lk(p.mu);
         if (!p.hip_bounces.empty()) {
             slot = p.hip_bounces.back();
             p.hip_bounces.pop_back();
         } else {
+            lk.unlock();   // allocate outside the pool's lock, as stream/event creation (#9114 / #11313)
             const hipError_t e = hipHostMalloc(&slot, kHipBounceBytes, hipHostMallocDefault);
             if (e != hipSuccess) { slot = nullptr; return e; }
         }
@@ -175,6 +423,15 @@ inline cudaError_t hip_bounce_buffer(void*& out) {
     out = slot;
     return cudaSuccess;
 }
+class ScopedHipCopyBatch {
+public:
+    cudaError_t flush() { return cudaSuccess; }
+};
+#else
+class ScopedHipCopyBatch {
+public:
+    cudaError_t flush() { return cudaSuccess; }
+};
 #endif
 
 /// `queued`: the copy is only queued on the private stream, and the caller synchronizes the device (or orders a
@@ -187,7 +444,7 @@ inline cudaError_t copy_nonblocking(void* dst, const void* src, size_t bytes, bo
     cudaStream_t s = nullptr;
     cudaError_t e = private_stream(s);
     if (e != cudaSuccess) return e;
-#if defined(STRATA_USE_HIP)
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
     if (bytes > 0) {
         hipPointerAttribute_t da{}, sa{};
         const hipError_t drc = hipPointerGetAttributes(&da, dst);
@@ -199,6 +456,103 @@ inline cudaError_t copy_nonblocking(void* dst, const void* src, size_t bytes, bo
         const bool dst_pageable = (drc != hipSuccess || da.type == hipMemoryTypeUnregistered);
         const bool src_pageable = (src_rc != hipSuccess || sa.type == hipMemoryTypeUnregistered);
         if ((dst_dev && src_pageable) || (src_dev && dst_pageable)) {
+#if defined(STRATA_Q4_LITE)
+            int dev = 0;
+            e = hipGetDevice(&dev);
+            if (e != hipSuccess) return e;
+            std::array<void*, 2> bounce = {nullptr, nullptr};
+            std::array<hipEvent_t, 2> evs = {nullptr, nullptr};
+            const bool use_ring = hip_bounce_ring_allowed(dev);
+            if (use_ring && hip_bounce_ring(bounce) == cudaSuccess && hip_bounce_events_for(dev, evs) == cudaSuccess) {
+                ThreadCopyHandles& t = thread_copy_handles();
+                const int want_dir = dst_dev ? 1 : 2;
+                if (want_dir == 1 && (t.hip_active_dir == 2 || !t.hip_d2h_pending[0].empty() || !t.hip_d2h_pending[1].empty())) {
+                    e = hip_bounce_flush(true);
+                    if (e != cudaSuccess) return e;
+                } else if (want_dir == 2 && t.hip_active_dir == 1) {
+                    e = hip_bounce_close_active(t);
+                    if (e != cudaSuccess) return e;
+                }
+                auto* dp = static_cast<uint8_t*>(dst);
+                auto* sp = static_cast<const uint8_t*>(src);
+                size_t rem = bytes;
+                while (rem > 0) {
+                    const uintptr_t dev_addr = reinterpret_cast<uintptr_t>(
+                        dst_dev ? static_cast<const void*>(dp) : static_cast<const void*>(sp));
+                    const size_t vmm_room = kHipVmmStepBytes - static_cast<size_t>(dev_addr & (kHipVmmStepBytes - 1u));
+                    const size_t n = (std::min)(rem, (std::min)(kHipVmmStepBytes, vmm_room));
+                    if (t.hip_active_used > 0 &&
+                        (t.hip_active_used + n > kHipBounceSlotBytes || t.hip_active_dev != dev || t.hip_active_dir != want_dir)) {
+                        e = hip_bounce_close_active(t);
+                        if (e != cudaSuccess) return e;
+                    }
+                    const int slot = t.hip_active_slot;
+                    if (t.hip_active_used == 0) {
+                        e = hip_bounce_drain_slot(t, slot, true);
+                        if (e != cudaSuccess) return e;
+                        t.hip_active_dir = want_dir;
+                        t.hip_active_dev = dev;
+                    }
+                    auto* bp = static_cast<uint8_t*>(bounce[slot]) + t.hip_active_used;
+                    if (dst_dev) {
+                        std::memcpy(bp, sp, n);
+                        e = hipMemcpyAsync(dp, bp, n, hipMemcpyHostToDevice, s);
+                        if (e != hipSuccess) {
+                            (void) hip_bounce_flush(false);
+                            return e;
+                        }
+                    } else {
+                        e = hipMemcpyAsync(bp, sp, n, hipMemcpyDeviceToHost, s);
+                        if (e != hipSuccess) {
+                            (void) hip_bounce_flush(false);
+                            return e;
+                        }
+                        t.hip_d2h_pending[slot].push_back({dp, t.hip_active_used, n});
+                    }
+                    t.hip_active_used += n;
+                    dp += n;
+                    sp += n;
+                    rem -= n;
+                    if (t.hip_active_used == kHipBounceSlotBytes) {
+                        e = hip_bounce_close_active(t);
+                        if (e != cudaSuccess) return e;
+                    }
+                }
+                if (t.hip_batch_depth > 0) return cudaSuccess;
+                if (queued && dst_dev) return hip_bounce_close_active(t);
+                return hip_bounce_flush(true);
+            } else if (!use_ring && hip_bounce_ring(bounce) == cudaSuccess && bounce[0] != nullptr) {
+                // #12888: RDNA2 (gfx103x) safe 2 MiB synchronous-step bounce using slot 0 (zero event-ring stalls).
+                constexpr size_t kStep = kHipVmmStepBytes;
+                auto* dp = static_cast<uint8_t*>(dst);
+                auto* sp = static_cast<const uint8_t*>(src);
+                size_t rem = bytes;
+                while (rem > 0) {
+                    const uintptr_t dev_addr = reinterpret_cast<uintptr_t>(
+                        dst_dev ? static_cast<const void*>(dp) : static_cast<const void*>(sp));
+                    const size_t vmm_room = kStep - static_cast<size_t>(dev_addr & (kStep - 1u));
+                    const size_t n = (std::min)(rem, (std::min)(kStep, vmm_room));
+                    if (dst_dev) {
+                        std::memcpy(bounce[0], sp, n);
+                        e = hipMemcpyAsync(dp, bounce[0], n, hipMemcpyHostToDevice, s);
+                        if (e != hipSuccess) return e;
+                        e = hipStreamSynchronize(s);
+                        if (e != hipSuccess) return e;
+                    } else {
+                        e = hipMemcpyAsync(bounce[0], sp, n, hipMemcpyDeviceToHost, s);
+                        if (e != hipSuccess) return e;
+                        e = hipStreamSynchronize(s);
+                        if (e != hipSuccess) return e;
+                        std::memcpy(dp, bounce[0], n);
+                    }
+                    dp += n;
+                    sp += n;
+                    rem -= n;
+                    core::progress_beat();
+                }
+                return cudaSuccess;
+            }
+#else
             void* bounce = nullptr;
             if (hip_bounce_buffer(bounce) == cudaSuccess && bounce != nullptr) {
                 constexpr size_t kStep = 2u << 20;
@@ -229,7 +583,20 @@ inline cudaError_t copy_nonblocking(void* dst, const void* src, size_t bytes, bo
                 }
                 return cudaSuccess;
             }
+#endif
         }
+#if defined(STRATA_Q4_LITE)
+        else {
+            ThreadCopyHandles& t = thread_copy_handles();
+            if (t.hip_active_dir == 2 || !t.hip_d2h_pending[0].empty() || !t.hip_d2h_pending[1].empty()) {
+                e = hip_bounce_flush(true);
+                if (e != cudaSuccess) return e;
+            } else if (t.hip_active_used > 0) {
+                e = hip_bounce_close_active(t);
+                if (e != cudaSuccess) return e;
+            }
+        }
+#endif
     }
 #endif
     e = core::copy_split_async(dst, src, bytes, s);   // a lazy KV host copy is pinned in pieces
@@ -349,6 +716,18 @@ inline std::vector<ConversationCheckpoint> copy_checkpoints_beating(const std::v
 /// Work queued on the legacy stream after this call starts after every copy this thread queued on the current
 /// device's private stream (an event the legacy stream waits for; no host wait).
 inline cudaError_t order_after_queued() {
+#if (defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)) && defined(STRATA_Q4_LITE)
+    {
+        ThreadCopyHandles& t = thread_copy_handles();
+        if (t.hip_active_dir == 2 || !t.hip_d2h_pending[0].empty() || !t.hip_d2h_pending[1].empty()) {
+            const cudaError_t fe = hip_bounce_flush(true);
+            if (fe != cudaSuccess) return fe;
+        } else if (t.hip_active_used > 0) {
+            const cudaError_t ce = hip_bounce_close_active(t);
+            if (ce != cudaSuccess) return ce;
+        }
+    }
+#endif
     cudaStream_t s = nullptr;
     cudaError_t e = private_stream(s);
     if (e != cudaSuccess) return e;
@@ -360,13 +739,15 @@ inline cudaError_t order_after_queued() {
     if ((size_t) dev >= events.size()) events.resize((size_t) dev + 1, nullptr);
     if (!events[(size_t) dev]) {
         CopyHandlePool& p = copy_handle_pool();
-        std::lock_guard<std::mutex> lk(p.mu);
+        std::unique_lock<std::mutex> lk(p.mu);
         if ((size_t) dev < p.events.size() && !p.events[(size_t) dev].empty()) {
             events[(size_t) dev] = p.events[(size_t) dev].back();
             p.events[(size_t) dev].pop_back();
         } else {
+            lk.unlock();   // created outside the pool's lock, as the stream above (#9114 / #11313)
             e = cudaEventCreateWithFlags(&events[(size_t) dev], cudaEventDisableTiming);
             if (e != cudaSuccess) { events[(size_t) dev] = nullptr; return e; }
+            lk.lock();
             ++p.events_created;
         }
     }

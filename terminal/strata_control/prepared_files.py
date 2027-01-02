@@ -37,29 +37,167 @@ def stamp(path: Path, tool: str, *, version: int | None = None, source: dict | N
         pass
 
 
-#: how much of a source file's start and end is read to tell it from another file of the same size (the GGUF header holds the tensor offsets, so a different build differs there)
-IDENTITY_CHUNK = 1 << 20
+#: chunk size for streaming full-file SHA-256 (C3, #8719)
+IDENTITY_CHUNK = 8 << 20
+#: files smaller than this are hashed directly instead of trusting stat metadata (guards same-size, same-mtime overwrites)
+_CACHE_MIN_BYTES = 64 << 20
+_IDENTITY_CACHE: dict[tuple[str, int, int, int, bytes, bytes], str] = {}
+_DISK_CACHE_MAX = 256
+_DISK_CACHE_LOADED: str | None = None
+_DISK_CACHE: dict[str, str] = {}
+
+
+def _change_time_ns(path: Path, st) -> int:
+    """File change time in ns (POSIX st_ctime_ns; Windows NTFS FileBasicInfo.ChangeTime when readable, else st_ctime_ns).
+    Moves on every write and mtime change so an in-place rewrite preserving size+mtime invalidates the cache (#12792)."""
+    import os
+    if os.name != "nt":
+        return int(st.st_ctime_ns)
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _BasicInfo(ctypes.Structure):
+            _fields_ = [
+                ("CreationTime", ctypes.c_longlong),
+                ("LastAccessTime", ctypes.c_longlong),
+                ("LastWriteTime", ctypes.c_longlong),
+                ("ChangeTime", ctypes.c_longlong),
+                ("FileAttributes", wintypes.DWORD),
+            ]
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateFileW.restype = wintypes.HANDLE
+        k32.CreateFileW.argtypes = [
+            wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+            wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+        ]
+        k32.GetFileInformationByHandleEx.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+        k32.GetFileInformationByHandleEx.restype = wintypes.BOOL
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        h = k32.CreateFileW(str(path), 0x80, 0x7, None, 3, 0x02000000, None)
+        if h is None or h == ctypes.c_void_p(-1).value:
+            return int(st.st_ctime_ns)
+        try:
+            info = _BasicInfo()
+            if not k32.GetFileInformationByHandleEx(h, 0, ctypes.byref(info), ctypes.sizeof(info)):
+                return int(st.st_ctime_ns)
+            return int(info.ChangeTime) * 100
+        finally:
+            k32.CloseHandle(h)
+    except (OSError, AttributeError, ValueError):
+        return int(st.st_ctime_ns)
+
+
+def _sha_cache_path() -> Path | None:
+    try:
+        from strata_control import paths
+        return paths.state_base() / "prepared_sha_cache.json"
+    except Exception:                                        # noqa: BLE001
+        return None
+
+
+def _disk_cache_key(path_str: str, size: int, mtime_ns: int, ctime_ns: int, head: bytes, tail: bytes) -> str:
+    import hashlib
+    h = hashlib.sha256()
+    h.update(f"{path_str}|{size}|{mtime_ns}|{ctime_ns}|".encode("utf-8", "replace"))
+    h.update(head)
+    h.update(b"|")
+    h.update(tail)
+    return h.hexdigest()
+
+
+def _disk_cache_read(cache_path: Path | None) -> dict[str, str]:
+    global _DISK_CACHE_LOADED, _DISK_CACHE
+    if cache_path is None:
+        return {}
+    loc = str(cache_path)
+    if _DISK_CACHE_LOADED == loc:
+        return _DISK_CACHE
+    try:
+        raw = json.loads(cache_path.read_text(encoding="utf-8"))
+        entries = raw.get("entries") if isinstance(raw, dict) else None
+        _DISK_CACHE = {str(k): str(v) for k, v in entries.items() if isinstance(k, str) and isinstance(v, str)} if isinstance(entries, dict) else {}
+    except (OSError, ValueError):
+        _DISK_CACHE = {}
+    _DISK_CACHE_LOADED = loc
+    return _DISK_CACHE
+
+
+def _disk_cache_put(cache_path: Path | None, dkey: str, digest: str) -> None:
+    if cache_path is None:
+        return
+    data = _disk_cache_read(cache_path)
+    data[dkey] = digest
+    while len(data) > _DISK_CACHE_MAX:
+        data.pop(next(iter(data)))
+    try:
+        from strata_control import atomic
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        atomic.write_text(cache_path, json.dumps({"version": 1, "entries": data}, indent=1))
+    except Exception:                                        # noqa: BLE001
+        pass
+
+
+def full_sha256(path: Path) -> str:
+    """Compute full SHA-256 of `path`, caching large files (>= 64 MiB) in memory and on disk by
+    `(abs_path, size, mtime_ns, ctime_ns, head4k, tail4k)` so subsequent launches do not re-hash unchanged multi-GB GGUFs (#12792)."""
+    import hashlib
+    p = Path(path)
+    st = p.stat()
+    size = int(st.st_size)
+    key = None
+    dkey = None
+    cache_path = None
+    if size >= _CACHE_MIN_BYTES:
+        with open(p, "rb") as f:
+            head = f.read(4096)
+            f.seek(max(0, size - 4096))
+            tail = f.read(4096)
+        resolved = str(p.resolve())
+        mtime_ns = int(st.st_mtime_ns)
+        ctime_ns = _change_time_ns(p, st)
+        key = (resolved, size, mtime_ns, ctime_ns, head, tail)
+        cached = _IDENTITY_CACHE.get(key)
+        if cached is not None:
+            return cached
+        cache_path = _sha_cache_path()
+        dkey = _disk_cache_key(resolved, size, mtime_ns, ctime_ns, head, tail)
+        disk_hit = _disk_cache_read(cache_path).get(dkey)
+        if disk_hit is not None:
+            _IDENTITY_CACHE[key] = disk_hit
+            return disk_hit
+    h = hashlib.sha256()
+    with open(p, "rb") as f:
+        while True:
+            blk = f.read(IDENTITY_CHUNK)
+            if not blk:
+                break
+            h.update(blk)
+    digest = h.hexdigest()
+    if key is not None:
+        if len(_IDENTITY_CACHE) > 256:
+            _IDENTITY_CACHE.clear()
+        _IDENTITY_CACHE[key] = digest
+        if dkey is not None:
+            _disk_cache_put(cache_path, dkey, digest)
+    return digest
 
 
 def source_identity(path: Path, args=None) -> dict | None:
-    """What a prepared file was made from, in a form that does not depend on the clock: the source's size and a SHA-256 of its first and last MiB (and its size).  Not its modification time (#8476:
-    a file whose time differs from the prepared file's by a copy, a time zone, a file system with a coarse clock or a network share was taken for changed, and a 25 GB split ran again at every load).
-    `args`: the tool's extra arguments for this file (the trunk split's `--iq1s-as-iq1m` of a GSQ-RCO row): part of the digest when there are any, so the same shard prepared with other
-    arguments is another file; with none the digest is the one stamps had before (an existing stamp stays current).  None when the file cannot be read."""
+    """C3 (#8719): What a prepared file was made from, identified by size and FULL SHA-256 (plus extra `args`),
+    never just the first and last MiB (which held no expert weights, causing fine-tunes with identical headers
+    and sizes to reuse the official model's prepared folder). None when the file cannot be read."""
     import hashlib
     try:
         path = Path(path)
         size = path.stat().st_size
-        digest = hashlib.sha256(str(size).encode("ascii"))
-        with open(path, "rb") as f:
-            digest.update(f.read(IDENTITY_CHUNK))
-            if size > 2 * IDENTITY_CHUNK:
-                f.seek(size - IDENTITY_CHUNK)
-                digest.update(f.read(IDENTITY_CHUNK))
+        file_sha = full_sha256(path)
+        digest = hashlib.sha256(f"{size}:{file_sha}".encode("ascii"))
         args = [str(a) for a in (args or [])]
         if args:
             digest.update(b"\x00args\x00" + "\x00".join(args).encode("utf-8"))
-        out = {"size": size, "digest": digest.hexdigest()}
+        out = {"size": size, "digest": digest.hexdigest(), "sha256": file_sha}
         if args:
             out["args"] = args
         return out

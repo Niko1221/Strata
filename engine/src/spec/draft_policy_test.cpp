@@ -6,6 +6,9 @@
 //   3. lookup drafts that are always accepted are taken, and the window grows with them;
 //   4. match-length buckets learn separately (short matches failing does not stop long ones);
 //   5. the policy never proposes a window beyond its cap.
+#ifdef STRATA_Q4_LITE
+#include "strata/core/q4_tier_reset.hpp"
+#endif
 #include "strata/spec/draft_policy.hpp"
 
 #include <cmath>
@@ -366,6 +369,26 @@ int main() {
         p.apply_costs(100);
         check(p.learner().rounds() == 3 && p.learner().samples(0, 4) == 2 && p.learner().samples(0, 2) == 1,
               "learning on: observe, observe_chain and held times are collected");
+    }
+    {
+        // reset_lookup_ema clears per-request lookup/chain acceptance EMAs without disturbing measured costs or MTP stats.
+        DraftPolicy p(8);
+        const double q_prior = p.lookup_rate(20);
+        const double c_prior = p.chain_rate(20);
+        for (int i = 0; i < 40; ++i) {
+            p.observe(true, 8, 0, 20, 7.0);
+            p.observe_chain(4, 4, 3, 20, 9.0);
+            p.observe(false, 4, 2, 0, 5.0);
+        }
+        const double cost8_before = p.cost_ms(8);
+        const double cost4_before = p.cost_ms(4);
+        check(p.lookup_rate(20) < q_prior * 0.5, "reset_lookup_ema: poisoned lookup rate drops sharply");
+        check(p.chain_rate(20) < c_prior * 0.5, "reset_lookup_ema: poisoned chain rate drops sharply");
+        p.reset_lookup_ema();
+        check(std::fabs(p.lookup_rate(20) - q_prior) < 1e-12, "reset_lookup_ema: lookup rate restores prior");
+        check(std::fabs(p.chain_rate(20) - c_prior) < 1e-12, "reset_lookup_ema: chain rate restores prior");
+        check(std::fabs(p.cost_ms(8) - cost8_before) < 1e-12 && std::fabs(p.cost_ms(4) - cost4_before) < 1e-12,
+              "reset_lookup_ema: measured round costs preserved");
     }
     {
         // The fixture of the Mac lane's fresh learning run (M5 Max, Q2_0, 30 requests of 256 tokens): sample counts and mean round ms per window size.
@@ -1039,6 +1062,15 @@ int main() {
         std::error_code ec;
         fs::remove_all(dir, ec);
     }
+#ifdef STRATA_Q4_LITE
+    {   // STRATA_Q4_TIER_RESET: a value decides; unset, the reset follows STRATA_SPEC_FIXED
+        using strata::core::tier_reset_wanted;
+        check(!tier_reset_wanted(nullptr, nullptr) && !tier_reset_wanted("", ""), "tier reset: off when nothing is set");
+        check(tier_reset_wanted(nullptr, "1") && tier_reset_wanted("", "1"), "tier reset: on with fixed windows");
+        check(!tier_reset_wanted(nullptr, "0"), "tier reset: off when fixed windows are turned off");
+        check(tier_reset_wanted("1", nullptr) && !tier_reset_wanted("0", "1"), "tier reset: its own value wins");
+    }
+#endif
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;
 }

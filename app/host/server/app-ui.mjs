@@ -71,6 +71,8 @@ export function createAppUi({ env = process.env, shutdown = () => {}, open = ope
   const updater = mode === null && !originalBridge ? null : {
     get unavailable() { return mode === 'browser' ? BROWSER_UPDATE_MESSAGE : null; },
     async check() { return (await current()).check(); },
+    async download(options) { return (await current()).download(options); },
+    async apply(options) { return (await current()).apply(options); },
     async install(options) { return (await current()).install(options); },
   };
   async function current() {
@@ -79,14 +81,48 @@ export function createAppUi({ env = process.env, shutdown = () => {}, open = ope
     throw Object.assign(new Error(mode === 'browser' ? BROWSER_UPDATE_MESSAGE : APP_UPDATER_NOT_READY), { code: APP_UPDATE_UNAVAILABLE });
   }
 
+  const WINDOW_ACTIONS = new Set(['drag', 'minimize', 'toggle-maximize', 'close']);
   return {
     updater,
     get mode() { return mode; },
     /** What the page reads to decide what to show. */
-    state: () => ({ mode, reason, canQuit: mode === 'browser', appUpdate: mode === 'browser' || mode === null ? 'unavailable' : 'available' }),
+    state: () => ({
+      mode,
+      reason,
+      canQuit: mode === 'browser',
+      appUpdate: mode === 'browser' || mode === null ? 'unavailable' : 'available',
+      ...(mode === 'window' && env.STRATA_CUSTOM_CHROME === '1'
+        ? { platform: env.STRATA_UI_PLATFORM || process.platform, customChrome: true }
+        : {}),
+    }),
+    async tray(flags) {
+      const shell = mode === 'window' ? bridge ?? originalBridge : null;
+      if (!shell?.tray) return { available: false };
+      return shell.tray(flags).catch(() => ({ available: false }));
+    },
+    async windowState() {
+      const shell = mode === 'window' ? bridge ?? originalBridge : null;
+      if (!shell?.windowState) return { available: false, maximized: false };
+      return shell.windowState().catch(() => ({ available: false, maximized: false }));
+    },
+    async windowAction(action) {
+      if (!WINDOW_ACTIONS.has(action)) return { ok: false, status: 400, error: 'Unsupported window action.' };
+      const shell = mode === 'window' ? bridge ?? originalBridge : null;
+      if (!shell?.windowAction) return { ok: false, available: false };
+      return shell.windowAction(action).catch(() => ({ ok: false, available: false }));
+    },
     async openHelper(sessionId, helperId, name) {
       const shell = mode === 'window' ? bridge ?? originalBridge : null;
       return shell?.openHelper ? shell.openHelper(sessionId, helperId, name) : { opened: false };
+    },
+    async openMonitorWindow() {
+      const shell = mode === 'window' ? bridge ?? originalBridge : null;
+      return shell?.openMonitorWindow ? shell.openMonitorWindow() : { opened: false };
+    },
+    async setAutoStart(enabled) {
+      const shell = mode === 'window' ? bridge ?? originalBridge : null;
+      if (!shell?.setAutoStart) return { available: false, updated: false, enabled: enabled === true };
+      return shell.setAutoStart(enabled === true);
     },
     /** The window process hands over its updater bridge (a loopback address and a token). */
     setBridge({ url, token } = {}) {

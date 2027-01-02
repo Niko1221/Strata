@@ -4,14 +4,14 @@
 // web page (each form the language uses for whole numbers is there and keeps the {n} of its English text).
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readdirSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const APP = join(here, '..', 'src', 'locales');
 const WEB = join(here, '..', '..', '..', 'terminal', 'serve', 'web', 'locales');
-const LANGS = ['zh', 'ja', 'de', 'es', 'ru', 'pt', 'ko', 'fr', 'he'];
+const LANGS = ['zh', 'ja', 'de', 'es', 'it', 'sv', 'ru', 'pt', 'ko', 'fr', 'he', 'ar'];
 const load = file => JSON.parse(readFileSync(file, 'utf8'));
 
 /** family -> { lang -> parsed catalog }: app:main (en.json ...), app:<fam> (<fam>-en.json ...), web (serve/web/locales). */
@@ -24,9 +24,11 @@ export function catalogs(appDir = APP, webDir = WEB) {
     if (!out.has(fam)) out.set(fam, {});
     out.get(fam)[m[2]] = load(join(appDir, f));
   }
-  const web = {};
-  for (const f of readdirSync(webDir)) { const m = /^([a-z]{2})\.json$/.exec(f); if (m) web[m[1]] = load(join(webDir, f)); }
-  out.set('web', web);
+  if (existsSync(webDir)) {   // the web page of the engine is not in every copy of the tree
+    const web = {};
+    for (const f of readdirSync(webDir)) { const m = /^([a-z]{2})\.json$/.exec(f); if (m) web[m[1]] = load(join(webDir, f)); }
+    out.set('web', web);
+  }
   return out;
 }
 
@@ -104,7 +106,7 @@ test('every translation keeps the printf markers of its English text', () => {
   assert.deepEqual(wrong, []);
 });
 
-test('the web page has every plural form a language uses for whole numbers, each keeping {n}', () => {
+test('the web page has every plural form a language uses for whole numbers, each keeping {n}', { skip: !existsSync(WEB) && 'the web page of the engine is not in this copy' }, () => {
   const web = catalogs().get('web'), wrong = [];
   for (const [k, enEntry] of Object.entries(web.en)) {
     if (typeof enEntry === 'string') continue;

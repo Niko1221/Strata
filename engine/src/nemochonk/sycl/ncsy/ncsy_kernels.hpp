@@ -819,6 +819,46 @@ inline void gemv(sycl::queue& q, int code, const uint8_t* W, int N, int K, const
 //   tile: weights of one expert matrix, rows [row0, row0+nrows) of the expert-sorted activation buffer X[., K]
 //   Y row = ymap ? ymap[row] : row ; Y[(row)*N + n] = W[n] . X[row]
 // ---------------------------------------------------------------------------------------------
+// Private device tags. Neither value is a wire format.
+constexpr int C_E8P4 = 32, C_S3K4 = 33;
+// Native routed projections are [4096,768] and [768,4096]. In the
+// BMG working copy of E8P and S3K, one group holds the same 256 K
+// positions for four consecutive output channels. Keep the low words,
+// optional S3K high words, FP16 multipliers and byte scales in separate
+// planes. This is a permutation of the original 70 or 102 bytes/block.
+struct ExpertRows4 {
+    static constexpr int blocks = 768 * 4096 / 256;
+    static constexpr int groups = blocks / 4;
+    static constexpr int lo_bytes = 64 * blocks;
+    static int multipliers(int code) { return (code == C_S3K ? 96 : 64) * blocks; }
+    static int group(int n, int K, int i) { return (n / 4) * (K / 256) + i; }
+    static int word(int g, int l, int r) { return (g * 16 + l) * 4 + r; }
+    static int scale(int g, int s, int r) { return (g * 4 + s) * 4 + r; }
+
+    static void pack(const uint8_t* src, uint8_t* dst, int K, int code, int g, int l) {
+        const bool s3 = code == C_S3K;
+        const int step = K / 256;
+        const int first = (g / step) * 4 * step + g % step;
+        uint8_t* mult = dst + multipliers(code);
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const uint8_t* p = src + (first + r * step) * (s3 ? 102 : 70);
+            const int idx = word(g, l, r);
+            const auto* pair = reinterpret_cast<const uint16_t*>(p + 6 + 4 * l);
+            reinterpret_cast<uint32_t*>(dst)[idx] = uint32_t(pair[0]) | (uint32_t(pair[1]) << 16);
+            if (s3) reinterpret_cast<uint16_t*>(dst + lo_bytes)[idx] = reinterpret_cast<const uint16_t*>(p + 70)[l];
+            if (!l) reinterpret_cast<uint16_t*>(mult)[g * 4 + r] = *reinterpret_cast<const uint16_t*>(p);
+            if (l < 4) mult[2 * blocks + scale(g, l, r)] = p[2 + l];
+        }
+    }
+
+    static float factor(const uint8_t* W, int code, int g, int s, int r) {
+        const auto* mult = W + multipliers(code);
+        return rd_half(mult + (4 * g + r) * 2) * div255(mult[2 * blocks + scale(g, s, r)]);
+    }
+};
+
+
 struct Tile {
     const uint8_t* W;
     int32_t code;
@@ -829,7 +869,31 @@ struct Tile {
 
 template <int CODE, int MB>
 inline void tile_body(const uint8_t* W, int N, int K, int n, const float* const* xp, float* acc, int l, const uint8_t* e8p) {
-    if constexpr (CODE >= 2 && CODE <= 8) {
+    if constexpr (CODE == C_E8P4 || CODE == C_S3K4) {
+        constexpr int base = CODE == C_E8P4 ? C_E8P : C_S3K;
+        const int r = n & 3;
+        for (int i = 0; i < K / 256; ++i) {
+            const int g = ExpertRows4::group(n, K, i);
+#pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                const int index = ExpertRows4::word(g, j, r);
+                const uint32_t lo = reinterpret_cast<const uint32_t*>(W)[index];
+                const float scale = ExpertRows4::factor(W, base, g, j / 4, r);
+                float weight;
+                if constexpr (CODE == C_E8P4) {
+                    const uint32_t enc = lo >> ((l >> 3) * 16);
+                    const float mag = e8p[8 * (enc & 255) + (l & 7)];
+                    weight = ((enc >> (8 + (l & 7))) & 1 ? -mag : mag) * scale;
+                } else {
+                    const uint32_t hi = reinterpret_cast<const uint16_t*>(W + ExpertRows4::lo_bytes)[index];
+                    const uint32_t v = ((lo >> (2 * l)) & 3u) | (((hi >> l) & 1u) << 2);
+                    weight = (static_cast<float>(v) - 3.5f) * scale;
+                }
+#pragma unroll
+                for (int m = 0; m < MB; ++m) acc[m] += weight * xp[m][i * 256 + 16 * j + l];
+            }
+        }
+    } else if constexpr (CODE >= 2 && CODE <= 8) {
         constexpr int BS = (CODE == 2) ? 70 : (CODE == 3) ? 102 : (CODE == 4) ? 134 : (CODE == 5) ? 166 : (CODE == 6) ? 198 : (CODE == 7) ? 70 : 262;
         const int nsb = K >> 8;
         const uint8_t* rp = W + static_cast<size_t>(n) * nsb * BS;
@@ -883,10 +947,12 @@ inline void gemm_grouped(sycl::queue& q, const Tile* tiles, int ntiles, int N, i
                 switch (tl.code) {
                     case C_S2K: tile_body<C_S2K, 4>(tl.W, N, K, n, xp, acc, l, e8p); break;
                     case C_S3K: tile_body<C_S3K, 4>(tl.W, N, K, n, xp, acc, l, e8p); break;
+                    case C_S3K4: tile_body<C_S3K4, 4>(tl.W, N, K, n, xp, acc, l, e8p); break;
                     case C_S4K: tile_body<C_S4K, 4>(tl.W, N, K, n, xp, acc, l, e8p); break;
                     case C_S5K: tile_body<C_S5K, 4>(tl.W, N, K, n, xp, acc, l, e8p); break;
                     case C_S6K: tile_body<C_S6K, 4>(tl.W, N, K, n, xp, acc, l, e8p); break;
                     case C_E8P: tile_body<C_E8P, 4>(tl.W, N, K, n, xp, acc, l, e8p); break;
+                    case C_E8P4: tile_body<C_E8P4, 4>(tl.W, N, K, n, xp, acc, l, e8p); break;
                     case C_S8K: tile_body<C_S8K, 4>(tl.W, N, K, n, xp, acc, l, e8p); break;
                     default: tile_body<C_MXFP4, 4>(tl.W, N, K, n, xp, acc, l, e8p); break;
                 }
@@ -1161,6 +1227,30 @@ inline float dot_lc(const uint8_t* W, int N, int K, int n, const float* x, int l
     return acc;
 }
 
+inline float e8p_step(uint32_t b0, uint32_t b1, const float* xv, const uint8_t* e8p, float eff) {
+    const uint64_t m0 = *reinterpret_cast<const uint64_t*>(e8p + (b0 & 255u) * 8), m1 = *reinterpret_cast<const uint64_t*>(e8p + (b1 & 255u) * 8);
+    const uint32_t s0 = b0 >> 8, s1 = b1 >> 8;
+    float s = 0.f;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        s += static_cast<float>(static_cast<uint32_t>(m0 >> (8 * k)) & 255u) * xsign(xv[k], (s0 >> k) & 1u);
+        s += static_cast<float>(static_cast<uint32_t>(m1 >> (8 * k)) & 255u) * xsign(xv[8 + k], (s1 >> k) & 1u);
+    }
+    return s * eff;
+}
+
+inline float s3k_step(uint32_t L, uint32_t H, const float* xv, float eff) {
+    float s = 0.f, sx = 0.f;
+#pragma unroll
+    for (int m = 0; m < 16; ++m) {
+        const uint32_t q = ((L >> (2 * m)) & 3u) | (((H >> m) & 1u) << 2);
+        s += static_cast<float>(q) * xv[m];
+        sx += xv[m];
+    }
+    return (s - 3.5f * sx) * eff;
+}
+
+
 // One 256-weight step (superblock `i`) of row n for lane l, with the lane's 16 activations xv already loaded; returns the lane's partial sum.
 template <int CODE>
 inline float step_lc(const uint8_t* W, int N, int K, int n, int i, const float* xv, int l, const uint8_t* e8p) {
@@ -1223,6 +1313,33 @@ inline void dot_lc_rows(const uint8_t* W, int N, int K, int n0, const float* x, 
     }
 }
 
+// Read 16 weights for each of the four channels with a single
+// aligned load.
+template <int Code>
+inline void dot_rows4(const MultiItem& a, int K, int n, int l, const uint8_t* e8p, float* acc) {
+    const auto* scales = a.W + ExpertRows4::multipliers(Code);
+    for (int i = 0; i < K / 256; ++i) {
+        const int g = ExpertRows4::group(n, K, i);
+        const auto lo = reinterpret_cast<const sycl::uint4*>(a.W)[g * 16 + l];
+        sycl::ushort4 hi;
+        if constexpr (Code == C_S3K) hi = reinterpret_cast<const sycl::ushort4*>(a.W + ExpertRows4::lo_bytes)[g * 16 + l];
+        const auto d = reinterpret_cast<const sycl::half4*>(scales)[g];
+        const auto sc = reinterpret_cast<const sycl::uchar4*>(scales + 2 * ExpertRows4::blocks)[g * 4 + (l >> 2)];
+        float x[16];
+        ld_x16(a.x + i * 256 + 16 * l, x);
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const float eff = static_cast<float>(d[r]) * div255(sc[r]);
+            // Keep the rounded, scaled dot separate from accumulation.
+            if constexpr (Code == C_E8P) {
+                acc[r] += e8p_step(lo[r] & 65535u, lo[r] >> 16, x, e8p, eff);
+            } else {
+                acc[r] += s3k_step(lo[r], hi[r], x, eff);
+            }
+        }
+    }
+}
+
 template <int R>
 inline void gemv_multi_lcr(sycl::queue& q, const MultiItem* it_, int nitems, int N, int K, const uint8_t* e8p) {
     const size_t groups_per_item = static_cast<size_t>(N) / R;
@@ -1237,8 +1354,10 @@ inline void gemv_multi_lcr(sycl::queue& q, const MultiItem* it_, int nitems, int
             const int idx = static_cast<int>(g / groups_per_item);
             const int n0 = static_cast<int>(g % groups_per_item) * R;
             const MultiItem& m = it_[idx];
-            float acc[R];
+            float acc[R] = {};
             switch (m.code) {
+                case C_E8P4: if constexpr (R == 4) dot_rows4<C_E8P>(m, K, n0, l, e8p, acc); break;
+                case C_S3K4: if constexpr (R == 4) dot_rows4<C_S3K>(m, K, n0, l, e8p, acc); break;
                 case C_E8P: dot_lc_rows<C_E8P, R>(m.W, N, K, n0, m.x, l, e8p, acc); break;
                 case C_S3K: dot_lc_rows<C_S3K, R>(m.W, N, K, n0, m.x, l, e8p, acc); break;
                 case C_MXFP4: dot_lc_rows<C_MXFP4, R>(m.W, N, K, n0, m.x, l, e8p, acc); break;
@@ -1510,6 +1629,21 @@ inline void gemv_multi_batch_launch(sycl::queue& q, const BatchMultiItem* it_, i
             if (d_nitems && idx >= d_nitems[0]) return;
             const int n0 = static_cast<int>(g % groups_per_item) * R;
             const BatchMultiItem m = it_[idx];
+            if (m.code == C_E8P4 || m.code == C_S3K4) {
+                static_assert(R == 4);
+                for (int c = 0; c < m.cnt; ++c) {
+                    const MultiItem row{m.W, m.x[c], m.y[c], m.code, 0};
+                    float acc[4] = {};
+                    if (m.code == C_E8P4) dot_rows4<C_E8P>(row, K, n0, l, e8p, acc);
+                    else dot_rows4<C_S3K>(row, K, n0, l, e8p, acc);
+#pragma unroll
+                    for (int r = 0; r < 4; ++r) {
+                        const float sum = sycl::reduce_over_group(sg, acc[r], sycl::plus<float>());
+                        if (!l) m.y[c][n0 + r] = sum;
+                    }
+                }
+                return;
+            }
             if (m.cnt <= 1) {
                 float acc[R];
                 switch (m.code) {
@@ -2114,7 +2248,28 @@ inline void gdp_post(sycl::queue& q, const float* out, const float* proj, int pr
 // One work-group of 256 threads (16 sub-groups = 16 heads) per token reads K and V ONCE into SLM (16x less KV bandwidth)
 // and computes exact online-softmax FlashAttention across BK=16 tiles.
 // ---------------------------------------------------------------------------------------------
-inline void dsa_attn(sycl::queue& q, const float* qv, const uint16_t* K, const uint16_t* V, const int32_t* sel, int topk, float* out, int T, int past) {
+struct KvFlatView {
+    const uint16_t* base;
+    inline const uint16_t* row(int pos, int dim) const {
+        return base + static_cast<size_t>(pos) * static_cast<size_t>(dim);
+    }
+};
+
+struct KvStreamView {
+    const uint16_t* host;
+    const uint16_t* vram;
+    int sink;
+    int recent_mask;
+    int recent_lo;
+    inline const uint16_t* row(int pos, int dim) const {
+        if (pos < sink) return vram + static_cast<size_t>(pos) * static_cast<size_t>(dim);
+        if (pos >= recent_lo) return vram + static_cast<size_t>(sink + ((pos - sink) & recent_mask)) * static_cast<size_t>(dim);
+        return host + static_cast<size_t>(pos) * static_cast<size_t>(dim);
+    }
+};
+
+template <class View>
+inline void dsa_attn_impl(sycl::queue& q, const float* qv, View K, View V, const int32_t* sel, int topk, float* out, int T, int past) {
     constexpr int BK = 16;
     q.submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> sm_k(sycl::range<1>(BK * 256), h);
@@ -2142,8 +2297,8 @@ inline void dsa_attn(sycl::queue& q, const float* qv, const uint16_t* K, const u
                 // 16 sub-groups cooperatively load up to 16 BF16 K/V rows (each sub-group loads 1 row of 256 bf16)
                 if (hh < cnt) {
                     const int key = use_sel ? sel[static_cast<size_t>(t) * topk + j0 + hh] : (j0 + hh);
-                    const uint16_t* kr = K + static_cast<size_t>(key) * 256;
-                    const uint16_t* vr = V + static_cast<size_t>(key) * 256;
+                    const uint16_t* kr = K.row(key, 256);
+                    const uint16_t* vr = V.row(key, 256);
 #pragma unroll
                     for (int e = 0; e < 16; ++e) {
                         const int d = l + 16 * e;
@@ -2176,9 +2331,17 @@ inline void dsa_attn(sycl::queue& q, const float* qv, const uint16_t* K, const u
     });
 }
 
+inline void dsa_attn(sycl::queue& q, const float* qv, const uint16_t* K, const uint16_t* V, const int32_t* sel, int topk, float* out, int T, int past) {
+    dsa_attn_impl(q, qv, KvFlatView{K}, KvFlatView{V}, sel, topk, out, T, past);
+}
+inline void dsa_attn_streamed(sycl::queue& q, const float* qv, KvStreamView K, KvStreamView V, const int32_t* sel, int topk, float* out, int T, int past) {
+    dsa_attn_impl(q, qv, K, V, sel, topk, out, T, past);
+}
+
 // decode (one token): the keys are split over chunks of 64, one work-group per (head, chunk), then a small combine kernel.
 // part: [16][32][258] floats of scratch (m, l, o[256])
-inline void dsa_attn_decode(sycl::queue& q, const float* qv, const uint16_t* K, const uint16_t* V, const int32_t* sel, int topk, float* out, int past, float* part) {
+template <class View>
+inline void dsa_attn_decode_impl(sycl::queue& q, const float* qv, View K, View V, const int32_t* sel, int topk, float* out, int past, float* part) {
     const int n = past + 1;
     const bool use_sel = n > topk;
     const int S = use_sel ? topk : n;
@@ -2201,7 +2364,7 @@ inline void dsa_attn_decode(sycl::queue& q, const float* qv, const uint16_t* K, 
             float mx = -3.0e38f;
             for (int j = j0 + sgid; j < j1; j += 16) {
                 const int key = use_sel ? sel[j] : j;
-                const uint16_t* kr = K + static_cast<size_t>(key) * 256;
+                const uint16_t* kr = K.row(key, 256);
                 float d = 0.f;
                 for (int e = 0; e < 16; ++e) d += qr[e] * bf16f(kr[l + 16 * e]);
                 d = sycl::reduce_over_group(sg, d, sycl::plus<float>()) * 0.0625f;
@@ -2227,7 +2390,7 @@ inline void dsa_attn_decode(sycl::queue& q, const float* qv, const uint16_t* K, 
             float acc = 0.f;
             for (int j = j0; j < j1; ++j) {
                 const int key = use_sel ? sel[j] : j;
-                acc += sc[j - j0] * bf16f(V[static_cast<size_t>(key) * 256 + tid]);
+                acc += sc[j - j0] * bf16f(V.row(key, 256)[tid]);
             }
             float* po = part + (static_cast<size_t>(hh) * MAXC + c) * 258;
             po[2 + tid] = acc;
@@ -2251,9 +2414,17 @@ inline void dsa_attn_decode(sycl::queue& q, const float* qv, const uint16_t* K, 
     });
 }
 
+inline void dsa_attn_decode(sycl::queue& q, const float* qv, const uint16_t* K, const uint16_t* V, const int32_t* sel, int topk, float* out, int past, float* part) {
+    dsa_attn_decode_impl(q, qv, KvFlatView{K}, KvFlatView{V}, sel, topk, out, past, part);
+}
+inline void dsa_attn_decode_streamed(sycl::queue& q, const float* qv, KvStreamView K, KvStreamView V, const int32_t* sel, int topk, float* out, int past, float* part) {
+    dsa_attn_decode_impl(q, qv, K, V, sel, topk, out, past, part);
+}
+
 // Decode attention (T = 1), second version: every BF16 K row and every BF16 V row is read ONCE for all 16 heads (MQA).
 // sc: [16][2048] floats, part: [32][16][256] floats.
-inline void dsa_attn_decode2(sycl::queue& q, const float* qv, const uint16_t* K, const uint16_t* V, const int32_t* sel, int topk, float* out, int past, float* sc, float* part) {
+template <class View>
+inline void dsa_attn_decode2_impl(sycl::queue& q, const float* qv, View K, View V, const int32_t* sel, int topk, float* out, int past, float* sc, float* part) {
     const int n = past + 1;
     const bool use_sel = n > topk;
     const int S = use_sel ? topk : n;
@@ -2272,7 +2443,7 @@ inline void dsa_attn_decode2(sycl::queue& q, const float* qv, const uint16_t* K,
             const int j0 = grp * KC1, j1 = sycl::min(S, j0 + KC1);
             for (int j = j0 + sgid; j < j1; j += 16) {
                 const int key = use_sel ? sel[j] : j;
-                const uint16_t* kr = K + static_cast<size_t>(key) * 256;
+                const uint16_t* kr = K.row(key, 256);
                 float kv[16];
 #pragma unroll
                 for (int e = 0; e < 16; ++e) kv[e] = bf16f(kr[l + 16 * e]);
@@ -2331,7 +2502,7 @@ inline void dsa_attn_decode2(sycl::queue& q, const float* qv, const uint16_t* K,
             for (int hh = 0; hh < 16; ++hh) acc[hh] = 0.f;
             for (int jj = 0; jj < j1 - j0; ++jj) {
                 const int key = use_sel ? sel[j0 + jj] : j0 + jj;
-                const float v = bf16f(V[static_cast<size_t>(key) * 256 + tid]);
+                const float v = bf16f(V.row(key, 256)[tid]);
 #pragma unroll
                 for (int hh = 0; hh < 16; ++hh) acc[hh] += ps[hh * KC3 + jj] * v;
             }
@@ -2347,11 +2518,19 @@ inline void dsa_attn_decode2(sycl::queue& q, const float* qv, const uint16_t* K,
     });
 }
 
+inline void dsa_attn_decode2(sycl::queue& q, const float* qv, const uint16_t* K, const uint16_t* V, const int32_t* sel, int topk, float* out, int past, float* sc, float* part) {
+    dsa_attn_decode2_impl(q, qv, KvFlatView{K}, KvFlatView{V}, sel, topk, out, past, sc, part);
+}
+inline void dsa_attn_decode2_streamed(sycl::queue& q, const float* qv, KvStreamView K, KvStreamView V, const int32_t* sel, int topk, float* out, int past, float* sc, float* part) {
+    dsa_attn_decode2_impl(q, qv, K, V, sel, topk, out, past, sc, part);
+}
+
 // Multi-row Verify attention (T = 2..8): launches ALL T rows in ONE 4-kernel sequence instead of 4*T launches!
 // Every row t computes the EXACT same per-row arithmetic & reduction order as dsa_attn_decode2(..., past + t, ...).
 // sc: [T][16][2048] floats, part: [T][32][16][256] floats.
-inline void dsa_attn_verify2(sycl::queue& q, const float* qv, const uint16_t* K, const uint16_t* V,
-                             const int32_t* sel, int topk, float* out, int past, int Tn, float* sc, float* part) {
+template <class View>
+inline void dsa_attn_verify2_impl(sycl::queue& q, const float* qv, View K, View V,
+                                  const int32_t* sel, int topk, float* out, int past, int Tn, float* sc, float* part) {
     const int S_max = sycl::min(topk, past + Tn);
     constexpr int KC1 = 128, KC3 = 64, SCS = 2048;
     const int ng1 = (S_max + KC1 - 1) / KC1;
@@ -2383,7 +2562,7 @@ inline void dsa_attn_verify2(sycl::queue& q, const float* qv, const uint16_t* K,
             sycl::group_barrier(it.get_group());
             for (int j = j0 + sgid; j < j1; j += 16) {
                 const int key = use_sel ? selt[j] : j;
-                const uint16_t* kr = K + static_cast<size_t>(key) * 256;
+                const uint16_t* kr = K.row(key, 256);
                 float kv[16];
 #pragma unroll
                 for (int e = 0; e < 16; ++e) kv[e] = bf16f(kr[l + 16 * e]);
@@ -2461,7 +2640,7 @@ inline void dsa_attn_verify2(sycl::queue& q, const float* qv, const uint16_t* K,
             for (int hh = 0; hh < 16; ++hh) acc[hh] = 0.f;
             for (int jj = 0; jj < j1 - j0; ++jj) {
                 const int key = use_sel ? selt[j0 + jj] : j0 + jj;
-                const float v = bf16f(V[static_cast<size_t>(key) * 256 + tid]);
+                const float v = bf16f(V.row(key, 256)[tid]);
 #pragma unroll
                 for (int hh = 0; hh < 16; ++hh) acc[hh] += ps[hh * KC3 + jj] * v;
             }
@@ -2485,6 +2664,15 @@ inline void dsa_attn_verify2(sycl::queue& q, const float* qv, const uint16_t* K,
     });
 }
 
+inline void dsa_attn_verify2(sycl::queue& q, const float* qv, const uint16_t* K, const uint16_t* V,
+                             const int32_t* sel, int topk, float* out, int past, int Tn, float* sc, float* part) {
+    dsa_attn_verify2_impl(q, qv, KvFlatView{K}, KvFlatView{V}, sel, topk, out, past, Tn, sc, part);
+}
+inline void dsa_attn_verify2_streamed(sycl::queue& q, const float* qv, KvStreamView K, KvStreamView V,
+                                      const int32_t* sel, int topk, float* out, int past, int Tn, float* sc, float* part) {
+    dsa_attn_verify2_impl(q, qv, K, V, sel, topk, out, past, Tn, sc, part);
+}
+
 // ---------------------------------------------------------------------------------------------
 // Lightning indexer: scores[t][j] = sum_h relu(qi[t][h] . IK[j]) * wi[t][h]   for j < n_t = past+t+1 (rows are padded to `stride`)
 // qi [T][4][128], wi [T][4], IK [ctx][128] BF16
@@ -2492,7 +2680,8 @@ inline void dsa_attn_verify2(sycl::queue& q, const float* qv, const uint16_t* K,
 //   - Decode/Verify (1 <= T < 16): NK=4 key-unrolled across all T rows in one launch (PR #10831 pattern + multi-row IK reuse)!
 // Both preserve the EXACT floating-point accumulation order of the original kernel (100% bit-identical).
 // ---------------------------------------------------------------------------------------------
-inline void dsa_scores(sycl::queue& q, const float* qi, const float* wi, const uint16_t* IK, float* scores, size_t stride, int T, int past) {
+template <class View>
+inline void dsa_scores_impl(sycl::queue& q, const float* qi, const float* wi, View IK, float* scores, size_t stride, int T, int past) {
     const int nmax = past + T;
     if (T >= 16) {
         constexpr int BT = 16, BK = 32;
@@ -2518,7 +2707,7 @@ inline void dsa_scores(sycl::queue& q, const float* qi, const float* wi, const u
                         const int kk = idx >> 7;
                         const int d = idx & 127;
                         const int gj = j_base + kk;
-                        sk[idx] = (gj < nmax) ? bf16f(IK[static_cast<size_t>(gj) * 128 + d]) : 0.f;
+                        sk[idx] = (gj < nmax) ? bf16f(IK.row(gj, 128)[d]) : 0.f;
                     }
                     sycl::group_barrier(it.get_group());
 
@@ -2591,7 +2780,7 @@ inline void dsa_scores(sycl::queue& q, const float* qi, const float* wi, const u
             float keys[NK][8];
 #pragma unroll
             for (int a = 0; a < NK; ++a) {
-                const uint16_t* kr = IK + static_cast<size_t>(sycl::min(j + a, nmax - 1)) * 128;
+                const uint16_t* kr = IK.row(sycl::min(j + a, nmax - 1), 128);
 #pragma unroll
                 for (int e = 0; e < 8; ++e) keys[a][e] = bf16f(kr[l + 16 * e]);
             }
@@ -2631,6 +2820,13 @@ inline void dsa_scores(sycl::queue& q, const float* qi, const float* wi, const u
             }
         });
     });
+}
+
+inline void dsa_scores(sycl::queue& q, const float* qi, const float* wi, const uint16_t* IK, float* scores, size_t stride, int T, int past) {
+    dsa_scores_impl(q, qi, wi, KvFlatView{IK}, scores, stride, T, past);
+}
+inline void dsa_scores_streamed(sycl::queue& q, const float* qi, const float* wi, KvStreamView IK, float* scores, size_t stride, int T, int past) {
+    dsa_scores_impl(q, qi, wi, IK, scores, stride, T, past);
 }
 
 struct TopkScratch {

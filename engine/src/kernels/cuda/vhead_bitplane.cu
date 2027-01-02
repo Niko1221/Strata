@@ -20,6 +20,7 @@
 //   - Stage 2 scans `tile_hi[t][tile] >= d_max_lo[t]` across all SMs (in L2, ~3 us) and evaluates the exact dot
 //     product ONLY on the surviving 16-row tiles, reducing the exact argmax via an order-preserving 64-bit atomicMax
 //     (lowest row index wins ties). Zero false negatives, 100.000% exact greedy argmax in EXACT=1 & FAST.
+#include "strata/execution/window_width_contract.hpp"
 #include "strata/kernels/vhead_bitplane.hpp"
 #include "strata/core/bw_q4.hpp"
 #include "strata/core/kqp_amd.hpp"
@@ -28,6 +29,10 @@
 #include "strata/core/rtx30_q4.hpp"
 #endif  // STRATA_RTX30_CUDA
 #include "strata/core/emulate.hpp"
+#ifdef STRATA_Q4_LITE
+#include "strata/core/defaults_026.hpp"
+#include <atomic>
+#endif
 #if !defined(__HIPCC__)
 #include "strata/cuda/blackwell_sm120_common.cuh"
 #endif
@@ -42,6 +47,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <type_traits>
 
 namespace strata::kernels {
 
@@ -52,6 +58,8 @@ struct BitplaneHeadHandle {
     int n_tiles = 0;         // (n_out + 15) / 16
     int nb32 = 0;            // n_in / 32
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    static constexpr int kMaxT = 64;
+#elif defined(STRATA_VERIFY_MAX_T) && STRATA_VERIFY_MAX_T > 16
     static constexpr int kMaxT = 64;
 #else
     static constexpr int kMaxT = 16;
@@ -524,8 +532,15 @@ __global__ void __launch_bounds__(128) vhead_stage1_tc_kernel(
     const int tig = lane & 3;
     const int nb32 = n_in >> 5;
     const int n_tiles = (n_out + 15) >> 4;
+#if defined(STRATA_Q4_LITE)
+    // Even warps without an output tile must load their share of the activation
+    // rows. Give them valid weight addresses until the last block barrier.
+    const int warp_tile = (int) blockIdx.x * WARPS + warp;
+    const int tile = min(warp_tile, n_tiles - 1);
+#else
     const int tile = (int) blockIdx.x * WARPS + warp;
     if (tile >= n_tiles) return;
+#endif
 
     __shared__ alignas(16) int8_t s_xq[MAX_T * 256];
     __shared__ float s_dx[MAX_T * 8];
@@ -633,6 +648,10 @@ __global__ void __launch_bounds__(128) vhead_stage1_tc_kernel(
         __syncthreads();
     }
 
+#if defined(STRATA_Q4_LITE)
+    if (warp_tile >= n_tiles) return;
+#endif
+
     // Load 8 fp16 per-group residual norms in a single 16B coalesced transaction per row!
     float r0_g[kRhoGroups], r1_g[kRhoGroups];
     {
@@ -716,6 +735,73 @@ __global__ void __launch_bounds__(128) vhead_stage1_tc_kernel(
 }
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
 #include "vhead_bitplane_r9700.cuh"
+#endif
+
+#if defined(STRATA_Q4_LITE) && !defined(__HIPCC__)
+// #12732: Every row's logit from the 4-bit planes alone, for a drafter's head: stage 1's pass without its bounds (Q6_K handles, T <= 8).
+// The values are those of a 4-bit head, so they may only choose drafts; the verify window still reads the exact head.
+__global__ void __launch_bounds__(128) vhead_logits_hi4_kernel(
+    const uint2* __restrict__ hi_tiled, const uint16_t* __restrict__ d_tiled, const Q81Block* __restrict__ xq,
+    int n_in, int n_out, int T, float* __restrict__ logits) {
+#if STRATA_VHEAD_SM80
+    const int tid = (int) threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, tig = lane & 3;
+    const int nb32 = n_in >> 5;
+    const int tile = (int) blockIdx.x * 4 + warp;
+    const bool live = tile < ((n_out + 15) >> 4);   // the last block's spare warps still stage and meet the barriers
+    __shared__ alignas(16) int8_t s_xq[8 * 256];
+    __shared__ float s_dx[8 * 8];
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const int t0 = 2 * tig, t1 = t0 + 1;
+    const uint2* hi2 = hi_tiled + (size_t) (live ? tile : 0) * nb32 * 32u + lane;
+    const uint16_t* dt = d_tiled + (size_t) (live ? tile : 0) * nb32 * 16u + g;
+    for (int k0 = 0; k0 < nb32; k0 += 8) {
+        if (tid < 64) {
+            const int t = tid >> 3, b = tid & 7;
+            uint4* dst = reinterpret_cast<uint4*>(s_xq + tid * 32);
+            if (t < T) {
+                const Q81Block& blk = xq[(size_t) t * nb32 + k0 + b];
+                s_dx[tid] = __low2float(blk.ds);
+                const uint32_t* q = reinterpret_cast<const uint32_t*>(blk.qs);
+                dst[0] = make_uint4(q[0], q[1], q[2], q[3]);
+                dst[1] = make_uint4(q[4], q[5], q[6], q[7]);
+            } else {
+                s_dx[tid] = 0.0f;
+                dst[0] = dst[1] = make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+        __syncthreads();
+        if (live) {
+#pragma unroll
+            for (int b = 0; b < 8; ++b) {
+                const uint2 pk = __ldg(hi2 + (size_t) (k0 + b) * 32u);
+                const uint16_t* db = dt + (size_t) (k0 + b) * 16u;
+                const float dw0 = __half2float(__ushort_as_half(__ldg(db))), dw1 = __half2float(__ushort_as_half(__ldg(db + 8)));
+                const uint32_t* x = reinterpret_cast<const uint32_t*>(s_xq + (g * 8 + b) * 32);
+                int32_t d[4] = {0, 0, 0, 0};
+                mma_s8_m16n8k32(d, unpack_s4x4((uint16_t) (pk.x & 0xFFFFu)), unpack_s4x4((uint16_t) (pk.x >> 16)),
+                                unpack_s4x4((uint16_t) (pk.y & 0xFFFFu)), unpack_s4x4((uint16_t) (pk.y >> 16)), x[tig], x[4 + tig]);
+                const float x0 = s_dx[t0 * 8 + b], x1 = s_dx[t1 * 8 + b];
+                acc[0] = fmaf(dw0 * x0, (float) d[0], acc[0]);
+                acc[1] = fmaf(dw0 * x1, (float) d[1], acc[1]);
+                acc[2] = fmaf(dw1 * x0, (float) d[2], acc[2]);
+                acc[3] = fmaf(dw1 * x1, (float) d[3], acc[3]);
+            }
+        }
+        __syncthreads();
+    }
+    const int r0 = tile * 16 + g, r1 = r0 + 8;
+    if (t0 < T) {
+        if (r0 < n_out) logits[(size_t) t0 * n_out + r0] = acc[0];
+        if (r1 < n_out) logits[(size_t) t0 * n_out + r1] = acc[2];
+    }
+    if (t1 < T) {
+        if (r0 < n_out) logits[(size_t) t1 * n_out + r0] = acc[1];
+        if (r1 < n_out) logits[(size_t) t1 * n_out + r1] = acc[3];
+    }
+#else
+    (void) hi_tiled; (void) d_tiled; (void) xq; (void) n_in; (void) n_out; (void) T; (void) logits;
+#endif
+}
 #endif
 
 // ---- Exact dot helpers for Seed & Stage 2 ----
@@ -999,7 +1085,8 @@ bool vhead_bitplane_enabled() {
     return false;
 }
 
-BitplaneHeadHandle* vhead_bitplane_create(int ggml_type, const void* d_weights, int n_in, int n_out) {
+BitplaneHeadHandle* vhead_bitplane_create(int ggml_type, const void* d_weights, int n_in, int n_out,
+                                          int runtime_max_rows) {
     if (!vhead_bitplane_supported() || d_weights == nullptr || n_in <= 0 || n_out <= 0 || (n_in & 255) != 0)
         return nullptr;
     if (ggml_type != kTypeQ8_0 && ggml_type != kTypeQ4_K && ggml_type != kTypeQ5_K && ggml_type != kTypeQ6_K)
@@ -1018,7 +1105,10 @@ BitplaneHeadHandle* vhead_bitplane_create(int ggml_type, const void* d_weights, 
     const size_t d_bytes = (size_t) h->n_tiles * (size_t) h->nb32 * 16u * sizeof(uint16_t);
     const size_t m_bytes = has_off ? d_bytes : 0u;
     const size_t rho_bytes = (size_t) n_out * (size_t) kRhoGroups * sizeof(uint16_t);
-    h->rows_cap = vhead_rows_cap();
+    const int compile_cap = vhead_rows_cap();
+    h->rows_cap = (runtime_max_rows > 0)
+        ? (std::min)(compile_cap, strata::execution::width_contract_detail::vhead_scratch_rows(runtime_max_rows))
+        : compile_cap;
     const size_t scratch_xnorm = (size_t) h->rows_cap * sizeof(float);
     const size_t scratch_xnorm_sb = (size_t) h->rows_cap * (size_t) kRhoGroups * sizeof(float);
     const size_t scratch_xsum = (size_t) h->rows_cap * (size_t) h->nb32 * sizeof(float);
@@ -1105,6 +1195,30 @@ size_t vhead_bitplane_bytes(const BitplaneHeadHandle* h) {
     return h ? h->total_bytes : 0;
 }
 
+#ifdef STRATA_Q4_LITE
+bool vhead_bitplane_logits(const BitplaneHeadHandle* h, const void* x_q8_1, int T, float* logits, void* stream) {
+#if defined(__HIPCC__)
+    (void) h; (void) x_q8_1; (void) T; (void) logits; (void) stream;
+    return false;
+#else
+    if (h == nullptr || h->type != kTypeQ6_K || x_q8_1 == nullptr || logits == nullptr || T < 1 || T > 8) return false;
+    static std::atomic<uint64_t> g_df2_hi4_hits{0};
+    static const bool reg = [] {
+        std::atexit([] {
+            const uint64_t n = g_df2_hi4_hits.load(std::memory_order_relaxed);
+            if (n > 0) std::fprintf(stderr, "strata q4-dispatch: df2_head_hi4=%llu\n", (unsigned long long) n);
+        });
+        return true;
+    }();
+    (void) reg;
+    g_df2_hi4_hits.fetch_add(1, std::memory_order_relaxed);
+    vhead_logits_hi4_kernel<<<(unsigned) ((h->n_tiles + 3) / 4), 128, 0, static_cast<cudaStream_t>(stream)>>>(
+        h->hi_tiled, h->d_tiled, reinterpret_cast<const Q81Block*>(x_q8_1), h->n_in, h->n_out, T, logits);
+    return cudaGetLastError() == cudaSuccess;
+#endif
+}
+#endif
+
 bool vhead_bitplane_argmax(BitplaneHeadHandle* h, const void* x_q8_1, int T, int32_t* out_tokens, void* stream,
                            uint32_t* out_nonfinite, int nonfinite_stride) {
     if (h == nullptr || x_q8_1 == nullptr || out_tokens == nullptr || T < 1)
@@ -1176,38 +1290,53 @@ bool vhead_bitplane_argmax(BitplaneHeadHandle* h, const void* x_q8_1, int T, int
         }
     }
 #elif !defined(__HIPCC__)
-    const int ntiles = T <= 8 ? 1 : 2;
-    if (is_q6k) {
-        if (ntiles == 1)
-            vhead_stage1_tc_kernel<1, 1><<<grid_s1, 128, 0, s>>>(h->hi_tiled, h->d_tiled, nullptr, h->rho_sb, xq,
+    auto launch_s1 = [&](auto mode_tag) {
+        constexpr int M = decltype(mode_tag)::value;
+        const uint16_t* mt = (M == 2) ? h->m_tiled : nullptr;
+        if (T <= 8)
+            vhead_stage1_tc_kernel<M, 1><<<grid_s1, 128, 0, s>>>(h->hi_tiled, h->d_tiled, mt, h->rho_sb, xq,
+                                                                 h->d_x_norm_sb, h->d_x_sum, h->n_in, h->n_out, T,
+                                                                 h->d_max_lo, h->d_tile_hi, h->d_seed_best);
+        else if (T <= 16)
+            vhead_stage1_tc_kernel<M, 2><<<grid_s1, 128, 0, s>>>(h->hi_tiled, h->d_tiled, mt, h->rho_sb, xq,
+                                                                 h->d_x_norm_sb, h->d_x_sum, h->n_in, h->n_out, T,
+                                                                 h->d_max_lo, h->d_tile_hi, h->d_seed_best);
+#if defined(STRATA_VERIFY_MAX_T) && STRATA_VERIFY_MAX_T > 16
+        else if (T <= 32)
+            vhead_stage1_tc_kernel<M, 4><<<grid_s1, 128, 0, s>>>(h->hi_tiled, h->d_tiled, mt, h->rho_sb, xq,
                                                                  h->d_x_norm_sb, h->d_x_sum, h->n_in, h->n_out, T,
                                                                  h->d_max_lo, h->d_tile_hi, h->d_seed_best);
         else
-            vhead_stage1_tc_kernel<1, 2><<<grid_s1, 128, 0, s>>>(h->hi_tiled, h->d_tiled, nullptr, h->rho_sb, xq,
+            vhead_stage1_tc_kernel<M, 8><<<grid_s1, 128, 0, s>>>(h->hi_tiled, h->d_tiled, mt, h->rho_sb, xq,
                                                                  h->d_x_norm_sb, h->d_x_sum, h->n_in, h->n_out, T,
                                                                  h->d_max_lo, h->d_tile_hi, h->d_seed_best);
-    } else if (has_off) {
-        if (ntiles == 1)
-            vhead_stage1_tc_kernel<2, 1><<<grid_s1, 128, 0, s>>>(h->hi_tiled, h->d_tiled, h->m_tiled, h->rho_sb, xq,
-                                                                 h->d_x_norm_sb, h->d_x_sum, h->n_in, h->n_out, T,
-                                                                 h->d_max_lo, h->d_tile_hi, h->d_seed_best);
-        else
-            vhead_stage1_tc_kernel<2, 2><<<grid_s1, 128, 0, s>>>(h->hi_tiled, h->d_tiled, h->m_tiled, h->rho_sb, xq,
-                                                                 h->d_x_norm_sb, h->d_x_sum, h->n_in, h->n_out, T,
-                                                                 h->d_max_lo, h->d_tile_hi, h->d_seed_best);
-    } else {
-        if (ntiles == 1)
-            vhead_stage1_tc_kernel<0, 1><<<grid_s1, 128, 0, s>>>(h->hi_tiled, h->d_tiled, nullptr, h->rho_sb, xq,
-                                                                 h->d_x_norm_sb, h->d_x_sum, h->n_in, h->n_out, T,
-                                                                 h->d_max_lo, h->d_tile_hi, h->d_seed_best);
-        else
-            vhead_stage1_tc_kernel<0, 2><<<grid_s1, 128, 0, s>>>(h->hi_tiled, h->d_tiled, nullptr, h->rho_sb, xq,
-                                                                 h->d_x_norm_sb, h->d_x_sum, h->n_in, h->n_out, T,
-                                                                 h->d_max_lo, h->d_tile_hi, h->d_seed_best);
-    }
+#endif
+    };
+    if (is_q6k) launch_s1(std::integral_constant<int, 1>{});
+    else if (has_off) launch_s1(std::integral_constant<int, 2>{});
+    else launch_s1(std::integral_constant<int, 0>{});
 #endif
 
+#ifdef STRATA_Q4_LITE
+    // #12707 (promoted C++ default-ON under STRATA_Q4_LITE; 100% bit-exact): give narrow windows more stage-2 blocks
+    // (512 a launch) so tiles surviving stage 1 wait behind fewer others in their warp.
+    static const bool s2_wide = !strata::qwen_defaults_026();
+    if (s2_wide) {
+        static std::atomic<uint64_t> g_vh_s2_wide_hits{0};
+        static const bool reg = [] {
+            std::atexit([] {
+                const uint64_t n = g_vh_s2_wide_hits.load(std::memory_order_relaxed);
+                if (n > 0) std::fprintf(stderr, "strata q4-dispatch: vhead_stage2_wide=%llu\n", (unsigned long long) n);
+            });
+            return true;
+        }();
+        (void) reg;
+        g_vh_s2_wide_hits.fetch_add(1, std::memory_order_relaxed);
+    }
+    const dim3 grid_s2(s2_wide ? (unsigned) std::max(32, 512 / T) : 32u, (unsigned) T);
+#else
     const dim3 grid_s2(32u, (unsigned) T);
+#endif
     if (h->type == kTypeQ6_K) {
         vhead_eval_seed_kernel<kTypeQ6_K><<<(unsigned) T, 32, 0, s>>>(
             reinterpret_cast<const uint8_t*>(h->raw_w), xq, h->n_in, h->n_out, h->d_seed_best, h->d_max_lo, h->d_best);

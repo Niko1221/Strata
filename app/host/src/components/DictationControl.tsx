@@ -2,9 +2,13 @@ import { tr } from '../lib/i18n';
 import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Btn, Icon, IconBtn } from './ui';
-import { getCommands, MOD } from '../lib/commands';
+import { APP_COMMANDS, commandBinding, MOD } from '../lib/commands';
 import { bindingKeys, useBindings } from '../lib/shortcut-bindings';
 import { createDictation, type DictationState, type RecognizerConstructor } from '../lib/dictation';
+import { clampDictationPos, loadDictationPos, saveDictationPos, type DictationPos } from '../lib/dictation-pos';
+import { measureFrame } from '../lib/overlay-place';
+const dictation = APP_COMMANDS.find(c => c.id === 'dictation');
+
 export function DictationControl({ draft, onDraft, sessionId, disabled }: {
     draft: string;
     onDraft: (text: string) => void;
@@ -13,6 +17,12 @@ export function DictationControl({ draft, onDraft, sessionId, disabled }: {
 }) {
     useBindings();
     const [visible, setVisible] = useState(false), [state, setState] = useState<DictationState | 'unsupported'>('finished'), [error, setError] = useState(''), [spoken, setSpoken] = useState('');
+    const [pos, setPos] = useState<DictationPos | null>(() => loadDictationPos());
+    const [dragging, setDragging] = useState(false);
+    const panelRef = useRef<HTMLElement>(null);
+    const dragRef = useRef<{ pointerId: number; offsetX: number; offsetY: number; scale: number; width: number; height: number } | null>(null);
+    const posRef = useRef<DictationPos | null>(pos);
+    posRef.current = pos;
     const controller = useRef<ReturnType<typeof createDictation> | null>(null);
     const latest = useRef({ draft, onDraft });
     latest.current = { draft, onDraft };
@@ -24,7 +34,7 @@ export function DictationControl({ draft, onDraft, sessionId, disabled }: {
     }).SpeechRecognition ?? (window as unknown as {
         webkitSpeechRecognition?: RecognizerConstructor;
     }).webkitSpeechRecognition;
-    const binding = getCommands().find(c => c.id === 'dictation')?.binding ?? null;
+    const binding = dictation ? commandBinding(dictation) : null;
     const shortcut = bindingKeys(binding, MOD).map(k => MOD === '⌘' && k === 'Shift' ? '⇧' : MOD === '⌘' && k === 'Alt' ? '⌥' : k).join(MOD === '⌘' ? '' : '+');
     const ariaShortcut = binding ? [...(binding.mod ? [MOD === '⌘' ? 'Meta' : 'Control'] : []), ...(binding.alt ? ['Alt'] : []), ...(binding.shift ? ['Shift'] : []), binding.key.toUpperCase()].join('+') : undefined;
     const listening = ['starting', 'listening', 'speaking', 'finishing'].includes(state);
@@ -103,12 +113,72 @@ export function DictationControl({ draft, onDraft, sessionId, disabled }: {
             controller.current?.stop();
         }
     }, [draft]);
+    useEffect(() => {
+        if (!visible || !posRef.current) return;
+        const clampVisible = () => {
+            const cur = posRef.current;
+            if (!cur) return;
+            const { scale, viewport } = measureFrame();
+            const rect = panelRef.current?.getBoundingClientRect();
+            const box = { width: rect ? rect.width / scale : 320, height: rect ? rect.height / scale : 180 };
+            const clamped = clampDictationPos(cur, { width: viewport.width / scale, height: viewport.height / scale }, box);
+            if (clamped.x !== cur.x || clamped.y !== cur.y) {
+                setPos(clamped);
+                saveDictationPos(clamped);
+            }
+        };
+        clampVisible();
+        window.addEventListener('resize', clampVisible);
+        return () => window.removeEventListener('resize', clampVisible);
+    }, [visible]);
+    function onHeadPointerDown(event: React.PointerEvent<HTMLDivElement>) {
+        if (event.button !== 0) return;
+        if ((event.target as HTMLElement | null)?.closest('button, a, input')) return;
+        const panel = panelRef.current;
+        if (!panel) return;
+        const { scale } = measureFrame();
+        const rect = panel.getBoundingClientRect();
+        dragRef.current = {
+            pointerId: event.pointerId,
+            offsetX: (event.clientX - rect.left) / scale,
+            offsetY: (event.clientY - rect.top) / scale,
+            scale,
+            width: rect.width / scale,
+            height: rect.height / scale,
+        };
+        setDragging(true);
+        try { event.currentTarget.setPointerCapture(event.pointerId); } catch { /* ignore */ }
+    }
+    function onHeadPointerMove(event: React.PointerEvent<HTMLDivElement>) {
+        const drag = dragRef.current;
+        if (!drag || drag.pointerId !== event.pointerId) return;
+        const { scale, viewport } = measureFrame();
+        const next = clampDictationPos(
+            { x: event.clientX / scale - drag.offsetX, y: event.clientY / scale - drag.offsetY },
+            { width: viewport.width / scale, height: viewport.height / scale },
+            { width: drag.width, height: drag.height },
+        );
+        setPos(next);
+    }
+    function onHeadPointerEnd(event: React.PointerEvent<HTMLDivElement>) {
+        const drag = dragRef.current;
+        if (!drag || drag.pointerId !== event.pointerId) return;
+        dragRef.current = null;
+        setDragging(false);
+        try { event.currentTarget.releasePointerCapture(event.pointerId); } catch { /* ignore */ }
+        if (posRef.current) saveDictationPos(posRef.current);
+    }
+    function resetPosition(event: React.MouseEvent<HTMLDivElement>) {
+        if ((event.target as HTMLElement | null)?.closest('button, a, input')) return;
+        setPos(null);
+        saveDictationPos(null);
+    }
     const title = state === 'unsupported' ? 'Dictation unavailable' : state === 'error' ? 'Dictation stopped' : state === 'finished' ? 'Dictation finished' : state === 'starting' ? 'Starting microphone…' : state === 'finishing' ? 'Finishing dictation…' : state === 'speaking' ? 'Listening to you…' : 'Ready to listen';
-    const portalHost = (typeof document !== 'undefined' && document.getElementById('composer-dictation-slot')) || (typeof document !== 'undefined' ? document.body : null);
+    const portalHost = (pos ? (typeof document !== 'undefined' ? document.body : null) : ((typeof document !== 'undefined' && document.getElementById('composer-dictation-slot')) || (typeof document !== 'undefined' ? document.body : null)));
     return <>
     <button className="composer-mic" data-speech-supported={!!constructor} aria-label={tr("Speech to text")} title={tr("Speech to text \u00B7 {0}", [shortcut])} aria-keyshortcuts={ariaShortcut} disabled={disabled && !listening} aria-pressed={listening} aria-controls={visible ? 'dictation-feedback' : undefined} onClick={toggle}><Icon name="mic" size={19}/></button>
-    {tr(visible && portalHost ? createPortal(<aside id="dictation-feedback" className="dictation-feedback" aria-label={tr("Dictation")} data-active={listening || undefined}>
-      <div className="dictation-feedback__head"><span className="dictation-feedback__icon"><Icon name={state === 'finished' ? 'check' : 'mic'} size={19}/></span><strong role="status">{tr(title)}</strong><IconBtn name="x" title={tr("Close dictation")} onClick={close}/></div>
+    {tr(visible && portalHost ? createPortal(<aside ref={panelRef} id="dictation-feedback" className="dictation-feedback" aria-label={tr("Dictation")} data-active={listening || undefined} data-floating={pos ? 'true' : undefined} data-dragging={dragging || undefined} style={pos ? { left: pos.x, top: pos.y } : undefined}>
+      <div className="dictation-feedback__head" data-draggable="true" title={tr("Drag to move · Double-click to reset position")} onPointerDown={onHeadPointerDown} onPointerMove={onHeadPointerMove} onPointerUp={onHeadPointerEnd} onPointerCancel={onHeadPointerEnd} onDoubleClick={resetPosition}><span className="dictation-feedback__icon"><Icon name={state === 'finished' ? 'check' : 'mic'} size={19}/></span><strong role="status">{tr(title)}</strong><IconBtn name="x" title={tr("Close dictation")} onClick={close}/></div>
       {tr(listening ? <div className="voice-wave" data-speaking={state === 'speaking' || undefined} aria-hidden="true">{tr([0, 1, 2, 3, 4].map(i => <span key={i} style={{ animationDelay: `${i * 100}ms` }}/>))}</div> : null)}
       <p className="small muted">{tr(state === 'unsupported' ? 'This browser does not provide speech recognition. Use your computer’s built-in dictation in the message box.' : state === 'error' ? error : state === 'finished' ? (spoken ? 'Text is in your message box. Review it before sending.' : 'No text was added. Your draft is ready to edit.') : 'Speak naturally. A 3.5-second pause finishes dictation. Text appears in your message box without sending.')}</p>
       {tr(spoken ? <p className="dictation-feedback__transcript">{tr(spoken)}</p> : null)}

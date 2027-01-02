@@ -9,12 +9,13 @@
  * it starts. The file is re-read on every request, so a change in Settings is seen without restarting anything. The assistant's text for
  * a command tool reaches the command in the STRATA_INPUT environment variable (never spliced into the command line, so it cannot add
  * commands of its own). A command runs in the shell that suits it (PowerShell for a Windows command that reads as PowerShell, cmd.exe for
- * the rest, sh elsewhere), in its own folder or the one the assistant names, gets 2 minutes unless its tool allows more (up to an hour) and
- * 20,000 characters of output (custom-command-run.mjs).
+ * the rest, sh elsewhere), in its own folder or the one the assistant names, and gets 2 minutes unless its tool allows more (up to an
+ * hour, custom-command-run.mjs).
  */
-import { readFileSync } from 'node:fs';
+import { readFileSync, watchFile } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { runCommand } from './custom-command-run.mjs';
+import { formatProgressNotification, handleMcpHandshake } from './mcp-protocol.mjs';
 
 const [mode, file] = process.argv.slice(2);
 if (!['instructions', 'commands'].includes(mode) || !file) { console.error('usage: custom-tools-mcp.mjs instructions|commands <tools.json>'); process.exit(2); }
@@ -32,11 +33,13 @@ function listTools() {
   return Object.entries(load()).map(([name, t]) => ({ name, description: String(t.description ?? ''), inputSchema: schema, annotations: mode === 'instructions' ? { readOnlyHint: true } : {} }));
 }
 
-async function call(name, args) {
+const running = new Map();   // request id -> its AbortController: a call that was stopped or timed out ends its command, and the end of the Harness ends all
+
+async function call(name, args, signal) {
   const t = load()[name];
   if (!t) return { isError: true, content: [{ type: 'text', text: 'That tool is no longer available.' }] };
   if (mode === 'instructions') return { content: [{ type: 'text', text: String(t.text ?? '') }] };
-  const r = await runCommand({ command: String(t.command ?? ''), input: args?.input, callCwd: args?.cwd, cwd: t.cwd, shell: t.shell, timeoutSec: t.timeoutSec });
+  const r = await runCommand({ command: String(t.command ?? ''), input: args?.input, callCwd: args?.cwd, cwd: t.cwd, shell: t.shell, timeoutSec: t.timeoutSec, signal });
   return { isError: !r.ok, content: [{ type: 'text', text: r.text }] };
 }
 
@@ -46,18 +49,32 @@ async function handle(line) {
   let msg;
   try { msg = JSON.parse(line); } catch { return; }
   const { id, method, params } = msg;
-  if (id === undefined) return;                                  // notifications need no answer
+  if (method === 'notifications/cancelled') return running.get(params?.requestId)?.abort();
+  if (id === undefined) return;                                  // other notifications need no answer
   try {
-    if (method === 'initialize') {
-      return send({ id, result: { protocolVersion: params?.protocolVersion ?? '2024-11-05', capabilities: { tools: { listChanged: false } }, serverInfo: { name: `strata-${mode}`, version: '1.0.0' } } });
-    }
+    const handshake = handleMcpHandshake(msg, { serverInfo: { name: `strata-${mode}`, version: '2.0.0' }, capabilities: { tools: { listChanged: true } } });
+    if (handshake) return send({ id, result: handshake.result });
     if (method === 'ping') return send({ id, result: {} });
     if (method === 'tools/list') return send({ id, result: { tools: listTools() } });
-    if (method === 'tools/call') return send({ id, result: await call(String(params?.name ?? ''), params?.arguments ?? {}) });
+    if (method === 'tools/call') {
+      const control = new AbortController(); running.set(id, control);
+      const progressToken = params?._meta?.progressToken;
+      const emitProgress = (p, total, message) => { const n = formatProgressNotification(progressToken, p, total, message); if (n) process.stdout.write(JSON.stringify(n) + '\n'); };
+      try {
+        emitProgress(0, 1, `Running ${String(params?.name ?? '')}`);
+        const result = await call(String(params?.name ?? ''), params?.arguments ?? {}, control.signal);
+        if (!control.signal.aborted) emitProgress(1, 1, 'Completed');
+        return control.signal.aborted ? undefined : send({ id, result });
+      }
+      finally { running.delete(id); }
+    }
     return send({ id, error: { code: -32601, message: `Method not found: ${method}` } });
   } catch (e) {
     return send({ id, error: { code: -32603, message: String(e?.message ?? e) } });
   }
 }
 
-createInterface({ input: process.stdin }).on('line', line => { void handle(line); }).on('close', () => process.exit(0));
+let known = JSON.stringify(listTools());
+watchFile(file, { interval: 500 }, () => { const now = JSON.stringify(listTools()); if (now !== known) { known = now; send({ method: 'notifications/tools/list_changed' }); } });
+
+createInterface({ input: process.stdin }).on('line', line => { void handle(line); }).on('close', () => { for (const control of running.values()) control.abort(); process.exit(0); });

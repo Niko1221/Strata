@@ -40,24 +40,52 @@ bool dfly_window_parse(const std::string& s, DflyWindow& out) {
 void DflyWindowCosts::observe(const DflyCostConfig& c, int kv, double ms) {
     if (kv < 0 || kv > kDflyPolicySlots || !(ms > 0.0)) return;
     const double ratio = c.cost_ratio[(std::size_t) kv];
+    const double norm_ms = ms / ratio;
     if (n_scale == 0) {
-        scale = ms / ratio;   // the first sample sets the units; every estimate scales with it alike
+        scale = norm_ms;   // the first sample sets the units; every estimate scales with it alike
+    } else if (norm_ms < 0.5 * scale && (n_scale <= 4 || norm_ms < 0.25 * scale)) {
+        // Cold-I/O / graph-capture recovery: a dramatically faster warm sample proves an earlier
+        // sample (e.g. cold SSD/9p Engram read) poisoned the baseline; snap scale down and clear
+        // single-sample cold-poisoned width EMAs so no width stays permanently latched out.
+        scale = (n_scale <= 4) ? norm_ms : (0.5 * scale + 0.5 * norm_ms);
+        for (int j = 0; j <= kDflyPolicySlots; ++j) {
+            if (n[(std::size_t) j] > 0 && n[(std::size_t) j] <= 2 &&
+                ema[(std::size_t) j] > 2.0 * c.cost_ratio[(std::size_t) j] * scale) {
+                ema[(std::size_t) j] = 0.0;
+                n[(std::size_t) j] = 0;
+            }
+        }
     } else {
-        const double s = std::clamp(ms / ratio, c.cost_clamp_lo * scale, c.cost_clamp_hi * scale);
+        const double s = std::clamp(norm_ms, c.cost_clamp_lo * scale, c.cost_clamp_hi * scale);
         scale += (s > scale ? c.cost_alpha_up : c.cost_alpha) * (s - scale);
     }
     ++n_scale;
     double& e = ema[(std::size_t) kv];
-    if (n[(std::size_t) kv] == 0) e = ratio * scale;   // start from the prior, then follow the samples
+    if (n[(std::size_t) kv] == 0) {
+        e = ratio * scale;   // start from the prior, then follow the samples
+    } else if (ms < 0.5 * e && (n[(std::size_t) kv] <= 2 || ms < 0.25 * e)) {
+        // Fast downward recovery from a cold-I/O outlier on this width.
+        e = (n[(std::size_t) kv] <= 2) ? ms : (0.5 * e + 0.5 * ms);
+        ++n[(std::size_t) kv];
+        return;
+    }
     const double v = std::clamp(ms, c.cost_clamp_lo * e, c.cost_clamp_hi * e);
     e += (v > e ? c.cost_alpha_up : c.cost_alpha) * (v - e);
     ++n[(std::size_t) kv];
 }
 
 double DflyWindowCosts::estimate(const DflyCostConfig& c, int kv) const {
-    if (n[(std::size_t) kv] > 0) return ema[(std::size_t) kv];
     const double ratio = c.cost_ratio[(std::size_t) kv];
-    return n_scale > 0 ? ratio * scale : ratio;
+    const double prior = n_scale > 0 ? ratio * scale : ratio;
+    if (n[(std::size_t) kv] > 0) {
+        // Guard against a cold-I/O stall recorded once on an infrequently probed width: once global
+        // scale has settled much lower, cap stale low-count EMAs so choose() can re-probe the width.
+        if (n_scale >= 4 && n[(std::size_t) kv] <= 2 && ema[(std::size_t) kv] > 2.0 * prior) {
+            return prior;
+        }
+        return ema[(std::size_t) kv];
+    }
+    return prior;
 }
 
 bool dfly_gate_config_parse(const std::string& spec, DflyGateConfig& c, std::string& err) {
@@ -112,9 +140,22 @@ bool dfly_gate_config_parse(const std::string& spec, DflyGateConfig& c, std::str
 DflyConfidenceGate::DflyConfidenceGate(const DflyGateConfig& c, DflyWindowCosts* verify_costs)
     : c_(c), costs_(verify_costs) {}
 
+void DflyConfidenceGate::set_sampling_temp(float temp) noexcept {
+    const float clamped = (temp > 0.0f) ? temp : 0.0f;
+    sampling_temp_ = clamped;
+    if (clamped > 0.0f && !sampled_inited_) {
+        // W2-6: Mild T>0 survival prior (0.85*T scaled) so online calibration adapts quickly
+        // without causing premature kv=0 stalls on sampled generation.
+        const double t_eff = std::clamp(0.85 * static_cast<double>(clamped), 0.10, 1.50);
+        bias_sampled_ = -0.12 * t_eff;
+        sampled_inited_ = true;
+    }
+}
+
 double DflyConfidenceGate::p(int slot, float conf) const {
     const double x = std::clamp((double) conf, 1e-6, 1.0 - 1e-6);
-    const double z = c_.a[(std::size_t) slot] * std::log(x / (1.0 - x)) + c_.b[(std::size_t) slot] + bias_;
+    const double active_bias = (sampling_temp_ > 0.0f) ? bias_sampled_ : (in_think_ ? bias_think_ : bias_answer_);
+    const double z = c_.a[(std::size_t) slot] * std::log(x / (1.0 - x)) + c_.b[(std::size_t) slot] + active_bias;
     return 1.0 / (1.0 + std::exp(-z));
 }
 
@@ -123,7 +164,7 @@ double DflyConfidenceGate::rate() const { return ms_ > 0.0 ? tok_ / ms_ : 0.0; }
 int DflyConfidenceGate::choose(const float* conf, int k) {
     k = std::clamp(k, 0, kDflyPolicySlots);
     const double lambda = rate();
-    if (k == 0 || !(lambda > 0.0)) return k;   // the request's first round verifies everything: it sets lambda
+    if (k == 0 || !(lambda > 0.0)) return std::min(k, std::max(1, c_.first_round_cap));   // first round sets lambda (small probe on offload cards, T2)
     const auto cost = [&](int kv) {
         return costs_ != nullptr ? costs_->estimate(c_.costs, kv) : c_.costs.cost_ratio[(std::size_t) kv];
     };
@@ -141,9 +182,17 @@ int DflyConfidenceGate::choose(const float* conf, int k) {
 
 void DflyConfidenceGate::observe(const float* conf, int kv, int m, int r, double rest_ms, double round_ms) {
     const int compared = std::min(kv, m);   // slot i was compared iff row i was picked
+    const bool is_sampled = (sampling_temp_ > 0.0f);
+    double& active_bias = is_sampled ? bias_sampled_ : (in_think_ ? bias_think_ : bias_answer_);
+    const double step_eta = is_sampled ? std::max(c_.eta, 0.12) : c_.eta;
     for (int i = 0; i < compared; ++i) {
         const double y = i < r ? 1.0 : 0.0;
-        bias_ = std::clamp(bias_ + c_.eta * (y - p(i, conf[i])), -c_.bias_limit, c_.bias_limit);
+        active_bias = std::clamp(active_bias + step_eta * (y - p(i, conf[i])), -c_.bias_limit, c_.bias_limit);
+    }
+    if (compared > 0) {
+        if (is_sampled) ++sampled_updates_;
+        else if (in_think_) ++think_updates_;
+        else ++answer_updates_;
     }
     tok_ = c_.rate_decay * tok_ + (double) m;
     ms_ = c_.rate_decay * ms_ + round_ms;

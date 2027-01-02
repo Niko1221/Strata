@@ -25,6 +25,8 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tools"))
 import mtp_fetch as M  # noqa: E402
 
+REAL_WATCHDOG = M.Watchdog                          # FetchCase replaces it
+
 
 def shard(tensors):
     """A safetensors file: [u64 header length][JSON header][data]."""
@@ -89,8 +91,7 @@ class FetchCase(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.out = Path(self.tmp.name)
-        # No real Watchdog: fetch() starts one as a daemon thread that nothing stops, and 5 minutes later (on a slow runner, while later test files still run) it
-        # ends the whole pytest process with exit 6 (SLOW), which tools/check reported as "pytest wrote no result file (exit 6)".
+        # No real Watchdog: a test's clock and sleep are not real, and a stalled one ends the whole pytest process (os._exit, SLOW).  WatchdogStops uses the real one.
         self.patches = [mock.patch.object(M, "SHA256", HASHES), mock.patch.object(M.time, "sleep", lambda s: None),
                         mock.patch.object(M, "REPO", M.PINNED), mock.patch.object(M, "Watchdog")]
         for p in self.patches:
@@ -109,6 +110,34 @@ class FetchCase(unittest.TestCase):
 
     def tensor(self, name):
         return (self.out / "tensors" / (name + ".bin")).read_bytes()
+
+
+class WatchdogStops(FetchCase):
+    """fetch() ends its watchdog: a leftover one ends the process that called fetch() after 5 minutes without data (exit SLOW)."""
+
+    def run_real(self, mirror):
+        made = []
+
+        def make(*args, **kwargs):
+            made.append(REAL_WATCHDOG(*args, exit_fn=lambda code: None, **kwargs))
+            return made[-1]
+
+        with mock.patch.object(M, "Watchdog", make):
+            try:
+                self.fetch(mirror)
+            finally:
+                self.assertEqual(len(made), 1)
+                made[0].join(10)
+                self.assertFalse(made[0].is_alive(), "the watchdog of a finished fetch is still running")
+
+    def test_after_a_good_fetch(self):
+        self.run_real(Mirror())
+        self.assertEqual((self.tensor("mtp.a"), self.tensor("mtp.b")), (A, B))
+
+    def test_after_a_failed_fetch(self):
+        with mock.patch.object(M, "SHA256", {"mtp.a": hashlib.sha256(B).hexdigest(), "mtp.b": hashlib.sha256(A).hexdigest()}), \
+                self.assertRaisesRegex(SystemExit, "wrong data"):
+            self.run_real(Mirror())
 
 
 class FamilyFetch(FetchCase):
@@ -153,6 +182,19 @@ class FamilyFetch(FetchCase):
             self.assertEqual(self.run_cli("verify", "--repo", repo.replace("mirror", "other"))[0], 0)
             self.assertEqual(self.run_cli("verify", "--repo", repo.replace("master", "main"))[0], 0)
             self.assertEqual(self.run_cli("verify", "--repo", repo)[0], M.BAD)
+
+    def test_verify_without_family_reads_inventory_repo_for_qwen4(self):
+        # #8821: `mtp_fetch.py verify --out DIR` without --family/--repo inspects mtp-inventory.json's repo URL.
+        with mock.patch.object(M, "SHA256_QWEN4", HASHES), \
+                mock.patch.object(M, "SHA256", {"mtp.a": hashlib.sha256(B).hexdigest()}):
+            self.run_cli("fetch", "--family", "qwen4")
+            self.assertEqual(self.run_cli("verify")[0], 0)
+            p = self.out / "tensors" / "mtp.a.bin"
+            data = bytearray(p.read_bytes())
+            data[0] ^= 0xFF
+            p.write_bytes(bytes(data))
+            (self.out / "tensors" / "verified.json").unlink(missing_ok=True)
+            self.assertEqual(self.run_cli("verify")[0], M.BAD)
 
 
 class FallbackFetch(FetchCase):

@@ -16,8 +16,10 @@
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
 #define NCXV_X86 1
 #include <immintrin.h>
-#if defined(_MSC_VER) && !defined(__clang__)
+#if defined(_MSC_VER)
 #include <intrin.h>
+#endif
+#if defined(_MSC_VER) && !defined(__clang__)
 #define NCXV_AVX2
 #define NCXV_AVX512
 #else
@@ -91,7 +93,7 @@ void Pool::run(int ntasks, const std::function<void(int, int)>& f) {
 // ------------------------------------------------------------------------------------------------
 bool avx2_available() {
 #if NCXV_X86
-#if defined(_MSC_VER) && !defined(__clang__)
+#if defined(_MSC_VER)
     int r[4];
     __cpuid(r, 0);
     if (r[0] < 7) return false;
@@ -116,7 +118,7 @@ static bool avx512_available() {
     if (const char* e = std::getenv("NCXV_NO_AVX512"))
         if (e[0] == '1') return false;
 #if NCXV_X86
-#if defined(_MSC_VER) && !defined(__clang__)
+#if defined(_MSC_VER)
     int r[4];
     __cpuidex(r, 7, 0);
     if (!((r[1] >> 16) & 1)) return false;          // avx512f
@@ -260,7 +262,9 @@ NCXV_AVX2 static void deq_avx2(const int8_t* q, const float* s, int k0, int kc, 
     }
 }
 
-// AVX-512: 12 rows x 1 or 2 panels (16 or 32 columns), named zmm accumulators
+// AVX-512: 12 rows x 1 or 2 panels (16 or 32 columns), named zmm accumulators.
+// Internal linkage (anonymous namespace) so check_isa_guard recognizes the AVX-512 helper cleanly.
+namespace {
 #define NCXV_R12(M) M(0) M(1) M(2) M(3) M(4) M(5) M(6) M(7) M(8) M(9) M(10) M(11)
 template <int NPAN>
 NCXV_AVX512 static void ukr512(const float* X, size_t ldx, const float* w0p, const float* w1p, int kc, float* C, size_t ldc, bool acc) {
@@ -312,6 +316,7 @@ static void ukr12(int mr, int np, const float* X, size_t ldx, const float* w0, c
     for (int i = 0; i < mr; ++i)
         for (int j = 0; j < nc; ++j) C[i * ldc + j] = ct[i * 32 + j];
 }
+}  // namespace
 #endif
 
 static void ukr(int mr,const float* X, size_t ldx, const float* wb, int kc, float* C, size_t ldc, bool acc) {
@@ -576,10 +581,10 @@ static const ncx::Tensor* need(const ncx::Pack& pk, const std::string& name, int
     return t;
 }
 
-int cpu_vision_threads(int requested, const char* limit, unsigned hardware) {
+int cpu_vision_threads(int requested, const char* limit, unsigned hardware, bool cap_70) {
     if (requested > 0) return requested;
     const int available = (int)std::max(1u, hardware);
-    if (!limit) return available;
+    if (!limit) return cap_70 ? std::max(1, (available * 7) / 10) : available;
     const char* end = limit + std::strlen(limit);
     int n = 0;
     const auto result = std::from_chars(limit, end, n);
@@ -589,13 +594,15 @@ int cpu_vision_threads(int requested, const char* limit, unsigned hardware) {
 
 bool CpuVision::load(const ncx::Pack& pk, std::string& err) {
     const char* limit = std::getenv("NCXV_THREADS");
-    const int nth = cpu_vision_threads(threads, limit, std::thread::hardware_concurrency());
+    const int nth = cpu_vision_threads(threads, limit, std::thread::hardware_concurrency(), cap_70_default);
     if (!nth) {
         err = "NCXV_THREADS must be a positive integer";
         return false;
     }
     pool.reset(new Pool(nth));
-    if (limit && threads <= 0) std::fprintf(stderr, "[ncx] CPU vision: %d threads including caller\n", pool->size());
+    if ((limit || cap_70_default) && threads <= 0)
+        std::fprintf(stderr, "[ncx] CPU vision: %d threads including caller%s\n", pool->size(),
+                     (!limit && cap_70_default) ? " (70% auto cap)" : "");
     if (const char* e = std::getenv("NCXV_ATTN_GEMM_MIN")) attn_gemm_min_n = std::atoi(e);
     auto f32 = [&](const std::string& name, std::vector<float>& v) {
         const ncx::Tensor* t = need(pk, name, ncx::C_F32, err);
@@ -666,11 +673,13 @@ static double now_ms() {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
-bool CpuVision::encode(const float* chw, int h, int w, std::vector<uint16_t>& out, double ms[4], std::string& err) {
+bool CpuVision::encode(const float* chw, int h, int w, std::vector<uint16_t>& out, double ms[4], std::string& err,
+                       const std::function<bool()>& cancel_fn) {
     if (h <= 0 || w <= 0 || h % 28 || w % 28) {
         err = "image size must be a positive multiple of 28";
         return false;
     }
+    if (cancel_fn && cancel_fn()) { err = "cancelled"; return false; }
     Pool& P = *pool;
     const double t0 = now_ms();
     const int hp = h / 14, wp = w / 14, n = hp * wp;
@@ -731,6 +740,7 @@ bool CpuVision::encode(const float* chw, int h, int w, std::vector<uint16_t>& ou
     };
     const double t1 = now_ms();
     for (const Layer& L : layers) {
+        if (cancel_fn && cancel_fn()) { err = "cancelled"; return false; }
         rmsnorm_rows(P, hid.data(), L.attn_norm.data(), n, D, eps, xn.data(), rb);
         cpu_linear(P, L.wq, xn.data(), n, D, q.data(), xs);
         cpu_linear(P, L.wk, xn.data(), n, D, k.data(), xs);
@@ -763,6 +773,7 @@ bool CpuVision::encode(const float* chw, int h, int w, std::vector<uint16_t>& ou
         add_round(hid.data(), q.data(), (size_t)n * D);
     }
     const double t2 = now_ms();
+    if (cancel_fn && cancel_fn()) { err = "cancelled"; return false; }
     // ---- pre_mm norm, 2x2 unfold (channel-major: c*4 + ky*2 + kx), merger, adapter
     rmsnorm_rows(P, hid.data(), pre_mm.data(), n, D, eps, xn.data(), rb);
     const int gh = hp / 2, gw = wp / 2, nt = gh * gw;

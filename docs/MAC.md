@@ -18,7 +18,10 @@ There are two ways in:
 - **From source: `./setup.sh`.** It sets things up the way `START-HERE.bat` does on Windows and builds the engine on your Mac
   (about 1 to 15 minutes).
 
-Pictures are on by default in the app, the Terminal and the source build ([Limits](#limits-this-version)). The NVIDIA, AMD and
+Pictures are on by default in the app, the Terminal and the source build ([Limits](#limits-this-version)). On Apple Silicon
+in Strata 0.2.48 (`0.1.100`), **Mistral 5 NemoChonk Nano** encodes Pixtral Vision natively on the Metal GPU (`--vision-mode auto|gpu|cpu`,
+`0 MiB` idle memory in on-demand mode) and 24 GB Macs can stream 53 GB 2-part MXFP4 `UD-Q4_K_XL` NemoChonk models cleanly
+with `--kv q8_0` (`-46.9%` KV memory), alongside Metal 3.2 / Metal 4 support for **Qwen4-35B-A3B**. The NVIDIA, AMD and
 Intel engines are unchanged.
 
 **Status:** new. It was measured on three Macs: an M5 Max with 128 GB, where the model stays in memory, and an M4 Mac mini with
@@ -310,11 +313,12 @@ For testing. All are off unless set; the defaults are described above.
 | `STRATA_METAL_PROMPT_CHUNK=N` | Prompt chunk size (default 2048 resident; see streaming above) |
 | `STRATA_METAL_MTP_Q8=0` | The draft layer's matrices in BF16 instead of Q8_0 |
 | `STRATA_METAL_MTP_CHAIN=0` | One GPU submission per draft step instead of one per round |
+| `STRATA_METAL_MTP_SKIP=0` | Compute every draft prompt row instead of skipping rows outside the draft attention window (default on: skips unreachable rows while preserving every mid-prompt checkpoint's window, `#6415`) |
 | `Q4M_DECODE_PAIR=1` | Experimental Qwen4 `.strata` routed experts: share weight unpacking between two tokens that select the same expert in a multi-token decode window |
 | `STRATA_METAL_FUSE=0`, `STRATA_METAL_LAZY_FOLD=0` | Turn off two decode fusions (same tokens, slower) |
 | `STRATA_METAL_GDN_REUSE=1` | Experimental single-sequence decode: retain the final GDN state from verification so a fully accepted window needs no recurrence replay. Uses one extra GDN state buffer per layer |
 | `STRATA_METAL_PROMPT_EXPERTS=v3` | The M5 layout for the prompt's expert GEMMs. Fails on an M1 Max, so it is off there (default v2) |
-| `STRATA_METAL_STREAM=1` / `=0` | Stream the experts from the SSD even when the pack fits / never (the default decides by size) |
+| `STRATA_METAL_STREAM=1` / `=0` | Stream the experts from the SSD even when the pack fits / never (the default decides by size). A Qwen4 `.strata` pack maps its experts either way and reads its prompt as it does when resident, in chunks of 1024 on a streaming Mac below 96 GB |
 | `STRATA_METAL_CONTIG=0` | Streaming: read the model file even when the experts' copy is there |
 | `STRATA_METAL_ARENA_GB=N`, `STRATA_METAL_KEEP_FREE_GB=N` | Streaming: the arena's size, or the memory left to macOS |
 | `STRATA_METAL_LEAVE_SHARE=0.4` | Streaming, 64 GB or more: the share of the RAM left to macOS when the footprint cap is set |
@@ -323,6 +327,7 @@ For testing. All are off unless set; the defaults are described above.
 | `STRATA_METAL_KEEP_HOST_WEIGHTS=1` | Streaming: keep the host code's own copies of the weights (2 to 3 GB) |
 | `STRATA_METAL_F16=1` / `=0` | Decode windows of a resident model: the GEMVs of Q2_0, Q3_K-Q6_K and IQ4_XS and the Q2_0 routed experts in fp16. On in the config setup writes for a resident IQ3_S or Q2_0 pack (M5 Max: decode +9 to +15%, top-1 96-97% and mean KL 0.009-0.016 against fp32; the 61-task quality suite passes the same tasks as with it off); `=0` in the config's `env` turns it off. Other sets: off unless set. M1 Max: a 2-token window's GPU time 56-60 -> 40-41 ms, mean KL 0.009 against fp32 |
 | `STRATA_METAL_TRACE=1`, `STRATA_METAL_PROFILE=1`, `STRATA_METAL_KPROF=T` | Per-window traces, a time breakdown, per-kernel GPU times |
+| `GLIMMER_METAL_FD=0` | Muse-Glimmer Metal: turn off the default-ON field-denormal `T=1` decode kernels (`k_gemv_fd` / `k_gemv_swiglu_fd`, auto-enabled on Apple Silicon M1–M5) |
 | `STRATA_MACOS_SENSORS=1` | The Monitor's GPU temperature and power without root (see below) |
 
 ### Temperature and power in the Monitor

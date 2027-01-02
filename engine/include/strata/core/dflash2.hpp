@@ -19,6 +19,10 @@
 
 #include "strata/core/session.hpp"
 #include "strata/kernels/dflash2.hpp"
+#ifdef STRATA_Q4_LITE
+#include "strata/kernels/vhead_bitplane.hpp"
+#endif
+#include "strata/kernels/window_limits.hpp"
 
 #include <cuda_runtime.h>
 #include "strata/core/green_ctx.hpp"
@@ -42,6 +46,10 @@ class Dflash2Drafter {
 public:
     static constexpr int kRows = 8;           ///< block rows: the anchor + 7 masks
     static constexpr int kDrafts = kRows - 1;
+    static constexpr int kSpecCtxMaxRows = (strata::kernels::kWindowMaxT < 32) ? strata::kernels::kWindowMaxT : 32; ///< max rows for speculative context overlap graphs (STRATA_DF2_OVERLAP_CTX=1)
+    static constexpr int kSpecCtxMetaEpochIdx = kSpecCtxMaxRows;
+    static constexpr int kSpecCtxMetaInts =
+        (((kSpecCtxMaxRows + 4 + 15) / 16) * 16) < 32 ? 32 : (((kSpecCtxMaxRows + 4 + 15) / 16) * 16);
     static constexpr int kRing2048 = 2048;    ///< positions the deferred-rows buffer holds
     static constexpr int kRing = 2064;        ///< K/V slots per layer: the 2048 window + slack for rows written ahead of a rejection
 
@@ -116,8 +124,20 @@ public:
     ///     overwrote (the ring wraps every 2064 positions) are rebuilt from the log;
     ///   - a parked lineage (kept in the stash when another conversation took over) agrees: it is swapped in and the window rebuilt from its log;
     ///   - neither: the ring starts over and `*cold` is set (the drafts are poor for the first rounds, never wrong: the verify decides).
+    /// A24.5 (#10884): image content key in a prompt (starting token position + content/grid FNV-1a hash) so two
+    /// multimodal prompts with identical `<|image_pad|>` token IDs but different images never cross-match DFlash2 logs.
+    struct ImageKey {
+        int64_t pos = 0;
+        uint64_t hash = 0;
+    };
+    /// Pure prefix-LCP helper matching both token IDs and sorted image keys up to `resume`.
+    static int64_t prefix_lcp_with_images(const int32_t* hist, size_t hist_n,
+                                          const ImageKey* hist_imgs, size_t hist_n_imgs,
+                                          const int32_t* ids, int64_t resume,
+                                          const ImageKey* req_imgs, size_t req_n_imgs) noexcept;
     /// `*cold` is also set when some of the window's rows could not be rebuilt (never logged).
-    bool begin_request(const int32_t* ids, int64_t n, int64_t resume, bool* cold);
+    bool begin_request(const int32_t* ids, int64_t n, int64_t resume, bool* cold,
+                       const ImageKey* imgs = nullptr, size_t n_imgs = 0);
     /// RING LOG (STRATA_DF2_RING_LOG=0 turns it off, which restores the pre-log behaviour for A/Bs).  Every context update copies the activation rows the K/V of all
     /// layers are computed from (the int8 codes and block scales after hidden_norm)
     /// into a host log of the lineage; a rebuild runs the layers' K/V projections, norms, rope and ring writes over the logged rows, with the same kernels, so the
@@ -231,6 +251,12 @@ public:
     void spec_ctx_cancel(int timeout_ms = 5000);
     bool spec_ctx_ready() const { return spec_ctx_ready_; }
     bool spec_ctx_in_flight() const { return spec_ctx_in_flight_; }
+    /// Non-blocking overlap block launch/finish and pipelined B2->B3 chaining without intermediate cudaStreamSynchronize.
+    bool draft_block_overlap_launch(int64_t s_start, const int32_t* prefix_toks, int n_prefix, std::string& err);
+    bool draft_block_overlap_finish(int n_prefix, int32_t* drafts, float* probs, int& n_out, std::string& err);
+    bool draft_block_overlap_b2_b3(int64_t s2_start, const int32_t* pfx2, int n_prefix2,
+                                   int32_t* dd2, float* pp2, int& n2_out,
+                                   int32_t* dd3, float* pp3, int& n3_out, std::string& err);
 #endif
 
     /// The most drafts a window will use (the engine's widest window - 1, 1..kDrafts; default kDrafts).  The head, the top-k and the selector's walk run for that
@@ -247,6 +273,30 @@ public:
     bool tree16_mode() const { return tree16_mode_; }
     /// Populate `plan` (T<=16) from the most recent draft() / draft_block_only() when tree16_mode() is enabled.
     void last_tree16(strata::spec::TreePlan16& plan) const;
+    /// Opt-in zero-GEMM 2nd-branch fork extracted from precomputed pair_sc_ (STRATA_DF2_FORK_2ND=1).
+    struct Fork2nd {
+        int32_t fork_step = -1;     ///< primary draft index (0 or 1) where runner-up diverges; -1 = none
+        int32_t alt_tok = -1;       ///< runner-up token id at fork_step
+        float   alt_prob = 0.0f;    ///< conditional probability of alt_tok given primary prefix
+        int32_t next_tok = -1;      ///< conditioned continuation token at fork_step + 1 (0 GEMMs)
+        float   next_prob = 0.0f;   ///< conditional probability of next_tok given alt_tok
+        int32_t next2_tok = -1;     ///< conditioned continuation token at fork_step + 2 (0 GEMMs)
+        float   next2_prob = 0.0f;  ///< conditional probability of next2_tok given next_tok
+    };
+    bool fork_2nd_enabled() const { return fork_2nd_on_; }
+#if defined(STRATA_GPU_METAL)
+    void last_fork_2nd(Fork2nd& out) const { out = {}; }
+#else
+    void last_fork_2nd(Fork2nd& out) const;
+#endif
+#ifdef STRATA_Q4_LITE
+    /// Opt-in calibrated multi-CTA lattice Tree-16 selector (call before prepare()).
+    void set_tree16_calibrated(bool on, strata::spec::Df2Tree16CalParams cal = {}) {
+        tree16_cal_ = on;
+        tree16_cal_params_ = cal;
+    }
+    bool tree16_calibrated() const { return tree16_cal_; }
+#endif
 
     uint64_t vram_bytes() const { return vram_; }
     int64_t n_draft_vocab() const { return n_dvocab_; }
@@ -278,7 +328,8 @@ private:
     /// planar Q8 matrices (1..3 of them, same input width) times the planar activations in xqp_ / xdp_ (ncols columns)
     void gemm(std::initializer_list<const char*> names, std::initializer_list<float*> outs, int ncols, cudaStream_t cs, const uint8_t* xq, const float* xd, bool prefer_tc = false);
     bool record_context(const float* taps, int n, cudaStream_t cs, std::string& err, bool rope = true,
-                        const int32_t* pos_dev = nullptr, const int32_t* epoch_dev = nullptr);
+                        const int32_t* pos_dev = nullptr, const int32_t* epoch_dev = nullptr,
+                        bool defer_log_join = false);
     bool record_block(cudaStream_t cs, std::string& err, bool rope = true);
     void select_head(const float* logits, int count, cudaStream_t stream);
     bool split_head_ = false;
@@ -292,7 +343,10 @@ private:
     int head_done_ = 0;
     bool capture(int n, const float* taps, std::string& err);
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && defined(CUDART_VERSION) && CUDART_VERSION >= 11010
+    bool ensure_ctx_meta(std::string& err);
     bool capture_spec_ctx(int n, const float* taps, std::string& err);
+    bool capture_blk_dev(std::string& err);
+    bool capture_b2_b3(std::string& err);
     cudaError_t clear_ring_tags_gpu(int64_t pos0, int count, cudaStream_t cs);
     void spec_ctx_cancel_impl(int timeout_ms, cudaStream_t extra_drain);
 #endif
@@ -311,7 +365,11 @@ private:
     uint8_t* blob_ = nullptr;
     bool blob_shared_ = false;      ///< blob_ (and the bound head) belong to the parent drafter (clone_for_slot)
     float* landing_ = nullptr;
-    TapRing dpend_;        ///< pinned host (or bounded-pool pageable fallback on STRATA_RTX30_CUDA): deferred taps, row = position % kRing2048
+    TapRing dpend_;        ///< pinned host (with pageable fallback under Q4-Lite): deferred taps, row = position % kRing2048
+#if defined(STRATA_Q4_LITE)
+    uint32_t dpend_pinned_mask_ = 0;   ///< bit i = 1 iff TapRing slot i was allocated via cudaHostAlloc (0 = std::malloc)
+    bool dpend_pageable_logged_ = false;
+#endif
 #ifdef STRATA_RTX30_CUDA
     size_t dpend_bytes_ = 0;
     bool dpend_pinned_ = true;
@@ -337,8 +395,14 @@ private:
     int64_t n_dvocab_ = 0;
     int32_t* dvocab_ = nullptr;
     uint8_t* dhead_ = nullptr;      ///< the draft vocabulary's head rows (owned), or null with head_w_ the whole head
+#ifdef STRATA_Q4_LITE
+    kernels::BitplaneHeadHandle* dhead_hi4_ = nullptr;   ///< #12732: dhead_'s 4-bit planes for Q6_K draft head
+#endif
     SharedHead shared_;             ///< offered by the MTP drafter (DF-05)
     bool dhead_shared_ = false;     ///< dhead_ / dvocab_ are the MTP drafter's, not freed here
+#if defined(STRATA_Q4_LITE)
+    int64_t dhead_planar_q4_rows_ = 0;   ///< >0 when dhead_ is packed in df2_gemm planar Q4_0 layout (padded to 16 rows, #10819)
+#endif
     bool bound_ = false;
 
     // device buffers
@@ -410,6 +474,11 @@ private:
     int ndraft_ = kDrafts;
     bool tree_mode_ = false;
     bool tree16_mode_ = false;
+#ifdef STRATA_Q4_LITE
+    bool tree16_cal_ = false;
+    strata::spec::Df2Tree16CalParams tree16_cal_params_{};
+    float* tree_lattice_ = nullptr;
+#endif
     bool tree_sink_ = true;          ///< drafts a window can use (set_max_drafts)
     int64_t have_ctx_ = 0;
     // ---- ring log (see begin_request)
@@ -417,6 +486,7 @@ private:
     struct LogChunk { std::vector<int8_t> q; std::vector<float> d; std::vector<uint8_t> ok; };   ///< codes [kLogChunk][N_], scales [kLogChunk][N_ / 32], row logged
     struct Lineage {
         std::vector<int32_t> hist;                        ///< the token of every position the ring was filled for (serve)
+        std::vector<ImageKey> imgs;                       ///< sorted image keys (pos, hash) for multimodal prefix disambiguation (#10884)
         std::vector<std::shared_ptr<LogChunk>> chunks;    ///< the activation rows by position / 256 (copy on write: a stashed copy shares them)
         bool logged(int64_t pos) const;
         uint64_t bytes() const;
@@ -448,12 +518,19 @@ private:
     int attn_chunks_ = kernels::kDf2MaxChunks;
     bool kv_fuse_ = false;
     bool kv_fuse_q4_ = false;
+    int kv_fuse_max_rows_ = kRows;
+    bool fork_2nd_on_ = false;
     kernels::Df2KvLayerDesc* d_kv_desc_ = nullptr;
     float* kc_all_ = nullptr;
     float* vc_all_ = nullptr;
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && defined(CUDART_VERSION) && CUDART_VERSION >= 11010
-    // Opt-in STRATA_DF2_OVERLAP_CTX=1 speculative context overlap state
-    cudaGraphExec_t ctx_exec_[kRows + 1] = {};
+    // Opt-in STRATA_DF2_OVERLAP_CTX=1 speculative context overlap & STRATA_DF2_WIDE_COMMIT_GRAPH=1 state
+    cudaGraphExec_t ctx_exec_[kSpecCtxMaxRows + 1] = {};
+    cudaGraphExec_t exec_blk_dev_ = nullptr;
+    cudaGraphExec_t exec_b2_b3_ = nullptr;
+    cudaStream_t cs_log_ = nullptr;
+    cudaEvent_t ev_log_fork_ = nullptr, ev_log_done_ = nullptr;
+    bool log_join_pending_ = false;
     int32_t* d_ctx_meta_ = nullptr;
     int32_t* h_ctx_meta_ = nullptr;
     int32_t* m_ctx_meta_ = nullptr;

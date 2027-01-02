@@ -1,7 +1,11 @@
 /** Shared shapes for the Strata host API. Mirrors server/types.d.ts. */
 
-export type CheckState = 'pass' | 'warn' | 'fail';
 export interface SoftwareUpdate {
+  review?: {
+    id?: string; target?: string; component: 'app' | 'control';
+    app: { current: string; offered?: string }; control: { current?: string; offered?: string };
+    required: string[]; blocked: boolean; bytes?: number; changes: string[]; issues: string[]; notes: string;
+  };
   installedVersion?: string;
   status: 'available' | 'current' | 'unavailable' | 'error' | 'no-releases';
   latestVersion?: string;
@@ -12,16 +16,10 @@ export interface SoftwareUpdate {
   details?: string;
   /** Windows desktop update path / custom-launcher profile warning surfaced before updating (#6573). */
   installPathWarning?: string;
+  /** True only when the signed feed explicitly confirmed all installed engines are current (not skipped or missing) (#12695). */
+  confirmedCurrent?: boolean;
 }
 export interface UpdateCheckResult { checkedAt: string; strata: SoftwareUpdate; engine: SoftwareUpdate }
-
-export interface HardwareCheck {
-  id: 'gpu' | 'memory' | 'cpu' | 'storage';
-  label: string;
-  state: CheckState;
-  detail: string;
-  value?: string;
-}
 
 export interface ProcessorInfo { id:string; socket:string; model:string; cores:number; threads:number; arch:string; ghz:number; logicalIds?:number[] }
 export interface CpuReading { id:string; utilizationPct:number|null }
@@ -40,7 +38,6 @@ export interface GpuInfo {
 }
 
 export interface Hardware {
-  probedAt: string;
   host: { name: string; platform: string; release: string; arch: string; app: string };
   processors?: ProcessorInfo[];
   cpu: { topologyKnown?:boolean; model: string; cores: number; threads: number; arch: string; ghz: number };
@@ -48,9 +45,6 @@ export interface Hardware {
   disk: { path: string; totalGb: number; freeGb: number; modelsDir: string };
   gpus: GpuInfo[];
   accelerator: { backend: string; label: string; usableVramGb: number; unified: boolean };
-  checks: HardwareCheck[];
-  verdict: { ok: boolean; headline: string; detail: string };
-  recommendedVariantId: string;
 }
 
 export type VariantState =
@@ -193,7 +187,8 @@ export interface EngineConfig {
 
 export interface RuntimeModel {
   id:string; apiModelId:string; variantId:string; family:string; name:string; quant:string;
-  gpuIds:string[]; loadedAt:string; status:'ready'; phase:MonitorState['phase'];
+  gpuIds:string[]; loadedAt:string; status:'ready'|'loading'|'unloading'|'error'; phase:MonitorState['phase'];
+  sampledAt?:number;
   active:number; queued:number; prompt:MonitorState['prompt']; outputTps:number; promptTps:number;
   context:MonitorState['context'];
   memory:{context:number;ramGb:number;gpuGb:number;spillGb:number;reserveGb:number;totalGb:number;devices:{id:string;gb:number}[]};
@@ -204,12 +199,47 @@ export interface RuntimeModels {
   memory:{ramGb:number;budgetGb:number;reserveGb:number;totalGb:number;fits:boolean;devices:{id:string;name:string;usedGb:number;budgetGb:number}[]};
 }
 
+export interface CallerInfo {
+  label: string;
+  kind?: string;
+  transport?: string;
+}
+
+export interface QueueEntry {
+  id: string;
+  client: string;
+  model?: string;
+  endpoint?: string;
+  waitMs?: number | null;
+  state: 'queued' | 'generating';
+  threadId?: string | null;
+}
+
+export interface ApiKeyEntry {
+  name: string;
+  active: number;
+  limit?: number | null;
+  reserved?: number | null;
+  requests?: number | null;
+  tokensIn?: number | null;
+  tokensOut?: number | null;
+  lastUsedAt?: string | null;
+}
+
+export interface ApiKeyMetrics {
+  slots?: number | null;
+  reservedTotal?: number | null;
+  entries: ApiKeyEntry[];
+  unlisted?: { active: number; limit?: number | null } | null;
+}
+
 export interface ServeRequest {
   instanceId?:string;
   gpuIds?:string[];
   id: string;
   at: string;
   client: string;
+  caller?: CallerInfo | null;
   endpoint: string;
   state: 'generating' | 'queued' | 'done' | 'error';
   tokensIn: number | null;
@@ -243,7 +273,12 @@ export interface ServingState {
   access: { otherDevices: boolean; apiKeySet: boolean; apiKeyHint: string | null; allowOrigin: string };
   stats: { running: number; waiting: number; completed: number; failed: number; tokensOut: number };
   requests: ServeRequest[];
+  /** Per-API-key usage summary (#7067 / V-10), keyed strictly by masked display labels. */
+  apiKeyUsage?: { name: string; requests: number; active: number; tokensIn: number; tokensOut: number; lastUsedAt: string | null }[];
   pauseServing: boolean;
+  /** G-37 (#6332, #6931, #7078): opt-in automatic model switching on API requests (OFF by default). */
+  hotSwitchModels?: boolean;
+  hotSwitchTimeoutMs?: number;
   /** #5661: models whose MCP tools an API client of this computer may use (opt-in, default none). */
   mcpTools?: string[];
   /** Origins of pages that may use /v1 without an API key besides the app's own (no UI; PATCH /api/serving). */
@@ -269,6 +304,10 @@ export interface MonitorSample {
 }
 
 export interface MonitorState {
+  /** Source clock in milliseconds. Indexed history alone cannot establish freshness. */
+  sampledAt?: number;
+  /** Last completed result per model, independent of the selected request log. */
+  latestByModel?: Record<string, ServeRequest>;
   telemetry?: { throughput: string; thermals: string; memory: string; system?:string; context?: string; ttftMs?: number | null };
   phase: 'idle' | 'reading' | 'thinking' | 'generating' | 'loading' | 'error';
   phaseLabel: string;
@@ -278,6 +317,14 @@ export interface MonitorState {
   outputTps: number;
   promptTps: number;
   queue: { running: number; waiting: number };
+  /** Active calling client label from request headers (never OS process inspection by default; #10258 / #11627). */
+  activeCaller?: CallerInfo | null;
+  /** Ordered active/waiting requests from engine live.queue + host gateway (#10258 / #11634). */
+  queueEntries?: QueueEntry[];
+  /** Number of additional waiting requests omitted beyond the queue display cap. */
+  queueOmitted?: number;
+  /** Per-API-key usage & slot-limit telemetry (#7067 / V-10); display names/masked hints only. */
+  apiKeys?: ApiKeyMetrics | null;
   context: {
     requestId?: string;
     sessionId?: string;
@@ -328,9 +375,26 @@ export interface MonitorState {
   };
 }
 
+export interface MemoryReference {
+  id: string;
+  scope: 'workspace' | 'global';
+  source: string;
+  updatedAt: string;
+  stale?: boolean;
+}
+
 export interface ChatMessage {
+  /** References only. Resolve the matching version locally when the user asks. */
+  memoriesUsed?: MemoryReference[];
+  handoffLimits?: { omitted: number; clipped: number; pictures: number; files: number };
+  /** Offsets refer to this message's content. Never persist a second copy of the file body. */
+  attachments?: import('./chat-files').FileAttachment[];
+  /** Display text begins here after any inline attachment data. */
+  promptOffset?: number;
   /** Durable, human-readable activity records. Unlike the live status line these remain after the turn ends. */
   activity?: { text: string; at: number }[];
+  /** The app's own sentences in this reply, with their keys: lib/app-lines.ts shows them in the person's language. */
+  appLines?: import('./app-lines').AppLine[];
   /** Tool calls the model is writing right now (a file, a command): live data for the writing card; see ToolDraft. */
   drafts?: ToolDraft[];
   /** The person's message is written with Markdown (a task handover: bold headings and lists), so the bubble draws it as such. */
@@ -340,6 +404,10 @@ export interface ChatMessage {
   quotes?: import('./quotes').QuoteSource[];
   /** Reply came from a saved API connection, rather than the local engine. */
   remoteModel?: boolean;
+  /** An agent may make multiple requests whose summed usage is not current context occupancy. */
+  agentTurn?: boolean;
+  /** Reported activity for this reply. Helper and summary costs are separate from the main model. */
+  agentUsage?: import('./reply-performance').AgentUsage;
   timeSkipId?: string;
   /** The plan this reply proposed: shown as the plan card in place of the reply text. */
   planId?: string;
@@ -355,12 +423,32 @@ export interface ChatMessage {
   example?: boolean;
   media?: {kind: 'image' | 'video' | 'gif'; src:string; title:string; caption?:string; poster?:string}[];
   artifacts?: import('./artifacts').PreviewArtifact[];
+  /** Successful terminal frame, or null for a partial answer. */
+  completedAt?: number | null;
+  /** The Harness confirmed that this /compact command actually summarized history. */
+  compacted?: boolean;
+  /** Set only on incomplete transport exits. Token counts are independent of completion. */
+  interrupted?: boolean;
+  /** Boundary explicitly signalled by the agent after work events. */
+  finalTextAt?: number;
+  planRun?: { id: string; state: 'pending' | 'started' | 'rejected' | 'complete' };
   requestId?: string;
   model?: string;
+  /** Captured for this turn. Never re-label an old reply with the currently loaded model's quant. */
+  quant?: string;
+  cachedTokens?: number;
+  /** Engine expert-cache hit fraction, separate from prompt reuse. */
+  hitRate?: number;
+  tpsEstimated?: boolean;
+  performanceSamples?: import('./reply-performance').ReplySample[];
   inputTokens?: number;
   /** What the context held after this reply (the last model request's prompt + reply); an agent turn's inputTokens add every request up. */
   contextUsed?: number;
-  /** When the first reasoning arrived, and how long the model reasoned before it began the answer (for "Thought for 38s"). */
+  /** Stream receipt times for this request, independent of engine clocks. */
+  progressAt?: number;
+  speedAt?: number;
+  promptSpeedAt?: number;
+  /** Active reasoning interval start and total duration of closed intervals. */
   reasoningStartedAt?: number;
   reasoningMs?: number;
   contextMax?: number;
@@ -371,6 +459,11 @@ export interface ChatMessage {
   content: string;
   at: string;
   streaming?: boolean;
+  stopped?: boolean;
+  /** The person stopped the turn of this reply, but it did not end as a stopped one: an error, or a further message followed. */
+  stopAsked?: boolean;
+  /** A goal run that ended without reaching its goal. */
+  goalEnd?: 'paused' | 'blocked' | 'missed';
   demo?: boolean;
   reasoning?: string;
   reasoningOpen?: boolean;
@@ -381,6 +474,10 @@ export interface ChatMessage {
   error?: string;
   /** What went wrong, as a code the page acts on (a context error offers its own recovery buttons). */
   errorCode?: string;
+  failedRemote?: RemoteModelSelection;
+  retriedIn?: string;
+  /** The writer refused this question before the model request started. */
+  unsent?: boolean;
   /** The engine's own text of the error, kept behind Details. */
   errorDetail?: string;
   tools?: ToolCall[];
@@ -411,6 +508,12 @@ export interface ToolDraft {
 }
 
 export interface ToolCall {
+  approvalKey?: string;
+  /** A card of a goal of the engine: the right that a yes can give for all its goals (server/agent/goal-rights.mjs), and the folder it works in. */
+  right?: 'edits' | 'check';
+  /** Why it asks although the person said yes before. */
+  note?: string;
+  folder?: string;
   id: string;
   name: string;
   args: Record<string, unknown>;
@@ -422,7 +525,7 @@ export interface ToolCall {
   /** What the action is on: a file path, the command, a web address. */
   target?: string;
   /** The question an approval card asks in plain words (server/agent/ask.mjs); the page translates it. */
-  ask?: { id: string; params?: (string | number)[]; why?: string; detail?: string };
+  ask?: { id: string; params?: (string | number)[]; why?: string; detail?: string; closed?: string };
   state: ToolState;
   result?: string;
   durationMs?: number;
@@ -432,7 +535,20 @@ export interface ToolCall {
   approved?: boolean;
   /** #7184: this call failed, and the same call (same tool, same arguments) worked later in the turn. The host sets it; the page does not draw the card. */
   superseded?: boolean;
+  /** The background job this call started and that still runs: the call is done, its command is not. */
+  background?: string | null;
+  /** G-39 (#12470): Live MCP 2.0 progress telemetry (`notifications/progress` / `notifications/message`). */
+  progress?: { current?: number | null; total?: number | null; pct?: number | null; message?: string | null; lines?: string[] } | null;
+  /** G-39 (#12470): Active or completed MCP 2.0 Task extension state (`io.modelcontextprotocol/tasks`). */
+  mcpTask?: { taskId: string; status: 'working' | 'input_required' | 'completed' | 'failed' | 'cancelled'; statusMessage?: string | null; cancellable?: boolean } | null;
+  /** Nobody knows how the command ended (it was cut off, or the assistant was closed). */
+  unsure?: boolean;
+  /** The exit code of a command that has ended. */
+  exit?: number;
 }
+
+/** How a background command ended (server/agent/events.mjs, jobEnd): what its card gets. */
+export type CardEnd = Pick<ToolCall, 'state' | 'verb' | 'exit' | 'unsure'> & { note: string };
 
 /** A folder the model may read, and that sessions are grouped under. */
 export interface Workspace {
@@ -486,7 +602,18 @@ export interface LoopRecord {
   lastText?: string;
 }
 
+/** later: the host gave these words back while another chat was open. They go out when their chat is opened. */
+/** `back`: the host did not begin this message, so its words go back into the box. */
+export interface WaitingInput { id: string; text: string; uncertain?: boolean; later?: boolean; back?: boolean }
+
 export interface Session {
+  /** Read-only library entry. Fetch the transcript before editing. */
+  summary?: { revision?: number; messageCount: number; photoIds: string[]; preview: string; needsRecovery: boolean; boardMessages?: ChatMessage[]; latestFinishedAt?: number;
+    /** Made from an index row only: which pictures the chat uses is not known. */
+    partial?: boolean };
+  trashedAt?: string;
+  /** Backup only. A new process never submits these messages. */
+  waitingInputs?: WaitingInput[];
   /** The person dismissed this chat's (or its loop's) card on the board at this time. A later problem brings it back. */
   ackedAt?: string;
   loop?: LoopRecord;
@@ -511,21 +638,33 @@ export interface Session {
   tokensIn: number;
   tokensOut: number;
   pinned?: boolean;
-  /** Put away without deleting immediately; archived chats are automatically removed after 7 days. */
+  /** Archived until explicitly restored or moved to Trash. */
   archived?: boolean;
-  /** ISO timestamp when this conversation was archived, used for 7-day automatic removal. */
+  /** ISO timestamp when this conversation was archived. */
   archivedAt?: string;
   /** When this conversation was last on screen. A session is unread when it has
    *  been updated since — which is the only way to tell, with more than a
    *  handful of conversations, which ones have something new in them. */
   lastReadAt?: string;
+  /** True while only lightweight index metadata is loaded in memory; messages load lazily on open (#11424). */
+  unloaded?: boolean;
+  /** Number of messages recorded in the host index before the full session is loaded (#11424). */
+  messageCount?: number;
+  /** Approximate stored size in bytes from the host index (#11424). */
+  storedBytes?: number;
+  /** Host workspace id from the lightweight index, used as fallback if workspace path is absent (#11424). */
+  workspaceId?: string | null;
+  /** Source chat id when this conversation was created as a branch (#11428). */
+  sourceSessionId?: string;
 }
 
 export interface Skill {
   id: string;
   name: string;
   description: string;
-  source: 'bundled' | 'workspace' | 'user';
+  source: 'bundled' | 'workspace' | 'created';
+  /** File instructions when a local edit overrides an imported skill. */
+  originalBody?: string;
   enabled: boolean;
   triggers: string[];
   /** The instruction text itself — what the model is actually told. Deciding
@@ -557,10 +696,4 @@ export interface SetupState {
   completedAt?: string;
   history: { step: number; at: string }[];
   app: { version: string; modelsDir: string; dataDir: string; modelsDirNotice?: string };
-}
-
-export interface EngineEvent {
-  type: 'engine' | 'monitor' | 'models' | 'serving' | 'download' | 'log';
-  at: string;
-  payload: unknown;
 }

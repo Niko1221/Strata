@@ -1,123 +1,363 @@
-import '../styles/model-run.css';
+import '../styles/serving.css';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { CopyBtn } from '../components/CopyBtn';
-import { tr } from '../lib/i18n';
-import { appBaseUrl } from '../lib/connect-urls';
-import { deviceLabel, instanceLabel } from '../lib/runtime-models';
-import { nativeRouting, useNative } from '../lib/native';
-/** Connection facts first. Instructions and request details open only on demand. */
 import { CloudflareDialog } from '../components/CloudflareDialog';
-import { useEffect, useRef, useState } from 'react';
-import { Btn, Dialog, Empty, Icon, IconBtn, Seg, Select, ErrorNotice } from '../components/ui';
-import { Screen, SectionHead } from '../components/layout';
-import { clockTime, duration, tokens } from '../lib/format';
-import { cancelRequest, setLocalSharing, setMcpTools, setServingAccess, useStore } from '../lib/store';
+import { ServingRequests } from '../components/ServingRequests';
+import { ServingGuide, ServingValue, type GuideChoice } from '../components/ServingGuide';
+import { Btn, Dialog, Empty, Icon, ErrorNotice } from '../components/ui';
+import { ListLoading } from '../components/ListTools';
+import { Screen } from '../components/layout';
+import { api } from '../lib/client';
+import { connectionTargets, servingModels } from '../lib/connect-urls';
+import { clockTime, relTime } from '../lib/format';
+import { tr } from '../lib/i18n';
 import { mcpToolsSwitch } from '../lib/mcp-tools-switch';
-export function ServingScreen() {
-    const serving = useStore(s => s.serving);
-    const storedRuntime = useStore(s => s.runtime), hardware = useStore(s => s.hardware);
-    const native = useNative();
-    const runtime = nativeRouting(native, hardware) ?? storedRuntime;
-    const [modelFilter, setModelFilter] = useState('all'), [guideModel, setGuideModel] = useState('');
-    const [selectedId, setSelectedId] = useState<string | null>(null);
-    const [guide, setGuide] = useState(false);
-    const [protocol, setProtocol] = useState<'openai' | 'responses' | 'anthropic'>('openai');
-    const [filter, setFilter] = useState<'all' | 'active' | 'done' | 'error'>('all');
-    const [query, setQuery] = useState('');
-    const [sort, setSort] = useState<'at' | 'durationMs'>('at');
-    const [cloudflareOpen, setCloudflareOpen] = useState(false);
-    const [returnToTunnel, setReturnToTunnel] = useState(false);
-    const [keyOpen, setKeyOpen] = useState(false);
-    const [keyVisible, setKeyVisible] = useState(false);
-    const [sharingOpen, setSharingOpen] = useState(false);
-    const [generated, setGenerated] = useState(false);
-    const [removeKeyOpen, setRemoveKeyOpen] = useState(false);
-    const [keyDraft, setKeyDraft] = useState('');
-    const [pending, setPending] = useState(false);
-    const [error, setError] = useState('');
-    function generateKey() { setKeyVisible(false); const bytes = crypto.getRandomValues(new Uint8Array(32)); setKeyDraft('sk-strata-' + Array.from(bytes, v => v.toString(16).padStart(2, '0')).join('')); setGenerated(true); }
-    function closeKey() {
-        setKeyVisible(false);
-        setKeyOpen(false);
-        setKeyDraft('');
-        if (returnToTunnel) {
-            setReturnToTunnel(false);
-            setCloudflareOpen(true);
-        }
-    }
-    const selected = serving?.requests.find(r => r.id === selectedId);
-    const requestedCancel = useRef<string | null>(null);
-    const cancelResult = useRef<HTMLDivElement>(null);
-    useEffect(() => {
-        if (selected?.id === requestedCancel.current && selected?.cancellable === false && cancelResult.current) {
-            cancelResult.current.focus();
-            requestedCancel.current = null;
-        }
-    }, [selected?.id, selected?.cancellable]);
-    if (!serving)
-        return <Screen title={tr("Serving")}><p className="muted">{tr("Waiting for API status\u2026")}</p></Screen>;
-    const multipleModels = (runtime?.instances.length ?? 0) > 1;
-    const filterId = multipleModels && runtime?.instances.some(i => i.id === modelFilter) ? modelFilter : 'all';
-    const loaded = runtime?.instances.find(i => i.apiModelId === guideModel) ?? runtime?.instances.find(i => i.id === runtime.defaultId);
-    const scopeRequests = filterId === 'all' ? serving.requests : serving.requests.filter(r => r.instanceId === filterId);
-    const scopeStats = filterId === 'all' ? serving.stats : { running: scopeRequests.filter(r => r.state === 'generating').length, waiting: scopeRequests.filter(r => r.state === 'queued').length, completed: scopeRequests.filter(r => r.state === 'done').length };
-    const modelOptions = (runtime?.instances ?? []).map(i => ({ value: i.apiModelId, label: `${instanceLabel(i)} · ${deviceLabel(i.gpuIds, hardware)}` }));
-    const requests = serving.requests.filter(r => (filterId === 'all' || r.instanceId === filterId) && (filter === 'all' || (filter === 'active' ? ['generating', 'queued'].includes(r.state) : r.state === filter)) && `${r.client} ${r.id} ${r.endpoint} ${r.model}`.toLowerCase().includes(query.toLowerCase())).sort((a, b) => sort === 'durationMs' ? b.durationMs - a.durationMs : b.at.localeCompare(a.at));
-    async function operation(action: () => Promise<void>) {
-        setPending(true);
-        setError('');
-        try {
-            await action();
-        }
-        catch (e) {
-            setError(e instanceof Error ? e.message : String(e));
-        }
-        finally {
-            setPending(false);
-        }
-    }
-    // While sharing is on there are two addresses: the app's own, and the one other devices use on its own port (#4798).
-    /** The switch that lets an app on this computer use the model's tools (#5106): one row per model in the list below, one row of the overview for a single model. */
-    const toolsSwitch = (apiModelId: string, bare = false) => { const sw = mcpToolsSwitch(serving, apiModelId); return <div className="serving-model__tools">{sw.hint === 'help' ? <><label><input type="checkbox" role="switch" aria-label={tr("Tools for apps on this computer")} checked={sw.checked} disabled={sw.disabled || pending} onChange={e => void operation(() => setMcpTools(apiModelId, e.target.checked))}/>{bare ? null : tr("Tools for apps on this computer")}</label><small>{tr("When this is on, an app on this computer that sends your API key can let this model use its tools, such as reading and changing files. Apps on other devices or through the internet link never can.")}</small></> : <small className="serving-model__needs-key">{tr("Create an API key first.")}</small>}</div>; };
-    const sharingUrl = serving.sharing?.active ? serving.sharing.url : null;
-    const twoAddresses = !!sharingUrl && !!serving.localUrl && serving.localUrl !== sharingUrl;
-    const shareUrls = serving.sharing?.urls?.length ? serving.sharing.urls : sharingUrl ? [{ interfaceName: '', url: sharingUrl }] : [];
-    const shareRows = () => shareUrls.map(({ interfaceName, url }) => <div key={url} className="row">
-        {shareUrls.length > 1 ? <span className="xs muted">{interfaceName}</span> : null}
-        <code style={{ overflowWrap: 'anywhere' }}>{url}</code><CopyBtn text={url} label="Local network URL" title="Copy local network URL"/>
-    </div>);
-    const code = `curl ${serving.baseUrl}${protocol === 'responses' ? '/responses' : protocol === 'openai' ? serving.endpoints.openai : serving.endpoints.anthropic} \\\n  -H 'Content-Type: application/json'${serving.access.apiKeySet ? " \\\n  -H 'Authorization: Bearer YOUR_API_KEY'" : ''} \\\n  -d '${JSON.stringify({ model: loaded?.apiModelId ?? 'YOUR_MODEL_ID', ...(protocol === 'responses' ? { input: 'Hello', store: false } : { ...(protocol === 'anthropic' ? { max_tokens: 256 } : {}), messages: [{ role: 'user', content: 'Hello' }] }) }, null, 2)}'`;
-    return <Screen title={tr("Serving")} actions={<><Btn size="sm" icon="link" onClick={() => setCloudflareOpen(true)}>{tr("Cloudflare tunnel")}</Btn><Btn size="sm" variant="secondary" icon="info" onClick={() => setGuide(true)}>{tr("Connect an app")}</Btn></>}><div className="stack stack--lg">
-    <section className="st-card serving-overview"><dl className="summary-list"><div><dt>{tr(twoAddresses ? "API base URL on this computer" : "API base URL")}</dt><dd className="row"><code style={{ overflowWrap: 'anywhere' }}>{twoAddresses ? serving.localUrl : serving.baseUrl}</code><CopyBtn text={(twoAddresses ? serving.localUrl : serving.baseUrl) ?? ''} label="API base URL" title="Copy API base URL"/></dd></div>{tr(twoAddresses ? <div><dt>{tr("Address for other devices")}</dt><dd>{shareRows()}<p className="xs muted serving-two-addresses">{tr("Other devices use this address. It has its own port, separate from the one Strata's window uses, because only the model's API is shared on the network, not the app.")}</p></dd></div> : null)}{tr(!multipleModels && loaded ? <div><dt>{tr("Tools for apps on this computer")}</dt><dd>{toolsSwitch(loaded.apiModelId, true)}</dd></div> : null)}{tr(!multipleModels ? <div><dt>{tr("Model ID")}</dt><dd className="row"><code>{loaded?.apiModelId ?? 'No model loaded'}</code><CopyBtn text={loaded?.apiModelId ?? ''} label="Model ID" title="Copy Model ID" disabled={!loaded}/></dd></div> : null)}<div><dt>{tr("Status")}</dt><dd><span className="api-status" data-active={serving.running}><span className="api-status__dot"/>{tr(serving.running ? 'API listening' : 'API stopped')} · {tr(multipleModels ? `${runtime?.instances.length} models loaded` : loaded ? 'Model ready' : 'Model not ready')}</span></dd></div><div><dt>{tr("Local network")}</dt><dd className="row"><button type="button" className="st-btn st-btn--sm serving-network-btn" data-shared={serving.sharing?.active ? 'true' : undefined} onClick={() => { setError(''); setSharingOpen(true); }}><span className="serving-network-btn__dot" aria-hidden="true"/><span>{tr(serving.sharing?.active ? "Shared on local network" : "Share on local network")}</span></button></dd></div>{tr(serving.tunnel?.status === "connected" && serving.tunnel.url ? <div><dt>{tr("Cloudflare tunnel")}</dt><dd className="row"><code style={{ overflowWrap: "anywhere" }}>{serving.tunnel.url}</code><CopyBtn text={serving.tunnel.url} label="Cloudflare tunnel URL" title="Copy Cloudflare tunnel URL"/><IconBtn name="settings" title={tr("Manage Cloudflare tunnel")} onClick={() => setCloudflareOpen(true)}/></dd></div> : serving.tunnel?.status === "starting" ? <div><dt>{tr("Cloudflare tunnel")}</dt><dd role="status">{tr("Connecting\u2026")}</dd></div> : null)}<div className="serving-access-row"><dt>{tr("API key")}</dt><dd><div className="serving-access-status">{tr(serving.access.apiKeySet ? <span className="small muted">{tr("Required \u00B7 ")}{tr(serving.access.apiKeyHint)}</span> : null)}<div className="row"><Btn size="sm" onClick={() => { setError(''); generateKey(); setKeyOpen(true); }}>{tr(serving.access.apiKeySet ? 'Change key' : 'Set key')}</Btn>{tr(serving.access.apiKeySet ? <Btn size="sm" onClick={() => { setError(''); setRemoveKeyOpen(true); }}>{tr("Remove key")}</Btn> : null)}</div></div>{tr(serving.access.otherDevices ? <span className="xs muted">{tr("Keep a key while the API is available to other devices.")}</span> : null)}</dd></div></dl></section>
-    {tr(multipleModels ? <section className="st-card serving-models" aria-label={tr("Available API models")}><div className="section-toolbar"><h2 className="h4">{tr("Available models")}</h2><span className="xs muted">{tr("One API URL \u00B7 route by model ID")}</span></div>
-      {tr(runtime?.instances.length ? <div className="serving-models__list">{tr(runtime.instances.map(i => <div key={i.id} className="serving-model"><div><strong>{tr(i.family)}</strong><small>{tr(i.name)} · {tr(i.memory.context / 1024)}{tr("K \u00B7 ")}{tr(deviceLabel(i.gpuIds, hardware))}</small></div><code>{i.apiModelId}</code><CopyBtn text={i.apiModelId} label="Model ID" title={tr("Copy model ID {0}", [i.apiModelId])}/>{toolsSwitch(i.apiModelId)}</div>))}</div> : <p className="small muted">{tr("Load a model in Models to make it available here.")}</p>)}
-      <p className="xs muted">{tr("Set ")}<code>model</code>{tr(" in each request. Each model has its own queue.")}{tr(runtime?.mode === 'simulated' ? ' Design preview · responses are illustrative.' : '')}</p>
-    </section> : null)}
-    <section className="request-section"><SectionHead title={tr("Requests")}/><p className="small muted">{tr(scopeStats.running)}{tr(" active \u00B7 ")}{tr(scopeStats.waiting)}{tr(" queued \u00B7 ")}{tr(scopeStats.completed)}{tr(" completed")}</p><div className="section-toolbar"><Seg value={filter} ariaLabel={tr("Request status filter")} options={[{ value: 'all', label: 'All' }, { value: 'active', label: 'Active' }, { value: 'done', label: 'Done' }, { value: 'error', label: 'Errors' }]} onChange={setFilter}/>{tr(multipleModels ? <Select ariaLabel={tr("Serving model filter")} value={filterId} options={[{ value: 'all', label: 'All models' }, ...(runtime?.instances ?? []).map(i => ({ value: i.id, label: instanceLabel(i) }))]} onChange={setModelFilter}/> : null)}<input className="st-input" aria-label={tr("Search requests")} placeholder={tr("Client, model or request ID…")} value={query} onChange={e => setQuery(e.target.value)}/></div>
-    {tr(requests.length ? <div className="st-tablewrap"><table className="st-table"><thead><tr><th aria-sort={sort === 'at' ? 'descending' : 'none'}><button className="st-btn st-btn--ghost st-btn--sm" onClick={() => setSort('at')}>{tr("Time")}</button></th><th>{tr("Client / endpoint")}</th>{tr(multipleModels ? <th>{tr("Model")}</th> : null)}<th>{tr("Status")}</th><th>{tr("Tokens in / out")}</th><th aria-sort={sort === 'durationMs' ? 'descending' : 'none'}><button className="st-btn st-btn--ghost st-btn--sm" onClick={() => setSort('durationMs')}>{tr("Duration")}</button></th></tr></thead><tbody>{tr(requests.map(r => <tr key={r.id} className="serving-req-row" onClick={() => setSelectedId(r.id)}><td><button className="st-btn st-btn--ghost st-btn--sm" aria-label={tr("View request {0}", [r.id])} onClick={e => { e.stopPropagation(); setSelectedId(r.id); }}>{tr(clockTime(r.at))}</button></td><td>{tr(r.client)}<div className="xs muted">{tr(r.endpoint)}</div></td>{tr(multipleModels ? <td><code className="xs">{r.model}</code></td> : null)}<td>{tr(<span className="request-status" data-state={r.state}>{tr(r.cancelRequested ? r.cancellable ? 'Cancelling…' : 'Cancelled' : r.state.charAt(0).toUpperCase() + r.state.slice(1))}</span>)}</td><td className="num">{tr(tokens(r.tokensIn))} / {tr(tokens(r.tokensOut))}<div className="xs muted">{tr(r.usageSource === 'demo' ? 'Simulated' : r.usageSource === 'reported' ? 'Reported by model' : 'Usage unavailable')}</div></td><td className="num">{tr(r.durationMs ? duration(r.durationMs) : '—')}</td></tr>))}</tbody></table></div> : <Empty icon="link" title={tr(serving.requests.length ? 'No matching requests' : 'No requests yet')} body={serving.requests.length ? 'Try another filter or client name.' : 'Requests appear here when a client or Strata chat uses the API.'} action={tr(serving.requests.length ? <Btn onClick={() => { setQuery(''); setFilter('all'); setModelFilter('all'); }}>{tr("Clear filters")}</Btn> : <Btn variant="primary" onClick={() => setGuide(true)}>{tr("Connect an app")}</Btn>)}/>)}</section>
+import { nativeRouting, refreshNative, useNative } from '../lib/native';
+import { deviceLabel, instanceLabel } from '../lib/runtime-models';
+import { servingReach } from '../lib/serving-reach';
+import {
+  go, pauseServing, refreshServing, setCloudflare, setHotSwitchModels, setLocalSharing, setMcpTools, setServingAccess, useStore,
+} from '../lib/store';
+import type { RuntimeModel } from '../lib/types';
 
-    {tr(error ? <ErrorNotice message={error} onDismiss={() => setError('')}/> : null)}
-  </div><Dialog open={guide} wide title={tr("Connect Strata to an app")} onClose={() => setGuide(false)} headerActions={<div className="protocol-switch"><Seg panelId="api-protocol-panel" value={protocol} ariaLabel={tr("API protocol")} options={[{ value: 'openai', label: 'Chat Completions' }, { value: 'responses', label: 'Responses' }, { value: 'anthropic', label: 'Anthropic' }]} onChange={setProtocol}/></div>} sheet><div className="stack">{tr(multipleModels ? <label className="input-field"><span>{tr("Model for this app")}</span><Select ariaLabel={tr("Connection guide model")} value={loaded?.apiModelId ?? ''} options={modelOptions} disabled={!modelOptions.length} onChange={setGuideModel}/></label> : null)}<ol><li>{tr("In your client, choose a compatible provider.")}</li><li>{tr("Set its base URL to ")}<code>{appBaseUrl(serving.baseUrl, protocol)}</code>.</li><li>{tr("Use model ID ")}<code>{loaded?.apiModelId ?? 'from the Models screen after loading'}</code>.</li><li>{tr(serving.access.apiKeySet ? 'Enter your existing API key in the client.' : 'This local API has no key configured.')}</li></ol>{tr(protocol === 'anthropic' ? <p className="small muted">{tr("Anthropic apps add /v1/messages themselves, so this address has no /v1 at the end. In Claude Code, set ANTHROPIC_BASE_URL to it.")}</p> : null)}{tr(protocol === 'responses' && (!native?.instances.some(i => i.status === 'ready') || native.capabilities.responses === false) ? <p className="small muted">{tr("Responses requires a running native model and a Strata version that supports this API. Update the native installation in Settings \u2192 About if needed.")}</p> : null)}<div id="api-protocol-panel" role="tabpanel" aria-labelledby={`api-protocol-panel-tab-${protocol}`} tabIndex={0}><div className="st-code"><div className="st-code__head"><span>{tr("curl")}</span><CopyBtn text={code} label="Request template" title="Copy request template"/></div><pre>{code}</pre></div><p className="xs muted">{tr("Model list: ")}{tr(serving.baseUrl)}{tr(serving.endpoints.models)}{tr(". Network access depends on the host\u2019s listen address and your firewall.")}</p><p className="xs muted">{tr("From Docker containers, connect to")}{' '}<code>host.docker.internal</code>{' '}{tr("with a Serving API key set (or start Strata with STRATA_ALLOW_DOCKER_HOST=1).")}</p></div></div></Dialog>
-    <Dialog open={!!selectedId} title={tr("Request details")} onClose={() => setSelectedId(null)} sheet>{tr(selected ? <><dl className="summary-list"><div><dt>{tr("ID")}</dt><dd className="mono">{tr(selected.id)}</dd></div><div><dt>{tr("State")}</dt><dd>{tr(selected.cancelRequested ? selected.cancellable ? 'Cancelling…' : 'Cancelled' : selected.state.charAt(0).toUpperCase() + selected.state.slice(1))}</dd></div><div><dt>{tr("Model")}</dt><dd>{tr(selected.model)}</dd></div><div><dt>{tr("Tokens in / out")}</dt><dd>{tr(tokens(selected.tokensIn))} / {tr(tokens(selected.tokensOut))}</dd></div><div><dt>{tr("Usage source")}</dt><dd>{tr(selected.usageSource === 'demo' ? 'Simulated' : selected.usageSource === 'reported' ? 'Reported by model' : 'Unavailable')}</dd></div><div><dt>{tr("Recorded duration")}</dt><dd>{tr(selected.durationMs ? duration(selected.durationMs) : 'Not yet available')}</dd></div></dl>{tr(selected.error ? <div ref={cancelResult} tabIndex={-1}><ErrorNotice message={selected.error} next={tr("Check the client connection and try the request again.")}/></div> : null)}<p className="small muted">{tr("Prompt content and historical queue position are not retained. This view updates while the request runs.")}</p>{tr(selected.cancellable !== false && ['queued', 'generating'].includes(selected.state) ? <Btn disabled={pending || selected.cancelRequested} onClick={() => { requestedCancel.current = selected.id; void operation(() => cancelRequest(selected.id)); }}>{tr(selected.cancelRequested ? 'Cancelling…' : 'Cancel request')}</Btn> : null)}{tr(error ? <ErrorNotice message={error} onDismiss={() => setError('')}/> : null)}</> : <p>{tr("This request is no longer retained in the session log.")}</p>)}</Dialog>
-    <Dialog open={sharingOpen} title={tr("Local sharing")} onClose={() => !pending && setSharingOpen(false)} actions={<><Btn disabled={pending} onClick={() => setSharingOpen(false)}>{tr("Close")}</Btn><Btn variant="primary" disabled={pending} onClick={() => void operation(async () => { await setLocalSharing(!serving.sharing?.active); setSharingOpen(false); })}>{tr(pending ? 'Updating…' : serving.sharing?.active ? 'Stop sharing' : 'Start sharing')}</Btn></>}><div className="form-stack"><span className="dialog-feature-icon"><Icon name="link" size={28}/></span><p>{tr(serving.sharing?.active ? 'Your inference API is available to devices on this network.' : 'Let another device on your network use your loaded models.')}</p><p className="small muted">{tr("Only the inference API is shared. Clients need your API key when one is set. Use a trusted local network; this connection uses HTTP.")}</p>{tr(serving.sharing?.active ? shareRows() : null)}{tr(!serving.access.apiKeySet ? <><p className="small muted"><Icon name="warning" size={16}/>{tr(" Without an API key, any device on this network can use your model.")}</p><Btn onClick={() => { generateKey(); setSharingOpen(false); setKeyOpen(true); }}>{tr("Create an API key (recommended)")}</Btn></> : <p className="small muted"><Icon name="shield" size={16}/>{tr(" API key required")}</p>)}{tr(error ? <ErrorNotice message={error} onDismiss={() => setError('')}/> : null)}</div></Dialog>
-    <Dialog open={keyOpen} className="serving-key-dialog" title={tr(serving.access.apiKeySet ? 'Change API key' : 'Create an API key')} onClose={() => {
-            if (!pending)
-                closeKey();
-        }} actions={<><Btn disabled={pending} onClick={closeKey}>{tr("Cancel")}</Btn><Btn variant="primary" disabled={pending || !keyDraft.trim()} onClick={() => void operation(async () => { await setServingAccess({ apiKey: keyDraft.trim() }); closeKey(); })}>{tr(pending ? 'Saving…' : 'Use this key')}<Icon name="chevron" className="wizard-next" size={14}/></Btn></>}>
+type Panel = 'guide' | 'tools' | 'sharing' | 'lan' | 'tunnel' | 'key' | 'remove' | null;
+
+// Only mount this clock when showing a retained snapshot.
+function LastUpdate({ at }: { at: number }) {
+  const [, tick] = useState(0);
+  useEffect(() => {
+    const timer = setInterval(() => tick(n => n + 1), 30_000);
+    return () => clearInterval(timer);
+  }, []);
+  return <time dateTime={new Date(at).toISOString()}>{tr('Last update · {0}', [tr(relTime(at))])} · {clockTime(at)}</time>;
+}
+
+function jumpToRequests() {
+  const requests = document.getElementById('serving-requests');
+  requests?.focus({ preventScroll: true });
+  requests?.scrollIntoView({ block: 'start' });
+}
+
+export function ServingScreen() {
+  const serving = useStore(s => s.serving);
+  const servingAt = useStore(s => s.servingAt);
+  const offline = useStore(s => s.connection !== 'live' || s.servingStale);
+  const ready = useStore(s => s.ready);
+  const storedRuntime = useStore(s => s.runtime);
+  const hardware = useStore(s => s.hardware);
+  const native = useNative();
+  const runtime = useMemo(() => nativeRouting(native, hardware) ?? storedRuntime, [native, hardware, storedRuntime]);
+  const { available, loaded } = useMemo(() => servingModels(runtime), [runtime]);
+  const unavailable = !loaded && !!native?.instances.some(i => i.status === 'ready');
+  const modelState = tr(unavailable ? 'Status unavailable' : 'No model loaded');
+  const modelHelp = tr(unavailable ? 'Waiting for the local model to reconnect.' : 'Load a model in Models to make it available here.');
+  const multipleModels = available.length > 1;
+  const [panel, setPanel] = useState<Panel>(null);
+  const guide = useRef<GuideChoice | null>(null);
+  const [keyVisible, setKeyVisible] = useState(false);
+  const [generated, setGenerated] = useState(false);
+  const [keyDraft, setKeyDraft] = useState('');
+  const keyReturn = useRef<Panel>(null);
+  const keyField = useRef<HTMLInputElement>(null);
+  const [busy, setBusy] = useState('');
+  const [error, setError] = useState('');
+  const pending = !!busy || offline;
+
+  function open(next: Panel) {
+    setError('');
+    setPanel(next);
+  }
+  function close() {
+    if (!busy) open(null);
+  }
+  function generateKey() {
+    setKeyVisible(false);
+    const bytes = crypto.getRandomValues(new Uint8Array(32));
+    setKeyDraft('sk-strata-' + Array.from(bytes, v => v.toString(16).padStart(2, '0')).join(''));
+    setGenerated(true);
+  }
+  function createKey() {
+    keyReturn.current = panel;
+    generateKey();
+    open('key');
+  }
+  function closeKey() {
+    setKeyVisible(false);
+    setKeyDraft('');
+    setGenerated(false);
+    open(keyReturn.current);
+    keyReturn.current = null;
+  }
+  async function operation(action: () => Promise<void>, name = 'update') {
+    if (busy || (offline && name !== 'retry')) return;
+    setBusy(name);
+    setError('');
+    try {
+      await action();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy('');
+    }
+  }
+
+  async function fetchApiKey(): Promise<string> {
+    const res = await api.post<{ apiKey?: string | null }>('/api/serving/key');
+    if (!res?.apiKey) throw new Error(tr('No API key is set.'));
+    return res.apiKey;
+  }
+
+  const retry = <Btn variant="primary" size="sm" icon="refresh" disabled={!!busy}
+    onClick={() => void operation(async () => {
+      await Promise.all([refreshServing(), unavailable && refreshNative(true)]);
+    }, 'retry')}>{busy === 'retry' ? tr('Checking…') : tr('Retry')}</Btn>;
+  const unknown = tr('Reconnect to check who can reach the API.');
+  const notice = error && <ErrorNotice message={error} onDismiss={() => setError('')}/>;
+  if (!serving) {
+    return <Screen title={tr('Serving')}>
+      {!ready || !offline ? <ListLoading label={tr('Waiting for API status…')}/> :
+        <section className="st-card">
+          <Empty icon="warning" title={tr('API status unknown')} body={unknown} action={retry}/>
+          {notice}
+        </section>}
+    </Screen>;
+  }
+
+  const { sharing, tunnel, access, running, pauseServing: paused } = serving;
+  const { label: reach, external, tunnelActive } = servingReach(serving);
+  const ownedElsewhere = !!tunnel?.external?.own.length;
+  const localEndpoint = serving.localUrl || (sharing?.active && sharing.url === serving.baseUrl ? '' : serving.baseUrl);
+  const sharingUrl = serving.sharing?.active ? serving.sharing.url : null;
+  const shareUrls = !sharing?.active ? [] : sharing.urls?.length ? sharing.urls : sharingUrl ? [{ interfaceName: '', url: sharingUrl }] : [];
+  const shareRows = () => shareUrls.map(({ interfaceName, url }) => <div key={url} className="serving-value">
+    <div><span>{[tr('Local network'), interfaceName].filter(Boolean).join(' · ')}</span><code dir="ltr">{url}</code></div>
+    <CopyBtn text={url} label="Local network URL" title={[tr('Copy local network URL'), interfaceName].filter(Boolean).join(' · ')} size={16} disabled={offline || !running}/>
+  </div>);
+  const device = (i: RuntimeModel) => native?.instances.length && !i.gpuIds.length ? tr('Automatic GPU') : tr(deviceLabel(i.gpuIds, hardware));
+  const toolsOn = access.apiKeySet ? available.filter(i => serving.mcpTools?.includes(i.apiModelId)).length : 0;
+  const toolsSwitch = (apiModelId: string, bare = false) => { const sw = mcpToolsSwitch(serving, apiModelId); return <div className="serving-model__tools">{sw.hint === 'help' ? <><label><input type="checkbox" role="switch" aria-label={tr("Tools for apps on this computer")} checked={sw.checked} disabled={sw.disabled || pending} onChange={e => void operation(() => setMcpTools(apiModelId, e.target.checked))}/>{bare ? null : tr("Tools for apps on this computer")}</label><small>{tr("When this is on, an app on this computer that sends your API key can let this model use its tools, such as reading and changing files. Apps on other devices or through the internet link never can.")}</small></> : <small className="serving-model__needs-key">{tr("Create an API key first.")}</small>}</div>; };
+
+  const blocked = offline ? unknown : !running ? tr('Restart the Strata host, then check the API again.')
+    : paused ? tr('Requests already in progress can finish. Resume to accept new ones.') : '';
+  const warning = tr('Without an API key, anyone who can reach this address can use your model.');
+  const errors = <>{offline && <p className="serving-note" role="alert">{unknown}</p>}{notice}</>;
+  const primary = offline || !running ? retry : paused ?
+    <Btn size="sm" variant="primary" icon="play" disabled={pending}
+      onClick={() => void operation(() => pauseServing(false), 'resume')}>
+      {busy === 'resume' ? tr('Updating…') : tr('Resume requests')}
+    </Btn> : unavailable ? retry : !loaded ?
+    <Btn size="sm" variant="primary" icon="models" onClick={() => go('models')}>{tr('Load a model')}</Btn> :
+    <Btn size="sm" variant="primary" icon="link" disabled={pending} onClick={() => open('guide')}>{tr('Connect an app')}</Btn>;
+
+  return <Screen title={tr('Serving')} actions={<div className="serving-actions">
+    {!!serving.requests.length && <Btn size="sm" variant="ghost" icon="activity" className="serving-jump"
+      title={tr('Jump to requests')} aria-label={tr('Jump to requests')} onClick={jumpToRequests}>
+      <span>{tr('Jump to requests')}</span>
+    </Btn>}
+    {primary}
+  </div>}>
+    <div className="stack stack--lg">
+      <section className="st-card serving-overview">
+        <div className="serving-facts">
+          <header className="serving-reach" role="status">
+            <span className="serving-symbol" data-ready={!blocked && !!loaded}>
+              <Icon name={offline ? 'warning' : external ? 'link' : 'computer'} size={21}/>
+            </span>
+            <div className="serving-identity">
+              <h2 className="h3">{offline ? tr('API status unknown') : tr(reach)}</h2>
+              <p className="small muted">
+                {offline && servingAt ? <LastUpdate at={servingAt}/> : loaded ?
+                  [loaded.family || loaded.name, device(loaded), !blocked && tr('Model ready')].filter(Boolean).join(' · ')
+                  : modelHelp}
+              </p>
+            </div>
+            {!offline && running && <span className="serving-state" data-ready={!paused && !!loaded}>
+              {paused ? tr('New requests paused') : loaded ? tr('API listening') : modelState}
+            </span>}
+          </header>
+          {blocked && <p className="serving-note"><Icon name={paused && running && !offline ? 'pause' : 'warning'} size={16}/>{blocked}</p>}
+          {external && !offline && running && !access.apiKeySet &&
+            <p className="serving-note" role="status"><Icon name="warning" size={16}/>{warning}</p>}
+          {!panel && notice}
+          <div className="serving-endpoints">
+            <ServingValue label={tr('API base URL on this computer')} value={localEndpoint}
+              copyLabel="API base URL" title="Copy API base URL" disabled={offline || !running}/>
+            {loaded ? <ServingValue label={tr(loaded.id === runtime?.defaultId ? 'Default model ID' : 'Model ID')} value={loaded.apiModelId}
+              copyLabel="Model ID" title="Copy Model ID" disabled={offline || !running}/> :
+              <div className="serving-value"><div><span>{tr('Model ID')}</span><span>{modelState}</span></div></div>}
+          </div>
+          {multipleModels && <details className="serving-disclosure">
+            <summary><Icon name="chevron" size={13}/>{tr('Available models')} · {available.length}</summary>
+            <div className="serving-endpoints" role="group" aria-label={tr('Available API models')}>
+              {available.map(i => <ServingValue key={i.id} value={i.apiModelId} copyLabel="Model ID"
+                title={tr('Copy model ID {0}', [i.apiModelId])} disabled={offline || !running}
+                label={[instanceLabel(i), device(i), i.id === runtime?.defaultId && tr('Default')].filter(Boolean).join(' · ')}/>)}
+            </div>
+            <p className="small muted">{tr("Set ")}<code>model</code>{tr(" in each request. Each model has its own queue.")}
+              {runtime?.mode === 'simulated' && tr(' Design preview · responses are illustrative.')}</p>
+          </details>}
+          {sharing?.active && <div className="serving-active">
+            <div>{shareUrls.length ? shareRows() : <span>{tr('Shared on local network')}</span>}</div>
+            <Btn size="sm" icon="stop" disabled={pending} onClick={() => void operation(() => setLocalSharing(false), 'lan')}>
+              {busy === 'lan' ? tr('Stopping…') : tr('Stop sharing')}
+            </Btn>
+          </div>}
+          {tunnelActive && tunnel && <div className="serving-active">
+            {tunnel.status === 'connected' && tunnel.url ?
+              <ServingValue label={tr('Cloudflare tunnel')} value={tunnel.url} copyLabel="Cloudflare tunnel URL"
+                title="Copy Cloudflare tunnel URL" disabled={offline || !running}/> :
+              <span role="status">{tunnel.status === 'stopping' ? tr('Stopping the tunnel…') : tr('Connecting to Cloudflare…')}</span>}
+            <Btn size="sm" icon="stop" disabled={pending || tunnel.status === 'stopping'}
+              onClick={() => void operation(() => setCloudflare({ action: 'stop' }), 'tunnel')}>
+              {busy === 'tunnel' || tunnel.status === 'stopping' ? tr('Stopping…') : tr('Stop tunnel')}
+            </Btn>
+          </div>}
+          {tunnel?.status === 'error' && <div className="serving-note" role="status">
+            <Icon name="warning" size={17}/><div><strong>{tr('Tunnel failed')}</strong><p>{tr(tunnel.error)}</p></div>
+            <Btn size="sm" disabled={pending} onClick={() => open('tunnel')}>{tr('Try again')}</Btn>
+          </div>}
+          {ownedElsewhere && <p className="serving-note"><Icon name="link" size={17}/>
+            {tr('Cloudflare tunnel')} · {tr('Managed outside Strata')}. {tr('Stop the external connector to end this connection.')}
+          </p>}
+        </div>
+        <footer className="serving-controls">
+          <div className="serving-keys">
+            <span><Icon name="shield" size={16}/>{access.apiKeySet ? tr('API key required') : tr('No API key')}</span>
+            {access.apiKeySet && access.apiKeyHint && <small className="muted">{tr(access.apiKeyHint)}</small>}
+            {access.apiKeySet && <CopyBtn text={fetchApiKey} label="API key" title="Copy API key" buttonLabel="Copy API key" showLabel size={14} disabled={pending}/>}
+            <Btn size="sm" disabled={pending} onClick={createKey}>{access.apiKeySet ? tr('Change key') : tr('Set key')}</Btn>
+            {access.apiKeySet && <Btn size="sm" variant="ghost" disabled={pending} onClick={() => open('remove')}>{tr('Remove key')}</Btn>}
+          </div>
+          <div>
+            <Btn size="sm" variant={serving.hotSwitchModels ? 'primary' : 'ghost'} aria-pressed={!!serving.hotSwitchModels} disabled={pending}
+              title={tr('Automatically unload the current model and load another installed local model when an API request names it.')}
+              onClick={() => void operation(() => setHotSwitchModels(!serving.hotSwitchModels), 'hotswitch')}>
+              {tr('Auto-switch models')} · {serving.hotSwitchModels ? tr('On') : tr('Off')}
+            </Btn>
+            {loaded && <Btn size="sm" icon="tool" variant="ghost" disabled={pending} onClick={() => open('tools')}>
+              {tr('Local tools')} · {toolsOn ? tr('On') : tr('Off')}{multipleModels && !!toolsOn && ' (' + toolsOn + '/' + available.length + ')'}
+            </Btn>}
+            <Btn size="sm" icon="sliders" disabled={pending} onClick={() => open('sharing')}>{tr('Sharing options')}</Btn>
+          </div>
+        </footer>
+      </section>
+      <ServingRequests serving={serving} runtime={runtime} offline={offline}/>
+    </div>
+
+    {panel === 'guide' && <ServingGuide serving={serving} hardware={hardware} native={native} available={available}
+      interfaces={shareUrls} blocked={blocked || (unavailable ? modelHelp : '')} external={external} initial={guide.current ?? {
+        url: connectionTargets(serving, shareUrls)[0]?.url ?? '', instanceId: loaded?.id ?? '', protocol: 'openai',
+      }} onClose={choice => { guide.current = choice; close(); }}/>}
+
+    {panel === 'tools' && <Dialog open title={tr('Local tools')} onClose={close}
+      actions={<Btn variant="primary" disabled={!!busy} onClick={close}>{tr('Done')}</Btn>}>
+      <div className="serving-tools">
+        {!loaded && <p className="small muted">{modelHelp}</p>}
+        {!multipleModels && loaded && <strong>{loaded.family} · <code>{loaded.apiModelId}</code></strong>}
+        <dl>
+          {tr(!multipleModels && loaded ? <div><dt>{tr("Tools for apps on this computer")}</dt><dd>{toolsSwitch(loaded.apiModelId, true)}</dd></div> : null)}
+          {multipleModels && available.map(i => <div key={i.id}>
+            <dt>{i.family} · <code>{i.apiModelId}</code></dt>
+            <dd role="group" aria-label={i.apiModelId}>{toolsSwitch(i.apiModelId)}</dd>
+          </div>)}
+        </dl>
+        {loaded && !access.apiKeySet && <Btn data-initial-focus disabled={pending} icon="shield" onClick={createKey}>{tr('Create an API key')}</Btn>}
+        {errors}
+      </div>
+    </Dialog>}
+
+    {panel === 'sharing' && <Dialog open title={tr('Sharing options')} compact onClose={close}>
+      <div className="serving-options">
+        <button type="button" disabled={pending || (!running && !sharing?.active)} data-initial-focus onClick={() => open('lan')}>
+          <Icon name="computer" size={20}/>{sharing?.active ? tr('Manage local sharing') : tr('Share on local network')}<Icon name="chevron" size={14}/>
+        </button>
+        <button type="button" disabled={pending || (!running && !tunnelActive)} onClick={() => open('tunnel')}>
+          <Icon name="link" size={20}/>{tunnelActive ? tr('Manage Cloudflare tunnel') : tr('Cloudflare tunnel')}<Icon name="chevron" size={14}/>
+        </button>
+        {errors}
+      </div>
+    </Dialog>}
+
+    {panel === 'lan' && <Dialog open title={tr('Local sharing')} onClose={close} actions={<>
+      <Btn data-initial-focus={access.apiKeySet || undefined} disabled={!!busy} onClick={close}>{tr('Close')}</Btn>
+      <Btn variant="primary" disabled={pending || (!running && !sharing?.active)}
+        onClick={() => void operation(async () => { await setLocalSharing(!sharing?.active); open(null); })}>
+        {busy ? tr('Updating…') : sharing?.active ? tr('Stop sharing') : tr('Start sharing')}
+      </Btn>
+    </>}>
+      <div className="form-stack">
+        <span className="dialog-feature-icon"><Icon name="computer" size={28}/></span>
+        <p>{sharing?.active ? tr('Your inference API is available to devices on this network.')
+          : tr('Let another device on your network use your loaded models.')}</p>
+        <p className="small muted">{tr('Only the inference API is shared. Clients need your API key when one is set. Use a trusted local network; this connection uses HTTP.')}</p>
+        {sharing?.active && <>
+          <strong className="small">{tr('Address for other devices')}</strong>
+          {shareRows()}
+          {localEndpoint && localEndpoint !== sharingUrl && <p className="small muted">{tr("Other devices use this address. It has its own port, separate from the one Strata's window uses, because only the model's API is shared on the network, not the app.")}</p>}
+        </>}
+        {!access.apiKeySet ? <>
+          <p className="serving-note"><Icon name="warning" size={16}/>{tr('Without an API key, any device on this network can use your model.')}</p>
+          <Btn data-initial-focus disabled={pending} onClick={createKey}>{tr('Create an API key (recommended)')}</Btn>
+        </> : <div className="serving-keys">
+          <p className="small muted"><Icon name="shield" size={16}/> {tr('API key required')}{access.apiKeyHint ? ` · ${tr(access.apiKeyHint)}` : ''}</p>
+          <CopyBtn text={fetchApiKey} label="API key" title="Copy API key" buttonLabel="Copy API key" showLabel size={14} disabled={pending}/>
+        </div>}
+        {errors}
+      </div>
+    </Dialog>}
+
+    {panel === 'key' && <Dialog open className="serving-key-dialog"
+      title={access.apiKeySet ? tr('Change API key') : tr('Create an API key')}
+      onClose={() => !busy && closeKey()} actions={<>
+        <Btn disabled={!!busy} onClick={closeKey}>{tr('Cancel')}</Btn>
+        <Btn variant="primary" disabled={pending || !keyDraft.trim()}
+          onClick={() => void operation(async () => { await setServingAccess({ apiKey: keyDraft.trim() }); closeKey(); })}>
+          {busy ? tr('Saving…') : tr('Use this key')}
+        </Btn>
+      </>}>
       <div className="tunnel-wizard"><section className="tunnel-stage key-stage" aria-labelledby="key-stage-title">
         <span className="tunnel-stage__symbol"><Icon name="shield" size={26}/></span>
-        <h3 id="key-stage-title" className="h3">{tr("Protect your connection")}</h3>
-        <p className="small muted">{tr("A key lets your other apps connect to Strata.")}</p>
-        <div className="input-field"><label htmlFor="api-key">{tr(generated ? 'Your new key' : 'Your own key')}</label><div className="key-input">
-          <input id="api-key" aria-label={tr("API key")} className="st-input" type={keyVisible ? 'text' : 'password'} autoComplete="new-password" spellCheck={false} value={keyDraft} onChange={e => { setKeyDraft(e.target.value); setGenerated(false); }}/>
-          <button type="button" className="st-btn st-btn--secondary st-btn--sm" aria-label={tr(keyVisible ? 'Hide API key' : 'Show API key')} aria-pressed={keyVisible} disabled={!keyDraft || pending} onClick={() => setKeyVisible(v => !v)}>{tr(keyVisible ? 'Hide' : 'Show')}</button>
-          {tr(keyDraft ? <CopyBtn text={keyDraft} label="API key" title="Copy new API key"/> : null)}
-        </div></div>
-        <div className="key-stage__choices"><Btn size="sm" icon="bolt" disabled={pending} onClick={generateKey}>{tr("Generate another")}</Btn><Btn size="sm" variant="ghost" disabled={pending} onClick={() => { setKeyDraft(''); setGenerated(false); setKeyVisible(false); }}>{tr("Use my own key")}</Btn></div>
-        <p className="small muted">{tr("Copy this key into your client. It takes effect when you choose Use this key.")}{tr(serving.access.apiKeySet ? ' Your old key will stop working.' : '')}</p>
-        {tr(error ? <ErrorNotice message={error} onDismiss={() => setError('')}/> : null)}
+        <h3 id="key-stage-title" className="h3">{tr('Protect your connection')}</h3>
+        <p className="small muted">{tr('A key lets your other apps connect to Strata.')}</p>
+        <div className="input-field">
+          <label htmlFor="api-key">{generated ? tr('Your new key') : tr('Your own key')}</label>
+          <div className="key-input">
+            <input id="api-key" ref={keyField} aria-label={tr('API key')} className="st-input" data-initial-focus
+              type={keyVisible ? 'text' : 'password'} autoComplete="new-password" spellCheck={false} dir="ltr"
+              value={keyDraft} disabled={pending} onChange={e => { setKeyDraft(e.target.value); setGenerated(false); }}/>
+            <Btn size="sm" aria-label={keyVisible ? tr('Hide API key') : tr('Show API key')} aria-pressed={keyVisible}
+              disabled={!keyDraft || pending} onClick={() => setKeyVisible(v => !v)}>{keyVisible ? tr('Hide') : tr('Show')}</Btn>
+            <CopyBtn text={keyDraft.trim()} label="API key" title="Copy new API key" disabled={pending || !keyDraft.trim()}/>
+          </div>
+        </div>
+        <div className="key-stage__choices">
+          <Btn size="sm" icon="bolt" disabled={pending} onClick={generateKey}>{tr('Generate another')}</Btn>
+          <Btn size="sm" variant="ghost" disabled={pending} onClick={() => {
+            setKeyDraft(''); setGenerated(false); setKeyVisible(false); keyField.current?.focus();
+          }}>{tr('Use my own key')}</Btn>
+        </div>
+        <p className="small muted">{tr('Copy this key into your client. It takes effect when you choose Use this key.')}</p>
+        {access.apiKeySet && <p className="serving-note">
+          <Icon name="warning" size={16}/>{tr('The old key will stop working for every client. Update each app with the new key.')}
+        </p>}
+        {errors}
       </section></div>
-    </Dialog>
-    <Dialog open={removeKeyOpen} compact title={tr("Remove API key?")} onClose={() => !pending && setRemoveKeyOpen(false)} actions={<><Btn disabled={pending} onClick={() => setRemoveKeyOpen(false)}>{tr("Keep key")}</Btn><Btn variant="danger" disabled={pending} onClick={() => void operation(async () => { await setServingAccess({ apiKey: null }); setRemoveKeyOpen(false); })}>{tr(pending ? 'Removing…' : 'Remove key')}</Btn></>}><p>{tr("Apps on this computer will be able to send requests without a key. Existing clients can keep their current key field.")}</p>{tr(serving.access.otherDevices ? <p className="small muted"><Icon name="warning" size={16}/>{tr(" Without an API key, anyone who can reach this address can use your model.")}</p> : null)}{tr(error ? <ErrorNotice message={error} onDismiss={() => setError('')}/> : null)}</Dialog>
-    <CloudflareDialog open={cloudflareOpen} onClose={() => setCloudflareOpen(false)} onCreateKey={() => { setReturnToTunnel(true); setCloudflareOpen(false); generateKey(); setKeyOpen(true); }}/>
+    </Dialog>}
+
+    {panel === 'remove' && <Dialog open compact title={tr('Remove API key?')} onClose={close} actions={<>
+      <Btn data-initial-focus disabled={!!busy} onClick={close}>{tr('Keep key')}</Btn>
+      <Btn variant="danger" disabled={pending || !access.apiKeySet}
+        onClick={() => void operation(async () => { await setServingAccess({ apiKey: null }); open(null); })}>
+        {busy ? tr('Removing…') : tr('Remove key')}
+      </Btn>
+    </>}>
+      <div className="form-stack">
+        <p>{tr('Apps on this computer will be able to send requests without a key. Existing clients can keep their current key field.')}</p>
+        {external && <p className="serving-note"><Icon name="warning" size={16}/>{warning}</p>}
+        {errors}
+      </div>
+    </Dialog>}
+    {(panel === 'tunnel' || (panel === 'key' && keyReturn.current === 'tunnel')) &&
+      <CloudflareDialog open={panel === 'tunnel'} onClose={close} onCreateKey={createKey}/>}
   </Screen>;
 }

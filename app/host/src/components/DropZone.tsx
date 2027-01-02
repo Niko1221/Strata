@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { NATIVE_DRAG_EVENT, NATIVE_DROP_EVENT, dragHasFiles, fetchDropped, readDroppedRefs } from '../lib/native-drop';
-import { pushToast } from '../lib/store';
+import { getState, pushToast } from '../lib/store';
 import { tr } from '../lib/i18n';
 import { Icon } from './ui';
 
@@ -27,7 +27,16 @@ export function DropZone({ children, className }: { children: ReactNode; classNa
       setOver(false); depth.current = 0;
       const refs = readDroppedRefs((e as CustomEvent).detail);
       if (!refs.length) return;
+      // A native drop resolves asynchronously. Never dispatch its files to
+      // whichever composer happens to be mounted when the bytes arrive.
+      const { activeSession, activeWorkspace } = getState();
+      const route = location.hash;
       void fetchDropped(refs).then(files => {
+        const state = getState();
+        if (location.hash !== route || state.activeSession !== activeSession || state.activeWorkspace !== activeWorkspace) {
+          pushToast('info', tr('Files not added'), tr('The chat changed during the drop. Drop the files again in the original chat.'));
+          return;
+        }
         if (files.length) window.dispatchEvent(new CustomEvent(DROP_EVENT, { detail: files }));
         else pushToast('error', tr('The file was not added'), tr('Try dropping it again.'));
       });
@@ -41,6 +50,6 @@ export function DropZone({ children, className }: { children: ReactNode; classNa
     onDragLeave={e => { if (!hasFiles(e)) return; depth.current = Math.max(0, depth.current - 1); if (!depth.current) setOver(false); }}
     onDrop={e => { if (!hasFiles(e)) return; e.preventDefault(); depth.current = 0; setOver(false); const files = Array.from(e.dataTransfer.files); if (files.length) window.dispatchEvent(new CustomEvent(DROP_EVENT, { detail: files })); }}>
     {children}
-    {over ? <div className="dropzone" aria-hidden="true"><Icon name="attach" size={22}/><strong>{tr("Drop files to add them")}</strong><span>{tr("Pictures and text files")}</span></div> : null}
+    {over ? <div className="dropzone" aria-hidden="true"><Icon name="attach" size={22}/><strong>{tr("Drop files to add them")}</strong><span>{tr("Pictures, PDFs and text files")}</span></div> : null}
   </div>;
 }

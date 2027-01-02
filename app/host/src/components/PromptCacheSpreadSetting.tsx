@@ -1,3 +1,5 @@
+import { useSettingLoad } from './SettingLoad';
+import { useSettingsDraft } from '../lib/settings-drafts';
 import { useEffect, useState } from 'react';
 import { api } from '../lib/client';
 import { tr } from '../lib/i18n';
@@ -13,16 +15,18 @@ export function PromptCacheSpreadSetting() {
   const [pending, setPending] = useState(false);
   const [error, setError] = useState('');
 
+  const { attempt, setFailed, error: loadError } = useSettingLoad();
   useEffect(() => {
     let active = true;
     api.get<PromptCacheSpreadState>('/api/native/prompt-cache-spread').then(value => {
       if (active) setState(value);
-    }).catch(e => {
-      if (active) setError(e instanceof Error ? e.message : String(e));
-    });
+    }).catch(() => { if (active) setFailed(true); });
     return () => { active = false; };
-  }, []);
+  }, [attempt, setFailed]);
 
+  useSettingsDraft(false, pending, !!error);
+  if (loadError) return loadError;
+  if (!state) return <span className="xs muted" role="status">{tr('Loading…')}</span>;
   async function toggle() {
     if (!state || pending) return;
     setPending(true);
@@ -45,6 +49,6 @@ export function PromptCacheSpreadSetting() {
       disabled={!state || pending}
       onClick={() => void toggle()}
     />
-    {error ? <span className="xs inline-error" role="alert">{error}</span> : null}
+    {error ? <span className="xs inline-error" role="alert">{tr(error)}</span> : null}
   </span>;
 }

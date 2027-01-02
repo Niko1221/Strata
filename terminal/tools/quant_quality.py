@@ -38,6 +38,12 @@ TOPK = 64
 FIXED = ["--expert-cache", "1", "--adapt-every", "100000", "--pcie-frac", "0", "--suffix-draft", "0",
          "--prompt-cache", "0", "--kv", "fp16"]
 FIXED_ENV = {"STRATA_ROUTE_TAIL_SKIP": "0", "STRATA_PREFILL_CPU_SHARE": "0", "STRATA_PCIE_FRAC_DEFAULT": "old"}
+#: N6 (#9151): NVIDIA cards >= 22 GB require STRATA_VHEAD_BITPLANE=0 during quant_quality / force_check runs.
+VHEAD_BITPLANE_SAFE_ENV = ("STRATA_VHEAD_BITPLANE", "0")
+#: N6: Expected monotonic KL ordering of the 4 K builds against a Q8_0 reference run (highest KL -> lowest KL).
+K_BUILD_QUALITY_ORDER = ("GSQ-RCO-Q3_K_XXS", "GSQ-RCO-Q3_K", "GSQ-RCO-Q3_K_XL", "GSQ-RCO-Q4_K_S")
+PUBLIC_TOP1_TOL_PTS = 0.5
+PUBLIC_KL_TOL_PCT = 10.0
 # config args the yardstick replaces (value-taking) or drops (flags)
 DROP_VALUE = {"--expert-cache", "--adapt-every", "--pcie-frac", "--suffix-draft", "--prompt-cache", "--max-context",
               "--prefill", "--prompt-cache-every", "--short-read", "--conversation-cache-mib", "--eos-ids",
@@ -132,6 +138,8 @@ def cmd_run(a) -> int:
     if cfg.get("lib_dirs"):
         env["LD_LIBRARY_PATH"] = ":".join(cfg["lib_dirs"] + [env.get("LD_LIBRARY_PATH", "")])
     env.update(FIXED_ENV)
+    if getattr(a, "vhead_safe", False):
+        env.setdefault(*VHEAD_BITPLANE_SAFE_ENV)
     for kv in a.env or []:
         k, _, v = kv.partition("=")
         env[k] = v
@@ -208,6 +216,8 @@ def cmd_prompt(a) -> int:
     if cfg.get("lib_dirs"):
         env["LD_LIBRARY_PATH"] = ":".join(cfg["lib_dirs"] + [env.get("LD_LIBRARY_PATH", "")])
     env.update(FIXED_ENV)
+    if getattr(a, "vhead_safe", False):
+        env.setdefault(*VHEAD_BITPLANE_SAFE_ENV)
     for kv in a.env or []:
         k, _, v = kv.partition("=")
         env[k] = v
@@ -340,6 +350,41 @@ def compare(ref: dict, run: dict) -> dict:
     return res
 
 
+def check_public_gate(baseline_res: dict, candidate_res: dict, *,
+                      top1_tol_pts: float = PUBLIC_TOP1_TOL_PTS,
+                      kl_tol_pct: float = PUBLIC_KL_TOL_PCT) -> dict:
+    """N6: contributor-runnable quality gate for decode kernels against a Q8_0 reference run.
+    Passes when candidate top-1 is within `top1_tol_pts` percentage points of baseline and KL is within `kl_tol_pct`%."""
+    b = baseline_res["all"]
+    c = candidate_res["all"]
+    top1_drop_pts = round((b["top1"] - c["top1"]) * 100.0, 4)
+    kl_base = max(float(b["kl"]), 1e-9)
+    kl_change_pct = round(((float(c["kl"]) - float(b["kl"])) / kl_base) * 100.0, 3)
+    reasons: list[str] = []
+    if top1_drop_pts > top1_tol_pts:
+        reasons.append(f"top-1 dropped by {top1_drop_pts:.2f} pts (limit <= {top1_tol_pts:.2f} pts)")
+    if kl_change_pct > kl_tol_pct:
+        reasons.append(f"KL increased by {kl_change_pct:.2f}% (limit <= {kl_tol_pct:.1f}%)")
+    return {
+        "passed": not reasons,
+        "top1_drop_pts": top1_drop_pts,
+        "kl_change_pct": kl_change_pct,
+        "reasons": reasons,
+    }
+
+
+def check_k_build_ranking(kl_by_build: dict[str, float]) -> dict:
+    """N6: verify the four K builds rank monotonically in KL against a Q8_0 reference run
+    (Q3_K_XXS > Q3_K > Q3_K_XL > Q4_K_S)."""
+    missing = [b for b in K_BUILD_QUALITY_ORDER if b not in kl_by_build]
+    if missing:
+        return {"passed": False, "missing": missing, "order": list(K_BUILD_QUALITY_ORDER), "values": {}}
+    vals = {b: float(kl_by_build[b]) for b in K_BUILD_QUALITY_ORDER}
+    ordered = all(vals[K_BUILD_QUALITY_ORDER[i]] > vals[K_BUILD_QUALITY_ORDER[i + 1]]
+                  for i in range(len(K_BUILD_QUALITY_ORDER) - 1))
+    return {"passed": ordered, "missing": [], "order": list(K_BUILD_QUALITY_ORDER), "values": vals}
+
+
 def cmd_compare(a) -> int:
     ref = read_run(a.ref)
     print(f"reference: {a.ref}")
@@ -353,9 +398,22 @@ def cmd_compare(a) -> int:
                 continue
             print(f"{pathlib.Path(path).name[:40]:40s} {seg:13s} {v['positions']:5d} {100 * v['top1']:6.2f}% "
                   f"{v['kl']:8.5f} {v.get('kl_p99', float('nan')):8.4f} {v['ppl']:7.3f} {v['ppl_ref']:7.3f}")
+    rc = 0
+    if getattr(a, "gate", False) and len(a.runs) >= 2:
+        base_path = a.runs[0]
+        gates = {}
+        for cand_path in a.runs[1:]:
+            g = check_public_gate(allres[base_path], allres[cand_path])
+            gates[cand_path] = g
+            verdict = "PASS" if g["passed"] else "FAIL"
+            print(f"gate {pathlib.Path(cand_path).name} vs {pathlib.Path(base_path).name}: {verdict} "
+                  f"(top1 drop {g['top1_drop_pts']:+.2f} pts, KL change {g['kl_change_pct']:+.2f}%)")
+            if not g["passed"]:
+                rc = 1
+        allres["_gate"] = gates
     if a.json:
         pathlib.Path(a.json).write_text(json.dumps(allres, indent=1))
-    return 0
+    return rc
 
 
 def main() -> int:
@@ -373,6 +431,8 @@ def main() -> int:
     p.add_argument("--env", action="append")
     p.add_argument("--gpu-experts", nargs="?", const=True, default=False,
                    help="--expert-cache 1500 (or the N given, e.g. auto) instead of one slot (the experts on the GPU kernels)")
+    p.add_argument("--vhead-safe", action="store_true",
+                   help="set STRATA_VHEAD_BITPLANE=0 (required on >=22 GB NVIDIA cards, #9151)")
     p.add_argument("--min-free-gb", type=float, default=16)
     p.add_argument("--wrap", help="a command prefix for the engine, e.g. 'systemd-run --user --scope -p MemoryMax=200G'")
     p = sub.add_parser("prompt", help="the batched prompt path's next-token logits after 20 prompts (a directory)")
@@ -380,6 +440,8 @@ def main() -> int:
     p.add_argument("--out", required=True)
     p.add_argument("--ids", default=str(SET_DIR / "set.ids.json"))
     p.add_argument("--env", action="append")
+    p.add_argument("--vhead-safe", action="store_true",
+                   help="set STRATA_VHEAD_BITPLANE=0 (required on >=22 GB NVIDIA cards, #9151)")
     p.add_argument("--gpu-experts", action="store_true")
     p.add_argument("--min-free-gb", type=float, default=16)
     p.add_argument("--wrap")
@@ -387,6 +449,8 @@ def main() -> int:
     p.add_argument("ref")
     p.add_argument("runs", nargs="+")
     p.add_argument("--segments", action="store_true")
+    p.add_argument("--gate", action="store_true",
+                   help="N6 public gate: pass when runs[1:] stay within 0.5 pts top-1 and 10%% KL of runs[0] against ref")
     p.add_argument("--json")
     p = sub.add_parser("pcompare", help="full-vocabulary KL and top-1 of `prompt` directories against a reference one")
     p.add_argument("ref")

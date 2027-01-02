@@ -101,7 +101,7 @@ test('an SSE line split across reads is reassembled, not dropped', async () => {
   }
 });
 
-test('a stream that ends without a trailing newline still yields its last delta', async () => {
+test('an unconfirmed stream keeps the last delta without claiming success', async () => {
   const { proxyCompletion, home } = await loadCompletion();
   const fixture = http.createServer((req, res) => {
     req.resume();
@@ -112,10 +112,11 @@ test('a stream that ends without a trailing newline still yields its last delta'
   const port = await listen(fixture);
   try {
     const frames = [];
-    await proxyCompletion({
+    await assert.rejects(proxyCompletion({
       baseUrl: `http://127.0.0.1:${port}`, message: 'x', onFrame: (f) => frames.push(f),
       signal: new AbortController().signal,
-    });
+    }), /Partial output is preserved/);
+    assert(!frames.some(f => f.type === 'done'));
     const text = frames.filter((f) => f.type === 'delta').map((f) => f.text).join('');
     assert.equal(text, 'tail');
   } finally {
@@ -124,24 +125,24 @@ test('a stream that ends without a trailing newline still yields its last delta'
   }
 });
 
-test('a malformed frame is skipped without losing the frames around it', async () => {
+test('malformed data cannot turn a partial answer into a success', async () => {
   const { proxyCompletion, home } = await loadCompletion();
   const fixture = http.createServer((req, res) => {
     req.resume();
     res.writeHead(200, { 'content-type': 'text/event-stream' });
-    // A truncated JSON object in the middle. The contract is that it is skipped, not that it
-    // aborts the turn: a provider may emit a partial line and the answer is still usable.
+    // Do not splice a later fragment onto a prefix after losing a frame.
     res.end(line('before') + 'data: {"choices":[{"delta":{"content":"trunc\n\n' + line('after') + 'data: [DONE]\n\n');
   });
   const port = await listen(fixture);
   try {
     const frames = [];
-    await proxyCompletion({
+    await assert.rejects(proxyCompletion({
       baseUrl: `http://127.0.0.1:${port}`, message: 'x', onFrame: (f) => frames.push(f),
       signal: new AbortController().signal,
-    });
+    }), /Partial output is preserved/);
+    assert(!frames.some(f => f.type === 'done'));
     const text = frames.filter((f) => f.type === 'delta').map((f) => f.text).join('');
-    assert.equal(text, 'beforeafter', 'the good frames on both sides must survive');
+    assert.equal(text, 'before', 'the last contiguous prefix survives');
   } finally {
     await new Promise((r) => fixture.close(r));
     await rm(home, { recursive: true, force: true });
@@ -169,4 +170,63 @@ test('an error frame is surfaced rather than silently ending the turn', async ()
     await new Promise((r) => fixture.close(r));
     await rm(home, { recursive: true, force: true });
   }
+});
+
+test('only an actual result and a successful terminal event complete a local reply', async t => {
+  const { proxyCompletion, home } = await loadCompletion();
+  t.after(() => rm(home, { recursive: true, force: true }));
+  let payload;
+  t.mock.method(globalThis, 'fetch', async () => new Response(payload));
+  const packet = object => 'data: ' + JSON.stringify(object) + '\n\n';
+  const end = reason => packet({ choices: [{ finish_reason: reason }] });
+  const done = 'data: [DONE]\n\n';
+  const reasoning = packet({ choices: [{ delta: { reasoning_content: 'plan' } }] });
+  const tool = ok => packet({ strata_mcp: { id: 'tool', event: 'result', ok } });
+  for (payload of [done, reasoning + done, reasoning + end('stop'), line('  ') + done, tool(false) + done,
+    line('cancelled') + end('cancelled') + done,
+    line('<think>unclosed') + done, line('x') + packet({ choices: [{ delta: { content: 3 } }] }) + done]) {
+    const frames = [];
+    await assert.rejects(proxyCompletion({ baseUrl: 'http://fixture', message: 'x', onFrame: f => frames.push(f) }));
+    assert(!frames.some(f => f.type === 'done'), payload);
+  }
+  payload = tool(true) + done;
+  const result = await proxyCompletion({ baseUrl: 'http://fixture', message: 'x', onFrame() {} });
+  assert.equal(result.finishReason, 'stop');
+  // Cut at the limit: the words stay, and the reply says that it was cut.
+  payload = line('const x = ') + end('length') + done;
+  assert.equal((await proxyCompletion({ baseUrl: 'http://fixture', message: 'x', onFrame() {} })).finishReason, 'length');
+});
+
+test('split inline thought, literal code, usage trailer and open socket', { timeout: 3000 }, async t => {
+  const { proxyCompletion, home } = await loadCompletion();
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const code = '\n```html\n<think>🎮</think>\n```';
+  const data = line('<thi') + line('nk>plan</th') + line('ink>' + code) +
+    'data: {"choices":[{"finish_reason":"stop"}]}\n\ndata: {"usage":{"prompt_tokens":4,"completion_tokens":9}}\n\ndata: [DONE]\n\n';
+  let closed = false;
+  t.mock.method(globalThis, 'fetch', async () => new Response(new ReadableStream({
+    start(c) { for (const byte of byteChunks(data, 1)) c.enqueue(byte); },
+    cancel() { closed = true; },
+  })));
+  const frames = [];
+  await proxyCompletion({ baseUrl:'http://fixture', message:'x', onFrame:f=>frames.push(f) });
+  assert(closed);
+  const text = type => frames.filter(f => f.type === type).map(f => f.text).join('');
+  assert.equal(text('reasoning'), 'plan');
+  assert.equal(text('delta'), code);
+  assert.equal(frames.at(-1).type, 'done');
+  assert.equal(frames.at(-1).tokensOut, 9);
+});
+
+test('a provider ending on finish_reason alone cannot hold a completed turn open', { timeout: 3500 }, async t => {
+  const { proxyCompletion, home } = await loadCompletion();
+  t.after(() => rm(home, { recursive:true, force:true }));
+  let closed = false;
+  t.mock.method(globalThis, 'fetch', async () => new Response(new ReadableStream({
+    start(c) { c.enqueue(Buffer.from(line('answer') + 'data: {"choices":[{"finish_reason":"stop"}]}\n\n')); },
+    cancel() { closed = true; },
+  })));
+  const result = await proxyCompletion({baseUrl:'http://fixture', message:'x', onFrame() {}});
+  assert.equal(result.finishReason,'stop');
+  assert(closed);
 });

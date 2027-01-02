@@ -86,6 +86,15 @@ class Launch(unittest.TestCase):
         notes = cmd.gpu_notices(s, computer(R9700, RX6800))
         self.assertTrue(any(n.level == "error" and "no single engine package" in n.text for n in notes))
 
+    def test_windows_and_multi_arch_package_unblock_mixed_rdna(self):
+        self.assertIsNone(qwen4_fit.split_refusal_words([R9700, RX6800], windows=True))
+        self.assertIsNone(qwen4_fit.split_refusal_words([R9700, XT], built_archs=("gfx1100", "gfx1201")))
+        self.assertIsNotNone(qwen4_fit.split_refusal_words([R9700, XT], built_archs=("gfx1201",)))
+        s = S.LaunchSettings()
+        s.gpus = [0, 1]
+        win_comp = C.Computer(ram_gb=64, gpus=[dict(R9700), dict(RX6800)], disk_free_gb=500, os="Windows", engine_vendor="amd")
+        self.assertIsNone(cmd.split_across_card_families(s, win_comp))
+
     def test_nvidia_is_never_judged(self):
         s = S.LaunchSettings()
         s.gpus = [0, 1]

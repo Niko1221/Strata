@@ -1,0 +1,31 @@
+.provider-loading,
+.provider-more,
+.provider-none {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.provider-more, .provider-none { justify-content: center; padding: 14px; }
+.provider-more { border-top: 1px solid var(--ui-rule); }
+.provider-none { flex-direction: column; padding: 22px 12px; }
+.provider-none > svg, .provider-search > svg { color: var(--st-ink-muted); }
+.provider-search { position: relative; }
+.provider-search .st-input { padding-inline: 38px; }
+.provider-search > svg, .provider-search .st-btn {
+  position: absolute;
+  inset-block: 0;
+  margin-block: auto;
+}
+.provider-search > svg {
+  inset-inline-start: 14px;
+  pointer-events: none;
+  transition: color var(--st-t-micro) var(--st-ease-standard);
+}
+.provider-search:focus-within > svg { color: var(--st-ink); }
+.provider-search .st-btn { inset-inline-end: 6px; width: 28px; height: 28px; min-height: 28px; }
+.provider-search .st-input::-webkit-search-cancel-button { display: none; }
+.provider-model-list .provider-model-row { transition: background-color var(--st-t-micro) var(--st-ease-standard); }
+.provider-model-list .provider-model-row + .provider-model-row { border-color: var(--ui-rule); }
+.provider-model-row:is(:hover, :focus-within) { background: var(--ui-soft); }
+.provider-model-row:has(:checked) { background: var(--st-fill-press); }
+.provider-card__text strong { overflow-wrap: anywhere; }

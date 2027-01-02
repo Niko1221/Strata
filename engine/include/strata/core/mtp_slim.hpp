@@ -99,9 +99,12 @@ inline QsaKvPlan resolve_qsa_kv_plan(int64_t max_cells, int64_t page_size, int64
 }
 
 /// Computes `ring_cells` argument passed by MtpDrafter::load to `qsa_state_bytes` / `qsa_state_init`.
+/// A7 (#10588): When `window >= max_cells` (e.g. <= 32,768 context), return `-1` (fully resident in VRAM) rather
+/// than `0` so the draft layer never enters `kv_mode == 1` (main-layer paged KV streaming, which the drafter never
+/// resolves and would otherwise attend blind over unmapped pages).
 inline int64_t mtp_slim_ring_arg(bool slim, int64_t window, int64_t max_cells, int max_t) {
     if (window > 0 && window < max_cells) return window + 4 * (int64_t) max_t + 64;
-    return slim ? kQsaRingNoIndexer : 0;
+    return slim ? kQsaRingNoIndexer : -1;
 }
 
 /// Computes fallback `ring_cells` argument when pinned host RAM for a ring is exhausted.

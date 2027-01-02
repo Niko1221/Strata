@@ -324,6 +324,26 @@ class Router:
             while len(self.blocks) > self.cap:
                 self.blocks.popitem(last=False)
 
+    def unclaim(self, r: int, ids, reused_tokens: int) -> int:
+        """#8991: clear replica r's claim on blocks past `reused_tokens` when the engine reports fewer reused tokens than expected."""
+        start = max(0, int(reused_tokens) // BLOCK)
+        hashes = self.chain(ids)[start:]
+        if not hashes:
+            return 0
+        bit = ~(1 << r)
+        cleared = 0
+        with self.lock:
+            for h in hashes:
+                m = self.blocks.get(h, 0)
+                if m & (1 << r):
+                    cleared += 1
+                    m2 = m & bit
+                    if m2:
+                        self.blocks[h] = m2
+                    else:
+                        del self.blocks[h]
+        return cleared
+
     def forget(self, r: int) -> None:
         """Replica r lost its cache (it restarted)."""
         with self.lock:
@@ -340,7 +360,7 @@ class ReplicaEngine:
     """Stands in for one engine (the interface Service uses), over several."""
 
     NOT_HERE = {"session_file", "vram", "ctl", "slot_cv"}       # not offered: one conversation file / VRAM resize / control line
-    PROPAGATE = {"silence_s", "gpu_busy"}
+    PROPAGATE = {"silence_s", "pp_floor_tok_s", "gpu_busy"}
 
     def __init__(self, engines: list, load_tokens: int = LOAD_TOKENS):
         if len(engines) < 2:
@@ -549,8 +569,14 @@ class ReplicaEngine:
             dec_skew = dec_known and max(dec) > 1.05 * min(dec)
             opened = [k for k in alive if self.inflight[k] < caps[k]]
             # Equal-capacity, equal-speed replicas keep their original routing, including prefix affinity.
+            # #8991: even on heterogeneous replicas, keep a busy replica eligible when it already holds
+            # more than 3000 matched tokens of the prompt so long prefix affinity is not lost.
             heterogeneous = len(set(caps.values())) > 1 or pf_skew or dec_skew
-            candidates = opened if heterogeneous and opened else alive
+            if heterogeneous and opened:
+                affinity_min = max(3000, int(self.load_tokens))
+                candidates = [k for k in alive if self.inflight[k] < caps[k] or got[k] > affinity_min]
+            else:
+                candidates = alive
             if pf_skew:
                 fastest = max(pf)
                 speed = {k: max(0.05, self.prefill_ewma[k] / fastest) for k in alive}
@@ -635,6 +661,7 @@ class ReplicaEngine:
             raise EngineDied("no replica is running; this request was not sent")
         e = self.engines[k]
         self.tl.cur = e
+        expected_matched = self.router.matched(ids)[k]
         _ = self.last                                         # the caller's figures exist before this request (#2892)
         produced: list[int] = []
         held = False
@@ -697,6 +724,24 @@ class ReplicaEngine:
                     # no new DONE the caller's earlier object stays, so Service does not record an old result as new
                     if gen is not None and e.last is not native_before:
                         self.tl.last = dict(e.last)
+                        # #8991: if the engine reported fewer reused tokens than the router believed this replica held,
+                        # unclaim the stale blocks past actual reused so future turns do not keep hitting a cold cache.
+                        if expected_matched > 0 and drained and not failed and not nonfinite:
+                            reused_raw = self.tl.last.get("reused")
+                            if reused_raw is None and self.tl.last.get("prompt_read") is not None:
+                                try:
+                                    reused_raw = max(0, len(ids) - int(self.tl.last["prompt_read"]))
+                                except (TypeError, ValueError):
+                                    reused_raw = None
+                            if reused_raw is not None:
+                                try:
+                                    actual_reused = max(0, int(reused_raw))
+                                except (TypeError, ValueError):
+                                    actual_reused = expected_matched
+                                if actual_reused + BLOCK <= expected_matched:
+                                    cleared = self.router.unclaim(k, ids, actual_reused)
+                                    print(f"[strata] replica {k}: reused {actual_reused} of {expected_matched} expected "
+                                          f"cached tokens; unclaimed {cleared} block(s)", flush=True)
                         # A frontend stop token can close the generator after the first token; its
                         # drained DONE still has valid prefill timing. Do not learn from a client cancellation.
                         client_cancelled = cancel is not None and cancel.is_set()

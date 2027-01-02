@@ -24,6 +24,8 @@
 // SOFTWARE.
 #include "strata/kernels/native_rope.hpp"
 #include "strata/kernels/mrope.hpp"
+#include "strata/kernels/q8_1_finite.hpp"
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <atomic>
 #include <cmath>
@@ -248,4 +250,65 @@ void native_qsa_rms_norm_rope(const float* x, int in_stride, const float* gamma,
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
+
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+namespace {
+struct alignas(4) QsaGateQ81Block {
+    half2 ds;
+    int8_t qs[32];
+};
+static_assert(sizeof(QsaGateQ81Block) == 36, "QsaGateQ81Block must be 36 bytes");
+
+__device__ __forceinline__ float qsa_gate_warp_max(float v) {
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1)
+        v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, offset));
+    return v;
+}
+
+__device__ __forceinline__ float qsa_gate_warp_sum(float v) {
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1)
+        v += __shfl_xor_sync(0xffffffffu, v, offset);
+    return v;
+}
+
+// Opt-in 0-ULP bit-exact QSA output gate + Q8_1 quantization (STRATA_QSA_GATE_Q8_FUSE=1).
+// Compiled in native_rope.cu with --use_fast_math (matching native_qsa.cu + native_mmvq.cu).
+__global__ void __launch_bounds__(256) qsa_gate_quantize_q8_1_kernel(
+    const float* __restrict__ a, const float* __restrict__ q, QsaGateQ81Block* __restrict__ y,
+    int length, int hd) {
+    const int i = int(blockIdx.x) * 256 + int(threadIdx.x);
+    if (i >= length) return;
+    const int head = i / hd;
+    const int ch = i - head * hd;
+    const float raw = q[size_t(head) * size_t(2 * hd) + size_t(hd) + size_t(ch)];
+    const float sigmoid = 1.0f / (1.0f + expf(-raw));
+    float xi = a[i] * sigmoid;
+#if defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
+    asm volatile("mov.f32 %0, %1;" : "=f"(xi) : "f"(xi));
+#endif
+    const float amax = qsa_gate_warp_max(fabsf(xi));
+    const float sum = qsa_gate_warp_sum(xi);
+    const float d = q8_1_finite(amax / 127.0f);
+    y[i / 32].qs[i % 32] = q8_1_quant(xi, d, amax);
+    if (i % 32 == 0) y[i / 32].ds = q8_1_ds(d, sum);
+}
+}  // namespace
+
+bool qsa_gate_quantize_q8_1_fused(const float* a, const float* q, void* dst, int rows, int nh, int hd, void* stream) {
+    if (!a || !q || !dst || !stream || rows < 1 || nh < 1 || (hd != 128 && hd != 256)) return false;
+    if (reinterpret_cast<uintptr_t>(a) % 4 || reinterpret_cast<uintptr_t>(q) % 4 ||
+        reinterpret_cast<uintptr_t>(dst) % 4) return false;
+    const int64_t total64 = int64_t(rows) * int64_t(nh) * int64_t(hd);
+    if (total64 <= 0 || total64 > int64_t(std::numeric_limits<int>::max())) return false;
+    const int length = int(total64);
+    const unsigned blocks = unsigned((length + 255) / 256);
+    qsa_gate_quantize_q8_1_kernel<<<blocks, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        a, q, static_cast<QsaGateQ81Block*>(dst), length, hd);
+    const auto error = cudaGetLastError();
+    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+    return true;
+}
+#endif
 }

@@ -93,8 +93,13 @@ int main() {
         C::set_default("STRATA_SLOT_COPY_DIRECT","1");
         assert(C::value("STRATA_SLOT_COPY_DIRECT")!=nullptr && std::strcmp(C::value("STRATA_SLOT_COPY_DIRECT"),"1")==0);
     }
-    for(auto option:{"STRATA_DRAFT_PROPOSERS=maybe","STRATA_BATCH_WINDOW_PLANNER=2","STRATA_QSA_ROWS=11","STRATA_PREFILL_ROUTED_STREAM_DEPTH=257"}) {
+    for(auto option:{"STRATA_DRAFT_PROPOSERS=maybe","STRATA_BATCH_WINDOW_PLANNER=3","STRATA_QSA_ROWS=11","STRATA_PREFILL_ROUTED_STREAM_DEPTH=257"}) {
         std::string s(option);char* args[]={dense,s.data(),nullptr};assert(!C(args).resolve(32,facts,{16},64));
+    }
+    {
+        char p2[]="STRATA_BATCH_WINDOW_PLANNER=2";
+        char* args[]={dense,p2,nullptr};
+        assert(C(args).resolve(32,facts,{16},64).has_value());
     }
     using Binding=execution::PolicyBinding;
     assert(!cfg.resolve(32,facts,{16},64)->admission.allow_clone);

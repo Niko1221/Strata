@@ -349,17 +349,17 @@ def swa_ring_kv_gib(ctx: int | None = None, kv: str = "fp16") -> float:
 
 def gguf_place(build: str, vram_gib: float | None, ram_gib: float, *, unified: bool = False,
                ctx: int | None = None, kv: str = "int8", vision: bool = False, vision_mode: str = "auto") -> dict:
-    """Memory placement for a Hy4.1-Flash GGUF build (`IQ2_CH`, `IQ2_AH`, `Q4_K_M`) with 30x512 SWA ring KV
-    and CPU-default Vision on discrete GPUs < 22 GB (GPU on >= 22 GB / UMA)."""
+    """Memory placement for any Hy4.1-Flash GGUF build (ISTA-DASLab GSQ-RCO, AngelSlim, or Xylolabs) with
+    30x512 SWA ring KV and CPU-default Vision on discrete GPUs < 22 GB (GPU on >= 22 GB / UMA)."""
     from strata_control import hy4_gguf
-    info = hy4_gguf.BUILDS[build]
+    info = hy4_gguf.build_meta(build)
     n = DEFAULT_CONTEXT if ctx is None else int(ctx)
     kv_gib = swa_ring_kv_gib(n, kv)
     eff_vmode = hy4_gguf.default_vision_mode(vram_gib, unified=unified) if vision_mode == "auto" else vision_mode
     vis_vram = 0.95 if (vision and eff_vmode == "gpu") else 0.0
     vis_ram = 0.95 if (vision and eff_vmode == "cpu") else 0.0
     routed_gb = info["routed_gib"] * GIB_TO_GB
-    shard1_gb = info["shard1_gib"] * GIB_TO_GB
+    shard1_gb = float(info.get("shard1_gib") or info["trunk_gib"]) * GIB_TO_GB
     dense_gb = info["dense_gib"] * GIB_TO_GB
     if unified:
         room = max(0.0, float(ram_gib) * GIB_TO_GB - OS_RESERVE_GB - HOT_ENGRAM_GB - kv_gib * GIB_TO_GB - (0.95 if vision else 0.0))

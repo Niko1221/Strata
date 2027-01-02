@@ -4,7 +4,7 @@ Raw results and short reports from measurement runs, one folder per run, named b
 the Strata version, hardware and method of its own day, and none is a statement about a later release. Current numbers are in the
 [docs](../README.md) and the [README](../../README.md); how to measure is in [BENCHMARK_PROTOCOL.md](../BENCHMARK_PROTOCOL.md).
 
-This page is built by `python tools/bench_results_index.py` (`--check` fails when a folder is missing from it). 184 folders and 3 loose files, 2612 files in all.
+This page is built by `python tools/bench_results_index.py` (`--check` fails when a folder is missing from it). 204 folders and 3 loose files, 2767 files in all.
 
 
 ## 2026-09
@@ -210,6 +210,26 @@ This page is built by `python tools/bench_results_index.py` (`--check` fails whe
 | [2026-12-06-standard-rtx-3090-qwen4-ultra](2026-12-06-standard-rtx-3090-qwen4-ultra/) | [Benchmark] Qwen4-35B-A3B Ultra on RTX 3090 (Ampere, sm_86): standard results + Loop silently off when model_name is changed | 1 |
 | [2026-12-06-standard-rtx-4070-ti-20261206T084831Z-8a415bcd](2026-12-06-standard-rtx-4070-ti-20261206T084831Z-8a415bcd/) | Strata standard benchmark: NVIDIA GeForce RTX 4070 Ti | 9 |
 | [2026-12-16-rdna23-rx-6900-xt](2026-12-16-rdna23-rx-6900-xt/) | STRATA_RDNA23=1 on two RX 6900 XT (gfx1030), 2026-12-16 | 2 |
+| [2026-12-22-community-moongate-nemochonk](2026-12-22-community-moongate-nemochonk/) | 2026-12-22: NVIDIA RTX 5060 Ti 16 GB (sm_120) — NemoChonk Nano 95B-A7B, Strata ncx bridge, Compact v3.1 pack | 3 |
+| [2026-12-22-community-rx9070xt-qwen4-compact-v3](2026-12-22-community-rx9070xt-qwen4-compact-v3/) | 2026-12-22: AMD Radeon RX 9070 XT 16 GB (gfx1201) — Qwen4-35B-A3B Compact v3 (.strata) on the q4_lite shape, engine 0.1.89 | 8 |
+| [2026-12-23-community-2x-rtx-3060-qwen4-35b-a3b-swift-iq3-s](2026-12-23-community-2x-rtx-3060-qwen4-35b-a3b-swift-iq3-s/) | Community benchmark on NVIDIA GeForce RTX 3060 + NVIDIA GeForce RTX 3060 | 3 |
+| [2026-12-23-community-rtx-5060-ti-rtx-2080-ti](2026-12-23-community-rtx-5060-ti-rtx-2080-ti/) | Community benchmark on RTX 5060 Ti 16 GB + RTX 2080 Ti 11 GB | 9 |
+| [2026-12-23-standard-4x-rtx-2080-ti-nemochonk-custom-13191e2f](2026-12-23-standard-4x-rtx-2080-ti-nemochonk-custom-13191e2f/) | Strata standard benchmark: NVIDIA GeForce RTX 2080 Ti, NVIDIA GeForce RTX 2080 Ti, NVIDIA GeForce RTX 2080 Ti, NVIDIA GeForce RTX 2080 Ti | 8 |
+| [2026-12-23-standard-4x-rtx-2080-ti-nemochonk-stock-bbafe541](2026-12-23-standard-4x-rtx-2080-ti-nemochonk-stock-bbafe541/) | Strata standard benchmark: NVIDIA GeForce RTX 2080 Ti, NVIDIA GeForce RTX 2080 Ti, NVIDIA GeForce RTX 2080 Ti, NVIDIA GeForce RTX 2080 Ti | 8 |
+| [2026-12-23-standard-rtx-2080-ti-30d5f04f](2026-12-23-standard-rtx-2080-ti-30d5f04f/) | Strata standard benchmark: NVIDIA GeForce RTX 2080 Ti | 9 |
+| [2026-12-24-community-titan-rtx-nemochonk-nano-95b-a7b-ultra](2026-12-24-community-titan-rtx-nemochonk-nano-95b-a7b-ultra/) | Community benchmark on NVIDIA TITAN RTX | 3 |
+| [2026-12-25-community-rtx-4060-ti-qwen4-ad-q4-k-m](2026-12-25-community-rtx-4060-ti-qwen4-ad-q4-k-m/) | Community benchmark on NVIDIA GeForce RTX 4060 Ti 16 GB — Qwen4-35B-A3B-Uncensored AD-Q4_K_M, DFlash2 | 4 |
+| [2026-12-26-community-2x-rtx-5060-ti-qwen4-ud-iq4-xs](2026-12-26-community-2x-rtx-5060-ti-qwen4-ud-iq4-xs/) | Community benchmark on 2x RTX 5060 Ti 16 GB — Qwen4-35B-A3B UD-IQ4_XS (Strata 0.2.44 / q4_lite 0.1.94 CUDA) | 27 |
+| [2026-12-26-community-4x-rtx-3060-qwen4-35b-a3b-ud-q6-k](2026-12-26-community-4x-rtx-3060-qwen4-35b-a3b-ud-q6-k/) | Community benchmark on NVIDIA GeForce RTX 3060 + NVIDIA GeForce RTX 3060 + NVIDIA GeForce RTX 3060 + NVIDIA GeForce RTX 3060 | 2 |
+| [2026-12-27-community-2x-rx-6900-xt-nemochonk-nano](2026-12-27-community-2x-rx-6900-xt-nemochonk-nano/) | Community benchmark: NemoChonk Nano 95B-A7B GSQ-RCO IQ3_S on 2x RX 6900 XT 16 GB (gfx1030), stock main and an opt-in branch | 31 |
+| [2026-12-27-community-rx7700xt-qwen4-compact](2026-12-27-community-rx7700xt-qwen4-compact/) | Deployment performance: AMD Radeon RX 7700 XT 12 GB (gfx1101, Windows 10) — Qwen4-35B-A3B Compact and Qwen3.8-Flash-Next IQ3_XXS | 1 |
+| [2026-12-27-standard-quadro-rtx-5000-20261227T064857Z-f7e75c98](2026-12-27-standard-quadro-rtx-5000-20261227T064857Z-f7e75c98/) | Strata Community Contribution — Qwen4-35B-A3B on NVIDIA Turing (Quadro RTX 5000, sm_75) | 15 |
+| [2026-12-28-community-rtx-3060-rtx-3080-qwen4-35b-a3b-ud-iq4-xs](2026-12-28-community-rtx-3060-rtx-3080-qwen4-35b-a3b-ud-iq4-xs/) | Community benchmark on RTX 3060 12 GB + RTX 3080 10 GB (3080 on a PCIe x1 link) | 4 |
+| [2026-12-28-community-rtx-3090-nemochonk-iq3s](2026-12-28-community-rtx-3090-nemochonk-iq3s/) | [Benchmark] NemoChonk IQ3_S on an RTX 3090: Strata 0.2.44 against a build that combines existing work | 6 |
+| [2026-12-28-community-rx7800xt-long-soak](2026-12-28-community-rx7800xt-long-soak/) | Community benchmark: Radeon RX 7800 XT | 3 |
+| [2026-12-28-standard-rtx-5080-32gb-ram-nano-gsq-rco-iq3_xxs-5d7fb391](2026-12-28-standard-rtx-5080-32gb-ram-nano-gsq-rco-iq3_xxs-5d7fb391/) | Strata standard benchmark: NVIDIA GeForce RTX 5080 - 32GB RAM - Mistral 5 Nano GSQ-RCO-IQ3_XXS | 7 |
+| [2026-12-29-community-rx-6800xt-qwen4-35b-a3b-balanced](2026-12-29-community-rx-6800xt-qwen4-35b-a3b-balanced/) | Community benchmark on AMD Radeon RX 6800 XT (gfx1030) | 2 |
+| [2026-12-30-community-rx-9070-xt-win-qwen4-35b-a3b-ud-iq4-xs](2026-12-30-community-rx-9070-xt-win-qwen4-35b-a3b-ud-iq4-xs/) | Community benchmark on AMD Radeon RX 9070 XT | 2 |
 
 ## Loose files
 

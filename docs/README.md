@@ -1,13 +1,13 @@
 # Strata guides
 
-**New here? Start with [Install Strata](INSTALL.md).** Download the one installer for your system (Windows, Linux or Mac), or install the Terminal with one line. Both use released engine packages. This documentation is for version 0.2.44.
+**New here? Start with [Install Strata](INSTALL.md).** Download the one installer for your system (Windows, Linux or Mac), or install the Terminal with one line. Both use released engine packages. This documentation is for version 0.2.49.
 
 ## Use Strata
 
 | I want to… | Guide |
 | --- | --- |
 | Install or update | [Desktop app and Terminal](INSTALL.md) |
-| Choose a model and check memory | [Models and quantizations](MODELS.md) |
+| Choose a model and check memory | [Models and quantizations](MODELS.md) · [Qwen4-35B-A3B](QWEN4_35B.md) · [NemoChonk](NEMOCHONK.md) · [Muse-Glimmer 1.5](MUSE_GLIMMER.md) · [DeepSeek-V4.1-Flash](DEEPSEEK41.md) |
 | See which model runs on which hardware | [Model and hardware table](CAPABILITIES.md) |
 | Start from the command line | [Terminal launch](TERMINAL_LAUNCH.md) |
 | Connect a coding tool | [Tool connections](TERMINAL_LAUNCH.md#connect-your-apps-strata-connect) |
@@ -23,7 +23,8 @@ Use the guide for your GPU and operating system. Model and feature support can d
 | NVIDIA RTX 20 / 30 / 40 / 50 | [Install](INSTALL.md#what-you-need) |
 | AMD Radeon (RX and AI PRO R9700) | [AMD / HIP](AMD_HIP.md) |
 | AMD Ryzen AI Max / Strix Halo | [Strix Halo](STRIX_HALO.md), [on Windows](STRIX_HALO_WINDOWS.md) |
-| Intel Arc on Linux | [Intel Arc](INTEL_ARC.md) |
+| Intel Arc (Windows & Linux) | [Intel Arc](INTEL_ARC.md) |
+| NVIDIA DGX Spark (Linux ARM64) | [DGX Spark](DGX_SPARK_LINUX.md) |
 | Apple Silicon | [Mac / Metal](MAC.md) |
 | More than one GPU | [Multiple GPUs](MULTI_GPU.md) |
 | Two cards: one reads the prompt, one makes the answer (opt-in) | [Split serving](SPLIT_SERVE.md) |

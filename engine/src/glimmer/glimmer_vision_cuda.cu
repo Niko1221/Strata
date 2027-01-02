@@ -4,6 +4,7 @@
 // 64x64 register-tiled BF16 GEMM + single-pass online-softmax ViT multi-head attention,
 // with strict OOM/error fallback to the CPU path.
 
+#include "glimmer_host_dequant.hpp"
 #include "glimmer_vision.hpp"
 #include "glimmer_vision_cuda.hpp"
 
@@ -278,27 +279,16 @@ void free_scratch_locked() {
     free_attn_scratch_locked();
 }
 
-} // namespace
-
-bool has_cached_weight(const void* cache_key) {
-    if (!cache_key) return false;
-    std::lock_guard<std::mutex> lock(g_vis_mu);
-    return g_wcache.find(cache_key) != g_wcache.end();
-}
-
-bool linear_bf16(const void* cache_key, const uint16_t* w_bf16_host,
-                 int n_in, int n_out, const float* x_host, float* y_host,
-                 int T, bool x_staged) {
-    if (!cache_key || !x_host || !y_host || n_in <= 0 || n_out <= 0 || T <= 0) return false;
-    std::lock_guard<std::mutex> lock(g_vis_mu);
-    (void)cudaSetDevice(0);
-
+// The matrix on the card: kept there while memory allows, else sent into the one reused buffer. nullptr on failure.
+template <class HostRows>
+const uint16_t* card_weight_locked(const void* key, int n_in, int n_out, HostRows&& host_rows) {
     const uint16_t* d_w = nullptr;
-    auto wit = g_wcache.find(cache_key);
+    auto wit = g_wcache.find(key);
     if (wit != g_wcache.end()) {
         d_w = wit->second;
     } else {
-        if (!w_bf16_host) return false;
+        const uint16_t* w_bf16_host = host_rows();
+        if (!w_bf16_host) return nullptr;
         const size_t wn = static_cast<size_t>(n_in) * static_cast<size_t>(n_out);
         const size_t wbytes = wn * sizeof(uint16_t);
         const size_t free_b = query_free_vram();
@@ -306,7 +296,7 @@ bool linear_bf16(const void* cache_key, const uint16_t* w_bf16_host,
             uint16_t* d = nullptr;
             if (cudaMalloc(&d, wbytes) == cudaSuccess) {
                 if (cudaMemcpy(d, w_bf16_host, wbytes, cudaMemcpyHostToDevice) == cudaSuccess) {
-                    wit = g_wcache.emplace(cache_key, d).first;
+                    wit = g_wcache.emplace(key, d).first;
                     d_w = wit->second;
                 } else {
                     (void)cudaFree(d);
@@ -322,16 +312,36 @@ bool linear_bf16(const void* cache_key, const uint16_t* w_bf16_host,
             if (!grow_u16_buf(g_w_stream, g_w_stream_cap, wn, kStreamReserveBytes)) {
                 free_attn_scratch_locked();
                 if (!grow_u16_buf(g_w_stream, g_w_stream_cap, wn, kStreamReserveBytes)) {
-                    return false;
+                    return nullptr;
                 }
             }
             if (cudaMemcpy(g_w_stream, w_bf16_host, wbytes, cudaMemcpyHostToDevice) != cudaSuccess) {
                 (void)cudaGetLastError();
-                return false;
+                return nullptr;
             }
             d_w = g_w_stream;
         }
     }
+    return d_w;
+}
+
+} // namespace
+
+bool has_cached_weight(const void* cache_key) {
+    if (!cache_key) return false;
+    std::lock_guard<std::mutex> lock(g_vis_mu);
+    return g_wcache.find(cache_key) != g_wcache.end();
+}
+
+bool linear_bf16(const void* cache_key, const uint16_t* w_bf16_host,
+                 int n_in, int n_out, const float* x_host, float* y_host,
+                 int T, bool x_staged) {
+    if (!cache_key || !x_host || !y_host || n_in <= 0 || n_out <= 0 || T <= 0) return false;
+    std::lock_guard<std::mutex> lock(g_vis_mu);
+    (void)cudaSetDevice(0);
+
+    const uint16_t* d_w = card_weight_locked(cache_key, n_in, n_out, [&] { return w_bf16_host; });
+    if (!d_w) return false;
 
     // Choose T_chunk so X + Y staging fits safely within available VRAM headroom.
     int t_chunk = T;
@@ -502,6 +512,78 @@ bool attention_heads(const float* q_host, const float* k_host,
     return true;
 }
 
+namespace {
+
+cublasHandle_t g_blas = nullptr;
+
+__global__ void bf16_to_f32(const uint16_t* w, float* out, size_t n) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = bf16_u16_to_f32(w[i]);
+}
+
+// y[t][o] = sum_k x[t][k] * w[o][k] in FP32, with `f32` for the expanded matrix; without it the kernel above.
+bool tower_multiply(const uint16_t* w, float* f32, const float* x, float* y, int K, int N, int T) {
+    if (!f32 || (!g_blas && cublasCreate(&g_blas) != CUBLAS_STATUS_SUCCESS)) {
+        bf16_gemm_tiled<<<dim3(static_cast<unsigned>((T + 63) / 64), static_cast<unsigned>((N + 63) / 64)), 256>>>(w, x, y, K, N, T);
+        return true;
+    }
+    const size_t n = static_cast<size_t>(K) * static_cast<size_t>(N);
+    const float one = 1.0f, zero = 0.0f;
+    bf16_to_f32<<<static_cast<unsigned>((n + 255) / 256), 256>>>(w, f32, n);
+    return cublasSgemm(g_blas, CUBLAS_OP_T, CUBLAS_OP_N, N, T, K, &one, f32, K, x, K, &zero, y, N) == CUBLAS_STATUS_SUCCESS;
+}
+constexpr bool kTowerExpands = true;
+
+// One row of scores per block -> its probabilities.
+__global__ void __launch_bounds__(256) tower_softmax(float* scores, int n) {
+    float* row = scores + static_cast<size_t>(blockIdx.x) * static_cast<size_t>(n);
+    __shared__ float red[256];
+    const int tid = static_cast<int>(threadIdx.x);
+    float v = -INFINITY;
+    for (int i = tid; i < n; i += 256) v = fmaxf(v, row[i]);
+    for (const bool sum : {false, true}) {
+        red[tid] = v;
+        __syncthreads();
+        for (int s = 128; s > 0; s >>= 1) {
+            if (tid < s) red[tid] = sum ? red[tid] + red[tid + s] : fmaxf(red[tid], red[tid + s]);
+            __syncthreads();
+        }
+        const float r = red[0];
+        __syncthreads();
+        v = 0.0f;
+        for (int i = tid; i < n; i += 256) {
+            row[i] = sum ? row[i] / r : expf(row[i] - r);
+            v += row[i];
+        }
+    }
+}
+
+// Every head of [P, H] rows, as many queries at a time as `room` floats hold scores for.
+bool tower_attention(const float* q, const float* k, const float* v, float* o, float* scores, size_t room,
+                     int P, int H, int D, int heads, float scale) {
+    const int step = static_cast<int>(std::min<size_t>(static_cast<size_t>(P), room / (static_cast<size_t>(heads) * static_cast<size_t>(P))));
+    if (step < std::min(P, 32) || !g_blas) {
+        attn_heads_kernel<<<dim3(static_cast<unsigned>((P + 31) / 32), static_cast<unsigned>(heads)), 256>>>(q, k, v, o, P, H, D, scale);
+        return true;
+    }
+    const float one = 1.0f, zero = 0.0f;
+    for (int t = 0; t < P; t += step) {
+        const int T = std::min(step, P - t);
+        const size_t at = static_cast<size_t>(t) * static_cast<size_t>(H);
+        const long long each = static_cast<long long>(P) * T;
+        if (cublasSgemmStridedBatched(g_blas, CUBLAS_OP_T, CUBLAS_OP_N, P, T, D, &scale, k, H, D, q + at, H, D,
+                                      &zero, scores, P, each, heads) != CUBLAS_STATUS_SUCCESS) return false;
+        tower_softmax<<<static_cast<unsigned>(heads * T), 256>>>(scores, P);
+        if (cublasSgemmStridedBatched(g_blas, CUBLAS_OP_N, CUBLAS_OP_N, D, T, P, &one, v, H, D, scores, P, each,
+                                      &zero, o + at, H, D, heads) != CUBLAS_STATUS_SUCCESS) return false;
+    }
+    return true;
+}
+
+} // namespace
+
+#include "glimmer_vision_tower.cuh"
+
 void end_image_encode() {
     std::lock_guard<std::mutex> lock(g_vis_mu);
     if (g_used_streaming) {
@@ -519,6 +601,7 @@ void clear_cache() {
         if (kv.second) (void)cudaFree(kv.second);
     }
     g_wcache.clear();
+    if (g_blas) { (void)cublasDestroy(g_blas); g_blas = nullptr; }
     free_scratch_locked();
     g_used_streaming = false;
 }
@@ -735,11 +818,36 @@ __device__ __forceinline__ float dev_gelu_f32(float x) {
     return 0.5f * x * (1.0f + erff(x * 0.70710678118654752440f));
 }
 
-bool stage_tensor_bf16(const TensorView& t, uint16_t* dst, const char* label, std::string& err) {
+// #11779 + universal GGUF quant staging (F32, F16, BF16, Q8_0 fast path, and all other GGUF quants via host_dequant).
+constexpr size_t kQ8BlockElems = 32;
+constexpr size_t kQ8BlockBytes = sizeof(uint16_t) + kQ8BlockElems;
+
+bool validate_weight_type(const TensorView& t, const char* label, std::string& err) {
     if (!t.data || t.n_in <= 0 || t.n_out <= 0) {
-        err = std::string("glimmer_vision_cuda: invalid tensor view for ") + label;
+        err = std::string("glimmer_vision_cuda: invalid weight tensor for ") + label;
         return false;
     }
+    if (t.type == 30 || t.type == 0 || t.type == 1) {
+        return true;
+    }
+    if (t.type == 8) {
+        if ((static_cast<size_t>(t.n_in) % kQ8BlockElems) != 0u ||
+            t.row_bytes != (static_cast<size_t>(t.n_in) / kQ8BlockElems) * kQ8BlockBytes) {
+            err = std::string("glimmer_vision_cuda: invalid Q8_0 row layout for ") + label;
+            return false;
+        }
+        return true;
+    }
+    if (t.row_bytes == 0u) {
+        err = std::string("glimmer_vision_cuda: invalid quantized row_bytes for ") + label +
+              " (type " + std::to_string(t.type) + ")";
+        return false;
+    }
+    return true;
+}
+
+bool stage_tensor_bf16(const TensorView& t, uint16_t* dst, const char* label, std::string& err) {
+    if (!validate_weight_type(t, label, err)) return false;
     const size_t elems = static_cast<size_t>(t.n_in) * static_cast<size_t>(t.n_out);
     if (t.type == 30) {
         std::memcpy(dst, t.data, elems * sizeof(uint16_t));
@@ -759,20 +867,33 @@ bool stage_tensor_bf16(const TensorView& t, uint16_t* dst, const char* label, st
         }
         return true;
     }
-    err = std::string("glimmer_vision_cuda: GLIMMER_VISION_GPU_FAST requires BF16/F16/F32 matmul weights for ") +
-          label + " (got tensor type " + std::to_string(t.type) + ")";
-    return false;
-}
-
-bool validate_weight_type(const TensorView& t, const char* label, std::string& err) {
-    if (!t.data || t.n_in <= 0 || t.n_out <= 0) {
-        err = std::string("glimmer_vision_cuda: invalid weight tensor for ") + label;
-        return false;
+    if (t.type == 8) {
+        // #11779 Q8_0 fast path: expand each FP16 scale and 32 signed bytes directly into BF16.
+        for (size_t i = 0; i < elems; i += kQ8BlockElems) {
+            const uint8_t* block = t.data + (i / kQ8BlockElems) * kQ8BlockBytes;
+            uint16_t scale_bits;
+            std::memcpy(&scale_bits, block, sizeof(scale_bits));
+            const float scale = host_f16_to_f32(scale_bits);
+            const auto* values = reinterpret_cast<const int8_t*>(block + sizeof(scale_bits));
+            for (size_t j = 0; j < kQ8BlockElems; ++j) {
+                dst[i + j] = host_f32_to_bf16_rn(scale * static_cast<float>(values[j]));
+            }
+        }
+        return true;
     }
-    if (t.type != 30 && t.type != 0 && t.type != 1) {
-        err = std::string("glimmer_vision_cuda: GLIMMER_VISION_GPU_FAST requires BF16/F16/F32 matmul weights for ") +
-              label + " (got tensor type " + std::to_string(t.type) + ")";
-        return false;
+    // Generic GGUF quant staging (Q4_K, Q4_1, Q4_0, Q6_K, Q5_K, etc., e.g. mmproj-INT4.gguf).
+    std::vector<float> row_f32(static_cast<size_t>(t.n_in));
+    for (int r = 0; r < t.n_out; ++r) {
+        const uint8_t* src_row = t.data + static_cast<size_t>(r) * t.row_bytes;
+        if (!strata::glimmer::dequant_row(t.type, src_row, row_f32.data(), t.n_in)) {
+            err = std::string("glimmer_vision_cuda: unsupported GGUF weight qtype ") +
+                  std::to_string(t.type) + " for " + label;
+            return false;
+        }
+        uint16_t* dst_row = dst + static_cast<size_t>(r) * static_cast<size_t>(t.n_in);
+        for (int k = 0; k < t.n_in; ++k) {
+            dst_row[k] = host_f32_to_bf16_rn(row_f32[static_cast<size_t>(k)]);
+        }
     }
     return true;
 }
@@ -886,9 +1007,10 @@ __global__ void k_rms_norm_no_weight_f32(float* __restrict__ x, int H, float eps
     }
 }
 
-// Fuses bias add + 2D RoPE + [T, n_head, D] -> [n_head, T, D] transpose.
+// Fuses bias add + 2D RoPE (raster-aware for 32x32 window attention, #11287) + [T, n_head, D] -> [n_head, T, D].
 __global__ void k_bias_rope2d_transpose_bf16(const uint16_t* __restrict__ in,
                                              const float* __restrict__ bias,
+                                             const int* __restrict__ win_to_raster,
                                              uint16_t* __restrict__ out,
                                              int T, int grid_w, int n_head, int head_dim) {
     const int half_d = head_dim >> 1;
@@ -904,9 +1026,10 @@ __global__ void k_bias_rope2d_transpose_bf16(const uint16_t* __restrict__ in,
     const size_t th = idx / static_cast<size_t>(qtr_d);
     const int hd = static_cast<int>(th % static_cast<size_t>(n_head));
     const int t = static_cast<int>(th / static_cast<size_t>(n_head));
+    const int r = win_to_raster ? win_to_raster[t] : t;
 
-    const float pos_w = static_cast<float>((t % grid_w) + 1);
-    const float pos_h = static_cast<float>((t / grid_w) + 1);
+    const float pos_w = static_cast<float>((r % grid_w) + 1);
+    const float pos_h = static_cast<float>((r / grid_w) + 1);
     const float freq = powf(10000.0f, -static_cast<float>(2 * i) / static_cast<float>(half_d));
 
     const size_t src_base = static_cast<size_t>(t) * static_cast<size_t>(H) +
@@ -1051,8 +1174,9 @@ __global__ void k_gelu_bf16(uint16_t* __restrict__ buf, size_t total) {
     buf[idx] = dev_f32_to_bf16_rn(dev_gelu_f32(dev_bf16_to_f32(buf[idx])));
 }
 
-// 2x2 (MxM) pixel-shuffle downsample: channel-outer out[c*(M*M)+s]
+// 2x2 (MxM) pixel-shuffle downsample: channel-outer out[c*(M*M)+s], optionally unpermuting window order (#11287).
 __global__ void k_pixel_shuffle_f32_to_bf16(const float* __restrict__ x,
+                                            const int* __restrict__ raster_to_win,
                                             uint16_t* __restrict__ out_bf16,
                                             float* __restrict__ out_f32,
                                             int grid_w, int grid_h, int H, int M) {
@@ -1074,9 +1198,9 @@ __global__ void k_pixel_shuffle_f32_to_bf16(const float* __restrict__ x,
     const int s = dst_col % mm;
     const int dy = s / M;
     const int dx = s % M;
-    const size_t src = (static_cast<size_t>(my * M + dy) * static_cast<size_t>(grid_w) +
-                        static_cast<size_t>(mx * M + dx)) * static_cast<size_t>(H) +
-                       static_cast<size_t>(c);
+    const int raster_row = (my * M + dy) * grid_w + (mx * M + dx);
+    const size_t src_row = static_cast<size_t>(raster_to_win ? raster_to_win[raster_row] : raster_row);
+    const size_t src = src_row * static_cast<size_t>(H) + static_cast<size_t>(c);
     const float val = x[src];
     out_bf16[idx] = dev_f32_to_bf16_rn(val);
     if (out_f32) out_f32[idx] = val;
@@ -1370,7 +1494,8 @@ bool ensure_resident_state(const ModelView& model, int cur_dev, const LayerOffse
 
 bool cuda_vision_encode(const ModelView& model, const float* patch_plus_pos_f32, int grid_w, int grid_h,
                         VisionGpuMode mode, bool capture_trace,
-                        CudaVisionStatePtr& state, GpuResult& out, std::string& err) {
+                        CudaVisionStatePtr& state, GpuResult& out, std::string& err,
+                        int device, const std::function<bool()>* should_cancel) {
     if (mode == VisionGpuMode::Off) {
         err = "glimmer_vision_cuda: called with VisionGpuMode::Off";
         return false;
@@ -1420,6 +1545,15 @@ bool cuda_vision_encode(const ModelView& model, const float* patch_plus_pos_f32,
             !validate_weight_type(lv.ffn_down_w, "ffn_down.weight", err)) {
             return false;
         }
+        // Validate layer weight geometry against model dimensions (#11779).
+        const auto matches = [](const TensorView& w, int in, int out) {
+            return w.n_in == in && w.n_out == out;
+        };
+        if (!matches(lv.q_w, H, H) || !matches(lv.k_w, H, H) || !matches(lv.v_w, H, H) ||
+            !matches(lv.out_w, H, H) || !matches(lv.ffn_up_w, H, I) || !matches(lv.ffn_down_w, I, H)) {
+            err = "glimmer_vision_cuda: layer weight shape mismatch";
+            return false;
+        }
     }
     if (!validate_weight_type(model.mm0, "mm.0.weight", err) ||
         !validate_weight_type(model.mm1, "mm.1.weight", err) ||
@@ -1427,19 +1561,77 @@ bool cuda_vision_encode(const ModelView& model, const float* patch_plus_pos_f32,
         return false;
     }
 
+    int prev_dev = -1;
     int cur_dev = 0;
     {
-        const cudaError_t e = cudaGetDevice(&cur_dev);
-        if (e != cudaSuccess) { err = cuda_err_str("cudaGetDevice", e); return false; }
+        const cudaError_t ge = cudaGetDevice(&prev_dev);
+        if (ge != cudaSuccess) { err = cuda_err_str("cudaGetDevice", ge); return false; }
+        cur_dev = (device >= 0) ? device : prev_dev;
+        if (cur_dev != prev_dev) {
+            const cudaError_t se = cudaSetDevice(cur_dev);
+            if (se != cudaSuccess) { err = cuda_err_str("cudaSetDevice", se); return false; }
+        }
+    }
+    struct DevRestoreGuard {
+        int prev = -1;
+        int cur = -1;
+        ~DevRestoreGuard() {
+            if (prev >= 0 && prev != cur) (void)cudaSetDevice(prev);
+        }
+    } dev_restore{prev_dev, cur_dev};
+    {
         int cc_major = 0;
         const cudaError_t ae = cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, cur_dev);
         if (ae != cudaSuccess) { err = cuda_err_str("cudaDeviceGetAttribute", ae); return false; }
         if (cc_major < 8) {
-            err = "glimmer_vision_cuda: GLIMMER_VISION_GPU_FAST requires compute capability >= 8.0 "
-                  "(BF16 cuBLAS Tensor Core support; got sm_" + std::to_string(cc_major) + "x)";
+            err = "glimmer_vision_cuda: cuBLAS BF16 vision requires compute capability >= 8.0 "
+                  "(got sm_" + std::to_string(cc_major) + "x)";
             return false;
         }
     }
+
+    // #11287 cleanroom 32x32 window attention grouping for high-res grids (> 32x32 patches = > 448x448 px).
+    constexpr int kVisionWindow = 32;
+    const bool use_windows = (grid_w > kVisionWindow || grid_h > kVisionWindow);
+    std::vector<int> win_to_raster;
+    std::vector<int> raster_to_win;
+    std::vector<std::pair<int, int>> windows;
+    std::vector<float> patch_win_f32;
+    if (use_windows) {
+        win_to_raster.reserve(static_cast<size_t>(T));
+        raster_to_win.resize(static_cast<size_t>(T), 0);
+        for (int wy = 0; wy < grid_h; wy += kVisionWindow) {
+            const int wh = std::min(kVisionWindow, grid_h - wy);
+            for (int wx = 0; wx < grid_w; wx += kVisionWindow) {
+                const int ww = std::min(kVisionWindow, grid_w - wx);
+                const int woff = static_cast<int>(win_to_raster.size());
+                for (int dy = 0; dy < wh; ++dy) {
+                    for (int dx = 0; dx < ww; ++dx) {
+                        const int r = (wy + dy) * grid_w + (wx + dx);
+                        raster_to_win[static_cast<size_t>(r)] = static_cast<int>(win_to_raster.size());
+                        win_to_raster.push_back(r);
+                    }
+                }
+                windows.push_back({woff, wh * ww});
+            }
+        }
+        patch_win_f32.resize(static_cast<size_t>(T) * static_cast<size_t>(H));
+        for (int i = 0; i < T; ++i) {
+            std::memcpy(patch_win_f32.data() + static_cast<size_t>(i) * static_cast<size_t>(H),
+                        patch_plus_pos_f32 + static_cast<size_t>(win_to_raster[static_cast<size_t>(i)]) * static_cast<size_t>(H),
+                        static_cast<size_t>(H) * sizeof(float));
+        }
+    }
+    auto unpermute_trace = [&](std::vector<float>& buf) {
+        if (!use_windows || buf.size() != static_cast<size_t>(T) * static_cast<size_t>(H)) return;
+        std::vector<float> raster(buf.size());
+        for (int i = 0; i < T; ++i) {
+            std::memcpy(raster.data() + static_cast<size_t>(win_to_raster[static_cast<size_t>(i)]) * static_cast<size_t>(H),
+                        buf.data() + static_cast<size_t>(i) * static_cast<size_t>(H),
+                        static_cast<size_t>(H) * sizeof(float));
+        }
+        buf.swap(raster);
+    };
 
     const auto t_start = std::chrono::steady_clock::now();
     const LayerOffsets loff = compute_layer_offsets(H, I);
@@ -1512,9 +1704,12 @@ bool cuda_vision_encode(const ModelView& model, const float* patch_plus_pos_f32,
 
     const size_t th_elems = static_cast<size_t>(T) * static_cast<size_t>(H);
     const size_t ti_elems = static_cast<size_t>(T) * static_cast<size_t>(I);
-    const int q_chunk = std::min(T, 256);
+    size_t free_vram_now = 0, total_vram_now = 0;
+    (void)cudaMemGetInfo(&free_vram_now, &total_vram_now);
+    const int q_chunk = std::min(T, (free_vram_now < (512ull << 20)) ? 64 : 256);
 
     DeviceBuf<float> d_x, d_s_chunk;
+    DeviceBuf<int> d_win_to_raster, d_raster_to_win;
     DeviceBuf<uint16_t> d_norm, d_q, d_k, d_v, d_q_bh, d_k_bh, d_v_bh;
     DeviceBuf<uint16_t> d_attn_bh, d_attn_th, d_branch, d_ffn, d_p_chunk;
     DeviceBuf<uint16_t> d_merged_bf16, d_h0, d_h1;
@@ -1536,7 +1731,8 @@ bool cuda_vision_encode(const ModelView& model, const float* patch_plus_pos_f32,
         }
     } sync_guard{compute_s, copy_stream.s};
 
-    if (!upload_f32_async(d_x, patch_plus_pos_f32, th_elems, compute_s, "d_x", err) ||
+    const float* x_init_host = use_windows ? patch_win_f32.data() : patch_plus_pos_f32;
+    if (!upload_f32_async(d_x, x_init_host, th_elems, compute_s, "d_x", err) ||
         !d_norm.alloc(th_elems, "d_norm", err) ||
         !d_q.alloc(th_elems, "d_q", err) ||
         !d_k.alloc(th_elems, "d_k", err) ||
@@ -1553,6 +1749,20 @@ bool cuda_vision_encode(const ModelView& model, const float* patch_plus_pos_f32,
         !d_p_chunk.alloc(static_cast<size_t>(n_head) * static_cast<size_t>(q_chunk) * static_cast<size_t>(T),
                          "d_p_chunk", err)) {
         return false;
+    }
+    if (use_windows) {
+        if (!d_win_to_raster.alloc(static_cast<size_t>(T), "d_win_to_raster", err) ||
+            !d_raster_to_win.alloc(static_cast<size_t>(T), "d_raster_to_win", err)) {
+            return false;
+        }
+        cudaError_t e1 = cudaMemcpyAsync(d_win_to_raster.ptr, win_to_raster.data(),
+                                         static_cast<size_t>(T) * sizeof(int), cudaMemcpyHostToDevice, compute_s);
+        cudaError_t e2 = cudaMemcpyAsync(d_raster_to_win.ptr, raster_to_win.data(),
+                                         static_cast<size_t>(T) * sizeof(int), cudaMemcpyHostToDevice, compute_s);
+        if (e1 != cudaSuccess || e2 != cudaSuccess) {
+            err = cuda_err_str("window perm upload", e1 != cudaSuccess ? e1 : e2);
+            return false;
+        }
     }
 
     // Pre-LN in place on d_x
@@ -1592,6 +1802,10 @@ bool cuda_vision_encode(const ModelView& model, const float* patch_plus_pos_f32,
                                     static_cast<size_t>(qtr_d);
 
     for (int l = 0; l < L; ++l) {
+        if (should_cancel && (*should_cancel) && (*should_cancel)()) {
+            err = "cancelled";
+            return false;
+        }
         const uint16_t* lw_base = nullptr;
         const int cur = l & 1;
         if (resident) {
@@ -1644,51 +1858,64 @@ bool cuda_vision_encode(const ModelView& model, const float* patch_plus_pos_f32,
         }
 
         k_bias_rope2d_transpose_bf16<<<grid_for(total_rope_pairs), 256, 0, compute_s>>>(
-            d_q.ptr, d_q_b, d_q_bh.ptr, T, grid_w, n_head, head_dim);
+            d_q.ptr, d_q_b, use_windows ? d_win_to_raster.ptr : nullptr, d_q_bh.ptr, T, grid_w, n_head, head_dim);
         k_bias_rope2d_transpose_bf16<<<grid_for(total_rope_pairs), 256, 0, compute_s>>>(
-            d_k.ptr, d_k_b, d_k_bh.ptr, T, grid_w, n_head, head_dim);
+            d_k.ptr, d_k_b, use_windows ? d_win_to_raster.ptr : nullptr, d_k_bh.ptr, T, grid_w, n_head, head_dim);
         k_bias_transpose_bf16<<<grid_for(th_elems), 256, 0, compute_s>>>(
             d_v.ptr, d_v_b, d_v_bh.ptr, T, n_head, head_dim);
 
         const long long stride_qkv = static_cast<long long>(T) * static_cast<long long>(head_dim);
-        for (int qb = 0; qb < T; qb += q_chunk) {
-            const int qt = std::min(q_chunk, T - qb);
-            const long long stride_s = static_cast<long long>(T) * static_cast<long long>(qt);
-            cublasStatus_t st = cublasGemmStridedBatchedEx(
-                blas_h,
-                CUBLAS_OP_T, CUBLAS_OP_N,
-                T, qt, head_dim,
-                &attn_scale,
-                d_k_bh.ptr, CUDA_R_16BF, head_dim, stride_qkv,
-                d_q_bh.ptr + static_cast<size_t>(qb) * static_cast<size_t>(head_dim),
-                CUDA_R_16BF, head_dim, stride_qkv,
-                &zero,
-                d_s_chunk.ptr, CUDA_R_32F, T, stride_s,
-                n_head,
-                CUBLAS_COMPUTE_32F,
-                CUBLAS_GEMM_DEFAULT);
-            if (st != CUBLAS_STATUS_SUCCESS) {
-                err = cublas_err_str("attn_qk", st);
-                return false;
+        const bool is_global_layer = !use_windows || (((l + 1) % 4) == 0) || (l == L - 1);
+        auto run_attn_span = [&](int woff, int wlen) -> bool {
+            for (int qb = 0; qb < wlen; qb += q_chunk) {
+                const int qt = std::min(q_chunk, wlen - qb);
+                const long long stride_s = static_cast<long long>(wlen) * static_cast<long long>(qt);
+                cublasStatus_t st = cublasGemmStridedBatchedEx(
+                    blas_h,
+                    CUBLAS_OP_T, CUBLAS_OP_N,
+                    wlen, qt, head_dim,
+                    &attn_scale,
+                    d_k_bh.ptr + static_cast<size_t>(woff) * static_cast<size_t>(head_dim),
+                    CUDA_R_16BF, head_dim, stride_qkv,
+                    d_q_bh.ptr + static_cast<size_t>(woff + qb) * static_cast<size_t>(head_dim),
+                    CUDA_R_16BF, head_dim, stride_qkv,
+                    &zero,
+                    d_s_chunk.ptr, CUDA_R_32F, wlen, stride_s,
+                    n_head,
+                    CUBLAS_COMPUTE_32F,
+                    CUBLAS_GEMM_DEFAULT);
+                if (st != CUBLAS_STATUS_SUCCESS) {
+                    err = cublas_err_str("attn_qk", st);
+                    return false;
+                }
+                k_softmax_f32_to_bf16<<<static_cast<unsigned>(n_head * qt), 256, 0, compute_s>>>(
+                    d_s_chunk.ptr, d_p_chunk.ptr, wlen);
+                st = cublasGemmStridedBatchedEx(
+                    blas_h,
+                    CUBLAS_OP_N, CUBLAS_OP_N,
+                    head_dim, qt, wlen,
+                    &one,
+                    d_v_bh.ptr + static_cast<size_t>(woff) * static_cast<size_t>(head_dim),
+                    CUDA_R_16BF, head_dim, stride_qkv,
+                    d_p_chunk.ptr, CUDA_R_16BF, wlen, stride_s,
+                    &zero,
+                    d_attn_bh.ptr + static_cast<size_t>(woff + qb) * static_cast<size_t>(head_dim),
+                    CUDA_R_16BF, head_dim, stride_qkv,
+                    n_head,
+                    CUBLAS_COMPUTE_32F,
+                    CUBLAS_GEMM_DEFAULT);
+                if (st != CUBLAS_STATUS_SUCCESS) {
+                    err = cublas_err_str("attn_pv", st);
+                    return false;
+                }
             }
-            k_softmax_f32_to_bf16<<<static_cast<unsigned>(n_head * qt), 256, 0, compute_s>>>(
-                d_s_chunk.ptr, d_p_chunk.ptr, T);
-            st = cublasGemmStridedBatchedEx(
-                blas_h,
-                CUBLAS_OP_N, CUBLAS_OP_N,
-                head_dim, qt, T,
-                &one,
-                d_v_bh.ptr, CUDA_R_16BF, head_dim, stride_qkv,
-                d_p_chunk.ptr, CUDA_R_16BF, T, stride_s,
-                &zero,
-                d_attn_bh.ptr + static_cast<size_t>(qb) * static_cast<size_t>(head_dim),
-                CUDA_R_16BF, head_dim, stride_qkv,
-                n_head,
-                CUBLAS_COMPUTE_32F,
-                CUBLAS_GEMM_DEFAULT);
-            if (st != CUBLAS_STATUS_SUCCESS) {
-                err = cublas_err_str("attn_pv", st);
-                return false;
+            return true;
+        };
+        if (is_global_layer) {
+            if (!run_attn_span(0, T)) return false;
+        } else {
+            for (const auto& win : windows) {
+                if (!run_attn_span(win.first, win.second)) return false;
             }
         }
 
@@ -1723,11 +1950,13 @@ bool cuda_vision_encode(const ModelView& model, const float* patch_plus_pos_f32,
         }
 
         if (capture_trace) {
-            if (l == 0 && !download_f32(out.layer0_out, d_x.ptr, th_elems, compute_s, "trace_layer0", err)) {
-                return false;
+            if (l == 0) {
+                if (!download_f32(out.layer0_out, d_x.ptr, th_elems, compute_s, "trace_layer0", err)) return false;
+                unpermute_trace(out.layer0_out);
             }
-            if (l == mid_layer && !download_f32(out.mid_out, d_x.ptr, th_elems, compute_s, "trace_mid", err)) {
-                return false;
+            if (l == mid_layer) {
+                if (!download_f32(out.mid_out, d_x.ptr, th_elems, compute_s, "trace_mid", err)) return false;
+                unpermute_trace(out.mid_out);
             }
         }
     }
@@ -1735,16 +1964,18 @@ bool cuda_vision_encode(const ModelView& model, const float* patch_plus_pos_f32,
     // Post-LN in place on d_x
     k_layer_norm_f32<<<static_cast<unsigned>(T), 256, 0, compute_s>>>(
         d_x.ptr, post_w_ptr, post_b_ptr, nullptr, d_x.ptr, H, model.eps);
-    if (capture_trace && !download_f32(out.final_out, d_x.ptr, th_elems, compute_s, "trace_final", err)) {
-        return false;
+    if (capture_trace) {
+        if (!download_f32(out.final_out, d_x.ptr, th_elems, compute_s, "trace_final", err)) return false;
+        unpermute_trace(out.final_out);
     }
 
-    // 2x2 pixel-shuffle merge
+    // 2x2 pixel-shuffle merge (unpermuting window order back to raster if use_windows)
     const size_t merged_elems = static_cast<size_t>(n_tok) * static_cast<size_t>(merged_dim);
     if (!d_merged_bf16.alloc(merged_elems, "d_merged_bf16", err)) return false;
     if (capture_trace && !d_merged_f32.alloc(merged_elems, "d_merged_f32", err)) return false;
     k_pixel_shuffle_f32_to_bf16<<<grid_for(merged_elems), 256, 0, compute_s>>>(
-        d_x.ptr, d_merged_bf16.ptr, capture_trace ? d_merged_f32.ptr : nullptr, grid_w, grid_h, H, M);
+        d_x.ptr, use_windows ? d_raster_to_win.ptr : nullptr,
+        d_merged_bf16.ptr, capture_trace ? d_merged_f32.ptr : nullptr, grid_w, grid_h, H, M);
     if (capture_trace && !download_f32(out.merged_out, d_merged_f32.ptr, merged_elems, compute_s, "trace_merged", err)) {
         return false;
     }

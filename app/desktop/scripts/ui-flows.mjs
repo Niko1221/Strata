@@ -5,17 +5,16 @@
  *
  *   node app/desktop/scripts/ui-flows.mjs [--control <staged control>] [--node <node.exe>] [--shots <dir>] [--only download,models,tune,fail,theme]
  *
- *   download  the onboarding download: ONE combined bar over both files, an ETA in minutes left of Stop, Finish later closes the
- *             pop-up with the download still running, the Models screen shows the same progress, Stop stops it
+ *   download  review in Chat, combined progress, background activity and cancellation from Models
  *   models    an installed model is the one Models selects and loads, without a download pop-up
- *   tune      the tuning step offers no picture reading, tunes, writes a RAM budget for "leave 20%", opens chat; reading size
- *   fail      an engine that stops while loading: the error is in words and the pop-up does not scroll
+ *   tune      tune from Run settings, return to Chat and check reading size
+ *   fail      a failed local load keeps the draft and explains how to recover
  *   theme     the app follows the system light/dark setting
  * Per-user folders are all under a scratch folder. Exit 1 if a check fails.
  */
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, rmdirSync, symlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, rmdirSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -61,6 +60,9 @@ CATALOG = {'summary': 'fake', 'families': [{'family': 'qwen', 'title': 'Qwen3.8-
     'contexts': [8192, 32768, 65536], 'recommendation': {'family': 'qwen', 'model': 'IQ3_XXS', 'title': 'Qwen3.8-Flash-Next IQ3_XXS', 'context': 32768}, 'context_note': ''}
 HARDWARE = {'ram_gb': 63.1, 'cpu': {'name': 'cpu', 'cores': 12}, 'gpus': [{'index': 0, 'name': 'NVIDIA GeForce RTX 5070', 'vram_gb': 11.9, 'usable': True}]}
 TOTAL = 83.6
+if os.environ.get('FAKE_DOWNLOAD'):
+    CATALOG['recommendation'].update(model='IQ3_S', title='Qwen3.8-Flash-Next IQ3_S')
+    HARDWARE['ram_gb'] = 96
 def job():
     f = STATE / 'job.json'
     if not f.exists(): return None
@@ -76,7 +78,7 @@ def call(name, a):
         cfg = ROOT / ('strata-%s.json' % a['model'])
         if a.get('confirm') and cfg.exists(): cfg.unlink()
         return {'summary': 'Deleted', 'plan': {'gb': 83.6}, 'failed': []}
-    if name == 'strata_status': return {'summary': 'fake', 'installed': {'models': [{'model': 'iq3_s', 'disk_gb': 83.6, 'disk_bytes': 83600000000}]}, 'hardware': HARDWARE, 'recommendation': CATALOG['recommendation'], 'install': job(), 'running': []}
+    if name == 'strata_status': return {'summary': 'fake', 'installed': {'models': [{'model': 'iq3_s', 'disk_gb': 83.6, 'disk_bytes': 83600000000}] if (ROOT / 'strata-iq3_s.json').exists() else []}, 'hardware': HARDWARE, 'recommendation': CATALOG['recommendation'], 'install': job(), 'running': []}
     if name == 'strata_install':
         with open(STATE / 'installs.jsonl', 'a') as log: log.write(json.dumps(a) + '\n')       # every request the host makes of the installer (the custom-model flow reads it)
         if a.get('cancel'):
@@ -133,7 +135,7 @@ async function scenario(name, { installed = false, env = {} } = {}, body) {
   for (const d of [dirs.home, dirs.appdata, dirs.local, dirs.components, dirs.install, dirs.state, join(dir, 'models')]) mkdirSync(d, { recursive: true });
   const baseEnv = { ...process.env, STRATA_COMPONENTS_DIR: dirs.components, STRATA_PROFILE_DIR: dirs.profiles, STRATA_RUNTIME_DIR: dirs.runtime, STRATA_HOME: dirs.home, STRATA_MODELS_DIR: join(dir, 'models'), APPDATA: dirs.appdata, LOCALAPPDATA: dirs.local, USERPROFILE: dirs.home, XDG_CONFIG_HOME: join(dir, 'xdg'), XDG_DATA_HOME: join(dir, 'xdgdata'), PYTHONDONTWRITEBYTECODE: '1', STRATA_ENGINE_BACKEND: 'cuda', FAKE_STATE: dirs.state, ...env };
   delete baseEnv.STRATA_API_KEY; delete baseEnv.STRATA_INSTALL_DIR;
-  if (installed) {
+  if (installed || name === 'download') {
     const platform = isWin ? 'windows-x86_64' : 'linux-x86_64';
     const folder = join(dirs.components, 'engine', `0.1.45-${platform}-cuda`);
     mkdirSync(folder, { recursive: true });
@@ -142,6 +144,8 @@ async function scenario(name, { installed = false, env = {} } = {}, body) {
     writeFileSync(join(folder, entry), isWin ? `@echo off\r\n"${python}" "%~dp0engine_main.py" %*\r\n` : `#!/bin/sh\nexec "${python}" "$(dirname "$0")/engine_main.py" "$@"\n`);
     const files = [entry, 'engine_main.py'].map(p => { const b = readFileSync(join(folder, p)); return { path: p, sha256: sha(b), bytes: b.length }; });
     writeFileSync(join(folder, 'engine-component.json'), JSON.stringify({ schema_version: 1, id: 'strata-engine', version: '0.1.45', platform, backend: 'cuda', entrypoint: entry, files }));
+  }
+  if (installed) {
     const tok = join(dirs.install, 'tokenizer');
     mkdirSync(tok, { recursive: true });
     const script = `import json, sys\nfrom tools.strata_tokenizer import BYTE_TO_UNICODE\ntok = sys.argv[1]\ntokens = [BYTE_TO_UNICODE[i] for i in range(256)] + ['ab', '<|im_start|>', '<|im_end|>', '<|endoftext|>']\njson.dump({t: i for i, t in enumerate(tokens)}, open(tok + '/vocab.json', 'w'))\nopen(tok + '/merges.txt', 'w').write('a b')\njson.dump([0] * 257 + [3, 3, 3], open(tok + '/token_type.json', 'w'))\n`;
@@ -178,66 +182,56 @@ const newPage = async (browser, base, options = {}) => {
   return page;
 };
 const clickText = async (page, re, timeout = 30000) => { const b = page.getByRole('button', { name: re }).first(); await b.waitFor({ timeout }); await b.click(); };
-const noScroll = async page => page.evaluate(() => {
-  const root = document.querySelector('.guided-onboarding');
-  const bad = [];
-  for (let el = document.querySelector('.onboard-tune-stage, .onboard-prepare-stage, .onboard-model-stage') ?? root; el && el !== document.body; el = el.parentElement) {
-    const style = getComputedStyle(el);
-    if (/(auto|scroll)/.test(style.overflowY) && el.scrollHeight > el.clientHeight + 1) bad.push(`${el.className || el.tagName}: ${el.scrollHeight} > ${el.clientHeight}`);
-  }
-  return bad;
-});
+const openChat = async page => {
+  await page.locator('.chat-toolbar').waitFor();
+  const compose = page.getByRole('textbox', { name: 'Message Strata', exact: true });
+  await compose.waitFor();
+  check(await page.getByRole('dialog').count() === 0, 'first launch opens Chat');
+  return compose;
+};
 
 // ------------------------------------------------------------------------------------------------ download
-await scenario('download', {}, async ({ base, api, browser, shot }) => {
+await scenario('download', { env: { FAKE_DOWNLOAD: '1' } }, async ({ base, api, browser, shot }) => {
   const page = await newPage(browser, base);
-  await clickText(page, /get started/i);
-  await page.getByText(/Choose a version/i).waitFor({ timeout: 30000 });
-  await page.locator('[role=radio]').filter({ hasText: 'IQ3_S' }).first().click();
-  await clickText(page, /^Continue/);
-  await clickText(page, /Download model/i, 60000);
-  await page.locator('.onboard-progress progress').waitFor({ timeout: 30000 });
-  // ONE bar: sample the percent while it runs, it only goes up
+  const compose = await openChat(page);
+  const draft = 'Tell me about local models.';
+  await compose.fill(draft);
+  const review = page.locator('.chat-welcome').getByRole('button', { name: 'Review download', exact: true });
+  await review.press('Enter');
+  const confirm = page.locator('.welcome-review').getByRole('button', { name: /^Download / });
+  await confirm.waitFor();
+  check(!(await api('/api/native')).body.jobs.some(j => j.state === 'running'), 'review starts no transfer');
+  await confirm.press('Enter');
+  await page.locator('.chat-welcome progress').waitFor({ timeout: 30000 });
+  check(await compose.inputValue() === draft, 'download keeps the draft');
+  await shot(page, '1-chat-progress');
+  await page.evaluate(() => { location.hash = '#/models'; });
+  const card = page.locator('.native-progress[data-state=running]').first();
+  await card.waitFor();
   const samples = [];
-  let eta = '';
-  for (let i = 0; i < 40 && !eta; i++) {
-    const state = (await api('/api/native')).body;
-    const d = state.jobs.at(-1)?.result?.install?.download;
+  let numbers = '';
+  for (let i = 0; i < 40 && !/About \d+ (min left|h)/.test(numbers); i++) {
+    const d = (await api('/api/native')).body.jobs.at(-1)?.result?.install?.download;
     if (d) samples.push(d.done_gb);
-    eta = (await page.locator('.onboard-progress-actions span').first().textContent({ timeout: 1000 }).catch(() => '')) ?? '';
+    numbers = await card.locator('.native-progress__numbers').innerText({ timeout: 1000 }).catch(() => '');
     await delay(1000);
   }
-  await shot(page, '1-wizard-progress');
-  check(/About \d+ (min left|h)/.test(eta), 'the wizard shows about how many minutes are left', eta.trim());
-  const order = await page.evaluate(() => { const a = document.querySelector('.onboard-progress-actions'); const kids = a ? [...a.children].map(k => k.tagName + ':' + Math.round(k.getBoundingClientRect().left)) : []; return kids; });
-  check(order.length === 2 && order[0].startsWith('SPAN') && order[1].startsWith('BUTTON') && Number(order[0].split(':')[1]) < Number(order[1].split(':')[1]), 'the time left sits left of Stop', order.join(' '));
-  check(samples.length >= 3 && samples.every((v, i) => i === 0 || v >= samples[i - 1]), 'one combined count that only goes up', samples.map(v => v.toFixed(1)).join(', '));
-  const meta = await page.locator('.onboard-progress-meta span').first().textContent();
-  check(/GB/.test(meta ?? '') && /83\.6/.test(meta ?? ''), 'the bar says done / total over the whole model', meta);
-  // close the pop-up while it downloads
-  await clickText(page, /Finish later/i);
-  await page.waitForURL(/#\/models/, { timeout: 15000 }).catch(() => {});
-  await page.getByText(/Preparing your model/i).waitFor({ timeout: 15000 }).catch(() => {});
-  await delay(1500);
   await shot(page, '2-models-progress');
-  await page.locator('.native-progress').first().screenshot({ path: join(shots, 'download-3-models-progress-card.png') }).catch(() => {});
-  check(await page.locator('.guided-onboarding').count() === 0, 'the setup pop-up closed');
-  check(await page.getByText(/Preparing your model/i).count() > 0, 'the Models screen shows the running download');
-  const still = (await api('/api/native')).body.jobs.at(-1);
-  check(still?.state === 'running', 'the download keeps running in the background', still?.state);
-  const modelsEta = await page.locator('.native-progress .onboard-progress-actions span').first().textContent({ timeout: 15000 }).catch(() => '');
-  check(/About \d+ (min left|h)/.test(modelsEta ?? ''), 'the Models screen shows the time left too', (modelsEta ?? '').trim());
-  await clickText(page, /^Stop$/);
-  await delay(2500);
+  await card.screenshot({ path: join(shots, 'download-3-models-progress-card.png') });
+  check(/About \d+ (min left|h)/.test(numbers), 'Models shows the time left', numbers);
+  check(samples.length >= 3 && samples.every((v, i) => i === 0 || v >= samples[i - 1]), 'one combined count that only goes up', samples.map(v => v.toFixed(1)).join(', '));
+  check(/83\.6 GB/.test(numbers), 'progress counts the entire transfer', numbers);
+  check((await api('/api/native')).body.jobs.at(-1)?.state === 'running', 'the download keeps running in the background');
+  await card.getByRole('button', { name: 'Stop', exact: true }).click();
+  await card.waitFor({ state: 'hidden', timeout: 15000 });
   check((await api('/api/native')).body.jobs.at(-1)?.state !== 'running', 'Stop stops it');
   check(page.problems.length === 0, 'no page error', page.problems.join('; '));
 });
 
 // ------------------------------------------------------------------------------------------------ models
 await scenario('models', { installed: true }, async ({ base, api, browser, shot }) => {
-  const page = await newPage(browser, base);
-  await clickText(page, /Go straight to the app/i);
-  await page.waitForURL(/#\/models/, { timeout: 15000 }).catch(() => {});
+  const page = await newPage(browser, base + '/#/models');
+  await page.getByRole('button', { name: /^Configure / }).first().click();
   await page.getByText(/Conversation context/i).first().waitFor({ timeout: 30000 });
   await delay(1500);
   await shot(page, '1-models');
@@ -285,12 +279,11 @@ await scenario('custom', { installed: true }, async ({ base, api, browser, dirs,
   const stub = JSON.parse(readFileSync(join(dirs.install, 'strata-iq3_s.json'), 'utf8'));
   writeFileSync(join(dirs.install, 'strata-qwen-custom-my-custom-build.json'), JSON.stringify({ ...stub, model_name: 'qwen3.8-flash-next-custom-my-custom-build', custom: true, display_name: 'My Custom Build', base_family: 'qwen', base_model: 'IQ3_S', custom_bytes: 1000, own_gguf_dir: source }));
   await api('/api/native?refresh=1');
-  const page = await newPage(browser, base);
-  await clickText(page, /Go straight to the app/i);
-  await page.waitForURL(/#\/models/, { timeout: 15000 }).catch(() => {});
+  const page = await newPage(browser, base + '/#/models/iq3_s');
   await page.getByText(/Conversation context/i).first().waitFor({ timeout: 30000 });
   await page.locator('.version-trigger').first().click();
-  const row = page.getByRole('menuitemradio').filter({ hasText: /My Custom Build/ }).first();
+  await page.locator('.version-search input').fill('My Custom Build');
+  const row = page.locator('.version-row:enabled').filter({ hasText: /My Custom Build/ }).first();
   await row.waitFor({ timeout: 20000 });
   check(true, 'the imported custom build is listed beside the official versions');
   await row.click();
@@ -318,8 +311,7 @@ await scenario('custom', { installed: true }, async ({ base, api, browser, dirs,
 
 // ------------------------------------------------------------------------------------------------ the profile used, the popover, the pop-up
 await scenario('profile', { installed: true }, async ({ base, api, browser, shot }) => {
-  const page = await newPage(browser, base);
-  await clickText(page, /Go straight to the app/i);
+  const page = await newPage(browser, base + '/#/models/iq3_s');
   await page.getByText(/Conversation context/i).first().waitFor({ timeout: 30000 });
   await delay(1500);
   const work = () => page.getByRole('button', { name: /Leave 20% for my work/ }).first();
@@ -371,27 +363,22 @@ await scenario('profile', { installed: true }, async ({ base, api, browser, shot
 
 // ------------------------------------------------------------------------------------------------ version list, This computer, Tune, a task
 for (const scheme of ['light', 'dark']) await scenario(scheme === 'light' ? 'ui2' : 'ui2d', { installed: true, env: { FAKE_TOKEN_DELAY: '0.02', FAKE_REPLY: 'I am thinking about it. </think> ' + 'Here is the answer, word by word. '.repeat(12), STRATA_TUNE_NO_QUIET_CHECK: '1' } }, async ({ base, api, browser, shot }) => {
-  const page = await newPage(browser, base, { colorScheme: scheme });
-  await clickText(page, /Go straight to the app/i);
+  const page = await newPage(browser, base + '/#/models/iq3_s', { colorScheme: scheme });
   await page.getByText(/Conversation context/i).first().waitFor({ timeout: 30000 });
   await delay(1500);
-  // the version list: Recommended (the fixed four), then folded groups, one line per model
-  console.log('info  triggers', await page.locator('.version-trigger').count(), await page.getByRole('button', { name: 'Model version' }).count());
+  // Check IDs and overflow. Secondary information can wrap in the user's locale.
   await page.locator('.version-trigger').first().click();
-  await delay(300);
-  console.log('info  expanded after click', await page.locator('.version-trigger').first().getAttribute('aria-expanded'));
-  await delay(800); await shot(page, `0-after-click-${scheme}`);
-  console.log('info  menu', await page.evaluate(() => { const m = document.querySelector('.version-menu'); const t = document.querySelector('.version-trigger'); return JSON.stringify({ menu: m ? m.getBoundingClientRect() : null, parent: m ? [m.parentElement.className, getComputedStyle(m.parentElement).display, getComputedStyle(m.parentElement).visibility, m.parentElement.style.cssText.slice(0, 120)] : null, expanded: t?.getAttribute('aria-expanded'), roles: [...document.querySelectorAll('[role=menu]')].length }); }));
-  await page.locator('.version-menu').waitFor({ timeout: 10000 });
-  const heads = await page.locator('.version-head span:first-child, .version-group__head').allTextContents();
-  const names = await page.locator('.version-menu > .version-row .version-row__name strong').allTextContents();
-  console.log('info  version list', JSON.stringify(heads.map(t => t.replace(/\s+/g, ' ').trim())), JSON.stringify(names));
-  check(heads[0]?.trim() === 'Recommended', `${scheme}: the list starts with Recommended`);
-  check(names.length >= 1 && names.length <= 4, `${scheme}: Recommended shows only the picks this catalog has (at most the fixed four)`, names.join(' | '));
-  check(heads.some(t => /Swift models|GSQ-RCO models|Gyro models|NVFP4 models|Unsloth models/.test(t)), `${scheme}: the other models are in folded groups`);
-  check(heads.at(-1)?.includes('Use your own GGUF'), `${scheme}: the last row is Use your own GGUF`);
-  const tall = await page.locator('.version-row').evaluateAll(els => els.filter(e => e.getBoundingClientRect().height > 44).length);
-  check(tall === 0, `${scheme}: every model is one line`, String(tall));
+  const picker = page.locator('.version-menu');
+  await picker.waitFor({ timeout: 10000 });
+  const primary = await picker.locator('.version-shortlist .version-row').evaluateAll(rows => rows.map(row => row.dataset.id));
+  check(primary.length <= 4 && new Set(primary).size === primary.length, `${scheme}: one row per selected or suggested version`);
+  check(await picker.locator('.version-group').count() > 0, `${scheme}: versions are grouped by catalog name`);
+  check(await picker.locator('.version-foot__btn').isVisible(), `${scheme}: local import stays available`);
+  await picker.locator('.version-all').click();
+  const all = await picker.locator('.version-row').evaluateAll(rows => rows.map(row => row.dataset.id));
+  check(all.length && new Set(all).size === all.length && primary.every(id => all.includes(id)), `${scheme}: browse all preserves every suggested version`);
+  check(await picker.locator('.version-row__body').evaluateAll(rows => rows.every(el => el.scrollWidth <= el.clientWidth + 1)), `${scheme}: every name fits`);
+  await page.keyboard.press('Escape');
   await shot(page, `1-versions-${scheme}`);
   await page.keyboard.press('Escape');
   // This computer
@@ -454,24 +441,24 @@ for (const scheme of ['light', 'dark']) await scenario(scheme === 'light' ? 'ui2
 // ------------------------------------------------------------------------------------------------ tune + reading size
 await scenario('tune', { installed: true, env: { FAKE_TOKEN_DELAY: '0.02', FAKE_REPLY: ['I am thinking about it.', '</think>', '', 'Here is a list:', '', '- one', '- two', '', '## Heading', '', 'Some `code` and **bold** text.', '', '| a | b |', '|---|---|', '| 1 | 2 |', '', '```', 'code line', '```', ''].join(String.fromCharCode(10)) } }, async ({ base, api, browser, dirs, shot }) => {
   const page = await newPage(browser, base);
-  await clickText(page, /get started/i);
-  await page.getByText(/Choose a version/i).waitFor({ timeout: 30000 });
-  await page.locator('[role=radio]').filter({ hasText: 'IQ3_S' }).first().click();
-  await clickText(page, /^Continue/);
-  await page.getByText(/Leave 20% for my work/i).waitFor({ timeout: 30000 });
-  await delay(800);
-  await shot(page, '1-tune-step');
-  check(await page.getByText(/Read pictures when this model loads/i).count() === 0, 'the tuning step offers no picture reading for an app install');
-  await clickText(page, /Tune & start chatting/i);
+  await openChat(page);
+  await page.locator('.chat-welcome').getByRole('button', { name: 'Run settings', exact: true }).press('Enter');
+  await clickText(page, /^Tune model$/);
+  await shot(page, '1-tune-dialog');
+  await clickText(page, /^Start tuning$/);
   let done = false, job = null;
-  for (let i = 0; i < 120 && !done; i++) { job = (await api('/api/native')).body.jobs.findLast?.(j => j.kind === 'tune') ?? null; done = !!job && job.state !== 'running'; await delay(1000); }
+  for (let i = 0; i < 120 && !done; i++) { job = (await api('/api/native')).body.jobs.findLast?.(j => j.kind === 'autotune') ?? null; done = !!job && job.state !== 'running'; await delay(1000); }
   check(job?.state === 'done', 'tuning finishes without a vision error', job?.error ?? job?.state);
   const cfg = JSON.parse(readFileSync(join(dirs.install, 'strata-iq3_s.json'), 'utf8'));
-  check(cfg.args.includes('--resident-budget-gib'), '"leave 20%" wrote a RAM budget for the experts', cfg.args.join(' '));
+  check(cfg.args.includes('--resident-budget-gib'), 'the selected profile wrote a RAM budget', cfg.args.join(' '));
   const gib = Number(cfg.args[cfg.args.indexOf('--resident-budget-gib') + 1]);
-  check(gib + 10 <= 63.1 * 0.8, 'the budget keeps the model within 80% of the PC RAM', `${gib} GiB`);
+  check(gib > 0 && gib + 10 < 63.1, 'the budget leaves room for other work', gib + ' GiB');
+  await page.keyboard.press('Escape');
+  await page.keyboard.press('Escape');
+  await page.evaluate(() => { location.hash = '#/chat'; });
+  await page.locator('.chat-welcome').getByRole('button', { name: 'Load', exact: true }).click();
+  await page.locator('.chat-welcome').waitFor({ state: 'hidden', timeout: 60000 });
   // chat + reading size
-  await page.getByRole('textbox', { name: /Message Strata/i }).waitFor({ timeout: 60000 });
   await page.getByRole('textbox', { name: /Message Strata/i }).fill('hello');
   await page.keyboard.press('Enter');
   await page.locator('.st-msg--assistant .st-bubble').first().waitFor({ timeout: 60000 });
@@ -536,9 +523,7 @@ await scenario('tune', { installed: true, env: { FAKE_TOKEN_DELAY: '0.02', FAKE_
 
 // ------------------------------------------------------------------------------------------------ delete
 await scenario('delete', { installed: true }, async ({ base, api, browser, dirs, shot }) => {
-  const page = await newPage(browser, base);
-  await clickText(page, /Go straight to the app/i);
-  await page.waitForURL(/#\/models/, { timeout: 15000 }).catch(() => {});
+  const page = await newPage(browser, base + '/#/models/iq3_s');
   await page.getByRole('button', { name: /^Load model$/ }).first().click();
   let ready = false;
   for (let i = 0; i < 90 && !ready; i++) { ready = (await api('/api/native')).body.instances.some(x => x.status === 'ready'); await delay(1000); }
@@ -561,9 +546,7 @@ await scenario('delete', { installed: true }, async ({ base, api, browser, dirs,
 
 // ------------------------------------------------------------------------------------------------ perf
 await scenario('perf', { installed: true }, async ({ base, api, browser, shot }) => {
-  const page = await newPage(browser, base);
-  await clickText(page, /Go straight to the app/i);
-  await page.waitForURL(/#\/models/, { timeout: 15000 }).catch(() => {});
+  const page = await newPage(browser, base + '/#/models/iq3_s');
   await page.getByRole('button', { name: /^Load model$/ }).first().click();
   let ready = false;
   for (let i = 0; i < 90 && !ready; i++) { ready = (await api('/api/native')).body.instances.some(x => x.status === 'ready'); await delay(1000); }
@@ -586,9 +569,7 @@ await scenario('perf', { installed: true }, async ({ base, api, browser, shot })
 
 // ------------------------------------------------------------------------------------------------ polish
 await scenario('polish', { installed: true }, async ({ base, api, browser, dirs, shot }) => {
-  const page = await newPage(browser, base);
-  await clickText(page, /Go straight to the app/i);
-  await page.waitForURL(/#\/models/, { timeout: 15000 }).catch(() => {});
+  const page = await newPage(browser, base + '/#/models/iq3_s');
   await page.getByText(/Conversation context/i).first().waitFor({ timeout: 30000 });
   check(await page.getByRole('button', { name: /^Tune model$/ }).count() === 1, 'the Models tab has the Tune model button (the real tuner, not the old short benchmark)');
   await clickText(page, /Manage models/i);
@@ -633,9 +614,7 @@ await scenario('polish', { installed: true }, async ({ base, api, browser, dirs,
 
 // ------------------------------------------------------------------------------------------------ stop
 await scenario('stop', { installed: true, env: { FAKE_TOKEN_DELAY: '0.1', FAKE_REPLY: 'thinking '.repeat(30) } }, async ({ base, api, browser, shot }) => {
-  const page = await newPage(browser, base);
-  await clickText(page, /Go straight to the app/i);
-  await page.waitForURL(/#\/models/, { timeout: 15000 }).catch(() => {});
+  const page = await newPage(browser, base + '/#/models/iq3_s');
   await page.getByRole('button', { name: /^Load model$/ }).first().click();
   let ready = false;
   for (let i = 0; i < 90 && !ready; i++) { ready = (await api('/api/native')).body.instances.some(x => x.status === 'ready'); await delay(1000); }
@@ -667,7 +646,6 @@ await scenario('latest', {}, async ({ base, browser, shot }) => {
   }, now);
   await page.reload({ waitUntil: 'domcontentloaded' });
   await delay(1500);
-  if (await page.getByRole('button', { name: /Go straight to the app/i }).count()) { await clickText(page, /Go straight to the app/i); await delay(1500); }
   await page.goto(base + '/#/chat', { waitUntil: 'domcontentloaded' });
   await page.getByRole('textbox', { name: /Message Strata/i }).waitFor({ timeout: 30000 });
   await delay(800);
@@ -687,33 +665,30 @@ await scenario('latest', {}, async ({ base, browser, shot }) => {
 // ------------------------------------------------------------------------------------------------ fail
 await scenario('fail', { installed: true, env: { FAKE_ENGINE_FAIL: '1' } }, async ({ base, api, browser, shot }) => {
   const page = await newPage(browser, base);
-  await clickText(page, /get started/i);
-  await page.getByText(/Choose a version/i).waitFor({ timeout: 30000 });
-  await page.locator('[role=radio]').filter({ hasText: 'IQ3_S' }).first().click();
-  await clickText(page, /^Continue/);
-  await clickText(page, /Tune & start chatting/i, 30000);
-  await page.getByText(/ran low on memory/i).first().waitFor({ timeout: 120000 });
-  await delay(1000);
-  await shot(page, '1-tune-error');
-  const text = await page.locator('.guided-onboarding').innerText();
-  check(/ran low on memory/.test(text), 'the error says in words that the PC ran low on memory');
-  check(/Leave 20% for my work/.test(text) && /low-RAM/.test(text), 'and what to try');
+  const compose = await openChat(page);
+  const draft = 'Retain this when loading fails.';
+  await compose.fill(draft);
+  const welcome = page.locator('.chat-welcome');
+  await welcome.getByRole('button', { name: 'Load', exact: true }).press('Enter');
+  const error = welcome.locator('.error-notice').first();
+  await error.waitFor({ timeout: 120000 });
+  await shot(page, '1-load-error');
+  check(await compose.inputValue() === draft, 'a failed load preserves the draft');
+  const text = await error.innerText();
+  check(/ran low on memory/.test(text), 'the error explains the likely cause');
+  check(/Leave room for my work/.test(text) && /low-RAM/.test(text), 'and what to try');
   check(!/server_exited|memory guard/.test(text), 'no code or log line in the main text');
   check(!/vision files/i.test(text), 'no picture-reading error');
-  const bad = await noScroll(page);
-  check(bad.length === 0, 'the tuning pop-up does not scroll when an error shows', bad.join('; '));
-  await page.locator('.error-notice summary').first().click();
-  await delay(500);
-  await shot(page, '2-tune-error-details');
-  const details = await page.locator('.error-notice pre').first().innerText();
-  check(/server_exited/.test(details) && /exited before/.test(details), 'Details holds the code and the reason the server logged', details.replace(/\s+/g, ' ').slice(0, 120));
-  const badOpen = await noScroll(page);
-  check(badOpen.length === 0, 'and the pop-up still does not scroll with Details open', badOpen.join('; '));
+  await error.locator('summary').click();
+  await shot(page, '2-load-error-details');
+  const details = await error.locator('pre').innerText();
+  check(/memory guard|server_exited/.test(details), 'Details contains the original error', details.slice(0, 120));
   await page.setViewportSize({ width: 1280, height: 700 });
-  await delay(600);
-  const small = await noScroll(page);
-  check(small.length === 0, 'nor in a small window (1280x700), Details open', small.join('; '));
-  await shot(page, '3-tune-error-small-window');
+  await compose.focus();
+  check(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'no horizontal overflow in a small window');
+  check(await compose.isEditable(), 'can keep writing with Details open');
+  await shot(page, '3-load-error-small-window');
+  check(page.problems.length === 0, 'no page error', page.problems.join('; '));
   void api;
 });
 

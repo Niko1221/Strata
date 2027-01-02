@@ -79,14 +79,16 @@ class MetadataAndReleaseGate(unittest.TestCase):
         self.assertEqual(F.GSQRCO_REVISION, "e91443894077fb5c48c426c242fe05e277bf9137")
         data = json.loads(F.SOURCES_FILE.read_text(encoding="utf-8"))
         self.assertIs(data["gsqrco_released"], True)
-        self.assertEqual(len(data["gsqrco_sources"]), 2)
+        self.assertEqual(len(data["gsqrco_sources"]), 3)
         self.assertIn("ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF/resolve/e91443894077fb5c48c426c242fe05e277bf9137", data["gsqrco_sources"][0]["base"])
         self.assertIn("ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF/resolve/main", data["gsqrco_sources"][1]["base"])
+        self.assertIn("modelscope.cn/models/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF/resolve/master", data["gsqrco_sources"][2]["base"])
         self.assertTrue(F.gsqrco_released())
         srcs = F.gsqrco_sources(env={})
-        self.assertEqual(len(srcs), 2)
+        self.assertEqual(len(srcs), 3)
         self.assertEqual(srcs[0]["site"], "huggingface.co")
         self.assertEqual(srcs[1]["site"], "huggingface.co")
+        self.assertEqual(srcs[2]["site"], "modelscope.cn")
         self.assertTrue(F.gsqrco_shown(env={}))
         self.assertEqual(F.offered_builds(env={}), F.ALL_BUILDS)
         for gsq_b in F.GSQRCO_BUILDS:
@@ -167,7 +169,7 @@ class FitAndNcxFlags(unittest.TestCase):
         self.assertEqual(a[a.index("--ctx") + 1], str(F.DEFAULT_CONTEXT))
         self.assertEqual(a[a.index("--dmtp5") + 1], "/m/D.strata")
         self.assertEqual(a[a.index("--vision") + 1], "/m/V.strata")
-        self.assertEqual(a[a.index("--vision-mode") + 1], "cpu")
+        self.assertEqual(a[a.index("--vision-mode") + 1], "gpu")
         for pr_only in ("--gpus", "--gpu-ids", "--promote", "--mtp", "--mtp-depth", "--mmproj", "--kv", "--elastic"):
             self.assertNotIn(pr_only, a)
 
@@ -189,15 +191,15 @@ class FitAndNcxFlags(unittest.TestCase):
         self.assertNotIn("--promote", cfg["args"])
 
     def test_gsqrco_vision_device_policy_and_overrides(self):
-        # <=32 GB discrete -> cpu (0 VRAM, prevents pool-mode GPU vision activation OOM); >=40 GB workstation & UMA -> gpu
-        for gb, want in ((8, "cpu"), (12, "cpu"), (16, "cpu"), (20, "cpu"), (24, "cpu"), (32, "cpu"), (39.6, "gpu"), (40, "gpu"), (48, "gpu"), (96, "gpu")):
+        # v0.2.47 ALL-GPU Dynamic Elastic Vision: all discrete GPUs + UMA default to gpu (0.00 GiB idle VRAM)
+        for gb in (8, 12, 16, 20, 22, 23.6, 24, 32, 40, 48, 96):
             for b in F.GSQRCO_BUILDS:
-                self.assertEqual(N.vision_device(None, gb, False, env={}, build=b), want, (b, gb))
-                self.assertEqual(N.plan(b, [gb], 64.0)["vision_device"], want, (b, gb))
+                self.assertEqual(N.vision_device(None, gb, False, env={}, build=b), "gpu", (b, gb))
+                self.assertEqual(N.plan(b, [gb], 64.0)["vision_device"], "gpu", (b, gb))
         self.assertEqual(N.plan("GSQ-RCO-IQ2_S", [], 128.0, unified=True)["vision_device"], "gpu")
         # User override always wins
-        self.assertEqual(N.plan("GSQ-RCO-IQ2_S", [16], 64.0, vision_device_choice="gpu")["vision_device"], "gpu")
-        self.assertEqual(N.plan("GSQ-RCO-IQ2_S", [32], 64.0, vision_device_choice="gpu")["vision_device"], "gpu")
+        self.assertEqual(N.plan("GSQ-RCO-IQ2_S", [16], 64.0, vision_device_choice="cpu")["vision_device"], "cpu")
+        self.assertEqual(N.plan("GSQ-RCO-IQ2_S", [32], 64.0, vision_device_choice="cpu")["vision_device"], "cpu")
         self.assertEqual(N.plan("GSQ-RCO-IQ2_S", [48], 64.0, vision_device_choice="cpu")["vision_device"], "cpu")
 
     def test_gsq_compact_trunk_and_32gb_residency(self):
@@ -243,12 +245,12 @@ class FitAndNcxFlags(unittest.TestCase):
         self.assertTrue(N.default_drafting("GSQ-RCO-IQ3_S", [STRIX_HALO], 128.0, backend="hip", unified=True))
         self.assertEqual(N.recommend_gsqrco([48.0], 64.0), "GSQ-RCO-IQ3_S")
         self.assertEqual(N.recommend_gsqrco([24.0], 32.0), "GSQ-RCO-IQ3_S")             # compact trunk lets IQ3_S fit 24G VRAM + 32G RAM cleanly
-        self.assertEqual(N.recommend_gsqrco([16.0], 32.0), "GSQ-RCO-IQ2_S")             # 16G VRAM + 32G RAM fits IQ2_S cleanly
-        self.assertEqual(N.recommend_gsqrco([12.0], 32.0), "GSQ-RCO-IQ2_XS")            # 12G VRAM + 32G RAM fits IQ2_XS cleanly
+        self.assertEqual(N.recommend_gsqrco([16.0], 32.0), "GSQ-RCO-IQ3_XXS")           # 16G VRAM + 32G RAM with ALL-GPU elastic vision fits IQ3_XXS cleanly
+        self.assertEqual(N.recommend_gsqrco([12.0], 32.0), "GSQ-RCO-IQ2_S")             # 12G VRAM + 32G RAM with ALL-GPU elastic vision fits IQ2_S cleanly
         self.assertEqual(N.recommend_gsqrco([8.0], 32.0), "GSQ-RCO-IQ2_XXS")            # 8G VRAM + 32G RAM picks smallest IQ2_XXS cleanly
         self.assertEqual(N.recommend([24.0], 32.0), "Compact")                          # default behavior unchanged
         self.assertEqual(N.recommend([24.0], 32.0, include_gsqrco=True), "GSQ-RCO-IQ3_S")
-        self.assertEqual(N.recommend([12.0], 32.0, include_gsqrco=True), "GSQ-RCO-IQ2_XS")
+        self.assertEqual(N.recommend([12.0], 32.0, include_gsqrco=True), "GSQ-RCO-IQ2_S")
 
 
 class ServeLayer(unittest.TestCase):
@@ -276,7 +278,7 @@ class ServeLayer(unittest.TestCase):
         self.assertEqual(got[got.index("--vision") + 1], cfg["nemochonk_vision"])
         self.assertEqual(got[got.index("--vision-mode") + 1], "gpu")
         self.assertEqual(float(got[got.index("--ram-gib") + 1]), 27.86)     # capped at GSQ-RCO-IQ2_S's 27.86 GiB MoE
-        self.assertEqual(got[got.index("--vram-gib") + 1], "29.15")         # 31.4 - 0.35 (DMTP-5) - 1.9 (GPU vision)
+        self.assertEqual(got[got.index("--vram-gib") + 1], "31.05")         # 31.4 - 0.35 (Fast Partial-MTP); 0.00 GiB idle elastic Vision holdback
 
         # On tight RAM, GSQ-RCO's 1.50 GiB RAM embeddings are reserved out of --ram-gib
         with mock.patch.object(K, "_ram_now", return_value=(32.0, 28.0)), \

@@ -7,11 +7,73 @@
 export const PHASE_TEXT = {
   feed: 'Looking for updates…',
   download: 'Downloading…',
-  verify: 'Checking the download…',
-  test: 'Making sure it works…',
+  verify: 'Verifying download…',
+  extract: 'Extracting files…',
+  unpack: 'Extracting files…',
+  install: 'Installing engine files…',
+  place: 'Installing engine files…',
+  move: 'Installing engine files…',
+  test: 'Testing new engine…',
+  'test-start': 'Testing new engine…',
+  probe: 'Making sure it works…',
   switch: 'Finishing up…',
   done: 'Done.',
 };
+
+const TEST_STAGE_LABEL = {
+  loading: 'loading',
+  ready_file_not_matched: 'waiting for ready',
+  verifying_generation: 'verifying reply',
+  passed: 'passed',
+};
+
+/** Resolve an integer 0..100 percent from an updater event (`percent`, or derived from `done`/`total`). */
+export function resolveUpdatePercent(event) {
+  if (!event || typeof event !== 'object') return null;
+  if (typeof event.percent === 'number' && Number.isFinite(event.percent)) {
+    return Math.max(0, Math.min(100, Math.round(event.percent)));
+  }
+  if (typeof event.done === 'number' && typeof event.total === 'number' && Number.isFinite(event.done) && Number.isFinite(event.total) && event.total > 0) {
+    return Math.max(0, Math.min(100, Math.round((event.done / event.total) * 100)));
+  }
+  return null;
+}
+
+/** Format a live post-download or update phase label, keeping stage progress moving instead of freezing at 99-100% (#12397). */
+export function formatUpdatePhase(phase, event = null) {
+  const key = typeof phase === 'string' ? phase.trim().toLowerCase() : '';
+  const base = PHASE_TEXT[key];
+  const rawMsg = typeof event?.message === 'string' ? event.message.trim() : '';
+  if (!base) return rawMsg;
+  const model = typeof event?.model === 'string' ? event.model.trim() : '';
+  const pct = resolveUpdatePercent(event);
+  const stage = typeof event?.stage === 'string' ? event.stage.trim().toLowerCase() : '';
+  const elapsedS = typeof event?.elapsed_s === 'number' && Number.isFinite(event.elapsed_s) && event.elapsed_s > 0
+    ? Math.round(event.elapsed_s)
+    : null;
+  if (key === 'test' || key === 'test-start' || key === 'probe') {
+    if (stage === 'passed' && !model) return 'New engine test passed.';
+    const stageWord = TEST_STAGE_LABEL[stage] ?? '';
+    const detail = [
+      stageWord,
+      elapsedS !== null ? `${elapsedS} s` : '',
+      !stageWord && pct !== null && pct > 0 && pct < 100 ? `${pct}%` : '',
+    ].filter(Boolean).join(', ');
+    if (model) {
+      return detail ? `Testing new engine with ${model} (${detail})…` : `Testing new engine with ${model}…`;
+    }
+    return detail ? `Testing new engine (${detail})…` : base;
+  }
+  if ((key === 'install' || key === 'place' || key === 'move') && /file lock/i.test(rawMsg)) {
+    const waitDetail = elapsedS !== null ? `waiting for file lock, ${elapsedS} s` : 'waiting for file lock';
+    return `Installing engine files (${waitDetail})…`;
+  }
+  if (key !== 'download' && key !== 'done') {
+    if (pct !== null) return `${base.replace(/…$/, '')} (${pct}%)…`;
+    if (elapsedS !== null) return `${base.replace(/…$/, '')} (${elapsedS} s)…`;
+  }
+  return base;
+}
 
 /** The job line while an update waits for Control's update lock (another update or the app's own check holds it). Wording awaits the owner (lane APP-LIN item 4). */
 export const UPDATE_WAITING_FOR_LOCK = 'Waiting for the update check to finish…';
@@ -22,6 +84,24 @@ export const APP_UPDATER_NOT_READY = 'The app updater is not ready yet. Try agai
 export const APP_CHECK_FAILED = "Strata couldn't check for a new version of the app itself. Try again later.";
 /** A Control update was installed. The host keeps running the Control it started with until it starts again (it only switches without a restart on the first-run card), so say how to get the new one. */
 export const CONTROL_UPDATED = 'Strata is updated. The new version is used the next time Strata starts: quit Strata completely (also from the tray icon, if it runs there), then open it again.';
+/** Control was updated, but an engine update is still downloading in this combined update job. */
+export const CONTROL_UPDATED_DOWNLOADING_ENGINE = 'Control updated · downloading engine…';
+/** Control was updated, while an engine update is still waiting separately and has not finished yet (#12098). */
+export const CONTROL_UPDATED_ENGINE_PENDING = 'Control updated. Engine update is still pending — install it in Models → Engines to finish.';
+/** Both Control and the engine finished updating together. */
+export const CONTROL_AND_ENGINE_UPDATED = 'Strata and the engine are updated and ready.';
+
+/** Build a truthful error message when Control succeeded in a two-step update and the engine step failed (#12098). */
+export function partialEngineUpdateError(error) {
+  const plain = plainUpdateError(error, 'engine');
+  const message = `Control was updated, but the engine update didn't finish: ${plain.headline} Press Update engine in Settings to retry just the engine.`;
+  return Object.assign(new Error(message), {
+    details: plain.details,
+    code: error?.code ?? 'engine_update_failed',
+    controlUpdated: true,
+    failedComponent: 'engine',
+  });
+}
 
 /** True when the failure looks like a computer with no internet (no DNS, no route, refused), not a slow or broken server. */
 export function looksOffline(error) {

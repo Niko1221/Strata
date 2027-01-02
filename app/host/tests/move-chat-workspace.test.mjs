@@ -46,7 +46,7 @@ test('a working chat, an unknown chat or destination, and the workspace it is al
 });
 
 /** English texts that are the same word in French (a number and its unit): the check that every key is translated lets them through there. */
-const SAME_IN_FRENCH = new Set(['30 minutes', 'code']);   // the French word for a code block's label is the same
+const SAME_IN_FRENCH = new Set(['15 minutes', '30 minutes', 'code']);   // the French word for a code block's label is the same
 test('the Actions menu offers the move with the approved words, in all nine languages', async () => {
   const sidebar = await readFile(new URL('../src/app/Sidebar.tsx', import.meta.url), 'utf8');
   const en = JSON.parse(await readFile(new URL('../src/locales/guic-en.json', import.meta.url), 'utf8'));
@@ -59,6 +59,10 @@ test('the Actions menu offers the move with the approved words, in all nine lang
   assert.match(sidebar, /moveSession\(moveId, moveTo\)/);
   for (const lang of ['zh', 'ja', 'de', 'es', 'ru', 'pt', 'ko', 'fr']) {
     const cat = JSON.parse(await readFile(new URL(`../src/locales/guic-${lang}.json`, import.meta.url), 'utf8'));
-    for (const key of Object.keys(en)) assert.ok(cat[key] && (cat[key] !== en[key] || key === 'guic03' || SAME_IN_FRENCH.has(en[key]) && lang === 'fr'), `${lang} ${key}`);
+    for (const key of Object.keys(en)) {
+      // A separator between two substitutions contains no words to translate.
+      if (en[key] === '{0} · {1}') assert.equal(cat[key], en[key], `${lang} ${key}`);
+      else assert.ok(cat[key] && (cat[key] !== en[key] || key === 'guic03' || SAME_IN_FRENCH.has(en[key]) && lang === 'fr'), `${lang} ${key}`);
+    }
   }
 });

@@ -314,7 +314,7 @@ struct Mtp::Impl {
                 if (tensor.type != 0 && tensor.type != 30 && tensor.type != 8)
                     throw std::runtime_error("hy4-flash MTP expects Q8_0/BF16/F32 draft weights: " + tensor.name);
                 const auto* t = source.info(tensor.name);
-                const std::size_t bytes = tensor_payload_bytes(*t);
+                const std::size_t bytes = hy4_tensor_payload_bytes(*t);
                 const auto name = tensor.name.substr(prefix.size());
                 auto& buffer = weights[name];
                 types[name] = tensor.type;
@@ -394,7 +394,8 @@ struct Mtp::Impl {
             return;
         }
         const char* workers = std::getenv("STRATA_HY4_FLASH_CPU_WORKERS");
-        c->pool = std::make_unique<CpuExperts>(workers ? std::atoi(workers) : 8);
+        const int parsed_w = workers ? std::atoi(workers) : 0;
+        c->pool = std::make_unique<CpuExperts>(parsed_w > 0 ? parsed_w : 8);
         check(cudaHostAlloc((void**)&c->host, sizeof(DraftMailbox), strata::hy4_flash::own::host_alloc_flags(cudaHostAllocMapped)));
         new (c->host) DraftMailbox{};
         check(cudaHostGetDevicePointer((void**)&c->device.mailbox, c->host, 0));

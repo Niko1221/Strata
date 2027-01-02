@@ -16,13 +16,30 @@ import { homedir, userInfo } from 'node:os';
 import { win32, posix } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { documentsFolder } from './model-directory-default.mjs';
-import { utf8Script } from './powershell-utf8.mjs';
 
-/** Windows: the Roaming and Local AppData folders as the SYSTEM names them. A folder redirected to another drive (a corporate Known Folder redirect, #7768) is not under <home>\AppData, and it is the account's own, not a sandbox's. */
-export function windowsKnownFolders() {
-  const out = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', utf8Script("[Environment]::GetFolderPath('ApplicationData'); [Environment]::GetFolderPath('LocalApplicationData')")], { encoding: 'utf8', timeout: 5000, windowsHide: true });
-  const [appData, localAppData] = out.split(/\r?\n/).map(s => s.trim());
-  return { appData: win32.isAbsolute(appData ?? '') ? appData : null, localAppData: win32.isAbsolute(localAppData ?? '') ? localAppData : null };
+function readShellFolderFromReg(valueName, env = process.env) {
+  try {
+    const out = execFileSync('reg.exe', ['query', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders', '/v', valueName], { encoding: 'utf8', timeout: 3000, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
+    const re = new RegExp(`^\\s*${valueName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s+REG_(?:EXPAND_)?SZ\\s+(.+?)\\s*$`, 'mi');
+    const raw = re.exec(out)?.[1];
+    if (!raw) return null;
+    const realHome = (() => { try { return userInfo().homedir; } catch { return env.USERPROFILE || ''; } })();
+    const expanded = raw.replace(/%([^%]+)%/g, (all, name) => {
+      const up = name.toUpperCase();
+      if (up === 'USERPROFILE' && realHome) return realHome;
+      return env[name] ?? env[up] ?? all;
+    });
+    return !expanded.includes('%') && win32.isAbsolute(expanded) ? expanded : null;
+  } catch { return null; }
+}
+
+/** Windows: the Roaming and Local AppData folders as the SYSTEM names them (Tauri SHGetKnownFolderPath env hints or reg.exe, zero PowerShell). */
+export function windowsKnownFolders(env = process.env) {
+  const fromAppData = String(env?.STRATA_KNOWN_APPDATA ?? '').trim();
+  const fromLocal = String(env?.STRATA_KNOWN_LOCALAPPDATA ?? '').trim();
+  const appData = win32.isAbsolute(fromAppData) ? fromAppData : readShellFolderFromReg('AppData', env);
+  const localAppData = win32.isAbsolute(fromLocal) ? fromLocal : readShellFolderFromReg('Local AppData', env);
+  return { appData: appData || null, localAppData: localAppData || null };
 }
 
 const TRUE = new Set(['1', 'true', 'yes', 'on']);

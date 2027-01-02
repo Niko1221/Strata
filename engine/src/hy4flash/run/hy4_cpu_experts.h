@@ -38,7 +38,7 @@ struct CpuExpertStats {
 struct CpuExpertView {                // one resident expert body (arena, 4 KiB aligned)
     const uint8_t* body = nullptr;    // null when not resident
     uint32_t dn_off = 0;              // byte offset of the down weights inside the body
-    int gu_code = 0, dn_code = 0;     // SkCode values (2..6, 8)
+    int gu_code = 0, up_code = 0, dn_code = 0;     // SkCode values (2..6, 8) or GGUF format codes
     uint32_t body_bytes = 0;
 };
 

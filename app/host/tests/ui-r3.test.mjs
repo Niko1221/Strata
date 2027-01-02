@@ -17,7 +17,8 @@ test('1: the Models page carries no DFlash2 paragraph, no per-card line and no p
   assert.ok(!/MTP is the default\. DFlash2/.test(models), 'the DFlash2 paragraph is gone');
   assert.ok(!/dflash2Support/.test(models), 'the per-card line is gone');
   assert.ok(!/engine installed here does not include the picture reader/.test(models), 'the picture-reader sentence is gone');
-  assert.match(models, /<Select ariaLabel=\{tr\("Drafting"\)\}/, 'the dropdown stays');
+  assert.match(models, /<DrafterPicker\b/);
+  assert.match(read('src/components/DrafterPicker.tsx'), /<Select ariaLabel=\{tr\('Drafting'\)\}/, 'the dropdown stays');
 });
 
 test('2: pictures are on by default; a missing reader says nothing wordy and saves nothing', () => {
@@ -37,14 +38,14 @@ test('2: pictures are on by default; a missing reader says nothing wordy and sav
   assert.match(readFileSync(new URL('../src/lib/pictures-choice.ts', import.meta.url), 'utf8'), /installed\.visionEnabled === false && \(installed\.visionPrepared !== false \|\| installed\.visionChosen === true\)\) return 'no'/);   // since 0.2.14 an off with the marker (ui_vision_chosen) holds too: tests/pictures-hold.test.mjs
 });
 
-test('6: the conversation context opens at 128K for every configuration, or the model largest size when that is smaller; a warning, never a refusal', async () => {
-  const { defaultContext, openingContext, contextIsTight, DEFAULT_CONTEXT } = await lib('src/lib/default-context.ts');
+test('6: a new configuration opens at 128K, or the model largest size when that is smaller; a warning, never a refusal', async () => {
+  const { defaultContext, openingContext, versionContext, contextIsTight, DEFAULT_CONTEXT } = await lib('src/lib/default-context.ts');
   assert.equal(DEFAULT_CONTEXT, 131072);
   assert.equal(defaultContext([8192, 32768, 65536, 131072, 262144]), 131072);
   assert.equal(defaultContext([8192, 32768, 65536]), 65536, 'a model whose largest size is under 128K opens at its largest');
   assert.equal(defaultContext([8192, 32768, 65536, 131072, 262144, 524288, 1048576]), 131072);
   assert.equal(defaultContext(undefined), 131072);
-  assert.equal(openingContext(32768, [8192, 32768, 131072]), 131072, 'a saved 32K is the old default, not a choice');
+  assert.equal(openingContext(32768, [8192, 32768, 131072]), 32768, 'loading old files preserves the prepared window');
   assert.equal(openingContext(65536, [8192, 32768, 65536, 131072]), 65536, 'a size that was chosen is kept');
   assert.equal(openingContext(undefined, [8192, 131072]), 131072);
   // What it costs: the conversation memory of 128K is 1.9 GB (int8) against 0.5 GB at 32K, so it is tight on cards of about 8 GB and below.
@@ -58,14 +59,17 @@ test('6: the conversation context opens at 128K for every configuration, or the 
   // The page opens with the default, ignores the engine recommended context, warns inline and never lowers by itself.
   assert.match(models, /useKept\('models\.context', DEFAULT_CONTEXT\)/);
   assert.ok(!/rec\.context/.test(models), 'the engine recommendation is not what the page opens with');
-  assert.match(models, /setContext\(defaultContext\(native\.catalog\.contexts\)\)/, 'from the catalog list');
+  assert.equal(versionContext({}, [32768, 65536, 131072]), 131072);
+  assert.equal(versionContext({}, [32768, 65536]), 65536);
+  assert.match(models, /setContext\(versionContext\(selectedSize, contextList\)\)/, 'a new build uses its catalog choices');
+  assert.doesNotMatch(models, /setContext\(defaultContext\(native\.catalog\.contexts\)\)/, 'never overwrite the saved context when the family initializes');
   assert.match(models, /contextIsTight\(fitHardware\.vram_gb, context, kv, selectedSize\?\.context_fit\) \? <p className="small muted native-spill-note"><Icon name="warning"/);
   assert.ok(!/setContext\([^)]*contextIsTight/.test(models), 'the warning never changes the context');
-  assert.match(models, /cache=\{\{ context, kv, drafter: fitDrafter \}\}/, 'the version list follows the chosen context, as the card does');
-  const guided = read('src/components/GuidedSetup.tsx');
-  assert.match(guided, /const context = pickedContext \?\? defaultContext\(contextList\)/, 'first-run opens at 128K on every card too');
-  assert.ok(!/OLD_DEFAULT_CONTEXT|contextIsTight\(topCardGb, DEFAULT_CONTEXT/.test(guided), 'no fallback to 32K on a tight card');
-  assert.match(guided, /contextIsTight\(topCardGb, context, 'int8', version\?\.context_fit\) \? <p className="small muted native-spill-note">/, 'the same inline warning, nothing lowered');
+  assert.match(models, /cache=\{\{ context, kv: q4Kv, drafter: fitDrafter, ple:\s*q4Ple, pleModel:\s*selectedSize\.id \}\}/, 'the version list follows the chosen context and the selected build’s word table');
+  assert.match(read('src/lib/discover-actions.ts'), /versionContext\(current, contexts\)/, 'the current catalog row governs the verified context');
+  assert.equal(versionContext({}, [32768, 131072, 262144]), 131072);
+  assert.equal(versionContext({inkling:{context:65536}}, [32768, 131072]), 32768, 'only a supported family window is selected');
+  assert.equal(versionContext({hy4:{context:262144}}, [32768, 131072, 262144]), 131072, 'never automatically increase the default');
 });
 
 test('7 and 8: Model files has no explanatory sentence and holds "Other local models..." beside Storage settings', () => {
@@ -86,21 +90,22 @@ test('12: with no subagents the dropdown is one row, "No subagents recorded" and
 
 test('14: the Board and Schedule help lines sit in the Tasks header info popovers after the title, not inline in the body', () => {
   const tasks = read('src/screens/Tasks.tsx'), board = read('src/components/TaskBoard.tsx');
-  assert.match(tasks, /titleDetail=\{currentTask \? undefined : view === 'board' \? <TasksInfoPopover label=\{tr\("How the board works"\)\} text=\{tr\('Cards move on their own as things happen\./);
-  assert.match(tasks, /Runs while Strata\u2019s host is open\. Runs saved instructions using the loaded model\./);
-  assert.match(tasks, /<TasksInfoPopover label=\{tr\("How scheduled tasks work"\)\} text=\{scheduleInfoText\}\/>/);
+  assert.match(tasks, /titleDetail=\{\s+view === 'board' \? \(\s*<TasksInfoPopover\s+label=\{tr\('How the board works'\)\}/);
+  assert.match(tasks, /Dismissing a result keeps the task in Schedule/);
+  assert.match(tasks, /Runs while Strata’s host is open\. Runs saved instructions using the loaded model\./);
+  assert.match(tasks, /<TasksInfoPopover label=\{tr\('How scheduled tasks work'\)\} text=\{scheduleInfoText\}/);
   assert.ok(!/board-note|task-runtime/.test(tasks + board + read('src/styles/board.css') + read('src/styles/app.css')), 'not repeated in the body');
 });
 
 test('13: Load model has no pop-up: the size and the warnings are in the page, a disk that is too small stops it there', () => {
   assert.ok(!/<Dialog open=\{!!plan\}/.test(models), 'the download and prepare dialog is gone');
   assert.ok(!/Download and prepare|Apply settings and load|Apply & load/.test(models), 'none of its words are left');
-  // The press is the yes: the plan is read (Control checks the free disk), a short disk is said inline and nothing starts, otherwise the install starts at once.
+  // The press is the yes: the plan is read (Control checks the free disk), a short disk is said inline and nothing starts, otherwise the reviewed plan needs explicit confirmation.
   const load = models.slice(models.indexOf('async function load()'), models.indexOf('/* Unload / Use in chat'));
-  assert.match(load, /api\.post<Record<string, any>>\('\/api\/native\/plan', prepareValues\)/);
-  assert.match(load, /if \(planned\?\.plan\?\.disk_short\) \{\s*setPlan\(planned\);\s*return;\s*\}/, 'safety: not enough disk, nothing starts');
-  assert.match(load, /kind: 'install', args: prepareValues/, 'otherwise it starts at once');
-  assert.match(models, /\{tr\(plan\?\.plan\?\.disk_short \? <ErrorNotice message=\{plan\.plan\.disk_short\}\/> : null\)\}/, 'the disk message is in the page');
+  assert.match(load, /api\.post<DownloadPlan>\('\/api\/native\/plan', \{ \.\.\.prepareValues, reviewDownload: true \}\)/);
+  assert.match(load, /if \(planned\.plan\.disk_short\) \{\s*setPlan\(planned\);\s*return;\s*\}/, 'safety: not enough disk, nothing starts');
+  assert.match(load, /(?:kind: 'install', args: \{ \.\.\.prepareValues, \.\.\.preflight,\s*reviewDownload: true, reviewKey: planned\.review\?\.key, loadAfter: reviewed\.loadAfter \}|const installArgs = \{ \.\.\.prepareValues, \.\.\.preflight,\s*reviewDownload: true, reviewKey: planned\.review\?\.key, loadAfter: reviewed\.loadAfter \};[\s\S]*kind: 'install', args: installArgs)/, 'installation carries the preflight approvals and the reviewed plan key');
+  assert.match(models, /\{tr\(plan\?\.plan\?\.disk_short \? <ModelActionError message=\{plan\.plan\.disk_short\} action=\{tr\('Storage settings'\)\} onRetry=\{storage\}\/> : null\)\}/, 'the disk message is in the page');
   // 0.2.33 (QA 0232): a Qwen4 build's drafterGb is the DFlash2 drafter's, so its hint shows only when DFlash2 is the choice (it read "Choosing MTP downloads its drafter: about 0.79 GB")
   assert.match(models, /\{tr\(\(!isQ4Selected \|\| \(q4Dflash2Ready && lingMtp === 'dflash2'\)\) && active && drafterGb \?/);
   assert.match(models, /active && drafterGb \? <p className="small muted native-spill-note"><Icon name="info" size=\{16\}\/>\{tr\(nowDrafter === 'mtp'(?: && !\(isQ4Selected && lingMtp === 'dflash2'\))? \? \(splitCards && drafting === 'auto' \? "Auto uses the all-cards split engine with the MTP draft layer: about \{0\} GB to download, once\." : "Choosing MTP downloads its drafter: about \{0\} GB, once\."\) : "Choosing DFlash2 downloads its drafter/, 'the extra download is said in the page while it runs');
@@ -110,16 +115,20 @@ test('13: Load model has no pop-up: the size and the warnings are in the page, a
   assert.ok(!/fitState === 'no'|Doesn't fit/.test(models), "no Doesn't fit under the version list any more");
 });
 
-test('9: a chat that is working shows it on its sidebar row, and the model chip says which chat when it is elsewhere', () => {
+test('9: a chat that is working shows it on its sidebar row, and the model chip counts work and decisions elsewhere', () => {
   const bar = read('src/app/Sidebar.tsx'), css = read('src/styles/liquid.css');
+  const row = bar.slice(bar.indexOf('const SessionRow'));
   assert.match(bar, /const working = new Set\(liveCount \? liveChatIds\(\) : \[\]\)/, 'the same list of running turns the board reads');
-  assert.match(bar, /data-working=\{working\.has\(s\.id\) \|\| undefined\}/);
-  assert.match(bar, /working\.has\(s\.id\) \? <span className="navsession__working" role="img" aria-label=\{tr\("Working"\)\}/, 'a labelled cue, not only colour');
-  assert.match(bar, /!working\.has\(s\.id\) && isUnread\(s, activeSession\) \? <span className="navsession__unread"/, 'a working chat is not also shown as unread');
+  assert.match(row, /data-working=\{working \|\| undefined\}/);
+  assert.match(row, /working \? <span className="navsession__working" role="img" aria-label=\{tr\("Working"\)\}/, 'a labelled cue, not only colour');
+  assert.match(row, /!working && isUnread\(s, visibleChat\) \? <span className="navsession__unread"/, 'a working chat is not also shown as unread');
   // GUI-FB2 item 6: the ring comes BEFORE the chat's name
-  assert.ok(bar.indexOf('navsession__working') < bar.indexOf('<span className="navsession__title">'), 'the ring is left of the name');
-  assert.match(bar, /\{workingLine \?\? modelQuant\}/, 'the model chip names the working chat');
-  assert.match(bar, /!\(location\.route === 'chat' && id === activeSession\)/, 'no line for the chat that is in front of the person');
+  assert.ok(row.indexOf('navsession__working') < row.indexOf('<span className="navsession__title">'), 'the ring is left of the name');
+  assert.match(bar, /\{workingLine \?\? modelQuant\}/, 'the model chip shows background activity');
+  assert.match(bar, /const visibleChat = location\.route === 'chat' && \(!location\.param \|\| location\.param === activeSession\) \? activeSession : null/, 'only a visible active thread suppresses unread and background work');
+  assert.match(bar, /const awayChats = \[\.\.\.working\]\.filter\(id => id !== visibleChat\)/, 'exclude the visible chat from background counts');
+  assert.match(bar, /working\.has\(chat\.id\) && attention\(chat\)/, 'identify replies waiting for a decision');
+  assert.match(bar, /const progressing = awayChats\.length - waiting/, 'count pending decisions separately');
   // a stroked SVG circle (round caps), not a bordered box: it stays round at fractional sizes and turning angles
   assert.match(bar, /<svg viewBox="0 0 16 16" aria-hidden="true" focusable="false"><circle className="navsession__track" cx="8" cy="8" r="6"\/>/);
   assert.match(css, /\.ws__session \.navsession__working svg \{[^}]*animation: st-spin 1\.1s linear infinite;/, 'one turn, existing keyframes');
@@ -135,10 +144,10 @@ test('10 (visual): the reply stays still while it streams, one live cue per step
   assert.match(css, /\.st-composer__bar > \.st-btn:not\(\.st-btn--icon\) \{ height: 32px; min-height: 32px; box-sizing: border-box; \}/);
   // In a reply with activity lines the line is the one live cue for a tool; the running card above the text is gone.
   // (#7184: the rule moved to lib/tool-cards.ts shownToolCard, which also leaves out a failed card the same call later made good, and every failed card when "Hide failed steps" is on)
-  assert.match(chat, /filter\(t => shownToolCard\(t, grouped, hideFailedTools\)\)/);
-  assert.match(read('src/lib/tool-cards.ts'), /return !grouped \|\| t\.state === 'proposed' \|\| t\.state === 'denied' \|\| t\.state === 'error';/);
+  assert.match(chat, /filter\(t => t\.state !== 'proposed'.*shownToolCard\(t, grouped, hideFailedTools\)\)/);
+  assert.match(read('src/lib/tool-cards.ts'), /return !grouped \|\| !!t\.background \|\| t\.state === 'proposed' \|\| t\.state === 'denied' \|\| t\.state === 'error';/);
   // The caret follows text, never an activity line.
-  assert.match(chat, /m\.streaming && m\.content && !m\.drafts\?\.length && \(!grouped \|\| m\.blocks!\.at\(-1\)\?\.kind === 'text'\) \? <span className="caret"/);
+  assert.match(chat, /m\.streaming && !waiting && liveStatus\?\.phase === 'answering' && m\.content && !m\.drafts\?\.length && \(!grouped \|\| m\.blocks!\.at\(-1\)\?\.kind === 'text'\) \? <span className="caret"/);
   // A slot for what the host knows while a run is open (AGENT-LOST feeds it): read, shown, dropped at close.
   const { readGroup } = await lib('src/lib/deliverables.ts');
   const open = readGroup({ id: 'g', closed: false, line: 'Writing pagoda.html', live: { label: 'Writing pagoda.html', output: 'a\nb\n412 lines written\n' } });
@@ -170,20 +179,20 @@ test('the new words are in all nine languages with the same slots', () => {
   }
 });
 
-test('a context picked after this update sticks, 32K included; only an old saved 32K without the marker moves once', async () => {
+test('all prepared contexts stay unchanged and explicit picks are recorded on load', async () => {
   const { openingContext } = await lib('src/lib/default-context.ts');
   const list = [8192, 32768, 65536, 131072];
-  assert.equal(openingContext(32768, list), 131072, 'an old saved 32K has no marker: it moves to the new default');
-  assert.equal(openingContext(32768, list, true), 32768, 'a 32K that was picked has the marker: it stays');
+  assert.equal(openingContext(32768, list), 32768, 'an old 32K stays ready without re-preparation');
+  assert.equal(openingContext(49152, list), 49152, 'a custom size stays outside the menu defaults');
   assert.equal(openingContext(65536, list), 65536);
   const host = read('server/native-control.mjs');
   assert.match(host, /\.\.\.\(args\.contextChosen===true\?\{ui_context_chosen:true\}:\{\}\)/, 'a load saves the marker');
-  assert.match(host, /rememberSetting\(record\(id\)\.path,'ui_context_chosen',true\)/, 'an install saves it too');
+  assert.match(host, /rememberSetting\(record\(preparedId\)\.path,'ui_context_chosen',true\)/, 'an install saves it too');
   assert.match(host, /contextChosen:cfg\.ui_context_chosen===true/, 'and it is read back');
-  assert.match(models, /openingContext\(installed\.context, contextList, installed\.contextChosen === true\)/);
+  assert.match(models, /const savedContext = Math\.min\(openingContext\(installed\?\.context, contextList\), top \|\| Infinity\)/);
+  assert.match(models, /function revertDraft\(\)[\s\S]*?setContext\(savedContext\)/, 'Revert respects the same current engine limit as opening');
   assert.match(models, /\.\.\.\(contextPicked \? \{ contextChosen: true \} : \{\}\)/, 'a pick is sent with the install');
   assert.match(models, /\.\.\.\(contextPicked && !installed\.contextChosen \? \{ contextChosen: true \} : \{\}\)/, 'and with a direct load, so a picked 32K that equals the saved one is marked too');
-  assert.match(read('src/components/GuidedSetup.tsx'), /contextTouched \? \{ contextChosen: true \}/);
 });
 
 test('the tune dialog also runs without pictures and saves nothing when the engine has no reader', () => {
@@ -199,9 +208,6 @@ test('owner 11-01 (second decision): 128K on every card and in first-run setup',
   assert.equal(defaultContext([8192, 32768, 65536, 131072, 262144]), 131072, '128K');
   assert.equal(defaultContext([8192, 32768, 65536]), 65536, 'a model that stops at 64K opens at its largest');
   assert.equal(openingContext(8192, [8192, 32768, 131072]), 8192, 'an 8K is a choice (Terminal setups for small cards write it)');
-  const guided = read('src/components/GuidedSetup.tsx');
-  assert.ok(!/fixedContext/.test(guided) && !/\[8192\]/.test(guided), 'no model is fixed at 8K in first-run setup');
-  assert.match(guided, /options=\{contextList\.map\(n =>/);
 });
 
 test('10 (live file write): message.drafts is drawn through the open activity line: file, growing size, the tail only if it reads well, no jumps', async () => {

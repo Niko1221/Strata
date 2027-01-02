@@ -12,9 +12,11 @@
 #include <atomic>
 #include <cmath>
 #include <cstring>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 namespace strata::glimmer::v70 {
@@ -33,7 +35,49 @@ struct Segs {
     const uint8_t* w[4];
     float* y[4];
     int n[4];
+    size_t off[4];
 };
+
+void check_err(cudaError_t err, const char* what);
+
+// Reusable per-device deterministic split-K partial buffer (#11458: eliminates non-deterministic float atomicAdd).
+// Pre-allocated in init_device_scratch() BEFORE CUDA graph capture so neither plain/drafted graph capture
+// nor prefill q4k_wide() (T <= 256) ever calls cudaMalloc/cudaFree on a capturing stream or frees a
+// buffer pointer already baked into a captured CUDA Graph.
+struct SplitScratch {
+    float* ptr = nullptr;
+    size_t cap = 0;
+    int refcount = 0;
+    ~SplitScratch() {
+        if (ptr) { (void)cudaFree(ptr); ptr = nullptr; cap = 0; }
+    }
+};
+std::mutex g_v70_split_mu;
+std::unordered_map<int, SplitScratch> g_v70_split_bufs;
+
+struct DeviceRestoreGuard;
+
+float* ensure_split_scratch(int dev, size_t need_floats, cudaStream_t s);
+
+__global__ void __launch_bounds__(256) k_reduce_splits(Segs sg, int nseg, const float* __restrict__ part,
+                                                       size_t stride, int T, int splits) {
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= stride) return;
+    float acc = 0.0f;
+    for (int s = 0; s < splits; ++s) {
+        acc += part[static_cast<size_t>(s) * stride + idx];
+    }
+    // Map linear idx back to segment output
+    for (int i = 0; i < 4; ++i) {
+        if (i < nseg) {
+            const size_t sz = static_cast<size_t>(T) * static_cast<size_t>(sg.n[i]);
+            if (idx >= sg.off[i] && idx < sg.off[i] + sz) {
+                sg.y[i][idx - sg.off[i]] = acc;
+                return;
+            }
+        }
+    }
+}
 
 struct DeviceRestoreGuard {
     int prev = 0;
@@ -63,6 +107,41 @@ struct DeviceRestoreGuard {
         }
     }
 };
+
+float* ensure_split_scratch(int dev, size_t need_floats, cudaStream_t s) {
+    int cur_dev = dev;
+    if (cur_dev < 0) check_err(cudaGetDevice(&cur_dev), "cudaGetDevice");
+    std::lock_guard<std::mutex> lock(g_v70_split_mu);
+    SplitScratch& ss = g_v70_split_bufs[cur_dev];
+    if (ss.cap >= need_floats && ss.ptr != nullptr) {
+        return ss.ptr;
+    }
+    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+    const cudaError_t cap_err = cudaStreamIsCapturing(s, &cap_status);
+    if (cap_err == cudaErrorStreamCaptureImplicit ||
+        (cap_err == cudaSuccess && cap_status != cudaStreamCaptureStatusNone)) {
+        if (cap_err != cudaSuccess) (void)cudaGetLastError();
+        throw std::runtime_error(
+            "glimmer v70: split scratch (" + std::to_string(ss.cap) +
+            " floats) undersized for " + std::to_string(need_floats) +
+            " floats during CUDA graph capture on dev " + std::to_string(cur_dev) +
+            " (pre-allocate via init_device_scratch before graph capture)");
+    }
+    DeviceRestoreGuard guard(cur_dev);
+    if (!guard.ready) {
+        throw std::runtime_error("glimmer v70: split scratch cudaSetDevice failed for dev " +
+                                 std::to_string(cur_dev));
+    }
+    const size_t new_cap = std::max(need_floats, size_t{2} * 1024u * 1024u);
+    float* new_ptr = nullptr;
+    check_err(cudaMalloc(&new_ptr, new_cap * sizeof(float)), "split scratch cudaMalloc");
+    if (ss.ptr) {
+        (void)cudaFree(ss.ptr);
+    }
+    ss.ptr = new_ptr;
+    ss.cap = new_cap;
+    return ss.ptr;
+}
 
 void check_err(cudaError_t e, const char* what) {
     if (e != cudaSuccess) {
@@ -94,13 +173,13 @@ __device__ __forceinline__ float2 header_dm(int word) {
 
 // The segment and tile of a global tile index. Constant indices only: a runtime index into the parameter arrays would
 // copy them to local memory.
-__device__ __forceinline__ bool find_seg(const Segs& sg, int nseg, int& tile, const uint8_t*& w, float*& y, int& n) {
-    w = nullptr; y = nullptr; n = 0;
+__device__ __forceinline__ bool find_seg(const Segs& sg, int nseg, int& tile, const uint8_t*& w, float*& y, int& n, size_t& seg_off) {
+    w = nullptr; y = nullptr; n = 0; seg_off = 0;
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
         if (w == nullptr && i < nseg) {
             const int nt = sg.n[i] / 16;
-            if (tile < nt) { w = sg.w[i]; y = sg.y[i]; n = sg.n[i]; }
+            if (tile < nt) { w = sg.w[i]; y = sg.y[i]; n = sg.n[i]; seg_off = sg.off[i]; }
             else tile -= nt;
         }
     }
@@ -115,7 +194,7 @@ __device__ __forceinline__ bool find_seg(const Segs& sg, int nseg, int& tile, co
 // (row_of_lane below), which is what 16 qs bytes hold, so the weights go from memory to the fragment without a pass
 // through shared memory. One fma applies the scale and the min to two nibbles.
 __global__ void __launch_bounds__(128) k_q4k_block(Segs sg, int nseg, int tiles, const __half* __restrict__ x, int n_in,
-                                                   int ncols, int splits) {
+                                                   int ncols, int splits, float* __restrict__ part, size_t stride) {
 #ifdef GLIMMER_V70_DEVICE
     using namespace nvcuda;
     using FragA = wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major>;
@@ -126,8 +205,8 @@ __global__ void __launch_bounds__(128) k_q4k_block(Segs sg, int nseg, int tiles,
     const int tid = int(threadIdx.x), warp = tid >> 5, lane = tid & 31;
     const int r = ((lane >> 4) & 1) * 4 + ((lane >> 2) & 1) * 8 + (lane & 3);   // row_of_lane
     int tile = int(blockIdx.x) * 4 + warp;
-    const uint8_t* w; float* y; int n_out;
-    const bool ok = tile < tiles && find_seg(sg, nseg, tile, w, y, n_out);
+    const uint8_t* w; float* y; int n_out; size_t seg_off;
+    const bool ok = tile < tiles && find_seg(sg, nseg, tile, w, y, n_out, seg_off);
     const int nsb = n_in / 256, per = (nsb + splits - 1) / splits;
     const int sb0 = int(blockIdx.y) * per, sb1 = min(nsb, sb0 + per);
     const uint8_t* tw = ok ? w + size_t(tile) * nsb * kTileBytes : nullptr;
@@ -190,14 +269,14 @@ __global__ void __launch_bounds__(128) k_q4k_block(Segs sg, int nseg, int tiles,
     for (int i = lane; i < 256; i += 32) {
         const int rr = i & 15, col = i >> 4;
         if (col < ncols) {
-            float* d = y + size_t(col) * n_out + tile * 16 + rr;
+            const size_t elem_off = size_t(col) * n_out + tile * 16 + rr;
             const float v = s_c[warp][rr * 16 + col] * (1.0f / kDown);
-            if (splits > 1) atomicAdd(d, v);
-            else *d = v;
+            if (splits > 1) part[size_t(blockIdx.y) * stride + seg_off + elem_off] = v;
+            else y[elem_off] = v;
         }
     }
 #else
-    (void)sg; (void)nseg; (void)tiles; (void)x; (void)n_in; (void)ncols; (void)splits;
+    (void)sg; (void)nseg; (void)tiles; (void)x; (void)n_in; (void)ncols; (void)splits; (void)part; (void)stride;
 #endif
 }
 
@@ -205,7 +284,7 @@ __global__ void __launch_bounds__(128) k_q4k_block(Segs sg, int nseg, int tiles,
 // hundred tokens is multiplied from the packed weights with one or a few passes over them instead of an unpacked copy.
 template <int G>
 __global__ void __launch_bounds__(128) k_q4k_wide(Segs sg, int nseg, int tiles, const __half* __restrict__ x, int n_in,
-                                                  int col0, int ncols, int splits) {
+                                                  int col0, int ncols, int splits, float* __restrict__ part, size_t stride) {
 #ifdef GLIMMER_V70_DEVICE
     using namespace nvcuda;
     using FragA = wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major>;
@@ -215,8 +294,8 @@ __global__ void __launch_bounds__(128) k_q4k_wide(Segs sg, int nseg, int tiles, 
     const int tid = int(threadIdx.x), warp = tid >> 5, lane = tid & 31;
     const int r = ((lane >> 4) & 1) * 4 + ((lane >> 2) & 1) * 8 + (lane & 3);   // row_of_lane
     int tile = int(blockIdx.x) * 4 + warp;
-    const uint8_t* w; float* y; int n_out;
-    const bool ok = tile < tiles && find_seg(sg, nseg, tile, w, y, n_out);
+    const uint8_t* w; float* y; int n_out; size_t seg_off;
+    const bool ok = tile < tiles && find_seg(sg, nseg, tile, w, y, n_out, seg_off);
     const int nsb = n_in / 256, per = (nsb + splits - 1) / splits;
     const int sb0 = int(blockIdx.y) * per, sb1 = min(nsb, sb0 + per);
     const uint8_t* tw = ok ? w + size_t(tile) * nsb * kTileBytes : nullptr;
@@ -278,16 +357,16 @@ __global__ void __launch_bounds__(128) k_q4k_wide(Segs sg, int nseg, int tiles, 
         for (int i = lane; i < 256; i += 32) {
             const int rr = i & 15, col = g * 16 + (i >> 4);
             if (col < ncols) {
-                float* d = y + size_t(col0 + col) * n_out + tile * 16 + rr;
+                const size_t elem_off = size_t(col0 + col) * n_out + tile * 16 + rr;
                 const float v = s_c[rr * 16 + (i >> 4)] * (1.0f / kDown);
-                if (splits > 1) atomicAdd(d, v);
-                else *d = v;
+                if (splits > 1) part[size_t(blockIdx.y) * stride + seg_off + elem_off] = v;
+                else y[elem_off] = v;
             }
         }
         __syncwarp();
     }
 #else
-    (void)sg; (void)nseg; (void)tiles; (void)x; (void)n_in; (void)col0; (void)ncols; (void)splits;
+    (void)sg; (void)nseg; (void)tiles; (void)x; (void)n_in; (void)col0; (void)ncols; (void)splits; (void)part; (void)stride;
 #endif
 }
 
@@ -331,8 +410,8 @@ __global__ void __launch_bounds__(128) k_q4k_vec(Segs sg, int nseg, const Q81* _
     __shared__ float s[4][16];
     const int lane = int(threadIdx.x) & 31, warp = int(threadIdx.x) >> 5;
     int tile = int(blockIdx.x);
-    const uint8_t* w; float* y; int n_out;
-    if (!find_seg(sg, nseg, tile, w, y, n_out)) return;
+    const uint8_t* w; float* y; int n_out; size_t seg_off;
+    if (!find_seg(sg, nseg, tile, w, y, n_out, seg_off)) return;
     const int nsb = n_in / 256;
     const float a = vec_partial(w + size_t(tile) * nsb * kTileBytes, x, nsb, warp, lane);
     if (lane < 16) s[warp][lane] = a;
@@ -377,15 +456,18 @@ __global__ void k_f16_perm(const float* __restrict__ x, __half* __restrict__ dst
     *reinterpret_cast<int2*>(dst + i) = *reinterpret_cast<const int2*>(o);
 }
 
-Segs make_segs(int nseg, const void* const* w, float* const* y, const int* n_out, int& tiles) {
+Segs make_segs(int nseg, const void* const* w, float* const* y, const int* n_out, int T, int& tiles, size_t& stride) {
     if (nseg < 1 || nseg > 4) throw std::invalid_argument("glimmer v70: 1..4 matrices a launch");
     Segs sg{};
     tiles = 0;
+    stride = 0;
     for (int i = 0; i < nseg; ++i) {
         sg.w[i] = static_cast<const uint8_t*>(w[i]);
         sg.y[i] = y[i];
         sg.n[i] = n_out[i];
+        sg.off[i] = stride;
         tiles += n_out[i] / 16;
+        stride += static_cast<size_t>(T) * static_cast<size_t>(n_out[i]);
     }
     return sg;
 }
@@ -459,68 +541,119 @@ void to_f16_perm(const float* x, __half* dst, int total, cudaStream_t s) {
     check_last("f16 permute");
 }
 
+size_t split_scratch_floats_needed(int max_T, int target_blocks) noexcept {
+    // 4 tiles/block (16 rows/tile): splits > 1 => splits * blocks < 2 * target => splits * stride < T * 128 * target.
+    const size_t T = static_cast<size_t>(std::max(1, max_T));
+    const size_t target = static_cast<size_t>(std::max(1, target_blocks));
+    return T * 2u * target * 4u * 16u;
+}
+
+void init_device_scratch(int dev, size_t min_floats) {
+    if (!has_sm70_device_code(dev)) return;
+    const size_t want = std::max(
+        min_floats,
+        std::max(split_scratch_floats_needed(256, kDefaultTargetBlocks), size_t{2} * 1024u * 1024u));
+    std::lock_guard<std::mutex> lock(g_v70_split_mu);
+    SplitScratch& ss = g_v70_split_bufs[dev];
+    if (ss.ptr == nullptr || (ss.refcount == 0 && ss.cap < want)) {
+        DeviceRestoreGuard guard(dev);
+        if (!guard.ready) {
+            throw std::runtime_error("glimmer v70: init_device_scratch cudaSetDevice failed for dev " +
+                                     std::to_string(dev));
+        }
+        float* new_ptr = nullptr;
+        check_err(cudaMalloc(&new_ptr, want * sizeof(float)), "init split scratch cudaMalloc");
+        if (ss.ptr) {
+            (void)cudaFree(ss.ptr);
+        }
+        ss.ptr = new_ptr;
+        ss.cap = want;
+    }
+    ++ss.refcount;
+}
+
+void release_device_scratch(int dev) {
+    std::lock_guard<std::mutex> lock(g_v70_split_mu);
+    const auto it = g_v70_split_bufs.find(dev);
+    if (it == g_v70_split_bufs.end()) return;
+    if (it->second.refcount > 0 && --it->second.refcount == 0) {
+        DeviceRestoreGuard guard(dev);
+        if (guard.ready && it->second.ptr) {
+            (void)cudaFree(it->second.ptr);
+            it->second.ptr = nullptr;
+            it->second.cap = 0;
+        }
+        g_v70_split_bufs.erase(it);
+    }
+}
+
 void q4k_block(int nseg, const void* const* w, float* const* y, const int* n_out, const __half* x, int n_in, int T,
-               cudaStream_t s, int target_blocks) {
+               cudaStream_t s, int target_blocks, int dev) {
     if (T < 1 || T > 16) throw std::invalid_argument("glimmer v70: 1..16 columns");
     const int target = std::max(1, target_blocks);
     int tiles = 0;
-    const Segs sg = make_segs(nseg, w, y, n_out, tiles);
+    size_t stride = 0;
+    const Segs sg = make_segs(nseg, w, y, n_out, T, tiles, stride);
     if (tiles <= 0) return;
     const int blocks = (tiles + 3) / 4, nsb = n_in / 256;
     if (nsb <= 0) throw std::invalid_argument("glimmer v70: n_in must be a positive multiple of 256");
-    // Few rows: split k as well, so that every SM has work (the splits add into y).
+    // Few rows: split k as well, using deterministic split-K partial reduction (#11458).
     int splits = std::max(1, std::min(nsb / 2, (target + blocks / 2) / blocks));
     const int per = (nsb + splits - 1) / splits;
     splits = (nsb + per - 1) / per;
+    float* part = nullptr;
     if (splits > 1) {
-        for (int i = 0; i < nseg; ++i) {
-            check_err(cudaMemsetAsync(y[i], 0, sizeof(float) * static_cast<size_t>(T) * n_out[i], s),
-                      "block GEMM memset");
-        }
+        part = ensure_split_scratch(dev, static_cast<size_t>(splits) * stride, s);
     }
-    k_q4k_block<<<dim3(unsigned(blocks), unsigned(splits)), 128, 0, s>>>(sg, nseg, tiles, x, n_in, T, splits);
+    k_q4k_block<<<dim3(unsigned(blocks), unsigned(splits)), 128, 0, s>>>(sg, nseg, tiles, x, n_in, T, splits, part, stride);
+    if (splits > 1) {
+        k_reduce_splits<<<static_cast<unsigned>((stride + 255u) / 256u), 256, 0, s>>>(sg, nseg, part, stride, T, splits);
+    }
     check_last("block GEMM");
 }
 
 void q4k_wide(int nseg, const void* const* w, float* const* y, const int* n_out, const __half* x, int n_in, int T,
-              cudaStream_t s, int target_blocks) {
+              cudaStream_t s, int target_blocks, int dev) {
     if (T < 17) throw std::invalid_argument("glimmer v70: 17 columns or more");
     const int target = std::max(1, target_blocks);
     int tiles = 0;
-    const Segs sg = make_segs(nseg, w, y, n_out, tiles);
+    size_t stride = 0;
+    const Segs sg = make_segs(nseg, w, y, n_out, T, tiles, stride);
     if (tiles <= 0) return;
     const int blocks = (tiles + 3) / 4, nsb = n_in / 256;
     if (nsb <= 0) throw std::invalid_argument("glimmer v70: n_in must be a positive multiple of 256");
     int splits = std::max(1, std::min(nsb / 2, (target + blocks / 2) / blocks));
     const int per = (nsb + splits - 1) / splits;
     splits = (nsb + per - 1) / per;
+    float* part = nullptr;
     if (splits > 1) {
-        for (int i = 0; i < nseg; ++i) {
-            check_err(cudaMemsetAsync(y[i], 0, sizeof(float) * static_cast<size_t>(T) * n_out[i], s),
-                      "wide GEMM memset");
-        }
+        part = ensure_split_scratch(dev, static_cast<size_t>(splits) * stride, s);
     }
     const int groups = (T + 15) / 16, passes = (groups + 7) / 8;
     for (int p = 0, g0 = 0; p < passes; ++p) {
         const int g = (groups - g0 + passes - p - 1) / (passes - p), col0 = g0 * 16, n = std::min(T - col0, g * 16);
         const dim3 grid = dim3(static_cast<unsigned>(blocks), static_cast<unsigned>(splits));
         switch (g) {
-            case 1: case 2: k_q4k_wide<2><<<grid, 128, 0, s>>>(sg, nseg, tiles, x, n_in, col0, n, splits); break;
-            case 3: k_q4k_wide<3><<<grid, 128, 0, s>>>(sg, nseg, tiles, x, n_in, col0, n, splits); break;
-            case 4: k_q4k_wide<4><<<grid, 128, 0, s>>>(sg, nseg, tiles, x, n_in, col0, n, splits); break;
-            case 5: k_q4k_wide<5><<<grid, 128, 0, s>>>(sg, nseg, tiles, x, n_in, col0, n, splits); break;
-            case 6: k_q4k_wide<6><<<grid, 128, 0, s>>>(sg, nseg, tiles, x, n_in, col0, n, splits); break;
-            case 7: k_q4k_wide<7><<<grid, 128, 0, s>>>(sg, nseg, tiles, x, n_in, col0, n, splits); break;
-            default: k_q4k_wide<8><<<grid, 128, 0, s>>>(sg, nseg, tiles, x, n_in, col0, n, splits); break;
+            case 1: case 2: k_q4k_wide<2><<<grid, 128, 0, s>>>(sg, nseg, tiles, x, n_in, col0, n, splits, part, stride); break;
+            case 3: k_q4k_wide<3><<<grid, 128, 0, s>>>(sg, nseg, tiles, x, n_in, col0, n, splits, part, stride); break;
+            case 4: k_q4k_wide<4><<<grid, 128, 0, s>>>(sg, nseg, tiles, x, n_in, col0, n, splits, part, stride); break;
+            case 5: k_q4k_wide<5><<<grid, 128, 0, s>>>(sg, nseg, tiles, x, n_in, col0, n, splits, part, stride); break;
+            case 6: k_q4k_wide<6><<<grid, 128, 0, s>>>(sg, nseg, tiles, x, n_in, col0, n, splits, part, stride); break;
+            case 7: k_q4k_wide<7><<<grid, 128, 0, s>>>(sg, nseg, tiles, x, n_in, col0, n, splits, part, stride); break;
+            default: k_q4k_wide<8><<<grid, 128, 0, s>>>(sg, nseg, tiles, x, n_in, col0, n, splits, part, stride); break;
         }
         g0 += g;
+    }
+    if (splits > 1) {
+        k_reduce_splits<<<static_cast<unsigned>((stride + 255u) / 256u), 256, 0, s>>>(sg, nseg, part, stride, T, splits);
     }
     check_last("wide GEMM");
 }
 
 void q4k_vec(int nseg, const void* const* w, float* const* y, const int* n_out, const void* x_q8_1, int n_in, cudaStream_t s) {
     int tiles = 0;
-    const Segs sg = make_segs(nseg, w, y, n_out, tiles);
+    size_t stride = 0;
+    const Segs sg = make_segs(nseg, w, y, n_out, 1, tiles, stride);
     if (tiles <= 0) return;
     k_q4k_vec<<<unsigned(tiles), 128, 0, s>>>(sg, nseg, static_cast<const Q81*>(x_q8_1), n_in);
     check_last("GEMV");

@@ -148,7 +148,7 @@ def format_schema(response_format):
     return None
 
 
-def prepare_format(response_format, messages, with_tools=False, *, inject_prompt: bool = True):
+def prepare_format(response_format, messages, with_tools=False, *, inject_prompt: bool = True, default_position: str = "system"):
     """The messages (with the format's directive written into the system turn) and the validator of the reply.  `inject_prompt=False` (a model that takes the schema natively, see
     format_schema): the format is checked and the validator built, the messages come back as they are."""
     if response_format is None:
@@ -157,6 +157,14 @@ def prepare_format(response_format, messages, with_tools=False, *, inject_prompt
         raise ValueError("response_format must be an object")
     kind = response_format.get("type")
     if kind == "text":
+        return messages, None
+    if kind == "lark":
+        # serve/constrain.py's passthrough (T1) builds the grammar into a token mask downstream; there is
+        # nothing to add to the prompt and nothing to validate after the turn - a grammar that cannot be
+        # built there drops to free decoding, never an error here.  Without a grammar there is no format.
+        grammar = response_format.get("grammar")
+        if not isinstance(grammar, str) or not grammar:
+            raise ValueError("response_format.lark needs a non-empty grammar string")
         return messages, None
     if kind == "json_object":
         schema = {"type": "object"}
@@ -217,6 +225,18 @@ def prepare_format(response_format, messages, with_tools=False, *, inject_prompt
     if response_format.get("repair_latex_escapes") is True:
         validator = _Repairing(validator)
     messages = [dict(message) for message in messages]
+    pos = response_format.get("directive_position") or default_position
+    at_end = pos == "end"
+    if at_end and messages:
+        # A23 (#8940): optional end-of-last-user-message placement improves schema adherence on Qwen4.
+        target = next((i for i in range(len(messages) - 1, -1, -1) if messages[i].get("role") == "user"), None)
+        if target is not None:
+            content = messages[target].get("content") or ""
+            if isinstance(content, list):
+                messages[target]["content"] = content + [{"type": "text", "text": directive}]
+            else:
+                messages[target]["content"] = content + "\n\n" + directive
+            return messages, validator
     if messages and messages[0].get("role") == "system":
         content = messages[0].get("content") or ""
         if isinstance(content, list):

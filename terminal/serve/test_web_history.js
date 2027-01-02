@@ -55,6 +55,50 @@ const cases = {
     assert.ok(!JSON.stringify(clean).includes("data:image/png"), "the full data URL is still dropped");
     assert.deepEqual(H.cleanMessages(convo())[0].images, [{name: "a.png"}], "a record saved before thumbnails still cleans to the name alone");
   },
+  markdown_preserves_roles_and_source_without_private_details() {
+    const nested = H.chatMarkdown([{role:"user", text:"literal boundary"}], "Model");
+    const messages = [
+      {role:"user", text:"  שלום 🌿\r\n## You\r\n" + nested},
+      {role:"assistant", text:"## Evidence\nA\n## Evidence\nB\n## You\n<details><summary>Thinking</summary>text</details>\n\n"},
+      {role:"user", text:""},
+      {role:"assistant", text:"~~~html\n<p>未完成", stopped:true, interrupted:true},
+      {role:"user", text:"continue"},
+      {role:"assistant", text:"````js\n```\n  ", stopped:true},
+      {role:"assistant", text:""}
+    ];
+    const source = messages.map((m) => ({...m}));
+    Object.assign(source[1], {reasoning:"private-note", tools:[{tool:"read", arguments:{path:"private-path"}, result:"private-result"}]});
+    source[0].files = [{name:"attachment", text:"file-bytes"}];
+    for (const include of [false, true]) {
+      const md = H.chatMarkdown(source, "You", include);
+      for (const secret of ["private-note", "private-path", "private-result"]) assert.equal(md.includes(secret), include);
+      assert.ok(!md.includes("file-bytes"));
+      assert.ok(md.includes("未完成\n~~~\n\n*Interrupted*"));
+      assert.ok(md.includes("  \n````\n\n*Stopped*"));
+      const actual = H.parseChatMarkdown(md, 99, 0.1);
+      assert.deepEqual(actual.messages, messages.map((m) => ({...m, time:99})));
+      assert.ok(!actual.review);
+      assert.equal(H.parseChatMarkdown(md.slice(0, -5)), null, "never guess roles after truncation");
+      assert.equal(H.parseChatMarkdown(md.replace("strata-turn user", "strata-turn system")), null);
+      assert.equal(H.parseChatMarkdown(md.replace("chat:1", "chat:2")), null);
+    }
+  },
+  markdown_does_not_open_a_new_fence_after_a_list_or_inline_code() {
+    for (const text of ["1. ```py\n   print(1)\n   ```", "```literal```"]) {
+      const md = H.chatMarkdown([{role:"assistant", text}], "Model");
+      assert.ok(md.includes(text + "\n\n<!-- /strata-chat -->"));
+      assert.equal(H.parseChatMarkdown(md).messages[0].text, text);
+    }
+  },
+  legacy_markdown_requires_review_for_ambiguous_speakers() {
+    const body = "## Evidence\nA\n\n## You\n\nquoted\n\n## Evidence\nB";
+    const prefix = "## You\n\nQuestion\n\n## Model\n\n";
+    assert.ok(!H.parseChatMarkdown(prefix + "Answer").review);
+    const c = H.parseChatMarkdown(prefix + body);
+    assert.deepEqual(c.review.map((s) => s.role), ["user", "assistant", "section", "user", "section"]);
+    c.review[3].role = "section";
+    assert.deepEqual(H.legacyMessages(c.review, c.time).map((m) => [m.role, m.text]), [["user", "Question"], ["assistant", body]]);
+  },
   import_parses_a_saved_export_back() {
     // the shape the composer's "Save this chat as Markdown" writes (app.js): `## You` then `## <model>`,
     // thinking and tool calls as <details> blocks
@@ -362,7 +406,7 @@ Object.assign(cases, {
     assert.ok(long.content.length < H.FINISH_CHARS + 400, "and no more than FINISH_CHARS of it");
     const app = require("node:fs").readFileSync(path.join(__dirname, "web", "app.js"), "utf8");
     assert.match(app, /\$\("stop-btn"\)\.onclick = \(\) => \{ if \(busy\) \{ busy\.cut = busy\.cutAfterTool = false; busy\.controller\.abort\(\); \} \};/, "Stop only aborts: no request of its own");
-    assert.match(app, /reasoning_effort: finishing \? "none" : settings\.thinking/, "the finishing request has thinking off");
+    assert.match(app, /reasoning_effort: finishing \? "none" : effortForFamily\(settings\)/, "the finishing request has thinking off");
   },
   the_composer_attaches_and_builds_bounded_preview() {
     // a checkout with CRLF line ends (Git for Windows' default, GitHub's Windows runner) must read the same as one with LF
@@ -371,6 +415,64 @@ Object.assign(cases, {
     assert.ok(reader.length > 0, "the picture reader");
     assert.ok(reader.includes("StrataHistory.makeThumb(data"), "builds a bounded thumbnail via makeThumb");
     assert.match(app, /const shownSrc = im\.url \|\| \(StrataHistory\.validThumb\(im\.thumb\) \? im\.thumb : ""\);/);
+  },
+});
+
+// The page's own generateReply() and saveChat(), cut out of app.js and chats-ui.js, with a stream the test feeds by hand (#11229).
+function reloadPage(messages) {
+  const cut = (name, from, to) => {
+    const src = require("node:fs").readFileSync(path.join(__dirname, "web", name), "utf8");
+    return src.slice(src.indexOf(from), src.indexOf(to, src.indexOf(from)));
+  };
+  const listeners = {}, chunks = [], nothing = () => {};
+  const events = {addEventListener: (k, f) => { listeners[k] = f; }, removeEventListener: (k) => { delete listeners[k]; }};
+  let feed = null;
+  const ctx = {crypto: require("node:crypto").webcrypto, messages, busy: null, submitting: null, chatsLoading: false, listOn: false, disk: [],
+    H, window: events, document: events, store: {get: () => ({})},
+    health: {family: "qwen4", model: "m"}, settings: {temperature: 0, thinking: "high", mcp: false, chatList: false}, mcpInfo: {tools: 0},
+    effortForFamily: () => "high", draftOwner: () => "one", warnStorage: nothing, storageWarning: nothing,
+    StrataDrafts: {holdTurn: async () => nothing, singleTurn: (fn) => fn()},
+    saveSingle(clean) { ctx.disk = JSON.parse(JSON.stringify(clean)); return true; }, StrataHistory: H, AbortController, TextDecoder, performance, setTimeout, clearTimeout,
+    appendReply: () => ({}), updateAssistant: nothing, refreshAfterReply: nothing, setBusy: nothing, paintLive: nothing, scrollDown: nothing,
+    settlePending: nothing, toast: nothing, projectionLoaded: () => false, headers: () => ({}), requestAnimationFrame: () => 1,
+    cancelAnimationFrame: nothing, fmt: String, tr: (_k, s) => s, userText: (m) => m.text,
+    fetch: async () => ({ok: true, body: {getReader: () => ({cancel: async () => {},
+      read: () => new Promise((r) => { chunks.length ? r(chunks.shift()) : (feed = r); })})}})};
+  require("node:vm").createContext(ctx);
+  require("node:vm").runInContext(
+    cut("chats-ui.js", "function saveChat(", "function stillWriting()") +
+    cut("app.js", "const qwen4CacheReplies =", "function busyHint()") +
+    cut("app.js", "const finishMessages =", "function finishFromThinking(") +
+    cut("app.js", "const reasoningScopes =", '$("composer").onsubmit'),
+    ctx);
+  return {ctx, listeners, push(...evts) {
+    const chunk = {value: new TextEncoder().encode(evts.map((e) => `data: ${typeof e === "string" ? e : JSON.stringify(e)}\n`).join("")), done: false};
+    if (feed) { const f = feed; feed = null; f(chunk); } else chunks.push(chunk);
+    return wait();
+  }};
+}
+const sseDelta = (content, finish_reason) => ({choices: [{delta: {content}, ...(finish_reason ? {finish_reason} : {})}]});
+Object.assign(cases, {
+  async leaving_during_an_answer_saves_it_before_the_page_goes() {
+    const p = reloadPage([{role: "user", text: "q"}]), done = p.ctx.generateReply();
+    await wait();
+    await p.push(sseDelta("half an"));
+    p.listeners.beforeunload();
+    assert.deepEqual(p.ctx.disk.map((m) => [m.text, !!m.stopped]), [["q", false], ["half an", true]]);
+    assert.ok(!p.ctx.messages[1].stopped, "a page that stays after all goes on unmarked");
+    await p.push(sseDelta(" answer", "stop"), "[DONE]"); await done;
+    assert.deepEqual([p.ctx.disk[1].text, !!p.ctx.disk[1].stopped], ["half an answer", false]);
+    assert.deepEqual(Object.keys(p.listeners), [], "nothing listens after the answer");
+  },
+  async leaving_before_a_finished_thinking_is_answered_still_offers_to_finish() {
+    const m = {role: "assistant", text: "", reasoning: "worked out", stopped: true};
+    const p = reloadPage([{role: "user", text: "q"}, m]), done = p.ctx.generateReply({into: m});
+    await wait();
+    await p.push(sseDelta(""));                                             // the server's first chunk: a role, no text yet
+    p.listeners.pagehide();                                                 // a closed tab
+    assert.ok(H.canFinishFromThinking(p.ctx.disk, p.ctx.disk[1]));
+    await p.push({error: {message: "network error"}}); await done;          // a reload breaks the stream first
+    assert.ok(H.canFinishFromThinking(p.ctx.disk, p.ctx.disk[1]));
   },
 });
 

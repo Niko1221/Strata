@@ -8,10 +8,14 @@
 //   4. the manifest is read by walking it: a chat template that spells a key, or a nested copy of it, is not the key;
 //   5. neither layout is taken for the other, even when the bytes at 0x10 of a 16 KiB header look like an offset;
 //   6. what fits neither layout, or both, is refused with a message, never opened and never a crash;
-//   7. the Vision shard: header profile 3, or arch inkling2_vision in the manifest.
+//   7. the Vision shard: header profile 3, or arch inkling2_vision in the manifest;
+//   8. a Section 0 frame that declares more than 64 MiB (terminal/strata_control/strata_manifest.py's MAX_MANIFEST), or
+//      that streams more without declaring it: refused, naming the size, before that much is allocated.  The declared
+//      size went straight to resize(), so a damaged or foreign file chose the allocation.
 #include "strata/artifact/strata_layout.hpp"
 #include "strata/artifact/strata_reader.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <cstdio>
@@ -57,6 +61,44 @@ std::vector<uint8_t> zstd_raw_frame(const std::string& text) {
     return f;
 }
 
+// A zstd frame that declares `declared` bytes (an 8-byte content size) and holds `text` as one raw block.
+std::vector<uint8_t> zstd_frame_declaring(uint64_t declared, const std::string& text) {
+    std::vector<uint8_t> f;
+    const uint32_t magic = 0xFD2FB528u;
+    f.resize(4);
+    std::memcpy(f.data(), &magic, 4);
+    f.push_back(0xE0);  // single segment, 8-byte content size, no checksum, no dictionary
+    for (int i = 0; i < 8; ++i) f.push_back(static_cast<uint8_t>(declared >> (8 * i)));
+    const uint32_t bh = 1u | (static_cast<uint32_t>(text.size()) << 3);  // last block, raw
+    for (int i = 0; i < 3; ++i) f.push_back(static_cast<uint8_t>(bh >> (8 * i)));
+    f.insert(f.end(), text.begin(), text.end());
+    return f;
+}
+
+// A zstd frame that does not declare its size (the reader streams it): `text` as a raw block, then `spaces` bytes of ' ' as
+// run-length blocks of up to 128 KiB, the frame's window.
+std::vector<uint8_t> zstd_frame_streamed(const std::string& text, uint64_t spaces) {
+    std::vector<uint8_t> f;
+    const uint32_t magic = 0xFD2FB528u;
+    f.resize(4);
+    std::memcpy(f.data(), &magic, 4);
+    f.push_back(0x00);  // no content size, not single segment, no checksum, no dictionary
+    f.push_back(0x38);  // window 2^17 = 128 KiB
+    auto block = [&f](bool last, uint32_t type, uint32_t size) {
+        const uint32_t bh = (last ? 1u : 0u) | (type << 1) | (size << 3);
+        for (int i = 0; i < 3; ++i) f.push_back(static_cast<uint8_t>(bh >> (8 * i)));
+    };
+    block(spaces == 0, 0, static_cast<uint32_t>(text.size()));  // raw
+    f.insert(f.end(), text.begin(), text.end());
+    while (spaces > 0) {
+        const uint32_t n = static_cast<uint32_t>(std::min<uint64_t>(spaces, 128 * 1024));
+        spaces -= n;
+        block(spaces == 0, 1, n);  // run-length: one byte, n times
+        f.push_back(' ');
+    }
+    return f;
+}
+
 constexpr int kLayers = 4, kExperts = 3, kN = kLayers * kExperts;  // 12 directory entries
 
 std::string manifest_text(const char* arch, int experts = kExperts) {
@@ -74,6 +116,7 @@ struct Spec {
     bool order = true;                 // Section 3 carries the vram_load_order table (flags bit 0)
     int experts = kExperts;            // experts per layer: the directory holds kLayers x experts entries
     std::string manifest;              // empty: the standard one for `experts`
+    std::vector<uint8_t> sec0;         // not empty: Section 0's bytes as given (a frame zstd_raw_frame does not write); `manifest` unused
     bool pad_sec3 = true;              // 16 KiB layout: Section 3 padded to a page (always off for the 4 KiB layout)
     uint64_t s3_extra = 0;             // bytes added to Section 3's length (more padding than a page)
     uint16_t tile_id = 7;              // 16 KiB layout: the u16 at 0x10
@@ -104,7 +147,8 @@ Built build(const char* name, const Spec& sp) {
     const uint64_t s3_entry = sp.order ? 34 : 32;
     place(3, ((sp.k16 && sp.pad_sec3) ? align_up(static_cast<uint64_t>(n) * s3_entry, r.page) : static_cast<uint64_t>(n) * s3_entry) + sp.s3_extra);
     place(5, 83);
-    const std::vector<uint8_t> man = zstd_raw_frame(sp.manifest.empty() ? manifest_text("inkling2_loop", sp.experts) : sp.manifest);
+    const std::vector<uint8_t> man =
+        !sp.sec0.empty() ? sp.sec0 : zstd_raw_frame(sp.manifest.empty() ? manifest_text("inkling2_loop", sp.experts) : sp.manifest);
     place(0, man.size());
     r.size = cur;
     f.resize(r.size, 0);
@@ -552,6 +596,46 @@ int main() {
         sp.k16 = true;  // a model file: its config names the vision model type, its arch is the loop
         b = build("strata_layout_16k_model.strata", sp);
         check(rd.open(b.path.string(), err) && !rd.is_vision_shard(), "a model whose config mentions inkling2_vision is not a Vision shard");
+        rd.close();
+        std::filesystem::remove(b.path);
+    }
+
+    // 7. the size of Section 0: no more than strata_manifest.py's 64 MiB -----------------------------------------------
+    {
+        std::printf("  Section 0 larger than a manifest\n");
+        const std::string text = "{\"format\":\"strata-v1.1\",\"arch\":\"hy4\"}";
+        StrataFileReader rd;
+        std::string err;
+        Spec sp;
+        sp.k16 = true;
+        sp.order = false;  // a manifest without a count, as the Hy4 case above: Section 3's length is the count
+        sp.sec0 = zstd_frame_declaring(text.size(), text);
+        Built b = build("strata_layout_16k_s0.strata", sp);
+        check(rd.open(b.path.string(), err) && rd.manifest_json() == text, "a frame that declares its true size: opens (the fixture is sound)");
+        rd.close();
+        std::filesystem::remove(b.path);
+
+        sp.sec0 = zstd_frame_declaring((64ull << 20) + 1, text);
+        b = build("strata_layout_16k_s0.strata", sp);
+        check(!rd.open(b.path.string(), err) && has(err, "67108865"), "a frame that declares 64 MiB + 1: refused, naming the size");
+        std::printf("    err: %s\n", err.c_str());
+        rd.close();
+        std::filesystem::remove(b.path);
+
+        sp.sec0 = zstd_frame_streamed(text, 256 << 10);
+        b = build("strata_layout_16k_s0.strata", sp);
+        const bool sok = rd.open(b.path.string(), err);
+        check(sok && rd.manifest_json().size() == text.size() + (256 << 10) && rd.manifest_json().compare(0, text.size(), text) == 0,
+              "a frame that does not declare its size: streamed (the fixture is sound)");
+        rd.close();
+        std::filesystem::remove(b.path);
+
+        sp.sec0 = zstd_frame_streamed(text, 64ull << 20);
+        b = build("strata_layout_16k_s0.strata", sp);
+        const bool big = rd.open(b.path.string(), err);
+        check(!big && has(err, "67108864"), "one that streams past 64 MiB: refused there, naming the limit");
+        if (big) std::printf("    opened: a %zu-byte manifest\n", rd.manifest_json().size());
+        else std::printf("    err: %s\n", err.c_str());
         rd.close();
         std::filesystem::remove(b.path);
     }

@@ -38,9 +38,11 @@ void set_expert_shapes(int w1r, int w2p, int int8);
 void set_grouped_prefill(bool on);
 void set_grouped_dp4a(int mode);
 void set_grouped_i8(int mode);  // sp-pp: 0 TF32 grouped experts, 1 / 2 INT8 mma grouped experts (ncx_expert_grouped_i8.inc)
+void set_expert_f16(bool on);  // sm_60 FP16 HFMA2 decode experts (ncx_s60_decode.cuh)
 void set_grouped_f16(bool on);  // sp-pp-old: FP16 wmma grouped experts (sm_70 / sm_75)
 void set_bw_experts(bool on);  // sp-pp-bw: sm_120 block-scaled MXFP4 MMA experts for the grouped prefill path (no-op elsewhere)
 void set_expert_rows(int t);  // rows of the forward call about to launch experts (grouped TF32 path: only chunks of >= 32 rows)
+bool reserve_expert_verify();  // current device: allocate the T = 2..8 GGUF verify buffers now; cudaMalloc inside a graph capture invalidates it
 void launch_expert_prep(const __nv_bfloat16* z, int T, ExpertScratch& sc, cudaStream_t st);
 void launch_expert_pairs(const ExpDesc* tab, const int* d_ids, const int* d_pairs, int np, int K10, float clamp_scale,
                          const uint8_t* e8p, ExpertScratch& sc, cudaStream_t st);
@@ -49,6 +51,8 @@ void launch_expert_combine_accum(const ExpDesc* tab, const int32_t* ids, const f
                                  float* z_acc, bool first_group, cudaStream_t st);
 void launch_expert_combine_accum_f64(const ExpDesc* tab, const int32_t* ids, const float* y, const float* wts, int T, int K10,
                                      double* z_acc, bool first_group, cudaStream_t st);
+bool launch_gemv_iq_argmax_hip(int code, const uint8_t* raw, const __nv_bfloat16* x, int M, int N, int K,
+                               float* scratch_f32, int32_t* out_id, float* out_val, cudaStream_t st);
 void launch_f32_to_bf16(const float* src, __nv_bfloat16* dst, size_t n, cudaStream_t st);
 void launch_f64_to_bf16(const double* src, __nv_bfloat16* dst, size_t n, cudaStream_t st);
 void launch_relayout_s8(const uint8_t* raw, size_t nsb, int8_t* q, float* sc, cudaStream_t st);
@@ -73,16 +77,17 @@ void launch_gdp_fused(const __nv_bfloat16* fused_in, int T,
                       const __nv_bfloat16* o_norm_w, __nv_bfloat16* out,
                       int n_heads, float decay_lower_bound, float eps,
                       __nv_bfloat16* q_hist, __nv_bfloat16* k_hist,
-                      __nv_bfloat16* v_hist, float* ssm_hist, cudaStream_t st);
+                      __nv_bfloat16* v_hist, float* ssm_hist, cudaStream_t st,
+                      int8_t* xq_out = nullptr, float* xsc_out = nullptr);
 bool gemv_dm_supported(int K);
 void launch_gemv_dm_bf16(const int8_t* q, const float* sc, const __nv_bfloat16* x, int M, int N, int K, bool fwht, bool act, float cs, __nv_bfloat16* y, cudaStream_t st);
-void launch_gemv_dm_f32(const int8_t* q, const float* sc, const __nv_bfloat16* x, int M, int N, int K, bool fwht, float* y, cudaStream_t st);
+void launch_gemv_dm_f32(const int8_t* q, const float* sc, const __nv_bfloat16* x, int M, int N, int K, bool fwht, float* y, cudaStream_t st, bool act = false, float cs = 0.f);
 void launch_scatter_rows(const float* src, const int* pidx, int n, float* y, cudaStream_t st);
 void launch_stream_slabs(const ExpDesc* tab, const int* ids, int np, const uint32_t* nbytes, unsigned long long* sink, int blocks_x, cudaStream_t st);
 void launch_top8_softmax(const float* lg, int rows, int n, int* top_pos, float* top_val, float* pmax, cudaStream_t st);
 void launch_gemv_q8f_bf16(const int8_t* q, const float* sc, const __nv_bfloat16* x, int N, int K, bool fwht, bool act, float cs, __nv_bfloat16* y,
                           cudaStream_t st);
-void launch_gemv_q8f_f32(const int8_t* q, const float* sc, const __nv_bfloat16* x, int N, int K, bool fwht, float* y, cudaStream_t st);
+void launch_gemv_q8f_f32(const int8_t* q, const float* sc, const __nv_bfloat16* x, int N, int K, bool fwht, float* y, cudaStream_t st, bool act = false, float cs = 0.f);
 // sp-trunk: GEMV whose epilogue applies the residual write of the 3 wide streams (T == 1; streams [3][N], N = hidden size), same arithmetic as nc_wide_write
 struct WrArgs {
     float* streams = nullptr;
@@ -119,7 +124,7 @@ void launch_dequant_qsub(int code, const uint8_t* raw, const uint8_t* hi, const 
 void launch_gemv_qsub_bf16(int code, const uint8_t* raw, const uint8_t* hi, const uint16_t* sd, const uint32_t* su,
                            const __nv_bfloat16* x, int M, int N, int K, bool fwht, bool act, float cs, __nv_bfloat16* y, cudaStream_t st);
 void launch_gemv_qsub_f32(int code, const uint8_t* raw, const uint8_t* hi, const uint16_t* sd, const uint32_t* su,
-                          const __nv_bfloat16* x, int M, int N, int K, bool fwht, float* y, cudaStream_t st);
+                          const __nv_bfloat16* x, int M, int N, int K, bool fwht, float* y, cudaStream_t st, bool act = false, float cs = 0.f);
 void launch_pp_gemm_qsub_bf16(int code, const uint8_t* raw, const uint8_t* hi, const uint16_t* sd, const uint32_t* su,
                               const __nv_bfloat16* x, int M, int N, int K, bool fwht, bool act, float cs, __nv_bfloat16* y, cudaStream_t st);
 void launch_pp_gemm_qsub_f32(int code, const uint8_t* raw, const uint8_t* hi, const uint16_t* sd, const uint32_t* su,
@@ -129,21 +134,40 @@ void launch_pp_gemm_qsub_f32(int code, const uint8_t* raw, const uint8_t* hi, co
 void launch_dequant_q8_h(const int8_t* q, const float* sc, int N, int K, bool fwht, __half* out, cudaStream_t st);
 void launch_dequant_qsub_h(int code, const uint8_t* raw, const uint8_t* hi, const uint16_t* sd, const uint32_t* su,
                            int N, int K, bool fwht, __half* out, cudaStream_t st);
+#endif
 void launch_bf16_to_h(const __nv_bfloat16* x, __half* out, size_t n, cudaStream_t st);
 void launch_slice_out_bf16(const float* c, int M, int nn, int N, int n0, __nv_bfloat16* y, cudaStream_t st);
 void launch_slice_out_f32(const float* c, int M, int nn, int N, int n0, float* y, cudaStream_t st);
+#if defined(STRATA_USE_HIP)
+void launch_slice_out_h_bf16(const __half* c, int M, int nn, int N, int n0, __nv_bfloat16* y, cudaStream_t st);
+void launch_slice_out_h_f32(const __half* c, int M, int nn, int N, int n0, float* y, cudaStream_t st);
 #endif
 void launch_sort_topk_rows(int32_t* rows, int nrows, int topk, cudaStream_t st);
 void launch_topk_det(const float* scores, int stride, int32_t* topk_out, int pos_start, int T, int topk, cudaStream_t st);
 bool launch_dsa_indexer_scores_fast(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
                                     const __nv_bfloat16* idx_k_cache, float* scores,
                                     int pos_start, int T, int idx_heads, int idx_dim, int sm_ver, cudaStream_t st);
+bool launch_dsa_indexer_topk_filtered(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
+                                      const __nv_bfloat16* idx_k_cache, float* score_scratch, size_t score_scratch_elems,
+                                      int32_t* topk_out, int pos_start, int T, int idx_heads, int idx_dim, int topk,
+                                      int sm_ver, cudaStream_t st);
 bool launch_topk_par(const float* scores, int stride, int32_t* topk_out, int pos_start, int T, int topk,
                      uint32_t* scratch, size_t scratch_words, cudaStream_t st);
 void launch_topk_det_fast(const float* scores, int stride, int32_t* topk_out, int pos_start, int T, int topk, cudaStream_t st);
-bool launch_mqa_prefill_whole_row(const __nv_bfloat16* q, const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache,
+bool launch_topk_det_fast_mb(const float* scores, int stride, int32_t* topk_out, int pos_start, int T, int topk, cudaStream_t st);
+bool launch_mqa_prefill_whole_row(const __nv_bfloat16* q, const void* k_cache, const void* v_cache,
                                   const int32_t* sparse_idx, int topk, __nv_bfloat16* out,
-                                  int pos_start, int T, int n_heads, int sm_ver, cudaStream_t st);
+                                  int pos_start, int T, int n_heads, int sm_ver, int kv_fmt, cudaStream_t st);
+// build38: dense causal MQA prefill (cuBLAS fp16 GEMMs, BF16 KV + sparse mask; returns leading tokens handled)
+int launch_mqa_prefill_dense(void* cublas_handle, const __nv_bfloat16* q, const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache,
+                             const int32_t* sparse_idx, int topk, __nv_bfloat16* out,
+                             int pos_start, int T, int n_heads, cudaStream_t st);
+// RDNA2, Q8_0 K/V, prompt chunks (ncx_hip_mqa_r2.cuh); false when it does not apply
+bool launch_mqa_prefill_r2_q8(const __nv_bfloat16* q, const void* k_cache, const void* v_cache, const int32_t* sparse_idx, int topk, __nv_bfloat16* out,
+                              int pos_start, int T, int n_heads, cudaStream_t st);
+bool launch_mqa_prefill_whole_row_q8(const __nv_bfloat16* q, const uint8_t* k_cache, const uint8_t* v_cache,
+                                     const int32_t* sparse_idx, int topk, __nv_bfloat16* out,
+                                     int pos_start, int T, int n_heads, cudaStream_t st);
 bool reserve_gdp_halo(int T);  // pre-allocate GDP halo buffers before any stream capture (#11047)
 void launch_gdp_prefill_fused(__nv_bfloat16* d_fused, __nv_bfloat16* q_conv, __nv_bfloat16* k_conv, __nv_bfloat16* v_conv,
                               const __nv_bfloat16* conv_w, const float* A_log, const float* dt_bias,
@@ -162,7 +186,8 @@ struct GdpCommitDesc {
     float* ssm;
 };
 void launch_gdp_verify_ro(const GdpCommitDesc& desc, const __nv_bfloat16* o_norm_w, __nv_bfloat16* d_o, __nv_bfloat16* d_onorm,
-                          int T, int H, float decay_lower_bound, float eps, cudaStream_t st);
+                          int T, int H, float decay_lower_bound, float eps, cudaStream_t st,
+                          int8_t* xq_out = nullptr, float* xsc_out = nullptr);
 void launch_gdp_commit(const GdpCommitDesc* d_descs, int n_layers, int n_commit, int H, float decay_lower_bound, cudaStream_t st);
 // Fused wide-residual write + 0/1/2 wide-read+RMSNorm in one PDL-overlapped launch (R=3, H%4==0, bit-exact with nc_wide_write + nc_wide_read_rmsnorm)
 void launch_wide_step(float* streams,
@@ -241,24 +266,61 @@ void launch_filter_logits_batch(const float* logits, int n_rows, int vocab, floa
 
 // GSQ-RCO GGUF IQ* / Q4_K / Q8_0 / R4 kernels
 void set_gguf_iq_experts(bool on);
+void set_iq_host_codes(int c1, int c2);
 void set_iq_dedup(bool on);
+void prealloc_verify_scratch();
 #if defined(STRATA_USE_HIP)
-void set_gguf_iq_layer_codes(int c1, int c2);
+void set_gguf_iq_layer_codes(int c1, int c2, const uint8_t* const* colw2_ptrs = nullptr);
 void hip_iq_init_act_buf();
 void hip_iq_dump_w2_zstat();
 int hip_r4_code_for_iq(int code);
 int launch_repack_iq_to_r4_hip(int src_code, const uint8_t* src, uint8_t* dst, int64_t total_blocks, cudaStream_t st);
+size_t hip_colw2_expert_bytes(int code);
+bool launch_repack_iq_to_colw2_hip(int code, const uint8_t* src, uint8_t* dst, cudaStream_t st);
+bool launch_colw2_hip(int code, const ExpDesc* tab, const uint8_t* const* colw2_ptrs,
+                      const int* d_ids, const int* d_pairs, int np, const float* hbuf, float* y, cudaStream_t st);
 #else
 bool launch_repack_iq_to_r4(int src_code, const uint8_t* src, uint8_t* dst, int64_t total_blocks, cudaStream_t st);
-void launch_decode_iq_h(int code, const uint8_t* src, int rows, int cols, __half* out, cudaStream_t st);
 #endif
-void launch_gemv_iq_bf16(int code, const uint8_t* raw, const __nv_bfloat16* x, int M, int N, int K, bool act, float cs, __nv_bfloat16* y, cudaStream_t st);
-void launch_gemv_iq_f32(int code, const uint8_t* raw, const __nv_bfloat16* x, int M, int N, int K, float* y, cudaStream_t st);
+void launch_decode_iq_h(int code, const uint8_t* src, int rows, int cols, __half* out, cudaStream_t st);
+void launch_decode_iq_to_q8_64(int code, const uint8_t* src, int rows, int cols, int8_t* wq, float* wsc, cudaStream_t st);
+void hip_act_buf_ptrs(int8_t** xq, float** xsc);
+void launch_gemv_iq_bf16(int code, const uint8_t* raw, const __nv_bfloat16* x, int M, int N, int K, bool act, float cs, __nv_bfloat16* y, cudaStream_t st, bool x_prequant = false);
+void launch_gemv_iq_f32(int code, const uint8_t* raw, const __nv_bfloat16* x, int M, int N, int K, float* y, cudaStream_t st, bool act = false, float cs = 0.f);
 void launch_gdp_in_iq6(const int codes[4], const uint8_t* const raws[4], const int ns[4],
                        const __nv_bfloat16* w_decay, int n_decay, const __nv_bfloat16* w_beta, int n_beta,
-                       const __nv_bfloat16* x, int M, int K, __nv_bfloat16* dst, cudaStream_t st);
+                       const __nv_bfloat16* x, int M, int K, __nv_bfloat16* dst, cudaStream_t st, bool x_prequant = false);
 void launch_pack_6_bf16(const __nv_bfloat16* a0, int n0, const __nv_bfloat16* a1, int n1,
                         const __nv_bfloat16* a2, int n2, const __nv_bfloat16* a3, int n3,
                         const __nv_bfloat16* a4, int n4, const __nv_bfloat16* a5, int n5,
                         __nv_bfloat16* dst, int T, cudaStream_t st);
+// Hot-selected-page VRAM cache/ring for --kv-resident (zero host sync, bit-exact)
+struct KvHotCacheMeta;
+void launch_kv_hot_init_prefix(int32_t* d_tok_to_slot, int32_t* d_slot_tok, int n_prefix, cudaStream_t st);
+void launch_kv_hot_forget(int32_t* d_tok_to_slot, int32_t* d_slot_tok, int p0, int n, cudaStream_t st);
+void launch_kv_hot_fetch(const int32_t* d_topk_in, int32_t* d_topk_out, int n_indices,
+                         const void* d_kc_host, const void* d_vc_host,
+                         void* d_res_kc, void* d_res_vc, size_t kv_rb,
+                         int32_t* d_tok_to_slot, int32_t* d_slot_tok, uint32_t* d_slot_epoch,
+                         int32_t* d_miss_tok, int32_t* d_miss_slot, KvHotCacheMeta* d_meta,
+                         int res_cells, int sink_slots, cudaStream_t st);
+// E12 cold-KV SSD spill helpers: plan misses on GPU, then scatter selectively fetched staged rows into VRAM hot cache
+void launch_kv_hot_plan_only(const int32_t* d_topk_in, int32_t* d_topk_out, int n_indices,
+                             int32_t* d_tok_to_slot, int32_t* d_slot_tok, uint32_t* d_slot_epoch,
+                             int32_t* d_miss_tok, int32_t* d_miss_slot, KvHotCacheMeta* d_meta,
+                             int res_cells, int sink_slots, cudaStream_t st);
+void launch_kv_hot_scatter_staged(const void* d_stg_k, const void* d_stg_v,
+                                  void* d_res_kc, void* d_res_vc,
+                                  const int32_t* d_miss_slot, int n_rows, size_t kv_rb, cudaStream_t st);
+// build39: GDP prefill recurrence v2 (precomputed k/q normalization + 16-lane scan) and check helper
+void launch_gdp_rec2(const __nv_bfloat16* q, const __nv_bfloat16* k, const __nv_bfloat16* v,
+                     const __nv_bfloat16* decay_raw, const __nv_bfloat16* beta_raw,
+                     const float* A_log, const float* dt_bias, float* ssm_state, __nv_bfloat16* out,
+                     float* scr, int T, int n_heads, int dv, float decay_lb, bool prebaked, cudaStream_t st);
+void launch_gdp_rec2_prep(const __nv_bfloat16* q, const __nv_bfloat16* k,
+                          const __nv_bfloat16* decay_raw, const __nv_bfloat16* beta_raw,
+                          const float* A_log, const float* dt_bias, float* scr,
+                          int T, int n_heads, float decay_lb, bool prebaked, cudaStream_t st);
+void launch_gdp_rec2_scan(const __nv_bfloat16* v, const float* scr, float* ssm_state, __nv_bfloat16* out,
+                          int T, int n_heads, int dv, cudaStream_t st);
 }  // namespace ncx

@@ -37,8 +37,12 @@ struct Size2 {
 bool image_decode(const uint8_t* data, size_t n, ImageU8& out, std::string& err);
 bool image_load_file(const std::string& path, ImageU8& out, std::string& err);
 
-// The HF Qwen2-VL smart_resize: sides rounded to `align`, then bounded by max_pixels / min_pixels (0 = no bound)
+// The HF Qwen2-VL smart_resize (legacy round-half-away-from-zero for Qwen3.8-Flash-Next compatibility)
 Size2 smart_resize(int w, int h, int align, int min_pixels, int max_pixels);
+
+// Official Hugging Face Qwen4 smart_resize: Python round() ties-to-even to `align`, then double-precision
+// min_pixels / max_pixels bounds (used together with direct resize_bicubic, no black canvas padding).
+Size2 smart_resize_hf(int w, int h, int align, int min_pixels, int max_pixels);
 
 // Pillow-compatible separable bicubic (a = -0.5), 22-bit fixed point on uint8: equal to Image.resize(..., BICUBIC) byte for byte
 void resize_bicubic(const ImageU8& src, ImageU8& dst, int target_w, int target_h);

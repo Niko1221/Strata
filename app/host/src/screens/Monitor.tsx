@@ -1,231 +1,1150 @@
 import '../styles/monitor.css';
-import {localeTag} from '../lib/i18n';
-import { tr } from '../lib/i18n';
-import { scopedMonitor, instanceLabel, deviceLabel } from '../lib/runtime-models';
-/** The original Strata dashboard, adapted to the current shell and device inventory. */
-import { useEffect, useRef, useState, type ReactNode } from 'react';
-import { flushSync } from 'react-dom';
-import { SnapshotDialog } from '../components/SnapshotDialog';
-import { requestSummary } from '../lib/monitor-summary';
-import { monitorPng } from '../lib/snapshot';
-import { Gauge, ReferenceSpark } from '../components/charts';
-import { Brand } from '../components/Brand';
-import { Bar, Btn, Icon, Seg, Select, type IconName } from '../components/ui';
+import { lazy, Suspense, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Screen } from '../components/layout';
-import { contextLabel, duration, tokens, tps } from '../lib/format';
-import { defaultGpuSet, gpuCapacity, gpuId, gpuMetric, gpuReported, gpuTotalShown, hasReading, shortGpuName } from '../lib/monitor-hardware';
-import { useStore } from '../lib/store';
+import { ListLoading } from '../components/ListTools';
+import { ModelLogo } from '../components/ModelLogo';
+import { Gauge, MonitorHistory, MonitorSpark } from '../components/charts';
+import { Bar, Btn, Icon, Seg, Select, type IconName } from '../components/ui';
+import { Popover } from '../components/Popover';
+import { MonitorCaches, MonitorRequests, MonitorQueue, MonitorApiKeys } from '../components/MonitorDetails';
+import { localeTag, tr } from '../lib/i18n';
+import { duration, relTime } from '../lib/format';
+import { go, pushToast, refreshMonitor, useStore } from '../lib/store';
 import { api } from '../lib/client';
+import { useChatChoice } from '../lib/use-chat-choice';
 import { useMoney } from '../lib/money';
 import { useKept } from '../lib/kept-state';
-import type { Hardware, MonitorState, ServeRequest } from '../lib/types';
-import { useNative, nativeRouting, type NativeState } from '../lib/native';
+import { useNative, nativeRouting, refreshNative, type NativeInstance } from '../lib/native';
+import { instanceReady } from '../lib/no-model';
 import { nativeMonitorData, withHostSensors } from '../lib/native-monitor';
-const number = (value: number | null | undefined, digits = 0) => hasReading(value) ? value.toLocaleString(localeTag(), { maximumFractionDigits: digits, minimumFractionDigits: digits }) : '—';
-const percent = (used: number | null | undefined, total: number | null | undefined) => hasReading(used) && hasReading(total) && total > 0 ? Math.max(0, Math.min(100, used / total * 100)) : null;
-const sourceLabel = (source: string | undefined) => source === 'demo' ? 'Illustrative' : source === 'sensor' || source === 'engine' || source === 'reported' ? 'Measured' : source === 'estimated' ? 'Estimated' : 'Unavailable';
-function ReadingBar({ label, value, tone = 'accent' }: {
-    label: string;
-    value: number | null;
-    tone?: 'accent' | 'info' | 'warn' | 'danger';
+import { scopedMonitor, instanceLabel, deviceLabel } from '../lib/runtime-models';
+import { sampleRange } from '../lib/monitor-time';
+import { defaultGpuSet, gpuId, gpuMetric, gpuReported, gpuTotalShown, hasReading, shortGpuName } from '../lib/monitor-hardware';
+import { displayReading, isStale, requestStatus, retainReadings, staleMs } from '../lib/monitor-display';
+import { captureSnapshot, type MonitorSnapshot } from '../lib/snapshot';
+import type { Hardware, MonitorState, RuntimeModel } from '../lib/types';
+
+const noTimes: number[] = [];
+const SnapshotDialog = lazy(() => import('../components/SnapshotDialog').then((m) => ({ default: m.SnapshotDialog })));
+const BenchmarkDialog = lazy(() => import('../components/BenchmarkDialog').then((m) => ({ default: m.BenchmarkDialog })));
+import type { BenchmarkTarget } from '../components/BenchmarkDialog';
+const number = (value: number | null | undefined, digits = 0) =>
+  hasReading(value) ? value.toLocaleString(localeTag(), { maximumFractionDigits: digits, minimumFractionDigits: digits }) : '—';
+const percent = (used: number | null | undefined, total: number | null | undefined) =>
+  hasReading(used) && hasReading(total) && total > 0 ? Math.max(0, Math.min(100, (used / total) * 100)) : null;
+
+function Help({ label, text }: { label: string; text: string }) {
+  const [anchor, setAnchor] = useState<HTMLButtonElement | null>(null);
+  return (
+    <>
+      <button
+        className="mon-help"
+        aria-label={tr('About {0}', [label])}
+        aria-expanded={!!anchor}
+        aria-haspopup="dialog"
+        type="button"
+        onClick={(e) => setAnchor(e.currentTarget)}
+      >
+        <Icon name="info" size={15} />
+      </button>
+      {anchor && (
+        <Popover title={label} width={312} anchor={anchor} onClose={() => setAnchor(null)}>
+          <p className="small">{text}</p>
+        </Popover>
+      )}
+    </>
+  );
+}
+
+function ModelIdentity({ model }: { model: RuntimeModel }) {
+  const suffix = instanceLabel(model).slice(model.family.length).replace(/^ · /, '');
+  return (
+    <span className="mon-identity" title={instanceLabel(model)}>
+      <ModelLogo title={model.family} size={24} />
+      <b>{model.family}</b>
+      {suffix && <span className="muted">{suffix}</span>}
+    </span>
+  );
+}
+
+function OpenChat({ instance, current }: { instance?: NativeInstance; current: boolean }) {
+  const { choose, blocked, switching } = useChatChoice(() => go('chat'));
+  const remote = useStore((s) => !!s.remoteModel);
+  const change = instance && (remote || !current);
+  return (
+    <Btn icon="chat" disabled={!!change && blocked} onClick={() => (change ? void choose(instance) : go('chat'))}>
+      {tr(switching ? 'Working…' : change ? 'Use in Chat' : 'Open Chat')}
+    </Btn>
+  );
+}
+
+function Comparison({
+  models,
+  data,
+  hardware,
+  choose,
+  staleIds,
+  automatic,
+}: {
+  models: RuntimeModel[];
+  data: MonitorState;
+  hardware: Hardware | null;
+  choose: (id: string) => void;
+  staleIds: Set<string>;
+  automatic: boolean;
 }) {
-    return hasReading(value) ? <Bar label={tr(label)} value={value} tone={tone}/> : <div className="st-progress" role="img" aria-label={tr("{0}: unavailable", [label])}/>;
-}
-function MonitorMetric({ label, icon, value, unit, sub, chart, source, secondary, hint }: {
-    label: string;
-    /** What the reading is, as the label's tooltip (#5484). */
-    hint?: string;
-    icon: IconName;
-    value: ReactNode;
-    unit?: string;
-    sub: ReactNode;
-    chart: ReactNode;
-    source: string;
-    secondary?: ReactNode;
-}) {
-    return <section className="st-card monitor-metric" aria-label={tr(label)}>
-    <div className="st-metric__label" title={hint}><Icon name={icon} size={18}/>{tr(label)}<span className="monitor-metric__source xs">{tr(source)}</span></div>
-    <div className={secondary ? 'monitor-speed-values' : 'monitor-metric__reading'}><div><div className="st-metric__value">{tr(value)}{tr(unit ? <span className="st-metric__unit">{tr(unit)}</span> : null)}</div><div className="monitor-metric__sub xs muted">{tr(sub)}</div></div>{tr(secondary)}</div>
-    {tr(chart)}
-  </section>;
-}
-function requestStatus(request: ServeRequest) {
-    if (request.state === 'error')
-        return 'Error';
-    if (request.state === 'queued')
-        return 'Queued';
-    if (request.state === 'generating')
-        return 'Generating';
-    if (request.cancelRequested || ['cancel', 'disconnect'].includes(request.finishReason ?? ''))
-        return 'Stopped';
-    return ['length', 'max_tokens'].includes(request.finishReason ?? '') ? 'Max tokens' : 'Done';
-}
-export function MonitorScreen() {
-    const native = useNative();
-    // While this screen is open and visible the host reads the graphics card every 3 s; otherwise it asks only every 30 s (#4066).
-    useEffect(() => {
-        const ask = () => { if (typeof document === 'undefined' || document.visibilityState !== 'hidden')
-            void api.get('/api/monitor?drives=1').catch(() => undefined); };
-        ask();
-        const timer = setInterval(ask, 10000);
-        return () => clearInterval(timer);
-    }, []);
-    return <LegacyMonitorScreen native={native?.instances.length ? native : null}/>;
-}
-function LegacyMonitorScreen({ native }: {
-    native: NativeState | null;
-}) {
-    const storedLive = useStore(s => s.monitor), inventory = useStore(s => s.hardware);
-    const electricityPrice = useStore(s => s.electricityPrice), money = useMoney();
-    const storedRuntime = useStore(s => s.runtime), serving = useStore(s => s.serving);
-    const [instanceSelection, setInstanceSelection] = useState('all');
-    const routing = native ? nativeRouting(native, inventory) : null;
-    const runtime = routing && native ? { ...routing, instances: routing.instances.map(instance => { const raw = native.instances.find(item => item.id === instance.id)?.metrics?.live; return { ...instance, outputTps: raw?.tok_s ?? NaN, promptTps: raw?.prefill_tok_s_mean ?? NaN, active: raw ? (raw.running ?? (['reading', 'generating'].includes(raw.state) ? 1 : 0)) : NaN, queued: raw?.queued ?? NaN }; }) } : storedRuntime;
-    const live = native ? withHostSensors(nativeMonitorData(native, inventory, instanceSelection), storedLive) : storedLive;
-    const multipleModels = (runtime?.instances.length ?? 0) > 1;
-    const selectedInstance = runtime?.instances.find(i => i.id === instanceSelection) ?? (!multipleModels ? runtime?.instances[0] : undefined);
-    const selection = selectedInstance?.id ?? 'all';
-    const scoped = native ? live : scopedMonitor(live, runtime ?? null, selection, serving?.requests ?? []);
-    const scopeLabel = selectedInstance ? instanceLabel(selectedInstance) : `${runtime?.instances.length ?? 0} loaded models`;
-    // null = the person has not chosen: a model with assigned cards shows those (#3211); a choice is kept while the app stays open.
-    const [gpuSelection, setGpuSelection] = useKept<string | null>('monitor.gpu', null), [cpuSelection, setCpuSelection] = useState('all'), [showAll, setShowAll] = useState(false), [view, setView] = useKept<'overview' | 'detailed'>('monitor.view', 'overview');
-    const [frozen, setFrozen] = useState<{
-        data: MonitorState;
-        hardware: Hardware | null;
-        time: string;
-        modelLabel: string;
-    } | null>(null);
-    const snapshotRef = useRef<HTMLDivElement>(null);
-    const [saving, setSaving] = useState(false), [saveError, setSaveError] = useState('');
-    const [snapshotOpen, setSnapshotOpen] = useState(false), [screenshot, setScreenshot] = useState('');
-    async function saveScreenshot() {
-        if (!live || !snapshotRef.current || saving)
-            return;
-        setSnapshotOpen(true);
-        setScreenshot('');
-        setSaving(true);
-        setSaveError('');
-        flushSync(() => setFrozen({ data: structuredClone(scoped ?? live), hardware: structuredClone(inventory), time: new Date().toLocaleString(localeTag()), modelLabel: scopeLabel }));
-        try {
-            setScreenshot(await monitorPng(snapshotRef.current));
-        }
-        catch (error) {
-            setSaveError(error instanceof Error ? error.message : 'Screenshot could not be saved.');
-        }
-        finally {
-            setFrozen(null);
-            setSaving(false);
-        }
-    }
-    const data = frozen?.data ?? scoped, hardware = frozen?.hardware ?? inventory;
-    if (!data)
-        return <Screen title={tr("Monitor")}><p className="muted">{tr("Waiting for engine telemetry\u2026")}</p></Screen>;
-    // A display adapter that has no sensors and no memory of its own (an integrated one) cannot be measured; counting it would blank every total.
-    const devices = (hardware?.gpus ?? []).filter(g => g.backend !== 'vulkan' || g.vramGb > 0), defaultDevices = defaultGpuSet(devices), processors = hardware?.processors?.length ? hardware.processors : hardware ? [{ ...hardware.cpu, id: 'cpu', socket: '' }] : [];
-    const assignedDevices = selectedInstance ? devices.filter(g => selectedInstance.gpuIds.includes(gpuId(g))) : [];
-    const gpuChoice = gpuSelection === 'assigned' && selectedInstance ? 'assigned' : devices.some(g => gpuId(g) === gpuSelection) ? gpuSelection! : gpuSelection === 'all' || !assignedDevices.length ? 'all' : 'assigned';
-    const cpuChoice = processors.some(p => p.id === cpuSelection) ? cpuSelection : 'all';
-    const selectedGpus = gpuChoice === 'assigned' ? devices.filter(g => selectedInstance?.gpuIds.includes(gpuId(g))) : gpuChoice === 'all' ? defaultDevices : devices.filter(g => gpuId(g) === gpuChoice);
-    const selectedCpus = cpuChoice === 'all' ? processors : processors.filter(p => p.id === cpuChoice);
-    const multipleGpus = selectedGpus.length > 1, shared = selectedGpus.length > 0 && selectedGpus.every(g => g.unified);
-    const readings = data.hardware.gpus;
-    // A card that cannot report a value (an integrated one with no temperature sensor) is left out of that value, and the card the figure is from is named.
-    const report = (key: Parameters<typeof gpuMetric>[2], mode: Parameters<typeof gpuMetric>[3] = 'sum') => gpuReported(selectedGpus, readings, key, mode);
-    const gpuValue = (key: Parameters<typeof gpuMetric>[2], mode: Parameters<typeof gpuMetric>[3] = 'sum') => report(key, mode).value;
-    const whose = (key: Parameters<typeof gpuMetric>[2], mode: Parameters<typeof gpuMetric>[3] = 'sum') => { const r = report(key, mode); return r.partial ? r.devices.map(d => shortGpuName(d.name)).join(' + ') : null; };
-    const gpuSource = (key: Parameters<typeof gpuMetric>[2], mode: Parameters<typeof gpuMetric>[3] = 'sum') => hasReading(gpuValue(key, mode)) ? sourceLabel(readings?.find(r => r.id === gpuId(report(key, mode).devices[0] ?? selectedGpus[0]))?.source) : 'Unavailable';
-    const gpuLoad = gpuValue('utilizationPct', 'mean'), vram = gpuValue('memoryUsedGb'), temperature = gpuValue('temperatureC', 'max'), power = gpuValue('powerW'), powerLimit = gpuValue('powerLimitW'), pcieRx = gpuValue('pcieRxMbs');
-    const vramTotal = gpuTotalShown(report('memoryUsedGb').partial ? report('memoryUsedGb').devices : selectedGpus, readings, vram);
-    const singleReading = selectedGpus.length === 1 ? readings?.find(r => r.id === gpuId(selectedGpus[0])) : undefined;
-    const gen = singleReading?.pcieGenMax ?? singleReading?.pcieGen, width = singleReading?.pcieWidth;
-    const cpu = cpuChoice === 'all' ? data.hardware.cpuLoad : data.hardware.cpus?.find(p => p.id === cpuChoice)?.utilizationPct;
-    const requests = data.requests ?? [], last = requests.find(r => r.state === 'done'), visibleRequests = showAll ? requests : requests.slice(0, 12);
-    // #5484: the VRAM hit rate column only when a request has one (a Mac and a model wholly in GPU memory have no expert cache to hit)
-    const anyHit = requests.some(r => hasReading(r.hitRate));
-    const throughput = sourceLabel(data.telemetry?.throughput), throughputKnown = throughput !== 'Unavailable';
-    const writing = ['generating', 'thinking'].includes(data.phase);
-    const decode = throughputKnown ? (writing ? data.outputTps : last?.tps) : null;
-    const prefill = throughputKnown ? (data.phase === 'reading' || writing ? data.promptTps : last?.promptTps) : null;
-    const contextKnown = ['reported', 'demo'].includes(data.telemetry?.context ?? '') || data.phase === 'reading' && data.prompt.total > 0;
-    const contextUsed = data.phase === 'reading' ? data.prompt.total : data.context.usedTokens;
-    const contextPct = contextKnown ? percent(contextUsed, data.context.maxTokens) : null;
-    const cacheKnown = ['engine', 'demo'].includes(data.expertCache.source ?? '');
-    const cacheMemory = cacheKnown ? data.expertCache.memoryGb : null;
-    const cachePercent = hasReading(cacheMemory) ? percent(cacheMemory, gpuCapacity(defaultDevices)) : cacheKnown ? percent(data.expertCache.used, data.expertCache.total) : null;
-    const ramPct = percent(data.hardware.ramUsedGb, data.hardware.ramTotalGb);
-    // The readings strip under the cards: what the GPU used and cost since Strata started, the fan and clock, and the temperatures this PC can give.
-    const energyWh = data.hardware.energyWh, fan = gpuValue('fanPct', 'max'), clock = gpuValue('clockMhz', 'max');
-    const readingsStrip = [
-        hasReading(energyWh) ? { label: 'Energy since start', value: energyWh >= 1000 ? `${number(energyWh / 1000, 2)} kWh` : `${number(energyWh, 1)} Wh` } : null,
-        hasReading(energyWh) && electricityPrice > 0 ? { label: 'Cost since start', value: money.format(energyWh / 1000 * electricityPrice) } : null,
-        hasReading(fan) ? { label: 'GPU fan', value: `${number(fan)}%` } : null,
-        hasReading(clock) ? { label: 'GPU clock', value: `${number(clock)} MHz` } : null,
-        hasReading(data.hardware.cpuTempC) ? { label: 'CPU temperature', value: `${number(data.hardware.cpuTempC)}°C` } : null,
-        hasReading(data.hardware.ssdTempC) ? { label: 'SSD temperature', value: `${number(data.hardware.ssdTempC)}°C` } : null,
-    ].filter((line): line is { label: string; value: string } => line !== null);
-    const history = data.history, timestamps = history.map(s => s.t);
-    const historyGpu = (key: Parameters<typeof gpuMetric>[2], fallback: 'gpuLoad' | 'vramUsedGb' | 'gpuTempC' | 'powerW' | 'pcieRxMbs', mode: Parameters<typeof gpuMetric>[3] = 'sum') => history.map(sample => sample.gpus ? gpuMetric(selectedGpus, sample.gpus, key, mode) : (sample.gpuIds ? selectedGpus.length === sample.gpuIds.length && selectedGpus.every(gpu => sample.gpuIds!.includes(gpuId(gpu))) : gpuChoice === 'all') ? sample[fallback] : null);
-    const historyCpu = history.map(sample => cpuChoice === 'all' ? sample.cpuLoad : sample.cpus?.find(p => p.id === cpuChoice)?.utilizationPct);
-    const chart = (label: string, values: (number | null | undefined)[], unit: string, maximum?: number, tone?: string) => <ReferenceSpark label={tr(label)} data={values} unit={unit} timestamps={timestamps} maximum={maximum} tone={tone}/>;
-    const gpuName = multipleGpus ? `${selectedGpus.length} GPUs · mean utilization` : selectedGpus[0]?.name ?? (selectedInstance && !selectedInstance.gpuIds.length ? native ? 'Automatic GPU placement' : 'CPU only · no GPU assigned' : 'No GPU detected');
-    const cpuName = !selectedCpus.length ? 'Processor information unavailable' : selectedCpus.length > 1 ? `${selectedCpus.length} processors · ${selectedCpus.reduce((n, p) => n + p.cores, 0)} cores · ${selectedCpus.reduce((n, p) => n + p.threads, 0)} threads` : `${selectedCpus[0]?.model ?? 'CPU'} · ${hardware?.cpu.topologyKnown === false ? '' : `${selectedCpus[0]?.cores ?? 0} cores · `}${selectedCpus[0]?.threads ?? 0} threads`;
-    const phase = writing ? 'generating' : data.queue.waiting > 0 && data.phase === 'idle' ? 'queued' : data.phase;
-    const progress = data.phase === 'reading' ? data.prompt.pct : writing ? percent(data.generation?.done, data.generation?.total) : 0;
-    const phaseLabel = data.phaseLabel === 'Generating a reply' || data.phaseLabel === 'Generating response'
-      ? tr('Writing the answer…')
-      : data.phaseLabel === 'Reading your message' ? tr('Reading prompt')
-      : data.phaseLabel === 'Loading model into memory' ? tr('Loading model')
-      : tr(data.phaseLabel);
-    const statusDetail = data.phase === 'reading' && data.prompt.total ? `${tokens(data.prompt.done)} / ${tokens(data.prompt.total)} tokens · ${Math.round(data.prompt.pct)}%` : writing && hasReading(data.generation?.done) ? `${tokens(data.generation.done)} tokens · ${tps(data.outputTps)} tok/s` : last ? `Last: ${tokens(last.tokensOut)} tokens${hasReading(last.tps) ? ` at ${tps(last.tps)} tok/s` : ''}` : '';
-    const cache = data.conversationCache;
-    const reused = requests.filter(r => hasReading(r.cachedTokens));
-    const lastRequest = requests.find(r => r.state === 'done');
-    const lastReused = hasReading(lastRequest?.cachedTokens) ? lastRequest : null;
-    const reusedTotal = reused.length ? reused.reduce((n, r) => n + (r.cachedTokens ?? 0), 0) : null;
-    const lastCacheText = hasReading(cache?.lastReused) && hasReading(cache?.lastPrompt) ? `${tokens(cache.lastReused)} of ${tokens(cache.lastPrompt)} prompt tokens reused` : lastReused ? `${tokens(lastReused.cachedTokens)} of ${tokens(lastReused.tokensIn)} prompt tokens reused` : 'Reuse not reported';
-    const promptSpeed = data.totals.promptMs ? data.totals.uncachedTokens / (data.totals.promptMs / 1000) : null;
-    const outputSpeed = data.totals.decodeMs ? data.totals.tokensOut / (data.totals.decodeMs / 1000) : null;
-    const multipleScope = selection === 'all' && (runtime?.instances.length ?? 0) > 1;
-    const chooseInstance = (id: string) => { setInstanceSelection(id); setGpuSelection(null); };
-    const overview = <div className="stack stack--lg monitor-capture monitor-dashboard" ref={snapshotRef}>
-    {tr(frozen ? <header className="section-toolbar"><div><div className="snapshot__brand-title"><Brand variant="lockup" height={24} decorative/></div><p className="small muted">{tr(frozen.modelLabel)} · {tr(frozen.time)}</p></div></header> : null)}
-    {tr(multipleModels ? <section className="st-card"><h2 className="h4">{tr("Model performance")}</h2><div className="st-tablewrap"><table className="st-table native-performance-table"><thead><tr><th>{tr("Model / device")}</th><th>{tr("Generating tok/s")}</th><th>{tr("Reading tok/s")}</th><th>{tr("State")}</th><th>{tr("Active / queued")}</th></tr></thead><tbody>{tr(runtime?.instances.map(i => { const recent = (data.requests ?? []).find(r => r.instanceId === i.id); const writing = i.phase === 'generating' || i.phase === 'thinking', reading = i.phase === 'reading'; return <tr key={i.id}><td><button className="text-btn strong" onClick={() => chooseInstance(i.id)}>{tr(instanceLabel(i))}</button><small>{tr(deviceLabel(i.gpuIds, inventory))}</small></td><td>{tr(number(writing ? i.outputTps : recent?.tps, 1))}<small>{tr(writing ? 'Now' : recent ? 'Last request' : 'No request yet')}</small></td><td>{tr(number(reading ? i.promptTps : recent?.promptTps, 0))}<small>{tr(reading ? 'Now' : recent ? 'Last request' : 'No request yet')}</small></td><td>{tr(i.phase)}{tr(runtime.mode === 'simulated' ? <small>{tr("Illustrative")}</small> : null)}</td><td>{tr(number(i.active))} / {tr(number(i.queued))}</td></tr>; }))}</tbody></table></div></section> : null)}
-    {tr(multipleModels ? <p className="xs muted monitor-scope-note">{tr(selectedInstance ? selectedInstance.gpuIds.length ? 'Requests, context and speed are scoped to this model. GPU readings include all work on the selected devices.' : 'CPU-only model. Requests and context are scoped to this model; system metrics are shared host measurements.' : 'Select a model for its context and speed. GPU readings and system RAM are shared host measurements.')}</p> : null)}
-    <section className="st-card monitor-state" aria-label={tr("Model state")} data-snapshot-skip>
-      <div className="monitor-state__head"><h2 className="h4">{tr(multipleScope ? 'Model activity' : 'Model state')}</h2><div className="monitor-state__badges">{tr(<span className="st-badge" data-phase={phase} data-active="true">{tr(phase === 'reading' ? 'Reading' : writing ? 'Generating' : phase === 'queued' ? 'Queued' : phase === 'error' ? 'Error' : phase === 'loading' ? 'Loading' : 'Idle')}{tr(phase === 'queued' && data.queue.waiting > 0 ? ` (${data.queue.waiting})` : '')}</span>)}</div><div className="monitor-device-selectors">{tr(devices.length > 1 ? <Select ariaLabel={tr("Monitor GPU")} value={gpuChoice} options={[...(selectedInstance ? [{ value: 'assigned', label: 'Assigned GPUs' }] : []), { value: 'all', label: `All GPUs (${defaultDevices.length})` }, ...devices.map((gpu, i) => ({ value: gpuId(gpu), label: `GPU ${i + 1} · ${gpu.name}` }))]} menuMinWidth={340} onChange={setGpuSelection}/> : null)}{tr(processors.length > 1 ? <Select ariaLabel={tr("Monitor processor")} value={cpuChoice} options={[{ value: 'all', label: `All processors (${processors.length})` }, ...processors.map((p, i) => ({ value: p.id, label: `CPU ${i + 1} · ${p.model}` }))]} onChange={setCpuSelection}/> : null)}</div></div>
-      <div className="monitor-state__reading small"><span>{tr(multipleScope ? `${number(data.queue.running)} active · ${number(data.queue.waiting)} queued` : data.phase === 'idle' ? 'Waiting for a request' : phaseLabel)}</span><span className="muted num">{tr(statusDetail)}</span></div>
-      {tr(!multipleScope ? <Bar label={tr("Model progress")} value={progress ?? 0} indeterminate={writing && !hasReading(progress)} tone={data.phase === 'reading' ? 'info' : 'accent'}/> : null)}
+  const [filter, setFilter] = useState('all');
+  // Group activity on arrival only. Incoming samples must not move a row under the pointer.
+  const [order] = useState(
+    () => new Map([...models].sort((a, b) => (b.active || b.queued || 0) - (a.active || a.queued || 0)).map((m, i) => [m.id, i])),
+  );
+  const rows = [...models].sort((a, b) => (order.get(a.id) ?? Infinity) - (order.get(b.id) ?? Infinity));
+  const counts = new Map<string, number>();
+  const phase = (m: RuntimeModel) =>
+    staleIds.has(m.id)
+      ? 'Updates paused'
+      : m.status === 'unloading'
+        ? 'Unloading'
+        : m.phase === 'idle' && m.queued > 0
+          ? 'Queued'
+          : m.phase.charAt(0).toUpperCase() + m.phase.slice(1);
+  for (const m of models) counts.set(phase(m), (counts.get(phase(m)) ?? 0) + 1);
+  const filtered = filter === 'all' ? rows : rows.filter((i) => i.active > 0 || i.queued > 0);
+  return (
+    <section className="st-card mon-compare">
+      <div className="mon-row">
+        <h2>
+          <Icon name="models" />
+          {tr('Model activity')}
+        </h2>
+        <span className="muted">{[...counts].map(([label, count]) => number(count) + ' ' + tr(label)).join(' · ')}</span>
+        {(models.length > 4 || filter !== 'all') && (
+          <Select
+            value={filter}
+            onChange={setFilter}
+            ariaLabel={tr('Filter models')}
+            options={[
+              { value: 'all', label: 'All models' },
+              { value: 'active', label: 'Active or queued' },
+            ]}
+          />
+        )}
+      </div>
+      <div className="mon-model-row muted xs" aria-hidden="true">
+        {['Model / device', 'Generation speed', 'Prompt reading', 'State', 'Active / queued'].map((label) => (
+          <span key={label}>{tr(label)}</span>
+        ))}
+      </div>
+      {filtered.map((m) => {
+        const last = data.latestByModel?.[m.id];
+        const writing = m.phase === 'generating' || m.phase === 'thinking',
+          reading = m.phase === 'reading';
+        const rate = (live: boolean, value: number | null | undefined, label: string, prompt = false) => (
+          <span>
+            <small className="mon-mobile">{tr(label)}</small>
+            <b>{hasReading(value) ? number(value, 1) + ' tok/s' : '—'}</b>
+            <small>
+              {tr(
+                live
+                  ? staleIds.has(m.id)
+                    ? 'Last reading'
+                    : prompt && writing
+                      ? 'Prefill this request'
+                      : 'Now'
+                  : last
+                    ? 'Last request'
+                    : 'No request yet',
+              )}
+            </small>
+          </span>
+        );
+        return (
+          <button key={m.id} type="button" className="mon-model-row" onClick={() => choose(m.id)}>
+            <span>
+              <ModelIdentity model={m} />
+              <small>{tr(automatic && !m.gpuIds.length ? 'Automatic GPU' : deviceLabel(m.gpuIds, hardware))}</small>
+            </span>
+            {rate(writing, writing ? m.outputTps : last?.tps, 'Generation speed')}
+            {reading && m.prompt.total > 0 ? <span>
+              <small className="mon-mobile">{tr('Prompt reading')}</small>
+              <b>{hasReading(m.promptTps) ? number(m.promptTps, 0) + ' tok/s' : `${number(m.prompt.pct)}%`}</b>
+              <small>{tr('{0} / {1} tokens ({2}%)', [number(m.prompt.done), number(m.prompt.total), Math.round(m.prompt.pct)])}</small>
+            </span> : rate(reading || writing, reading || writing ? m.promptTps : last?.promptTps, 'Prompt reading', true)}
+            <span className="mon-badge" data-phase={staleIds.has(m.id) ? 'stale' : m.phase}>
+              {tr(phase(m))}
+            </span>
+            <span>
+              <small className="mon-mobile">{tr('Active / queued')}</small>
+              {number(m.active)} / {number(m.queued)} <Icon name="chevron" size={14} />
+            </span>
+          </button>
+        );
+      })}
+      {!filtered.length && <p className="muted">{tr('No active requests')}</p>}
+      <p className="small muted">{tr('Select a model for its context and speed. GPU readings and system RAM are shared host measurements.')}</p>
     </section>
-    <div className="monitor-metrics">
-      {tr(!multipleScope ? <MonitorMetric label={tr("Speed")} icon="gauge" value={number(decode, 1)} unit={hasReading(decode) ? 'tok/s' : ''} source={throughput} sub={writing ? 'Decode now' : last ? 'Decode last request' : 'Decode'} secondary={<div><div className="st-metric__value">{tr(number(prefill))}{tr(hasReading(prefill) ? <span className="st-metric__unit">{tr("tok/s")}</span> : null)}</div><div className="monitor-metric__sub xs muted">{tr(data.phase === 'reading' ? 'Prefill now' : writing ? 'Prefill this request' : last ? 'Prefill last request' : 'Prefill')}</div></div>} chart={<ReferenceSpark label={tr("Speed")} data={history.map(s => throughputKnown ? s.outputTps : null)} secondary={{ data: history.map(s => throughputKnown ? s.promptTps : null), label: 'Prefill', tone: 'var(--st-chart-prefill)' }} tone="var(--st-chart-decode)" unit="tok/s" timestamps={timestamps}/>}/> : null)}
-      <MonitorMetric label={tr("GPU load")} hint={tr("Share of the time the GPU had work to do. It does not say how much of its compute is in use.")} icon="gpu" value={number(gpuLoad)} unit={hasReading(gpuLoad) ? '%' : ''} source={gpuSource('utilizationPct', 'mean')} sub={whose('utilizationPct', 'mean') ?? gpuName} chart={chart('GPU load', historyGpu('utilizationPct', 'gpuLoad', 'mean'), '%', 100)}/>
-      <MonitorMetric label={tr(shared ? 'Shared GPU memory' : 'VRAM')} icon="layers" value={number(vram, 1)} unit={hasReading(vram) ? vramTotal ? `/ ${number(vramTotal, 0)} GB` : 'GB' : ''} source={gpuSource('memoryUsedGb')} sub={whose('memoryUsedGb') ?? (shared ? 'Same memory pool as system RAM' : multipleGpus ? 'Total across selected GPUs' : cacheKnown && devices.length === 1 ? `${number(data.expertCache.used)} experts cached` : 'GPU memory')} chart={chart(shared ? 'Shared GPU memory' : 'VRAM', historyGpu('memoryUsedGb', 'vramUsedGb'), 'GB', vramTotal)}/>
-      {tr(view === 'detailed' ? <MonitorMetric label={tr("GPU temp")} icon="thermometer" value={number(temperature)} unit={hasReading(temperature) ? '°C' : ''} source={gpuSource('temperatureC', 'max')} sub={whose('temperatureC', 'max') ?? (multipleGpus ? 'Hottest selected GPU' : selectedGpus[0]?.name ?? (selectedInstance && !selectedInstance.gpuIds.length ? native ? 'Automatic GPU placement' : 'CPU only · no GPU assigned' : 'No GPU detected'))} chart={chart('GPU temperature', historyGpu('temperatureC', 'gpuTempC', 'max'), '°C', 90, 'var(--st-warn)')}/> : null)}
-      {tr(view === 'detailed' ? <MonitorMetric label={tr("Power")} icon="bolt" value={number(power)} unit={hasReading(power) ? 'W' : ''} source={gpuSource('powerW')} sub={whose('powerW') ?? (hasReading(powerLimit) ? `of ${number(powerLimit)} W limit` : multipleGpus ? 'Total across selected GPUs' : 'GPU power draw')} chart={chart('GPU power', historyGpu('powerW', 'powerW'), 'W', powerLimit ?? undefined)}/> : null)}
-      {tr(view === 'detailed' ? <MonitorMetric label={tr("PCIe")} icon="link" value={hasReading(gen) ? `Gen${gen}` : multipleGpus ? number(pcieRx, 1) : '—'} unit={hasReading(gen) && hasReading(width) ? `x${width}` : multipleGpus && hasReading(pcieRx) ? 'MB/s' : ''} source={hasReading(gen) ? sourceLabel(singleReading?.source) : gpuSource('pcieRxMbs')} sub={hasReading(pcieRx) ? `To GPU ${number(pcieRx, 1)} MB/s${whose('pcieRxMbs') ? ` · ${whose('pcieRxMbs')}` : ''}${hasReading(gen) && hasReading(singleReading?.pcieGen) && singleReading.pcieGen < gen ? ` · idle Gen${singleReading.pcieGen}` : ''}` : shared ? 'Shared memory · no PCIe link' : multipleGpus ? 'Total transfer to selected GPUs' : 'Transfer to GPU unavailable'} chart={chart('PCIe transfer', historyGpu('pcieRxMbs', 'pcieRxMbs'), 'MB/s', undefined, 'var(--st-info)')}/> : null)}
-      <MonitorMetric label={tr("CPU")} icon="cpu" value={number(cpu)} unit={hasReading(cpu) ? '%' : ''} source={hasReading(cpu) ? 'Measured' : 'Unavailable'} sub={cpuName} chart={chart('CPU utilization', historyCpu, '%', 100)}/>
-      {tr(view === 'detailed' ? <MonitorMetric label={tr("Disk read")} icon="disk" value={number(hasReading(data.hardware.diskReadGbs) ? data.hardware.diskReadGbs >= 1 ? data.hardware.diskReadGbs : data.hardware.diskReadGbs * 1024 : null, 1)} unit={hasReading(data.hardware.diskReadGbs) ? data.hardware.diskReadGbs >= 1 ? 'GB/s' : 'MB/s' : ''} source={hasReading(data.hardware.diskReadGbs) ? 'Measured' : 'Unavailable'} sub={hasReading(data.hardware.diskWriteMbs) ? `Write ${number(data.hardware.diskWriteMbs, 1)} MB/s` : 'Read throughput'} chart={chart('Disk read', history.map(s => hasReading(s.diskReadGbs) ? s.diskReadGbs * 1024 : null), 'MB/s', undefined, 'var(--st-info)')}/> : null)}
-    </div>
-    {tr(view === 'detailed' && readingsStrip.length ? <section className="st-card monitor-readings" aria-label={tr("Energy and temperature readings")}><dl>{readingsStrip.map(item => <div key={item.label}><dt>{tr(item.label)}</dt><dd className="num">{item.value}</dd></div>)}</dl></section> : null)}
-    <div className="monitor-context-requests">
-      <section className="st-card monitor-context"><h2 className="h4">{tr("Context fill")}</h2><div className="monitor-context__gauge"><Gauge value={contextPct ?? 0} label={tr(hasReading(contextPct) ? `${Math.round(contextPct)}%` : '—')} sub={contextKnown ? `${tokens(contextUsed)} / ${contextLabel(data.context.maxTokens)}` : selection === 'all' && (runtime?.instances.length ?? 0) > 1 ? 'Select a model to see context' : 'No recorded request usage'}/></div>
-        {tr(cacheKnown ? <><div className="monitor-bar-reading"><span>{tr("Experts in VRAM")}</span><span className="muted num">{tr(`${number(data.expertCache.used)}${hasReading(cacheMemory) ? ` · ${number(cacheMemory, 1)} GB` : ''}`)}</span></div><ReadingBar label={tr("Experts in VRAM")} value={cachePercent}/></> : null)}
-        <div className="monitor-bar-reading"><span>{tr("System RAM")}</span><span className="muted num">{tr(hasReading(data.hardware.ramUsedGb) ? `${number(data.hardware.ramUsedGb, 1)} / ${number(data.hardware.ramTotalGb)} GB` : '—')}</span></div><ReadingBar label={tr("System RAM")} value={ramPct} tone={hasReading(ramPct) && ramPct > 92 ? 'danger' : 'accent'}/>
+  );
+}
+
+function Performance({
+  data,
+  stale,
+  historyStale,
+  at,
+  detailed,
+  timestamps,
+  range,
+  onRequests,
+  onRetry,
+  pending,
+  simulated,
+  native,
+}: {
+  data: MonitorState;
+  stale: boolean;
+  historyStale: boolean;
+  at?: number;
+  detailed: boolean;
+  timestamps: number[];
+  range?: string;
+  onRequests: () => void;
+  onRetry: () => void;
+  pending: boolean;
+  simulated: boolean;
+  native: boolean;
+}) {
+  const { active, idle, waiting, writing, reading, status, last, recent, rate, secondary } = displayReading(data);
+  const done = data.generation?.done,
+    limit = data.generation?.total;
+  const title = reading ? 'Prompt reading' : idle && last ? 'Last completed reply' : 'Generation speed';
+  const showLast = !!last && !idle && !detailed;
+  const used = reading && data.prompt.total > 0 ? data.prompt.total : data.context.usedTokens;
+  const max = data.context.maxTokens;
+  const fill = percent(used, max);
+  const showContext = hasReading(used) && used >= 0 && (reading || ['reported', 'estimated', 'demo'].includes(data.telemetry?.context ?? ''));
+  const progress = reading ? percent(data.prompt.done, data.prompt.total) : null;
+  const hasHistory = data.history.some((s) => hasReading(s.outputTps) || hasReading(s.promptTps));
+  const age = at && Date.now() >= at ? tr('{0} ago', [number((Date.now() - at) / 1000) + ' s']) : tr('Last update unknown');
+  const previous = recent && recent !== last ? requestStatus(recent) : '';
+  const contextTitle = tr(stale ? 'Last known context' : idle ? 'Last reply context' : 'Context window');
+  const contextUsage = hasReading(fill) ? tr('{0} of {1} tokens used', [number(used), number(max)]) : tr('{0} tokens used', [number(used)]);
+  const compact = !showLast;
+  const count = active ? done : idle ? last?.tokensOut : null;
+  const stateLabel = stale ? 'Updates paused' : idle && (!recent || status === 'Done') ? 'Idle' : status;
+  const description = reading
+    ? hasReading(progress)
+      ? tr('{0} of {1} tokens read ({2}%)', [number(data.prompt.done), number(data.prompt.total), Math.round(progress)])
+      : tr('Reading prompt…')
+    : waiting
+      ? tr('{0} queued', [number(data.queue.waiting)])
+      : hasReading(count)
+        ? tr('{0} tokens generated', [number(count)])
+        : idle && recent
+          ? tr('Latest request') + ' · ' + tr(status)
+          : tr(data.phaseLabel);
+  return (
+    <>
+      <section className="st-card mon-hero" data-chart={hasHistory} aria-label={tr('Model performance')}>
+        <div className="mon-lead">
+          <div className="mon-row">
+            <h2>
+              <Icon name={reading ? 'bolt' : 'gauge'} />
+              {tr(stale ? 'Last reading' : title)}
+              <Help
+                label={tr(title)}
+                text={tr(
+                  'Generation speed measures how many tokens the model writes per second (decode). Prompt reading measures how fast it processes the input (prefill).',
+                )}
+              />
+            </h2>
+            <span
+              role="status"
+              className="mon-badge"
+              data-phase={stale ? 'stale' : waiting ? 'queued' : idle && status === 'Error' ? 'error' : data.phase}
+            >
+              {stale ? <Icon name="warning" size={14} /> : null}
+              {tr(stateLabel)}
+            </span>
+          </div>
+          {hasReading(rate) ? (
+            <div className="mon-speed num">
+              <strong>{number(rate, reading ? 0 : 1)}</strong> tok/s
+            </div>
+          ) : (
+            <strong className="mon-missing">
+              {tr(waiting ? 'Waiting for a slot' : stale ? 'No reading yet' : active ? 'Waiting for speed' : 'Speed unavailable')}
+            </strong>
+          )}
+          <div className="mon-sub muted">
+            {stale ? (
+              <>
+                {tr(
+                  active
+                    ? reading
+                      ? 'Last seen reading'
+                      : writing && data.phase === 'thinking'
+                        ? 'Last seen thinking'
+                        : 'Last seen generating'
+                    : 'Last update',
+                )}{' '}
+                · {age}
+              </>
+            ) : (
+              <>
+                {description}
+                {idle && hasReading(last?.durationMs) && ' · ' + duration(last.durationMs)}
+                {previous && idle && last ? ' · ' + tr('Latest request') + ' · ' + tr(previous) : null}
+              </>
+            )}
+          </div>
+          {!stale && active && data.activeCaller?.label && (
+            <div className="mon-client-pill small" title={data.activeCaller.label}>
+              <Icon name="activity" size={13} />
+              <span>{tr('Active client')}: <strong>{data.activeCaller.label}</strong></span>
+            </div>
+          )}
+          {!stale && hasReading(progress) && <Bar value={progress} label={tr('Reading your message')} tone="info" />}
+          {detailed && writing && hasReading(done) && hasReading(limit) && limit > 0 && (
+            <div className="mon-output small">
+              {tr('Output limit used')} · {number(done)} / {number(limit)}
+            </div>
+          )}
+          {data.telemetry?.throughput === 'estimated' && <span className="small muted">{tr('Estimated')}</span>}
+          {detailed && native && !at && !stale && <div className="mon-output small">{tr('Last update unknown')}</div>}
+          {active && data.queue.waiting > 0 && <div className="mon-output small">{tr('{0} queued', [number(data.queue.waiting)])}</div>}
+          {compact && showContext && (
+            <div className="mon-output small">
+              {contextTitle} · {contextUsage}
+            </div>
+          )}
+          {hasReading(secondary) && (
+            <div className="mon-prefill mon-row">
+              <span>
+                <Icon name="bolt" size={18} />
+                {tr('Prompt reading')}
+              </span>
+              <b className="num">{number(secondary)} tok/s</b>
+            </div>
+          )}
+          {idle && !detailed && last && (
+            <Btn size="sm" variant="ghost" icon="clock" onClick={onRequests}>
+              {tr('View requests')}
+            </Btn>
+          )}
+          {stale && (
+            <Btn size="sm" icon="refresh" onClick={onRetry} disabled={pending}>
+              {tr(pending ? 'Retrying…' : 'Retry connection')}
+            </Btn>
+          )}
+        </div>
+        {hasHistory && <MonitorHistory history={data.history} timestamps={timestamps} range={range} detailed={detailed} stale={historyStale} />}
       </section>
-      {tr(view === 'detailed' ? <section className="st-card monitor-requests"><div className="section-toolbar"><h2 className="h4">{tr("Recent requests")}</h2>{tr(requests.length > 12 ? <Btn size="sm" onClick={() => setShowAll(!showAll)}>{tr(showAll ? 'Show fewer' : `Show all (${requests.length})`)}</Btn> : null)}</div>
-        <div className="st-tablewrap monitor-request-table" data-expanded={showAll}><table className="st-table"><thead><tr><th>{tr("Time")}</th><th>{tr("Status")}</th>{tr(multipleModels ? <th>{tr("Model")}</th> : null)}<th className="num">{tr("Prompt")}</th><th className="num">{tr("Reused")}</th><th className="num">{tr("Output")}</th><th className="num">{tr("Tok/s")}</th>{tr(anyHit ? <th className="num" title={tr("Experts already in GPU memory; PCIe share is shown separately when reported.")}>{tr("VRAM hit rate")}</th> : null)}<th className="num">{tr("Duration")}</th></tr></thead><tbody>{tr(visibleRequests.length ? visibleRequests.map(r => <tr key={r.id}><td>{tr(new Date(r.at).toLocaleTimeString(localeTag(), { hour: '2-digit', minute: '2-digit', second: '2-digit' }))}</td><td><span className="request-status" data-state={r.state}>{tr(requestStatus(r))}</span>{tr(r.usageSource === 'demo' ? <span className="monitor-request-source xs muted">{tr("Illustrative")}</span> : null)}</td>{tr(multipleModels ? <td><span className="xs">{tr(r.model)}</span></td> : null)}<td className="num">{tr(number(r.tokensIn))}</td><td className="num">{tr(number(r.cachedTokens))}</td><td className="num">{tr(number(r.tokensOut))}</td><td className="num">{tr(number(r.tps, 1))}</td>{tr(anyHit ? <td className="num">{tr(hasReading(r.hitRate) ? `${number(r.hitRate * 100, 1)}%` : '—')}{tr(hasReading(r.pcieShare) && r.pcieShare > 0 ? <span className="xs muted"> +{tr(number(r.pcieShare * 100, 1))}{tr("% PCIe")}</span> : null)}</td> : null)}<td className="num">{tr(r.durationMs ? duration(r.durationMs) : '—')}</td></tr>) : <tr><td colSpan={(multipleModels ? 9 : 8) - (anyHit ? 0 : 1)} className="muted">{tr("No requests yet")}</td></tr>)}</tbody></table></div>
-        {/* One request is already the row above: the aggregate sentence would only
-            restate it, and in English it also read “In 1 requests”. Show it from two
-            requests on, where it carries information the table cannot. */}
-        {tr(data.totals.requests > 1 ? <p className="small muted monitor-request-totals">{requestSummary({ requests: data.totals.requests, output: outputSpeed, reading: promptSpeed, reused: data.totals.cachedTokens }, { number, tokens })}</p> : null)}
-      </section> : null)}
-    </div>
-    {tr(view === 'detailed' ? <section className="st-card monitor-cache" data-snapshot-skip><div className="section-toolbar"><h2 className="h4">{tr("Conversation cache")}</h2>{tr(lastReused ? <span className="small muted">{tr("{0} of {1} requests reused prompt tokens", [number(cache?.requestsReused ?? reused.filter(r => (r.cachedTokens ?? 0) > 0).length),number(cache?.requests ?? requests.length)])}</span> : null)}</div>
-      {tr(cache?.enabled ? <div className="monitor-cache-bars"><div><div className="monitor-bar-reading"><span>{tr("Parked conversations")}</span><span className="muted num">{tr(number(cache.parked))}{cache.slots ? <> / {tr(number(cache.slots))}</> : null}</span></div>{cache.slots ? <ReadingBar label={tr("Parked conversations")} value={percent(cache.parked, cache.slots)}/> : null}</div><div><div className="monitor-bar-reading"><span>{tr("Their memory (RAM)")}</span><span className="muted num">{tr(number(cache.memoryGb, 1))} / {tr(number(cache.budgetGb, 1))}{tr(" GB")}</span></div><ReadingBar label={tr("Conversation cache memory")} value={percent(cache.memoryGb, cache.budgetGb)}/></div></div> : null)}
-      <dl className="monitor-cache-facts"><div><dt>{tr("Last request")}</dt><dd>{tr(lastCacheText)}</dd></div><div><dt>{tr("Reused since start")}</dt><dd>{tr(hasReading(reusedTotal) ? `${tokens(data.totals.cachedTokens)} tokens` : '—')}</dd></div>{tr(cache?.enabled ? <><div><dt>{tr("Parked / restored")}</dt><dd>{tr(number(cache.parks))} / {tr(number(cache.restores))}{tr(cache.evictions ? ` · ${number(cache.evictions)} evicted` : '')}</dd></div>{tr(cache.lastEvent ? <div><dt>{tr("Last switch")}</dt><dd>{tr(cache.lastEvent === 'parked' ? 'Parked' : 'Restored')} {tr(tokens(cache.lastTokens))}{tr(" tokens")}{tr(cache.lastAt ? ` · ${new Date(cache.lastAt * 1000).toLocaleTimeString(localeTag())}` : '')}</dd></div> : null)}</> : null)}</dl>
-      <p className="small muted">{tr(cache?.enabled ? 'Parked conversations resume from their saved state. The oldest is removed when the cache fills.' : lastReused ? 'Follow-up requests can reuse the previous prompt’s cached tokens.' : 'Cache details appear when the engine reports prompt reuse.')}</p>
-    </section> : null)}
-    {tr(view === 'detailed' && data.mcp?.servers.length ? <section className="st-card monitor-mcp"><div className="section-toolbar"><h2 className="h4">{tr("MCP servers")}</h2><span className="small muted">{tr("{0} tools · {1} of {2} servers connected", [number(data.mcp.tools),number(data.mcp.servers.filter(server => ['ready','stopped'].includes(server.state)).length),number(data.mcp.servers.length)])}</span></div>{tr(data.mcp.servers.map(server => <div key={server.name}><div className="row row--between"><strong>{server.name}</strong><span className="small muted">{tr({ ready: 'Connected', starting: 'Starting', failed: 'Failed', stopped: 'Stopped', idle: 'Waiting' }[server.state] ?? server.state)}</span></div><p className="xs muted">{server.transport}{tr(server.transport ? ' · ' : '')}{tr(server.tools.length)}{tr(" tools")}{tr(server.info?.name ? ` · ${server.info.name}${server.info.version ? ` ${server.info.version}` : ''}` : '')}</p>{tr(server.error ? <p className="small inline-error">{tr(server.error)}</p> : null)}<div className="monitor-mcp-tools">{tr(server.tools.map(tool => <span key={tool.name} title={tr(tool.description)} className="st-badge">{tool.name}</span>))}</div></div>))}</section> : null)}
-  </div>;
-    return <Screen width="wide" plainHeader title={tr("Monitor")} titleDetail={multipleModels ? <Select ariaLabel={tr("Monitor model")} value={selection} options={[{ value: 'all', label: `All models (${runtime?.instances.length ?? 0})` }, ...(runtime?.instances ?? []).map(i => ({ value: i.id, label: `${instanceLabel(i)} · ${deviceLabel(i.gpuIds, inventory)}` }))]} onChange={chooseInstance}/> : selectedInstance ? instanceLabel(selectedInstance) : 'No model loaded'} actions={<div className="monitor-head-actions"><Seg ariaLabel={tr("Monitor view")} value={view} options={[{ value: 'overview', label: 'Overview' }, { value: 'detailed', label: 'Detailed' }]} onChange={setView}/><Btn size="sm" variant="secondary" icon="image" disabled={saving} onClick={() => void saveScreenshot()}>{tr(saving ? 'Saving…' : 'Save snapshot')}</Btn></div>}>{tr(saveError ? <p className="inline-error" role="alert">{tr(saveError)}</p> : null)}{tr(overview)}<SnapshotDialog open={snapshotOpen} data={screenshot} pending={saving} error={saveError} onClose={() => setSnapshotOpen(false)} onRetry={() => void saveScreenshot()}/></Screen>;
+      {showLast && (
+        <div className="mon-pair">
+          {showContext && (
+            <section className="st-card mon-context">
+              {hasReading(fill) && <Gauge value={fill} label={number(fill) + '%'} />}
+              <div>
+                <h2>{contextTitle}</h2>
+                <p>{contextUsage}</p>
+                {hasReading(fill) && (
+                  <p className="small muted">
+                    {tr(native || simulated || data.telemetry?.context === 'estimated' ? 'About {0} tokens left' : '{0} tokens remaining', [
+                      number(Math.max(0, max - used)),
+                    ])}
+                  </p>
+                )}
+              </div>
+            </section>
+          )}
+          <section className="st-card mon-last">
+            <div className="mon-row">
+              <h2>
+                <Icon name="clock" />
+                {tr('Last completed reply across chats')}
+              </h2>
+              <Btn size="sm" variant="ghost" iconRight="chevron" onClick={onRequests}>
+                {tr('View requests')}
+              </Btn>
+            </div>
+            {stale && Number.isFinite(Date.parse(last.at)) && <time className="small muted" dateTime={last.at}>{relTime(last.at)}</time>}
+            <dl>
+              {[
+                [number(last.tokensOut), 'Output tokens'],
+                [hasReading(last.durationMs) ? duration(last.durationMs) : '—', 'Duration'],
+                [hasReading(last.tps) ? number(last.tps, 1) + ' tok/s' : '—', 'Avg. generation'],
+              ].map(([value, label]) => (
+                <div key={label}>
+                  <dt>{tr(label)}</dt>
+                  <dd className="num">
+                    {value.split(' ')[0]} <small>{value.split(' ').slice(1).join(' ')}</small>
+                  </dd>
+                </div>
+              ))}
+            </dl>
+          </section>
+        </div>
+      )}
+    </>
+  );
+}
+
+function MonitorMetric({
+  label,
+  icon,
+  value,
+  unit,
+  sub,
+  chart,
+  hint,
+}: {
+  label: string;
+  icon: IconName;
+  value: number | null | undefined;
+  unit: string;
+  sub: ReactNode;
+  chart?: ReactNode;
+  hint?: string;
+}) {
+  return (
+    <section className="st-card monitor-metric" aria-label={label}>
+      <div className="st-metric__label" title={hint}>
+        <Icon name={icon} size={19} />
+        {label}
+        {hint && <Help label={label} text={hint} />}
+      </div>
+      <div className="mon-reading num">
+        <b>{number(value, icon === 'memory' ? 1 : 0)}</b>
+        {hasReading(value) && <span>{unit}</span>}
+      </div>
+      <div className="small muted">{hasReading(value) ? sub : tr('Not reported')}</div>
+      {chart}
+    </section>
+  );
+}
+
+/** The host streams automatically. Renew just the sensor watch while visible. */
+function useWatch() {
+  const [failed, setFailed] = useState(false);
+  const [pending, setPending] = useState(false);
+  const poll = useRef<AbortController | null>(null);
+  const retrying = useRef(false);
+  useEffect(() => {
+    const watch = () => {
+      if (document.visibilityState === 'hidden' || retrying.current || poll.current) return;
+      const controller = new AbortController();
+      poll.current = controller;
+      const timeout = setTimeout(() => controller.abort(), 9500);
+      const finish = (error: boolean) => {
+        clearTimeout(timeout);
+        if (poll.current !== controller) return;
+        poll.current = null;
+        setFailed(error);
+      };
+      void api.get('/api/monitor?drives=1&watch=1', controller.signal).then(() => finish(false), () => finish(true));
+    };
+    // No timer at all while the window is hidden (#6928); coming back asks at once.
+    let timer: ReturnType<typeof setInterval> | null = null;
+    const follow = () => {
+      if (timer !== null) { clearInterval(timer); timer = null; }
+      if (document.visibilityState === 'hidden') return;
+      watch();
+      timer = setInterval(watch, 10000);
+    };
+    follow();
+    document.addEventListener('visibilitychange', follow);
+    return () => {
+      poll.current?.abort();
+      poll.current = null;
+      if (timer !== null) clearInterval(timer);
+      document.removeEventListener('visibilitychange', follow);
+    };
+  }, []);
+  const retry = async () => {
+    if (retrying.current) return;
+    // A previous watch request must never overwrite a successful retry.
+    retrying.current = true;
+    poll.current?.abort();
+    poll.current = null;
+    setPending(true);
+    try {
+      await Promise.all([
+        refreshNative(true),
+        refreshMonitor(() => api.get<MonitorState>('/api/monitor?drives=1', AbortSignal.timeout(10000))),
+      ]);
+      setFailed(false);
+    } catch {
+      setFailed(true);
+    } finally {
+      retrying.current = false;
+      setPending(false);
+    }
+  };
+  return { failed, pending, retry };
+}
+
+/** Expire readings even when the stream still has heartbeats but no new measurements. */
+function useSampleClock(next: number) {
+  const [, wake] = useState(0);
+  useEffect(() => {
+    if (!Number.isFinite(next)) return;
+    const timer = setTimeout(() => wake((n) => n + 1), Math.max(1, next - Date.now() + 1));
+    return () => clearTimeout(timer);
+  }, [next]);
+}
+
+export function MonitorScreen({ popout = false }: { popout?: boolean } = {}) {
+  const { failed, pending, retry } = useWatch();
+  const current = useNative(),
+    offline = useStore((s) => s.connection === 'offline');
+  const storedLive = useStore((s) => s.monitor),
+    hardware = useStore((s) => s.hardware);
+  const storedRuntime = useStore((s) => s.runtime),
+    serving = useStore((s) => s.serving);
+  const electricityPrice = useStore((s) => s.electricityPrice),
+    money = useMoney();
+  const [instanceSelection, setInstanceSelection] = useState('all');
+  const [gpuSelection, setGpuSelection] = useKept<string | null>('monitor.gpu', null);
+  const [cpuSelection, setCpuSelection] = useState('all');
+  const [view, setView] = useKept<'overview' | 'detailed'>('monitor.view', 'overview');
+  const [wide, setWide] = useKept<boolean>('monitor.wide', false);
+  const [snapshot, setSnapshot] = useState<MonitorSnapshot | null>(null);
+  const [benchmarkTarget, setBenchmarkTarget] = useState<BenchmarkTarget | null>(null);
+  const [timeout, setTimedOut] = useState(false);
+  const requestsRef = useRef<HTMLElement>(null);
+  const lastGood = useRef<NativeInstance[]>([]);
+  const retained = useMemo(() => (current?.instances.length ? retainReadings(current, lastGood.current) : null), [current]);
+  const native = retained?.native ?? null;
+  useEffect(() => {
+    lastGood.current = native?.instances ?? [];
+  }, [native]);
+  const runtime = useMemo(() => (native ? nativeRouting(native, hardware, true) : storedRuntime), [native, hardware, storedRuntime]);
+  const models = runtime?.instances ?? [];
+  const selectedInstance = models.find((i) => i.id === instanceSelection) ?? (models.length === 1 ? models[0] : undefined);
+  const selection = selectedInstance?.id ?? 'all',
+    multipleScope = !selectedInstance && models.length > 1;
+  const chooseInstance = (id: string) => {
+    setInstanceSelection(id);
+    setGpuSelection(null);
+  };
+  const lostSelection = instanceSelection !== 'all' && instanceSelection !== selection;
+  useEffect(() => {
+    if (!lostSelection) return;
+    chooseInstance('all');
+    pushToast('info', tr('The selected model was unloaded.'));
+  }, [lostSelection]);
+  // The host can tick more often than the model. Project large native logs only on native changes.
+  const nativeProjection = useMemo(() => native && nativeMonitorData(native, hardware, selection), [native, hardware, selection]);
+  const projected = nativeProjection ?? scopedMonitor(storedLive, runtime, selection, serving?.requests ?? []);
+  const history = projected?.history;
+  const indexed = !!native || projected?.telemetry?.thermals === 'engine';
+  const times = useMemo(() => (!indexed && history ? history.map((s) => s.t) : []), [indexed, history]);
+  const locale = localeTag();
+  const range = useMemo(() => sampleRange(times, locale), [times, locale]);
+  const sourceTime = projected?.sampledAt;
+  const now = Date.now();
+  const deadlines = [sourceTime, range?.last, ...models.map((m) => m.sampledAt)]
+    .filter(hasReading)
+    .map((at) => at + staleMs)
+    .filter((t) => t > now && t <= now + 2 * staleMs);
+  useSampleClock(Math.min(...deadlines));
+  const staleIds = new Set(
+    models
+      .filter((m) => m.status === 'ready' && (!instanceReady(m) || retained?.interrupted.has(m.id) || isStale(m.sampledAt, now) || (offline && !native)))
+      .map((m) => m.id),
+  );
+  const stale = native ? (multipleScope ? staleIds.size > 0 : staleIds.has(selection)) : offline || isStale(sourceTime, now);
+  const historyStale = stale || isStale(range?.last, now);
+  const baseData = projected && native ? withHostSensors(projected, storedLive, stale) : projected;
+  const gatewayActive = (serving?.requests ?? [])
+    .filter((r) => (r.state === 'generating' || r.state === 'queued') && (selection === 'all' || !r.instanceId || r.instanceId === selection))
+    .reverse();
+  const mergedQueue = (() => {
+    const engineRows = baseData?.queueEntries ?? [];
+    if (engineRows.length) return engineRows;
+    return gatewayActive.map((r) => ({
+      id: r.id,
+      client: r.client || 'API client',
+      model: r.model,
+      endpoint: r.endpoint,
+      waitMs: Date.parse(r.at) ? Math.max(0, Date.now() - Date.parse(r.at)) : null,
+      state: r.state === 'generating' ? 'generating' as const : 'queued' as const,
+      threadId: null,
+    }));
+  })();
+  const mergedActiveCaller = baseData?.activeCaller
+    ?? (gatewayActive.find((r) => r.state === 'generating')?.client
+      ? { label: gatewayActive.find((r) => r.state === 'generating')!.client }
+      : null);
+  const mergedApiKeys = (() => {
+    const engineKeys = baseData?.apiKeys;
+    const hostUsage = serving?.apiKeyUsage ?? [];
+    if (!engineKeys && !hostUsage.length) return null;
+    const byName = new Map<string, NonNullable<MonitorState['apiKeys']>['entries'][number]>();
+    for (const e of engineKeys?.entries ?? []) byName.set(e.name, { ...e });
+    for (const u of hostUsage) {
+      const prev = byName.get(u.name);
+      if (prev) {
+        prev.requests = prev.requests ?? u.requests;
+        prev.tokensIn = prev.tokensIn ?? u.tokensIn;
+        prev.tokensOut = prev.tokensOut ?? u.tokensOut;
+        prev.lastUsedAt = prev.lastUsedAt ?? u.lastUsedAt;
+      } else {
+        byName.set(u.name, {
+          name: u.name,
+          active: u.active,
+          requests: u.requests,
+          tokensIn: u.tokensIn,
+          tokensOut: u.tokensOut,
+          lastUsedAt: u.lastUsedAt,
+        });
+      }
+    }
+    const entries = [...byName.values()];
+    if (!entries.length && !engineKeys?.unlisted) return null;
+    return {
+      slots: engineKeys?.slots ?? null,
+      reservedTotal: engineKeys?.reservedTotal ?? null,
+      entries,
+      unlisted: engineKeys?.unlisted ?? null,
+    };
+  })();
+  const data = baseData ? { ...baseData, activeCaller: mergedActiveCaller, queueEntries: mergedQueue, apiKeys: mergedApiKeys } : baseData;
+  const waitingForHost = !data || (!!current?.checking && !models.length);
+  useEffect(() => {
+    if (!waitingForHost) {
+      setTimedOut(false);
+      return;
+    }
+    const timer = setTimeout(() => setTimedOut(true), staleMs);
+    return () => clearTimeout(timer);
+  }, [waitingForHost]);
+  if (!data || waitingForHost)
+    return (
+      <Screen title={tr('Monitor')}>
+        {timeout || failed || offline ? (
+          <section className="st-card mon-empty" role="status">
+            <Icon name="warning" />
+            <h2>{tr('Waiting for engine telemetry…')}</h2>
+            <Btn onClick={retry} icon="refresh" disabled={pending}>
+              {tr(pending ? 'Retrying…' : 'Retry connection')}
+            </Btn>
+          </section>
+        ) : (
+          <ListLoading label={tr('Waiting for engine telemetry…')} />
+        )}
+      </Screen>
+    );
+  // A display adapter that has no sensors and no memory of its own (an integrated one) cannot be measured; counting it would blank every total.
+  const devices = (hardware?.gpus ?? []).filter((g) => g.backend !== 'vulkan' || g.vramGb > 0),
+    defaultDevices = defaultGpuSet(devices),
+    processors = hardware?.processors?.length ? hardware.processors : hardware ? [{ ...hardware.cpu, id: 'cpu', socket: '' }] : [];
+  const assignedDevices = selectedInstance ? devices.filter((g) => selectedInstance.gpuIds.includes(gpuId(g))) : [];
+  const gpuChoice =
+    gpuSelection === 'assigned' && selectedInstance
+      ? 'assigned'
+      : devices.some((g) => gpuId(g) === gpuSelection)
+        ? gpuSelection!
+        : gpuSelection === 'all' || !assignedDevices.length ? 'all' : 'assigned';
+  const cpuChoice = processors.some((p) => p.id === cpuSelection) ? cpuSelection : 'all';
+  const selectedGpus =
+    gpuChoice === 'assigned'
+      ? devices.filter((g) => selectedInstance?.gpuIds.includes(gpuId(g)))
+      : gpuChoice === 'all'
+        ? defaultDevices
+        : devices.filter((g) => gpuId(g) === gpuChoice);
+  const selectedCpus = cpuChoice === 'all' ? processors : processors.filter((p) => p.id === cpuChoice);
+  const multipleGpus = selectedGpus.length > 1,
+    shared = selectedGpus.length > 0 && selectedGpus.every((g) => g.unified);
+  const readings = data.hardware.gpus;
+  // A card that cannot report a value (an integrated one with no temperature sensor) is left out of that value, and the card the figure is from is named.
+  const report = (key: Parameters<typeof gpuMetric>[2], mode: Parameters<typeof gpuMetric>[3] = 'sum') =>
+    gpuReported(selectedGpus, readings, key, mode);
+  const gpuValue = (key: Parameters<typeof gpuMetric>[2], mode: Parameters<typeof gpuMetric>[3] = 'sum') => report(key, mode).value;
+  const gpuLoad = gpuValue('utilizationPct', 'mean'),
+    vram = gpuValue('memoryUsedGb'),
+    temperature = gpuValue('temperatureC', 'max'),
+    power = gpuValue('powerW'),
+    powerLimit = gpuValue('powerLimitW'),
+    pcieRx = gpuValue('pcieRxMbs');
+  const vramTotal = gpuTotalShown(report('memoryUsedGb').partial ? report('memoryUsedGb').devices : selectedGpus, readings, vram);
+  const singleReading = selectedGpus.length === 1 ? readings?.find((r) => r.id === gpuId(selectedGpus[0])) : undefined;
+  const gen = singleReading?.pcieGen,
+    width = singleReading?.pcieWidth;
+  const cpu = cpuChoice === 'all' ? data.hardware.cpuLoad : data.hardware.cpus?.find((p) => p.id === cpuChoice)?.utilizationPct;
+  const energyWh = data.hardware.energyWh,
+    fan = gpuValue('fanPct', 'max'),
+    clock = gpuValue('clockMhz', 'max');
+  const readingsStrip = [
+    hasReading(energyWh)
+      ? { label: 'Energy since start', value: energyWh >= 1000 ? `${number(energyWh / 1000, 2)} kWh` : `${number(energyWh, 1)} Wh` }
+      : null,
+    hasReading(energyWh) && electricityPrice > 0 ? { label: 'Cost since start', value: money.format((energyWh / 1000) * electricityPrice) } : null,
+    hasReading(fan) ? { label: 'GPU fan', value: `${number(fan)}%` } : null,
+    hasReading(clock) ? { label: 'GPU clock', value: `${number(clock)} MHz` } : null,
+    hasReading(data.hardware.cpuTempC) ? { label: 'CPU temperature', value: `${number(data.hardware.cpuTempC)}°C` } : null,
+    hasReading(data.hardware.ssdTempC) ? { label: 'SSD temperature', value: `${number(data.hardware.ssdTempC)}°C` } : null,
+  ].filter((line): line is { label: string; value: string } => line !== null);
+  const whose = (key: Parameters<typeof gpuMetric>[2]) => {
+    const r = report(key);
+    return r.partial
+      ? r.devices.map((d) => shortGpuName(d.name)).join(' + ') + ' · ' + number(r.devices.length) + ' / ' + number(selectedGpus.length)
+      : null;
+  };
+  const historyGpu = (
+    key: Parameters<typeof gpuMetric>[2],
+    fallback: 'gpuLoad' | 'vramUsedGb' | 'gpuTempC' | 'powerW' | 'pcieRxMbs',
+    mode: Parameters<typeof gpuMetric>[3] = 'sum',
+  ) =>
+    data.history.map((sample) =>
+      sample.gpus
+        ? gpuMetric(selectedGpus, sample.gpus, key, mode)
+        : (
+              sample.gpuIds
+                ? selectedGpus.length === sample.gpuIds.length && selectedGpus.every((gpu) => sample.gpuIds!.includes(gpuId(gpu)))
+                : gpuChoice === 'all'
+            )
+          ? sample[fallback]
+          : null,
+    );
+  const historyCpu = data.history.map((sample) =>
+    cpuChoice === 'all' ? sample.cpuLoad : sample.cpus?.find((p) => p.id === cpuChoice)?.utilizationPct,
+  );
+  const detailed = view === 'detailed';
+  const timestamps = range ? times : noTimes;
+  const count = models.length;
+  const simulated = native
+    ? native.instances.some((i) => i.metrics?.simulated === true)
+    : runtime?.mode === 'simulated' || Object.values(data.telemetry ?? {}).includes('demo');
+  const share = (diagnostics = false) =>
+    setSnapshot(
+      captureSnapshot({
+        data: diagnostics ? { ...data, hardware: { ...data.hardware, cpuLoad: cpu, gpuLoad, vramUsedGb: vram, gpuTempC: temperature } } : data,
+        model: selectedInstance,
+        catalog: native?.catalog?.families,
+        modelCount: count,
+        simulated,
+        gpuName: singleReading ? selectedGpus[0].name : undefined,
+        stale,
+        historyStale,
+        diagnostics,
+      }),
+    );
+  const chart = (label: string, values: (number | null | undefined)[], unit: string, maximum?: number, tone?: string) =>
+    values.some(hasReading) ? (
+      <MonitorSpark
+        key={selection + gpuChoice + cpuChoice}
+        label={tr(label)}
+        data={values}
+        unit={unit}
+        timestamps={timestamps}
+        maximum={maximum}
+        tone={tone}
+        stale={historyStale}
+      />
+    ) : null;
+  const metricBar = (label: string, used: number | null | undefined, total: number | null | undefined) => {
+    const level = percent(used, total);
+    return hasReading(level) ? <Bar label={tr(label)} value={level} /> : null;
+  };
+  const ram = data.hardware.ramUsedGb,
+    ramTotal = data.hardware.ramTotalGb;
+  const available = (used: number | null | undefined, total: number | null | undefined) =>
+    hasReading(used) && hasReading(total) && total >= used ? tr('{0} GB available', [number(total - used, 1)]) : tr('Total unavailable');
+  const gpuName = multipleGpus ? tr('{0} GPUs · mean utilization', [number(selectedGpus.length)]) : selectedGpus[0]?.name;
+  const cpuName =
+    selectedCpus.length > 1
+      ? tr('{0} processors', [number(selectedCpus.length)])
+      : selectedCpus[0]
+        ? [
+            selectedCpus[0].model,
+            hardware?.cpu.topologyKnown !== false && selectedCpus[0].cores ? tr('{0} cores', [number(selectedCpus[0].cores)]) : null,
+          ]
+            .filter(Boolean)
+            .join(' · ')
+        : tr('Processor information unavailable');
+  const disk = data.hardware.diskReadGbs;
+  const sensors: [IconName, string, string, ReactNode?][] = [];
+  if (detailed) {
+    if (hasReading(temperature))
+      sensors.push([
+        'thermometer',
+        multipleGpus ? 'Hottest GPU' : 'GPU temperature',
+        number(temperature) + ' °C' + (whose('temperatureC') ? ' · ' + whose('temperatureC') : ''),
+        chart('GPU temperature', historyGpu('temperatureC', 'gpuTempC', 'max'), '°C', undefined, 'var(--st-warn)'),
+      ]);
+    if (hasReading(power))
+      sensors.push([
+        'bolt',
+        'GPU power',
+        number(power) +
+          (powerLimit && !whose('powerW') && !whose('powerLimitW') ? ' / ' + number(powerLimit) : '') +
+          ' W' +
+          (whose('powerW') ? ' · ' + whose('powerW') : ''),
+        chart('GPU power', historyGpu('powerW', 'powerW'), 'W', powerLimit ?? undefined),
+      ]);
+    if (hasReading(pcieRx) || gen || singleReading?.pcieGenMax)
+      sensors.push([
+        'link',
+        'PCIe',
+        [
+          hasReading(pcieRx) && number(pcieRx) + ' MB/s',
+          gen && 'Gen ' + gen + (width ? ' ×' + width : ''),
+          singleReading?.pcieGenMax && singleReading.pcieGenMax !== gen && tr('Max Gen {0}', [singleReading.pcieGenMax]),
+        ]
+          .filter(Boolean)
+          .join(' · '),
+        chart('PCIe', historyGpu('pcieRxMbs', 'pcieRxMbs'), 'MB/s', undefined, 'var(--st-info)'),
+      ]);
+    if (hasReading(disk) || hasReading(data.hardware.diskWriteMbs))
+      sensors.push([
+        'disk',
+        'Disk read / write',
+        [hasReading(disk) ? number(disk * 1024, 1) : '—', number(data.hardware.diskWriteMbs, 1)].join(' / ') + ' MB/s',
+        chart(
+          'Disk read',
+          data.history.map((s) => (hasReading(s.diskReadGbs) ? s.diskReadGbs * 1024 : null)),
+          'MB/s',
+          undefined,
+          'var(--st-info)',
+        ),
+      ]);
+  }
+  const { idle, recent } = displayReading(data);
+  const empty = !count && !data.variantId;
+  const starting = selectedInstance?.status === 'unloading' || data.phase === 'loading';
+  const error = data.phase === 'error';
+  const first = idle && !recent;
+  const showEmpty = empty || starting || error || (first && !stale);
+  const emptyTitle = empty
+    ? offline
+      ? 'Engine offline'
+      : 'Load a model to see reply speed'
+    : starting
+      ? selectedInstance?.status === 'unloading'
+        ? 'Unloading model'
+        : 'Loading model'
+      : error
+        ? 'Model stopped responding'
+        : 'Ready for a message';
+  const showRequests = () => {
+    setView('detailed');
+    requestAnimationFrame(() => {
+      requestsRef.current?.focus({ preventScroll: true });
+      requestsRef.current?.scrollIntoView({ block: 'start' });
+    });
+  };
+  const titleDetail =
+    count > 1 ? (
+      <Select
+        ariaLabel={tr('Monitor model')}
+        value={selection}
+        menuMinWidth={340}
+        options={[
+          { value: 'all', label: tr('All models ({0})', [number(count)]) },
+          ...models.map((i) => ({
+            value: i.id,
+            label: instanceLabel(i) + ' · ' + (native && !i.gpuIds.length ? tr('Automatic GPU') : deviceLabel(i.gpuIds, hardware)),
+          })),
+        ]}
+        onChange={chooseInstance}
+      />
+    ) : selectedInstance ? (
+      <ModelIdentity model={selectedInstance} />
+    ) : null;
+  const readyNativeInstance = current?.instances.find((i) => i.id === selection && instanceReady(i))
+    ?? current?.instances.find((i) => i.id === current?.defaultId && instanceReady(i))
+    ?? current?.instances.find(instanceReady);
+  const nativeBusyJob = current?.jobs.some((j) => j.state === 'running') ?? false;
+  const benchInstanceBusy = !!readyNativeInstance && (
+    ['reading', 'generating', 'thinking', 'loading'].includes(readyNativeInstance.phase) ||
+    (serving?.requests ?? []).some((r) => r.instanceId === readyNativeInstance.id && ['queued', 'generating'].includes(r.state))
+  );
+  const benchmarkDisabledReason = !readyNativeInstance
+    ? tr('Load a model before running a benchmark.')
+    : nativeBusyJob
+      ? tr('Finish the current operation before benchmarking.')
+      : benchInstanceBusy
+        ? tr('Wait for the model to finish before benchmarking.')
+        : '';
+  const openMonitorBenchmark = () => {
+    if (!readyNativeInstance || benchmarkDisabledReason) return;
+    const matchedFamily = current?.catalog?.families.find((f) => f.sizes.some((s) => s.id === readyNativeInstance.model));
+    const matchedSize = matchedFamily?.sizes.find((s) => s.id === readyNativeInstance.model);
+    setBenchmarkTarget({
+      modelId: readyNativeInstance.model,
+      title: matchedFamily?.title || readyNativeInstance.label || readyNativeInstance.model,
+      quant: matchedSize && !matchedSize.custom ? matchedSize.model : undefined,
+      family: matchedFamily?.family,
+      instanceId: readyNativeInstance.id,
+      context: readyNativeInstance.context,
+    });
+  };
+  return (
+    <Screen
+      width={wide ? 'full' : 'wide'}
+      plainHeader
+      title={tr('Monitor')}
+      titleDetail={titleDetail}
+      actions={
+        <div className="monitor-head-actions">
+          <Seg
+            ariaLabel={tr('Monitor view')}
+            value={view}
+            options={[
+              { value: 'overview', label: 'Overview', icon: 'panel' },
+              { value: 'detailed', label: 'Detailed', icon: 'layers' },
+            ]}
+            onChange={setView}
+          />
+          {!popout && (
+            <Btn
+              variant={wide ? 'primary' : undefined}
+              aria-pressed={wide}
+              title={tr('Expand Monitor across wide displays')}
+              onClick={() => setWide(!wide)}
+            >
+              {tr('Wide layout')}
+            </Btn>
+          )}
+          {!popout && (
+            <Btn
+              icon="expand"
+              onClick={() => {
+                void api.post<{ opened?: boolean }>('/api/shell/monitor-window', {})
+                  .then((r) => { if (!r?.opened) window.open('/?monitorWindow=1', 'strata-monitor', 'width=560,height=680'); })
+                  .catch(() => { window.open('/?monitorWindow=1', 'strata-monitor', 'width=560,height=680'); });
+              }}
+            >
+              {tr('Pop out')}
+            </Btn>
+          )}
+          <Btn
+            icon="bench"
+            aria-haspopup="dialog"
+            disabled={!!benchmarkDisabledReason}
+            title={benchmarkDisabledReason || undefined}
+            onClick={openMonitorBenchmark}
+          >
+            {tr('Benchmark')}
+          </Btn>
+          <Btn variant="primary" icon="image" aria-haspopup="dialog" onClick={() => share()}>
+            {tr('Share snapshot')}
+          </Btn>
+        </div>
+      }
+    >
+      <div className="monitor-dashboard" data-view={view} data-wide={wide ? 'true' : undefined}>
+        {multipleScope ? (
+          <Comparison models={models} data={data} hardware={hardware} choose={chooseInstance} staleIds={staleIds} automatic={!!native} />
+        ) : showEmpty ? (
+          <section className="st-card mon-empty" role="status">
+            <Icon name={error || offline ? 'warning' : starting ? 'engine' : empty ? 'models' : 'chat'} size={30} />
+            <h2>{tr(emptyTitle)}</h2>
+            {error && data.phaseLabel && (
+              <details>
+                <summary>{tr('Details')}</summary>
+                <p>{tr(data.phaseLabel)}</p>
+              </details>
+            )}
+            {(error || offline) && (
+              <Btn icon="refresh" disabled={pending} onClick={retry}>
+                {tr(pending ? 'Retrying…' : 'Retry connection')}
+              </Btn>
+            )}
+          {!starting && !stale &&
+              (empty || error ? (
+                <Btn icon="models" onClick={() => go('models')}>
+                  {tr('My models')}
+                </Btn>
+              ) : (
+                <OpenChat instance={current?.instances.find((i) => i.id === selection)} current={selection === current?.defaultId} />
+              ))}
+          </section>
+        ) : (
+          <Performance
+            key={selection + selectedInstance?.loadedAt}
+            data={data}
+            stale={stale}
+            historyStale={historyStale}
+            at={sourceTime}
+            range={range?.label}
+            timestamps={timestamps}
+            detailed={detailed}
+            onRequests={showRequests}
+            native={!!native}
+            pending={pending}
+            onRetry={retry}
+            simulated={simulated}
+          />
+        )}
+        <section className="mon-system">
+          <div className="mon-row mon-system-head">
+            <h2>
+              <Icon name="computer" />
+              {tr('System resources')}
+              {(simulated || data.telemetry?.memory === 'estimated') && (
+                <span className="small muted">
+                  {[simulated && tr('Illustrative'), data.telemetry?.memory === 'estimated' && tr('Estimated usage')].filter(Boolean).join(' · ')}
+                </span>
+              )}
+            </h2>
+            <div className="monitor-device-selectors">
+              {devices.length > 1 && (
+                <Select
+                  ariaLabel={tr('Monitor GPU')}
+                  value={gpuChoice}
+                  options={[
+                    ...(assignedDevices.length ? [{ value: 'assigned', label: tr('Assigned GPUs') }] : []),
+                    { value: 'all', label: tr('All GPUs ({0})', [number(defaultDevices.length)]) },
+                    ...devices.map((g, i) => ({ value: gpuId(g), label: 'GPU ' + (i + 1) + ' · ' + g.name })),
+                  ]}
+                  menuMinWidth={340}
+                  onChange={setGpuSelection}
+                />
+              )}
+              {processors.length > 1 && (
+                <Select
+                  ariaLabel={tr('Monitor processor')}
+                  value={cpuChoice}
+                  options={[
+                    { value: 'all', label: tr('All processors ({0})', [number(processors.length)]) },
+                    ...processors.map((p, i) => ({ value: p.id, label: 'CPU ' + (i + 1) + ' · ' + p.model })),
+                  ]}
+                  onChange={setCpuSelection}
+                />
+              )}
+              <Btn size="sm" icon="download" onClick={() => share(true)}>
+                {tr('Export diagnostics')}
+              </Btn>
+            </div>
+          </div>
+          {(failed || offline) && (
+            <p className="mon-warning" role="status">
+              <Icon name="warning" />
+              {tr('Device updates may be delayed.')}
+              <Btn size="sm" onClick={retry} icon="refresh" disabled={pending}>
+                {tr(pending ? 'Retrying…' : 'Retry')}
+              </Btn>
+            </p>
+          )}
+          <div className="monitor-metrics">
+            {selectedGpus.length > 0 && (
+              <MonitorMetric label={tr("GPU load")} hint={tr("Share of the time the GPU had work to do. It does not say how much of its compute is in use.")}
+                icon="gpu"
+                value={gpuLoad}
+                unit="%"
+                sub={whose('utilizationPct') ?? gpuName}
+                chart={chart('GPU load', historyGpu('utilizationPct', 'gpuLoad', 'mean'), '%', 100)}
+              />
+            )}
+            {selectedGpus.length > 0 && !shared && (
+              <MonitorMetric
+                label={tr('GPU memory')}
+                icon="memory"
+                value={vram}
+                unit={vramTotal ? ' / ' + number(vramTotal) + ' GB' : ' GB'}
+                sub={whose('memoryUsedGb') ?? available(vram, vramTotal)}
+                chart={
+                  detailed
+                    ? (chart('GPU memory', historyGpu('memoryUsedGb', 'vramUsedGb'), 'GB', vramTotal) ?? metricBar('GPU memory', vram, vramTotal))
+                    : metricBar('GPU memory', vram, vramTotal)
+                }
+              />
+            )}
+            <MonitorMetric
+              label={tr('CPU load')}
+              icon="cpu"
+              value={cpu}
+              unit="%"
+              sub={cpuName}
+              chart={chart('CPU load', historyCpu, '%', 100, 'var(--st-info)')}
+            />
+            <MonitorMetric
+              label={tr(shared ? 'Unified memory' : 'System RAM')}
+              icon="memory"
+              value={ram}
+              unit={ramTotal ? ' / ' + number(ramTotal) + ' GB' : ' GB'}
+              sub={shared ? tr('Shared by CPU and GPU') + (hasReading(vram) ? ' · ' + number(vram, 1) + ' GB GPU' : '') : available(ram, ramTotal)}
+              chart={metricBar('System RAM', ram, ramTotal)}
+            />
+          </div>
+          {detailed && multipleGpus && (
+            <div className="st-card mon-gpus">
+              {selectedGpus.map((g) => {
+                const id = gpuId(g),
+                  reading = readings?.find((r) => r.id === id);
+                return (
+                  <div key={id} className="mon-row small">
+                    <strong>{g.name}</strong>
+                    <span>
+                      {tr('GPU load')} · {hasReading(reading?.utilizationPct) ? number(reading.utilizationPct) + '%' : '—'}
+                    </span>
+                    <span>
+                      {tr(g.unified ? 'Shared GPU memory' : 'GPU memory')} ·{' '}
+                      {hasReading(reading?.memoryUsedGb) ? number(reading.memoryUsedGb, 1) + ' GB' : '—'}
+                    </span>
+                    {hasReading(reading?.temperatureC) && <span>{number(reading.temperatureC)} °C</span>}
+                    {hasReading(reading?.powerW) && <span>{number(reading.powerW)} W</span>}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+          {detailed && sensors.length > 0 && (
+            <div className="st-card mon-sensors">
+              {sensors.map(([icon, label, value, plot]) => (
+                <div key={label}>
+                  <h3>
+                    <Icon name={icon} size={17} />
+                    {tr(label)}
+                  </h3>
+                  <strong className="num">{value}</strong>
+                  {plot}
+                </div>
+              ))}
+            </div>
+          )}
+          {detailed && readingsStrip.length ? <section className="st-card monitor-readings" aria-label={tr('Energy and temperature readings')}>
+              <dl>
+                {readingsStrip.map((item) => (
+                  <div key={item.label}>
+                    <dt>{tr(item.label)}</dt>
+                    <dd className="num">{item.value}</dd>
+                  </div>
+                ))}
+              </dl>
+              {hasReading(energyWh) && <p className="xs muted">{tr('Energy and estimated cost cover all metered GPUs since Strata started.')}</p>}
+            </section> : null}
+        </section>
+        {((data.queueEntries?.length ?? 0) > 0 || (data.queueOmitted ?? 0) > 0) && (
+          <MonitorQueue entries={data.queueEntries ?? []} omitted={data.queueOmitted ?? 0} multiple={multipleScope} />
+        )}
+        {detailed && (
+          <>
+            {!empty && <MonitorCaches data={data} />}
+            {data.apiKeys && <MonitorApiKeys apiKeys={data.apiKeys} />}
+            {!empty && <MonitorRequests key={selection} data={data} multiple={multipleScope} sectionRef={requestsRef} />}
+            {selectedInstance && (
+              <div className="mon-tools">
+                <Btn icon="sliders" size="sm" onClick={() => go('models', selectedInstance.variantId)}>
+                  {tr('Model settings')}
+                </Btn>
+              </div>
+            )}
+          </>
+        )}
+      </div>
+      {snapshot && (
+        <Suspense fallback={<ListLoading label={tr('Preparing your screenshot…')} />}>
+          <SnapshotDialog snapshot={snapshot} onClose={() => setSnapshot(null)} />
+        </Suspense>
+      )}
+      {benchmarkTarget && (
+        <Suspense fallback={<ListLoading label={tr('Opening benchmark…')} />}>
+          <BenchmarkDialog target={benchmarkTarget} autoStart onClose={() => setBenchmarkTarget(null)} />
+        </Suspense>
+      )}
+    </Screen>
+  );
 }

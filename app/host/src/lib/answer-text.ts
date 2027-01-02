@@ -23,11 +23,19 @@ export function tidyAnswer(text: string): string {
   if (!text) return text;
   let out = text;
   if (out.indexOf('>') !== -1) {
-    out = out.replace(TAG, '');
+    // Keep literal examples in fenced and inline code, including an unfinished
+    // fence while streaming. A longer outer fence can contain shorter runs.
+    if (/[`~]/.test(out) && TAG.test(out)) {
+      TAG.lastIndex = 0;
+      const code = /(`+|~{3,})[\s\S]*?(?:\1(?![`~])|$)/g;
+      let clean = '', start = 0;
+      for (const match of out.matchAll(code)) {
+        clean += out.slice(start, match.index).replace(TAG, '') + match[0];
+        start = match.index! + match[0].length;
+      }
+      out = clean + out.slice(start).replace(TAG, '');
+    } else out = out.replace(TAG, '');
     out = out.replace(LOST_LEAD, '');
   }
   return out;
 }
-
-/** True when `tidyAnswer` would change nothing, so a caller can skip a copy. */
-export const isTidy = (text: string) => tidyAnswer(text) === text;

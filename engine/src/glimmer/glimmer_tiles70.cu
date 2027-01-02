@@ -66,7 +66,48 @@ struct Segs {
     const uint8_t* w[4];
     float* y[4];
     int n[4];
+    size_t off[4];
 };
+
+void check_err(cudaError_t err, const char* what);
+
+// Reusable per-device deterministic split-K partial buffer (#11458: eliminates non-deterministic float atomicAdd).
+// Pre-allocated in init_device_tables() BEFORE CUDA graph capture so neither plain decode nor
+// drafted/cond_loop graph capture ever triggers cudaMalloc/cudaFree on a capturing stream or
+// invalidates a previously captured graph pointer.
+struct SplitScratch {
+    float* ptr = nullptr;
+    size_t cap = 0;
+    int refcount = 0;
+    ~SplitScratch() {
+        if (ptr) { (void)cudaFree(ptr); ptr = nullptr; cap = 0; }
+    }
+};
+std::mutex g_t70_split_mu;
+std::unordered_map<int, SplitScratch> g_t70_split_bufs;
+
+struct DeviceRestoreGuard;
+
+float* ensure_split_scratch(int dev, size_t need_floats, cudaStream_t s);
+
+__global__ void __launch_bounds__(256) k_reduce_splits(Segs sg, int nseg, const float* __restrict__ part,
+                                                       size_t stride, int T, int splits) {
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= stride) return;
+    float acc = 0.0f;
+    for (int s = 0; s < splits; ++s) {
+        acc += part[static_cast<size_t>(s) * stride + idx];
+    }
+    for (int i = 0; i < 4; ++i) {
+        if (i < nseg) {
+            const size_t sz = static_cast<size_t>(T) * static_cast<size_t>(sg.n[i]);
+            if (idx >= sg.off[i] && idx < sg.off[i] + sz) {
+                sg.y[i][idx - sg.off[i]] = acc;
+                return;
+            }
+        }
+    }
+}
 
 struct DeviceRestoreGuard {
     int prev = 0;
@@ -96,6 +137,39 @@ struct DeviceRestoreGuard {
         }
     }
 };
+
+float* ensure_split_scratch(int dev, size_t need_floats, cudaStream_t s) {
+    std::lock_guard<std::mutex> lock(g_t70_split_mu);
+    SplitScratch& ss = g_t70_split_bufs[dev];
+    if (ss.cap >= need_floats && ss.ptr != nullptr) {
+        return ss.ptr;
+    }
+    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+    const cudaError_t cap_err = cudaStreamIsCapturing(s, &cap_status);
+    if (cap_err == cudaErrorStreamCaptureImplicit ||
+        (cap_err == cudaSuccess && cap_status != cudaStreamCaptureStatusNone)) {
+        if (cap_err != cudaSuccess) (void)cudaGetLastError();
+        throw std::runtime_error(
+            "glimmer tiles70: split scratch (" + std::to_string(ss.cap) +
+            " floats) undersized for " + std::to_string(need_floats) +
+            " floats during CUDA graph capture on dev " + std::to_string(dev) +
+            " (pre-allocate via init_device_tables before graph capture)");
+    }
+    DeviceRestoreGuard guard(dev);
+    if (!guard.ready) {
+        throw std::runtime_error("glimmer tiles70: split scratch cudaSetDevice failed for dev " +
+                                 std::to_string(dev));
+    }
+    const size_t new_cap = std::max(need_floats, size_t{2} * 1024u * 1024u);
+    float* new_ptr = nullptr;
+    check_err(cudaMalloc(&new_ptr, new_cap * sizeof(float)), "split scratch cudaMalloc");
+    if (ss.ptr) {
+        (void)cudaFree(ss.ptr);
+    }
+    ss.ptr = new_ptr;
+    ss.cap = new_cap;
+    return ss.ptr;
+}
 
 void check_err(cudaError_t e, const char* what) {
     if (e != cudaSuccess) {
@@ -205,13 +279,13 @@ __device__ __forceinline__ void decode16(const Head& h, const uint32_t (&q)[4 * 
 }
 
 // Constant indices only: a runtime index into the parameter arrays would copy them to local memory.
-__device__ __forceinline__ bool find_seg(const Segs& sg, int nseg, int& tile, const uint8_t*& w, float*& y, int& n) {
-    w = nullptr; y = nullptr; n = 0;
+__device__ __forceinline__ bool find_seg(const Segs& sg, int nseg, int& tile, const uint8_t*& w, float*& y, int& n, size_t& seg_off) {
+    w = nullptr; y = nullptr; n = 0; seg_off = 0;
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
         if (w == nullptr && i < nseg) {
             const int nt = sg.n[i] / 16;
-            if (tile < nt) { w = sg.w[i]; y = sg.y[i]; n = sg.n[i]; }
+            if (tile < nt) { w = sg.w[i]; y = sg.y[i]; n = sg.n[i]; seg_off = sg.off[i]; }
             else tile -= nt;
         }
     }
@@ -227,7 +301,8 @@ template <int N> __device__ __forceinline__ void stage_table(uint32_t* s, const 
 // kWarps warps (tiles) of a block share the staged activations and the lookup table.
 template <Kind K, int kWarps>
 __global__ void __launch_bounds__(kWarps * 32) k_block(Segs sg, int nseg, int tiles, const __half* __restrict__ x, int n_in,
-                                                       int ncols, int splits, const uint32_t* __restrict__ table) {
+                                                       int ncols, int splits, const uint32_t* __restrict__ table,
+                                                       float* __restrict__ part, size_t stride) {
 #ifdef GLIMMER_TILES70_DEVICE
     using namespace nvcuda;
     using FragA = wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major>;
@@ -240,8 +315,8 @@ __global__ void __launch_bounds__(kWarps * 32) k_block(Segs sg, int nseg, int ti
     const int r = ((lane >> 4) & 1) * 4 + ((lane >> 2) & 1) * 8 + (lane & 3);
     stage_table<Fmt<K>::table>(s_t, table);
     int tile = int(blockIdx.x) * kWarps + warp;
-    const uint8_t* w; float* y; int n_out;
-    const bool ok = tile < tiles && find_seg(sg, nseg, tile, w, y, n_out);
+    const uint8_t* w; float* y; int n_out; size_t seg_off;
+    const bool ok = tile < tiles && find_seg(sg, nseg, tile, w, y, n_out, seg_off);
     const int nsb = n_in / 256, per = (nsb + splits - 1) / splits;
     const int sb0 = int(blockIdx.y) * per, sb1 = min(nsb, sb0 + per);
     const uint8_t* tw = ok ? w + size_t(tile) * nsb * kSb + r * 16 : nullptr;
@@ -285,14 +360,14 @@ __global__ void __launch_bounds__(kWarps * 32) k_block(Segs sg, int nseg, int ti
     for (int i = lane; i < 256; i += 32) {
         const int rr = i & 15, col = i >> 4;
         if (col < ncols) {
-            float* d = y + size_t(col) * n_out + tile * 16 + rr;
+            const size_t elem_off = size_t(col) * n_out + tile * 16 + rr;
             const float v = s_c[warp][rr * 16 + col] * (1.0f / kDown);
-            if (splits > 1) atomicAdd(d, v);
-            else *d = v;
+            if (splits > 1) part[size_t(blockIdx.y) * stride + seg_off + elem_off] = v;
+            else y[elem_off] = v;
         }
     }
 #else
-    (void)sg; (void)nseg; (void)tiles; (void)x; (void)n_in; (void)ncols; (void)splits; (void)table;
+    (void)sg; (void)nseg; (void)tiles; (void)x; (void)n_in; (void)ncols; (void)splits; (void)table; (void)part; (void)stride;
 #endif
 }
 
@@ -586,47 +661,110 @@ bool has_sm70_device_code(int dev) {
     return attr.binaryVersion == 70 && attr.ptxVersion == 70;
 }
 
-void init_device_tables(int dev) {
+size_t split_scratch_floats_needed(int max_T, int target_blocks, int warps_in) noexcept {
+    // When splits > 1, 2 * blocks <= target + blocks / 2 => splits * blocks <= (4/3) * target < 2 * target.
+    // Since stride = T * tiles * 16 and tiles <= blocks * warps, splits * stride < T * 2 * target * warps * 16.
+    const size_t T = static_cast<size_t>(std::max(1, max_T));
+    const size_t target = static_cast<size_t>(std::max(1, target_blocks));
+    const size_t warps = static_cast<size_t>((warps_in == 4) ? 4 : (warps_in == 16) ? 16 : 8);
+    return T * 2u * target * warps * 16u;
+}
+
+void init_device_tables(int dev, size_t min_split_floats) {
     if (!has_sm70_device_code(dev)) return;
-    std::lock_guard<std::mutex> lock(g_tab_mu);
-    DeviceTables& dt = g_dev_tabs[dev];
-    if (dt.refcount > 0) {
-        ++dt.refcount;
-        return;
-    }
-    std::array<uint32_t*, kKindCount> allocated{};
-    try {
-        DeviceRestoreGuard guard(dev);
-        if (!guard.ready) {
-            throw std::runtime_error("glimmer tiles70: init_device_tables cudaSetDevice failed for dev " +
-                                     std::to_string(dev));
-        }
-        for (int ki = kNone + 1; ki < kKindCount; ++ki) {
-            const Kind k = static_cast<Kind>(ki);
-            const int words = with_kind(k, [](auto K) { return Fmt<decltype(K)::value>::table; });
-            if (words == 0) continue;
-            const std::vector<uint32_t> h = build_host_table(k, words);
-            uint32_t* d_ptr = nullptr;
-            check_err(cudaMalloc(&d_ptr, h.size() * 4), "init_device_tables cudaMalloc");
-            const cudaError_t cp = cudaMemcpy(d_ptr, h.data(), h.size() * 4, cudaMemcpyHostToDevice);
-            if (cp != cudaSuccess) {
-                cudaFree(d_ptr);
-                check_err(cp, "init_device_tables cudaMemcpy");
+    const size_t want_split = std::max(
+        min_split_floats,
+        std::max(split_scratch_floats_needed(16, kDefaultTargetBlocks, kDefaultWarps), size_t{2} * 1024u * 1024u));
+    {
+        std::lock_guard<std::mutex> lock(g_tab_mu);
+        DeviceTables& dt = g_dev_tabs[dev];
+        if (dt.refcount > 0) {
+            ++dt.refcount;
+        } else {
+            std::array<uint32_t*, kKindCount> allocated{};
+            try {
+                DeviceRestoreGuard guard(dev);
+                if (!guard.ready) {
+                    throw std::runtime_error("glimmer tiles70: init_device_tables cudaSetDevice failed for dev " +
+                                             std::to_string(dev));
+                }
+                for (int ki = kNone + 1; ki < kKindCount; ++ki) {
+                    const Kind k = static_cast<Kind>(ki);
+                    const int words = with_kind(k, [](auto K) { return Fmt<decltype(K)::value>::table; });
+                    if (words == 0) continue;
+                    const std::vector<uint32_t> h = build_host_table(k, words);
+                    uint32_t* d_ptr = nullptr;
+                    check_err(cudaMalloc(&d_ptr, h.size() * 4), "init_device_tables cudaMalloc");
+                    const cudaError_t cp = cudaMemcpy(d_ptr, h.data(), h.size() * 4, cudaMemcpyHostToDevice);
+                    if (cp != cudaSuccess) {
+                        cudaFree(d_ptr);
+                        check_err(cp, "init_device_tables cudaMemcpy");
+                    }
+                    allocated[static_cast<size_t>(ki)] = d_ptr;
+                }
+            } catch (...) {
+                for (uint32_t* p : allocated) {
+                    if (p != nullptr) cudaFree(p);
+                }
+                g_dev_tabs.erase(dev);
+                throw;
             }
-            allocated[static_cast<size_t>(ki)] = d_ptr;
+            dt.ptrs = allocated;
+            dt.refcount = 1;
         }
+    }
+    // Pre-allocate deterministic split-K scratch before any CUDA graph capture.
+    try {
+        std::lock_guard<std::mutex> slock(g_t70_split_mu);
+        SplitScratch& ss = g_t70_split_bufs[dev];
+        if (ss.ptr == nullptr || (ss.refcount == 0 && ss.cap < want_split)) {
+            DeviceRestoreGuard guard(dev);
+            if (!guard.ready) {
+                throw std::runtime_error("glimmer tiles70: init split scratch cudaSetDevice failed for dev " +
+                                         std::to_string(dev));
+            }
+            float* new_ptr = nullptr;
+            check_err(cudaMalloc(&new_ptr, want_split * sizeof(float)), "init split scratch cudaMalloc");
+            if (ss.ptr) {
+                (void)cudaFree(ss.ptr);
+            }
+            ss.ptr = new_ptr;
+            ss.cap = want_split;
+        }
+        ++ss.refcount;
     } catch (...) {
-        for (uint32_t* p : allocated) {
-            if (p != nullptr) cudaFree(p);
+        // Roll back table refcount on scratch allocation failure.
+        std::lock_guard<std::mutex> lock(g_tab_mu);
+        const auto it = g_dev_tabs.find(dev);
+        if (it != g_dev_tabs.end() && --it->second.refcount <= 0) {
+            DeviceRestoreGuard guard(dev);
+            if (guard.ready) {
+                for (uint32_t* p : it->second.ptrs) {
+                    if (p != nullptr) cudaFree(p);
+                }
+            }
+            g_dev_tabs.erase(it);
         }
-        g_dev_tabs.erase(dev);
         throw;
     }
-    dt.ptrs = allocated;
-    dt.refcount = 1;
 }
 
 void release_device_tables(int dev) {
+    {
+        std::lock_guard<std::mutex> slock(g_t70_split_mu);
+        const auto sit = g_t70_split_bufs.find(dev);
+        if (sit != g_t70_split_bufs.end()) {
+            if (sit->second.refcount > 0 && --sit->second.refcount == 0) {
+                DeviceRestoreGuard guard(dev);
+                if (guard.ready && sit->second.ptr) {
+                    (void)cudaFree(sit->second.ptr);
+                    sit->second.ptr = nullptr;
+                    sit->second.cap = 0;
+                }
+                g_t70_split_bufs.erase(sit);
+            }
+        }
+    }
     std::lock_guard<std::mutex> lock(g_tab_mu);
     const auto it = g_dev_tabs.find(dev);
     if (it == g_dev_tabs.end()) return;
@@ -703,11 +841,14 @@ void block(Kind k, int nseg, const void* const* w, float* const* y, const int* n
     const int warps = (warps_in == 4) ? 4 : (warps_in == 16) ? 16 : 8;
     Segs sg{};
     int tiles = 0;
+    size_t stride = 0;
     for (int i = 0; i < nseg; ++i) {
         sg.w[i] = static_cast<const uint8_t*>(w[i]);
         sg.y[i] = y[i];
         sg.n[i] = n_out[i];
+        sg.off[i] = stride;
         tiles += n_out[i] / 16;
+        stride += static_cast<size_t>(T) * static_cast<size_t>(n_out[i]);
     }
     if (tiles <= 0) return;
     const int blocks = (tiles + warps - 1) / warps, nsb = n_in / 256;
@@ -715,22 +856,23 @@ void block(Kind k, int nseg, const void* const* w, float* const* y, const int* n
     int splits = std::max(1, std::min(nsb / 2, (target + blocks / 2) / blocks));
     const int per = (nsb + splits - 1) / splits;
     splits = (nsb + per - 1) / per;
-    if (splits > 1) {
-        for (int i = 0; i < nseg; ++i) {
-            check_err(cudaMemsetAsync(y[i], 0, sizeof(float) * static_cast<size_t>(T) * n_out[i], s),
-                      "block GEMM memset");
-        }
-    }
     int cur_dev = dev;
     if (cur_dev < 0) check_err(cudaGetDevice(&cur_dev), "cudaGetDevice");
+    float* part = nullptr;
+    if (splits > 1) {
+        part = ensure_split_scratch(cur_dev, static_cast<size_t>(splits) * stride, s);
+    }
     const uint32_t* tab = table_for(cur_dev, k);
     with_kind(k, [&](auto K) {
         const dim3 grid(static_cast<unsigned>(blocks), static_cast<unsigned>(splits));
-        if (warps == 4) k_block<decltype(K)::value, 4><<<grid, 128, 0, s>>>(sg, nseg, tiles, x, n_in, T, splits, tab);
-        else if (warps == 8) k_block<decltype(K)::value, 8><<<grid, 256, 0, s>>>(sg, nseg, tiles, x, n_in, T, splits, tab);
-        else k_block<decltype(K)::value, 16><<<grid, 512, 0, s>>>(sg, nseg, tiles, x, n_in, T, splits, tab);
+        if (warps == 4) k_block<decltype(K)::value, 4><<<grid, 128, 0, s>>>(sg, nseg, tiles, x, n_in, T, splits, tab, part, stride);
+        else if (warps == 8) k_block<decltype(K)::value, 8><<<grid, 256, 0, s>>>(sg, nseg, tiles, x, n_in, T, splits, tab, part, stride);
+        else k_block<decltype(K)::value, 16><<<grid, 512, 0, s>>>(sg, nseg, tiles, x, n_in, T, splits, tab, part, stride);
         return 0;
     });
+    if (splits > 1) {
+        k_reduce_splits<<<static_cast<unsigned>((stride + 255u) / 256u), 256, 0, s>>>(sg, nseg, part, stride, T, splits);
+    }
     check_last("block GEMM");
 }
 

@@ -97,11 +97,15 @@ class KvInt8AndElasticResident6354(unittest.TestCase):
 
     def test_auto_int8_and_elastic_kv_resident_on_24gb_at_64k(self):
         self.assertEqual(G.unsloth_kv_default(24.0, 65536), "int8")
-        self.assertEqual(G.unsloth_kv_resident_default(24.0, 64.0, 65536), 32768)
+        # A7.5 (#11370): >= 24 GB single-chat cards do NOT force --kv-resident 32768 (full KV fits / engine decides).
+        self.assertIsNone(G.unsloth_kv_resident_default(24.0, 64.0, 65536))
+        self.assertIsNone(G.unsloth_kv_resident_default(24.0, 64.0, 131072))
+        self.assertIsNone(G.unsloth_kv_resident_default(32.0, 64.0, 131072))
         self.assertIsNone(G.unsloth_kv_resident_default(24.0, 64.0, 32768))
         # Explicit user override is always respected
         self.assertEqual(G.unsloth_kv_default(12.0, 32768, explicit_kv="q4_0"), "q4_0")
         self.assertEqual(G.unsloth_kv_resident_default(12.0, 64.0, 32768, explicit_kv_resident=8192), 8192)
+        self.assertEqual(G.unsloth_kv_resident_default(24.0, 64.0, 131072, explicit_kv_resident=32768), 32768)
 
     def test_12gb_and_16gb_enable_elastic_kv_resident_at_32k_and_64k(self):
         for vram in (8.0, 10.0, 12.0, 16.0):

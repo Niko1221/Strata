@@ -53,10 +53,13 @@ const HY4_EFFORT_CLAMP = Object.freeze({
   xhigh: 'max', max: 'max', maximum: 'max',
 });
 
-/** Clamp any reasoning_effort on a Hy4-Flash request into its valid template set (no_think | high | max) so xhigh never reaches strata-hy4 (#6680). */
-export function clampHy4Effort(value) {
+/** Clamp any reasoning_effort on a Hy4-Flash request into its valid template set (no_think | [low] | high | [max]) so invalid efforts never reach strata-hy4 (#6680). */
+export function clampHy4Effort(value, { allowLow = false, allowMax = true } = {}) {
   if (typeof value !== 'string') return value;
-  const mapped = HY4_EFFORT_CLAMP[value.trim().toLowerCase()];
+  const key = value.trim().toLowerCase();
+  if (allowLow && key === 'low') return 'low';
+  const mapped = HY4_EFFORT_CLAMP[key];
+  if (mapped === 'max' && !allowMax) return 'high';
   return mapped ?? 'high';
 }
 
@@ -90,8 +93,16 @@ function isToolResultImageContainer(messages, idx) {
 export function pruneSupersededToolImages(messages, keepLatest = 1) {
   if (!Array.isArray(messages) || messages.length <= 2) return messages;
   const coords = [];
+  const names = new Map(messages.flatMap(m => Array.isArray(m?.tool_calls) ? m.tool_calls : []).map(c => [c?.id, String(c?.function?.name ?? '')]));
+  const browserLook = i => {                                  // every result of the step this picture belongs to came from a browser tool
+    let j = i; while (j >= 0 && messages[j]?.role !== 'tool') j--;
+    if (messages[i].role === 'user' && j !== i - 1) return false;
+    if (messages[i].role === 'user' && !/^Attached image\(s\) from tool result|^Tool screenshot/.test(String(messages[i].content.find(p => p?.type === 'text')?.text ?? ''))) return false;
+    for (; j >= 0 && messages[j]?.role === 'tool'; j--) if (!/browser/.test(names.get(messages[j].tool_call_id) ?? '')) return false;
+    return true;
+  };
   for (let i = 0; i < messages.length; i++) {
-    if (!isToolResultImageContainer(messages, i)) continue;
+    if (!isToolResultImageContainer(messages, i) || !browserLook(i)) continue;
     const content = messages[i].content;
     for (let j = 0; j < content.length; j++) {
       if (isImageContentPart(content[j])) coords.push([i, j]);
@@ -129,21 +140,34 @@ function leadingInstructionCount(messages) {
  * The request body with the person's settings added. A field the request already carries is left alone (the Harness's own wins), the
  * thinking budget is only added while thinking is on, and an output cap only ever lowers the request's own.
  */
-export function shapeBody(body, { sampling = null, budget = 0, nativeAgent = false, hy4 = false } = {}) {
+export function shapeBody(body, { sampling = null, budget = 0, nativeAgent = false, hy4 = false, hy41 = false, hy41TwoLevel = false } = {}) {
   if (!body || typeof body !== 'object' || Array.isArray(body)) return body;
   const out = { ...body };
-  const isHy4 = hy4 || /^hy4-flash/i.test(String(out.model ?? ''));
+  // Only the Strata-native tool descriptions. Manual already asks via
+  // strata-gate. Plan cannot escalate. A redundant workspace-write on an
+  // approved Write/Edit is rejected by upstream after the user's approval.
+  // Never rewrite generated arguments, permissions or approval decisions.
+  if (nativeAgent && Array.isArray(out.tools)) out.tools = out.tools.map(tool => {
+    const fn = tool?.function, schema = fn?.parameters;
+    if (!['write','edit'].includes(fn?.name) || !schema?.properties?.sandbox_permissions ||
+        schema.required?.includes('sandbox_permissions')) return tool;
+    const { sandbox_permissions, ...properties } = schema.properties;
+    return { ...tool, function:{ ...fn, parameters:{ ...schema, properties } } };
+  });
+  const isHy41 = hy41 || /^hy4\.1-flash/i.test(String(out.model ?? ''));
+  const isHy4 = hy4 || isHy41 || /^hy4-flash/i.test(String(out.model ?? ''));
   const isInkling = /^inkling-2-mini/i.test(String(out.model ?? ''));
   const isLing = /^(deepseek-v4\.1-flash|deepseek41|ling-3\.2-air|nemochonk|qwen4-35b-a3b)/i.test(String(out.model ?? ''));   // Standalone engines manage their own prefix cache
   const isGlimmer = /^(muse-glimmer|glimmer-)/i.test(String(out.model ?? ''));
   if (isHy4) {
-    if (typeof out.reasoning_effort === 'string') out.reasoning_effort = clampHy4Effort(out.reasoning_effort);
+    const clampOpts = { allowLow: isHy41 && !hy41TwoLevel, allowMax: !hy41TwoLevel };
+    if (typeof out.reasoning_effort === 'string') out.reasoning_effort = clampHy4Effort(out.reasoning_effort, clampOpts);
     if (out.chat_template_kwargs && typeof out.chat_template_kwargs === 'object' && !Array.isArray(out.chat_template_kwargs)) {
       const ctk = { ...out.chat_template_kwargs };
       if (ctk.enable_thinking === false) {
         if (typeof ctk.reasoning_effort === 'string') ctk.reasoning_effort = 'no_think';
       } else if (typeof ctk.reasoning_effort === 'string') {
-        ctk.reasoning_effort = clampHy4Effort(ctk.reasoning_effort);
+        ctk.reasoning_effort = clampHy4Effort(ctk.reasoning_effort, clampOpts);
         if (ctk.reasoning_effort === 'no_think') ctk.enable_thinking = false;
       }
       out.chat_template_kwargs = ctk;
@@ -192,7 +216,8 @@ export function isPrivateHost(url) {
   let host;
   try { host = new URL(url).hostname.toLowerCase(); } catch { return false; }
   host = host.replace(/^\[|\]$/g, '');
-  if (host === 'localhost' || host === '::1' || host.endsWith('.local') || host.endsWith('.lan')) return true;
+  // A name without a dot (nas) and these endings never lead to the internet, and neither do fc00::/7 and fe80::/10.
+  if (/^[^.:]+$|\.(?:local|localhost|lan|home|home\.arpa|internal|fritz\.box)$|^::1?$|^0\.0\.0\.0$|^f[cd][0-9a-f]{2}:|^fe[89ab][0-9a-f]:/.test(host)) return true;
   const m = /^(\d+)\.(\d+)\.(\d+)\.(\d+)$/.exec(host);
   if (!m) return false;
   const [a, b] = [Number(m[1]), Number(m[2])];
@@ -201,8 +226,6 @@ export function isPrivateHost(url) {
 
 const HOP = new Set(['host', 'connection', 'content-length', 'transfer-encoding', 'keep-alive', 'upgrade', 'proxy-connection']);
 
-/** The two fields the Strata server adds to a reply whose tool call could not run (serve/server.py; RESULTS-SERVE-1116 "Interface"). */
-export const MARKER_FIELDS = Object.freeze(['strata_rejected_tool_calls', 'strata_unread_tool_markup']);
 const MARKER_HINT = /strata_(?:rejected_tool_calls|unread_tool_markup)/;
 
 /** The two fields of one reply object, wherever the server puts them: top level (chat chunk or body, Anthropic message_delta or message), or the response object (/v1/responses). */
@@ -273,26 +296,46 @@ export class MarkerTap {
  * The forwarding endpoint. `targetOf(key)` gives the real base address of a shaped route (or null), `samplingNow()` the Expert fields that
  * differ from the defaults right now. Called for `/api/internal/agent-llm/<key>/<path>`; this computer's own address only.
  * `onMarker({key, at, users, declared, rejected, unread})` hears of a reply whose tool call could not run (the agent bridge turns it into a tool
- * error for the model, TOOLCALL-B). The reply's bytes are passed on unchanged either way.
+ * error for the model, TOOLCALL-B). `onRefused(key, text)` hears of a 503. The reply's bytes are passed on unchanged either way.
  */
-export function createLlmProxy({ targetOf, samplingNow, onMarker = null }) {
+export function createLlmProxy({ targetOf, samplingNow, onMarker = null, onBytes = null, onRefused = null }) {
   return function handle(req, res, key, rest) {
     const remote = req.socket?.remoteAddress ?? '';
     if (!/^(::1|127\.|::ffff:127\.)/.test(remote)) { res.writeHead(403, { 'content-type': 'application/json' }); res.end(JSON.stringify({ error: 'This endpoint is for the assistant on this computer only.' })); return; }
-    const base = targetOf(key);
-    if (!base) { res.writeHead(404, { 'content-type': 'application/json' }); res.end(JSON.stringify({ error: 'Unknown model route.' })); return; }
+    const resolved = targetOf(key);
+    const base = typeof resolved === 'string' ? resolved : resolved?.baseUrl ?? null;
+    if (!base) {
+      if (/^strata-local(?:-|~|$)/.test(key)) {
+        res.writeHead(503, { 'content-type': 'application/json', 'retry-after': '1' });
+        res.end(JSON.stringify({ error: 'Local model route unavailable.' }));
+      } else {
+        res.writeHead(404, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Unknown model route.' }));
+      }
+      return;
+    }
+    const hy4 = Boolean(typeof resolved === 'object' && resolved?.hy4);
+    const hy41 = Boolean(typeof resolved === 'object' && resolved?.hy41);
+    const hy41TwoLevel = Boolean(typeof resolved === 'object' && resolved?.hy41TwoLevel);
     const chunks = [];
     req.on('data', c => chunks.push(c));
     req.on('error', () => res.destroy());
     req.on('end', () => {
+      const current = targetOf(key);
+      if ((typeof current === 'string' ? current : current?.baseUrl ?? null) !== base) {
+        res.writeHead(409, { 'content-type':'application/json' });
+        res.end(JSON.stringify({ error:'The model changed while preparing this request.' }));
+        return;
+      }
       let body = Buffer.concat(chunks);
       const sent = body;
       const budget = nearestBudget(req.headers['x-strata-budget']);
       const sampling = samplingNow();
       const nativeAgent = /^strata-local(?:-|~|$)/.test(key);
       // Only the app's native routes advertise the completion floor. A user's compatible API keeps its own contract.
-      if (req.method === 'POST' && /\/chat\/completions\/?$/.test(rest) && body.length && (budget || sampling || nativeAgent || /hy4-flash/i.test(body.toString('utf8', 0, Math.min(body.length, 512))))) {
-        try { body = Buffer.from(JSON.stringify(shapeBody(JSON.parse(body.toString('utf8')), { sampling, budget, nativeAgent }))); } catch { /* not JSON: pass it on untouched */ }
+      const passthrough = nativeAgent && !key.includes('~');
+      if (!passthrough && req.method === 'POST' && /\/chat\/completions\/?$/.test(rest) && body.length && (budget || sampling || nativeAgent || hy4 || hy41 || /hy4(?:\.1)?-flash/i.test(body.toString('utf8', 0, Math.min(body.length, 512))))) {
+        try { body = Buffer.from(JSON.stringify(shapeBody(JSON.parse(body.toString('utf8')), { sampling, budget, nativeAgent, hy4, hy41, hy41TwoLevel }))); } catch { /* not JSON: pass it on untouched */ }
       }
       // The route's address is the model's own base (it ends in /v1): the assistant's /v1 is that same prefix.
       const target = new URL(base.replace(/\/+$/, '') + rest.replace(/^\/v1(?=\/|$|\?)/, ''));
@@ -306,12 +349,24 @@ export function createLlmProxy({ targetOf, samplingNow, onMarker = null }) {
         // Read the reply for the two markers as it passes (this listener runs before pipe's own, so a marker is known before the assistant
         // has the reply's end). An encoded body (gzip) is not read.
         const type = String(reply.headers['content-type'] ?? '');
+        if (onBytes) reply.on('data', () => onBytes(key));
+        if (onRefused && reply.statusCode === 503) { let said = ''; reply.on('data', c => { if (said.length < 4096) said += c; }); reply.on('end', () => onRefused(key, said)); }
         if (onMarker && req.method === 'POST' && !reply.headers['content-encoding'] && (reply.statusCode ?? 0) < 300 && /event-stream|json/i.test(type)) {
           const tap = new MarkerTap({ sse: /event-stream/i.test(type), found: m => {
             try { onMarker({ key, at: Date.now(), ...requestFacts(sent), ...m }); } catch { /* the reply goes on regardless */ }
           } });
           reply.on('data', c => tap.push(c));
           reply.on('end', () => tap.end());
+        }
+        if (/event-stream/i.test(type) && !reply.headers['content-encoding']) {
+          let tail = '', finished = false, timer = null;
+          reply.on('data', c => {
+            tail = (tail + c.toString('latin1')).slice(-4096);
+            finished ||= /"finish_reason"\s*:\s*"[^"]/.test(tail);   // some servers write an empty word in every piece
+            clearTimeout(timer);
+            if (finished) timer = setTimeout(() => { reply.unpipe(res); res.end('\n\ndata: [DONE]\n\n'); upstream.destroy(); }, 5000);
+          });
+          reply.on('close', () => clearTimeout(timer));
         }
         reply.pipe(res);
         reply.on('error', () => res.destroy());

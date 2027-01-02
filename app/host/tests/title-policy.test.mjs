@@ -41,9 +41,9 @@ test('STRATA_TITLE_ONE_SLOT=on asks for the title anyway', () => {
 
 test('the title route answers null before it sends the request, so the page keeps the first words of the message', () => {
   const source = readFileSync(fileURLToPath(new URL('../server/index.mjs', import.meta.url)), 'utf8').replace(/\r\n/g, '\n');
-  const route = source.slice(source.indexOf("path === '/api/chat/title'"), source.indexOf("remoteModel?.connectionId", source.indexOf("path === '/api/chat/title'")));
+  const route = source.slice(source.indexOf("is('POST', '/api/chat/title')"), source.indexOf("remoteModel?.connectionId", source.indexOf("is('POST', '/api/chat/title')")));
   const skip = route.indexOf('skipAutoTitle(instance)');
   const send = route.indexOf('/v1/chat/completions');
   assert.ok(skip > 0 && send > skip, 'the check comes before the request');
-  assert.match(route, /return json\(res, 200, \{ title: null \}\)/);
+  assert.match(route, /skipAutoTitle\(instance\)\) return send\(\{ title: null \}\)/);
 });

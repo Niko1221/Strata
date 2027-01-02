@@ -299,7 +299,7 @@ class Fetch(unittest.TestCase):
         calls, warned = [], []
         it = iter(outcomes)
 
-        def fake_download(url, dst, what=None, mirrors=(), expect=None, switch_below=None, also=(), also_note=None):
+        def fake_download(url, dst, what=None, mirrors=(), expect=None, switch_below=None, also=(), also_note=None, **_kw):
             calls.append((url.split("/")[2], mirrors, expect, switch_below, also))
             out = next(it)
             if isinstance(out, BaseException):

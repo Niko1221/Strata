@@ -44,6 +44,14 @@ namespace strata::core {
 constexpr uint64_t kKqpCudaGiB = 1024ULL * 1024ULL * 1024ULL;
 constexpr uint64_t kKqpCudaMinVramBytes = 7ULL * kKqpCudaGiB;
 constexpr int kKqpCudaMinSMs = 28;
+#ifdef STRATA_Q4_LITE
+// #12833: Blackwell sm_120 discrete laptop/entry GPUs (RTX 5060 Laptop 26 SMs, RTX 5050 Laptop 20 SMs, 8 GB)
+// support the same sm_120 99 KiB opt-in SMEM and KQP decode kernels as larger sm_120 cards.
+constexpr int kKqpCudaMinSMsSm120 = 20;
+#endif
+// R5: fused K-quant prompt kernels only need 18 SMs & 5.5 GiB (covers RTX 3050 / 4060 / 5050 / 3060 Laptop / A2000).
+constexpr uint64_t kKqpCudaPromptMinVramBytes = (11ULL * kKqpCudaGiB) / 2ULL;  // 5.5 GiB
+constexpr int kKqpCudaPromptMinSMs = 18;
 constexpr int kKqpCudaMinSmemOptIn = 98304;  // 96 KiB (sm_86 / sm_89 / sm_120 provide 99 KiB)
 
 inline bool kqp_cuda_env_truthy(const char* v) {
@@ -83,16 +91,30 @@ inline KqpCudaRequest kqp_cuda_request() {
 inline bool kqp_cuda_card_props_ok(int major, int minor, int integrated, uint64_t total_mem,
                                    int mp_count, int smem_optin) {
     const bool cc_ok = (major == 8 && (minor == 6 || minor == 9)) || (major == 12 && minor == 0);
-    return cc_ok && integrated == 0 && mp_count >= kKqpCudaMinSMs &&
+#ifdef STRATA_Q4_LITE
+    const int min_sms = (major == 12 && minor == 0) ? kKqpCudaMinSMsSm120 : kKqpCudaMinSMs;
+#else
+    const int min_sms = kKqpCudaMinSMs;
+#endif
+    return cc_ok && integrated == 0 && mp_count >= min_sms &&
            total_mem >= kKqpCudaMinVramBytes && smem_optin >= kKqpCudaMinSmemOptIn;
+}
+
+/// Pure per-card capability check for fused K-quant prompt kernels (R5: lowered to >=18 SMs, >=5.5 GiB).
+inline bool kqp_cuda_prompt_card_props_ok(int major, int minor, int integrated, uint64_t total_mem,
+                                          int mp_count, int smem_optin) {
+    const bool cc_ok = (major == 8 && (minor == 6 || minor == 9)) || (major == 12 && minor == 0);
+    return cc_ok && integrated == 0 && mp_count >= kKqpCudaPromptMinSMs &&
+           total_mem >= kKqpCudaPromptMinVramBytes && smem_optin >= kKqpCudaMinSmemOptIn;
 }
 
 namespace kqp_cuda_detail {
 
-inline bool card_ok(int dev) {
+inline bool card_ok_impl(int dev, bool prompt_only) {
     if (dev < 0 || dev >= 64) return false;
-    static std::atomic<int> cache[64]{};
-    const int st = cache[dev].load(std::memory_order_acquire);
+    static std::atomic<int> cache[2][64]{};
+    const int idx = prompt_only ? 1 : 0;
+    const int st = cache[idx][dev].load(std::memory_order_acquire);
     if (st != 0) return st == 1;
 #if STRATA_KQP_CUDA_HAS_RUNTIME
     cudaDeviceProp p{};
@@ -105,24 +127,31 @@ inline bool card_ok(int dev) {
     const int min = got ? strata::cc_minor_of(p.minor) : 0;
     const int eff_optin = got_smem ? strata::smem_optin_of(optin) : 0;
     const bool ok = got && got_smem &&
-                    kqp_cuda_card_props_ok(maj, min, p.integrated,
-                                           static_cast<uint64_t>(p.totalGlobalMem),
-                                           p.multiProcessorCount, eff_optin);
+                    (prompt_only
+                         ? kqp_cuda_prompt_card_props_ok(maj, min, p.integrated,
+                                                         static_cast<uint64_t>(p.totalGlobalMem),
+                                                         p.multiProcessorCount, eff_optin)
+                         : kqp_cuda_card_props_ok(maj, min, p.integrated,
+                                                  static_cast<uint64_t>(p.totalGlobalMem),
+                                                  p.multiProcessorCount, eff_optin));
     int exp = 0;
-    if (cache[dev].compare_exchange_strong(exp, ok ? 1 : 2, std::memory_order_acq_rel)) {
+    if (cache[idx][dev].compare_exchange_strong(exp, ok ? 1 : 2, std::memory_order_acq_rel)) {
         if (!ok && kqp_cuda_request().explicit_req) {
             std::fprintf(stderr,
-                         "strata: STRATA_KQP_CUDA refused on device %d (%s, sm_%d%d, %d SMs, %.1f GiB, %d B opt-in smem, %s): "
-                         "requires discrete CUDA sm_86 / sm_89 / sm_120 (>=%d SMs, >=7 GiB, >=96 KiB smem)\n",
-                         dev, got ? p.name : "?", maj, min, got ? p.multiProcessorCount : 0,
+                         "strata: STRATA_KQP_CUDA%s skipped on device %d (%s, sm_%d%d, %d SMs, %.1f GiB, %d B opt-in smem, %s): "
+                         "requires discrete CUDA sm_86 / sm_89 / sm_120 (>=%d SMs, >=%.1f GiB, >=96 KiB smem); "
+                         "using standard kernels instead (non-fatal)\n",
+                         prompt_only ? " prompt" : "", dev, got ? p.name : "?", maj, min, got ? p.multiProcessorCount : 0,
                          got ? static_cast<double>(p.totalGlobalMem) / static_cast<double>(kKqpCudaGiB) : 0.0,
-                         eff_optin, got && p.integrated ? "integrated" : "discrete", kKqpCudaMinSMs);
+                         eff_optin, got && p.integrated ? "integrated" : "discrete",
+                         prompt_only ? kKqpCudaPromptMinSMs : kKqpCudaMinSMs,
+                         prompt_only ? 5.5 : 7.0);
         }
     }
     return ok;
 #else
     int exp = 0;
-    if (cache[dev].compare_exchange_strong(exp, 2, std::memory_order_acq_rel)) {
+    if (cache[idx][dev].compare_exchange_strong(exp, 2, std::memory_order_acq_rel)) {
         if (kqp_cuda_request().explicit_req) {
             std::fprintf(stderr, "strata: STRATA_KQP_CUDA refused on device %d: non-CUDA backend\n", dev);
         }
@@ -130,6 +159,9 @@ inline bool card_ok(int dev) {
     return false;
 #endif
 }
+
+inline bool card_ok(int dev) { return card_ok_impl(dev, false); }
+inline bool prompt_card_ok(int dev) { return card_ok_impl(dev, true); }
 
 inline int current_dev() {
 #if STRATA_KQP_CUDA_HAS_RUNTIME
@@ -160,12 +192,12 @@ inline bool kqp_cuda_exact() {
 }
 
 inline bool kqp_cuda_fast_dev(int dev) {
-    return kqp_cuda_request().mode == 2 && kqp_cuda_detail::card_ok(dev);
+    return kqp_cuda_request().mode == 2 && kqp_cuda_detail::prompt_card_ok(dev);
 }
 
 inline bool kqp_cuda_fast() {
     if (kqp_cuda_request().mode != 2) return false;
-    return kqp_cuda_detail::card_ok(kqp_cuda_detail::current_dev());
+    return kqp_cuda_detail::prompt_card_ok(kqp_cuda_detail::current_dev());
 }
 
 }  // namespace strata::core

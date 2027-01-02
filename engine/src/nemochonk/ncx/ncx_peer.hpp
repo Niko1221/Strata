@@ -4,6 +4,7 @@
 // owns a share of the routed experts; GPU 1 owns the rest of them and holds nothing else. Per MoE layer the primary sends the
 // router ids and the latent [T,768] bf16 (1.5 KiB per row) to GPU 1, both cards compute only the pairs of the experts they own,
 // GPU 1 sends its pair rows back and the primary combines in the original k order (so the result is bit-identical to one GPU).
+// NCX_PEER_SUM=1 (opt-in): for prompt chunks GPU 1 returns one weighted sum per row instead of 10 pair rows (rounding differs).
 // The routed branch reads the PRE-mixer residual (shortcut MoE), so GPU 1's work overlaps the mixer and the shared expert of the
 // same layer on GPU 0.
 //
@@ -55,30 +56,61 @@ public:
     bool p2p() const { return p2p_; }
     int dev0() const { return dev0_; }
     int dev1() const { return dev1_; }
+    int tmax() const { return tmax_; }
     uint64_t shard_bytes(int r) const { return shard_bytes_[r]; }
     double peer_wait_ms() const { return 0; }
 
     // ---- per MoE layer (all calls are asynchronous) ----
-    // 1) on st0 after router + down projection: send ids and latent to the peer and start its expert kernels.
-    void dispatch(int moe_slot, int T, const int32_t* d_ids0, const __nv_bfloat16* d_lat0, float clamp, cudaStream_t st0);
+    // 1) on st0 after router + down projection: send ids, weights and latent to the peer and start its expert kernels.
+    void dispatch(int moe_slot, int T, const int32_t* d_ids0, const float* d_wts0, const __nv_bfloat16* d_lat0, float clamp, cudaStream_t st0);
     // 2) on st0: this card's own pairs (the engine passes its scratch / e8p table)
     void run_local(int moe_slot, int T, const int32_t* d_ids0, const __nv_bfloat16* d_lat0, float clamp, const uint8_t* d_e8p0,
                    ExpertScratch& xs0, cudaStream_t st0);
-    // 3) on st0 when the routed output is needed: wait for the peer rows and combine (bit-identical order to the single GPU path)
+    // 3) on st0 when the routed output is needed: wait for the peer rows (or Task 20 Blackwell AllReduce) and combine
     void finish(int moe_slot, int T, const int32_t* d_ids0, const float* d_wts0, const ExpertScratch& xs0, __nv_bfloat16* d_z_out,
                 cudaStream_t st0);
+    // ---- super-batch FP64 accumulation (prefill_super): double-buffered slice <= tmax() overlapped with GPU0 ----
+    void start_slice(int moe_slot, int tc, const int32_t* d_ids0, const __nv_bfloat16* d_lat0, float clamp, cudaStream_t st0, int buf = 0);
+    void finish_slice_f64(int moe_slot, int tc, const int32_t* d_ids0, const float* d_wts0, double* d_zacc0, cudaStream_t st0, int buf = 0);
+    bool sm120_allreduce() const { return sm120_ar_; }
+
+    // ---- 50/50 split LM head across GPU 0 and GPU 1 (#12512, NCX_PEER_HEAD_SPLIT) ----
+    // GPU 0 keeps the full lm_head (DMTP-5 proxy head + tkbench untouched) and runs rows [0, n_start),
+    // while GPU 1 holds rows [n_start, n_start + n_rows) and computes the upper half in parallel (P2P or host-staged).
+    static constexpr int kHeadMaxM = 16;
+    static size_t estimate_head_bytes(const Pack& pack, int n_rows, int K, bool r4_trunk);
+    bool init_head(const Pack& pack, int n_start, int n_rows, int K, bool r4_trunk, bool use_fused, bool sm120_v3_trunk, std::string& err);
+    bool head_split_on() const { return head_on_; }
+    int head_n_start() const { return head_n0_; }
+    int head_n_rows() const { return head_n1_; }
+    size_t head_bytes() const { return head_bytes_; }
+    void head_launch(const __nv_bfloat16* d_x0, int M, bool do_argmax, cudaStream_t st0);
+    void head_finish_logits(int M, float* d_logits0_full, int full_vocab, cudaStream_t st0);
+    void head_finish_argmax(int M, int32_t* h_id1, float* h_val1);
 
     // ---- direct mode (decode, T <= 8): no events, no host calls per layer. The two cards hand over through a mailbox in pinned
     // host memory and poll its flags from inside kernels, so the whole decode step is CUDA-graph capturable on both cards
     // (the PR engine's STRATA_PEER_DIRECT_SIGNAL idea). begin_token() launches the peer card's graph for the whole token and must
     // be called once at the start of every forward() before the first dispatch(); it does nothing when use_direct(T) is false.
-    bool use_direct(int T) const { return direct_ && T <= kDirectMaxT; }
+    bool use_direct(int T) const {
+#if defined(STRATA_USE_HIP)
+        (void)T;
+        return false;  // direct-mode mailboxes use CUDA PTX; HIP uses the host-staged/P2P transport
+#else
+        return direct_ && T <= kDirectMaxT;
+#endif
+    }
     void begin_token(int T, float clamp);
+    bool use_sum(int T) const { return sum_ && T > kDirectMaxT; }
     static constexpr int kDirectMaxT = 8;
 
 private:
+    void cleanup();
     bool upload(const Pack& pack, const PeerPlan& plan, int first_rank, std::string& err);
-    bool direct_ = true, timing_ = false;
+    void dispatch_slice(int moe_slot, int T, const int32_t* d_ids0, const float* d_wts0, const __nv_bfloat16* d_lat0, float clamp, cudaStream_t st0, int buf = 0);
+    const __nv_bfloat16* last_lat0_ = nullptr;
+    float last_clamp_ = 0.0f;
+    bool direct_ = true, timing_ = false, sm120_ar_ = false, xs1_a_owned_ = false;
     cudaEvent_t tev_[2][64] = {}, tev1_[2][64] = {};
     void* mb_ = nullptr;          // Mailbox in pinned host memory
     uint32_t* d_c0_ = nullptr;    // per-card call counters
@@ -93,21 +125,74 @@ private:
     ExpDesc* d_tab1_ = nullptr;
     uint8_t* d_e8p1_ = nullptr;
     int32_t* d_ids1_ = nullptr;
+    float* d_wts1_ = nullptr;
     __nv_bfloat16* d_lat1_ = nullptr;
+    float* d_part1_ = nullptr;    // Task 20 AllReduce local partial sum [8, 768]
+    float* d_ar_sum1_ = nullptr;  // Task 20 AllReduce sum landing [8, 768]
     ExpertScratch xs1_;
     // primary (dev0) side
     uint8_t* d_sec0_ = nullptr;
     ExpDesc* d_tab0_ = nullptr;
     uint8_t* d_own1_ = nullptr;  // [n_moe * n_exp] 1 = peer owns it
-    float* d_yp0_ = nullptr;     // peer rows landing buffer [T*10, 768]
+    float* d_part0_ = nullptr;   // Task 20 AllReduce local partial sum [8, 768]
+    float* d_ar_sum0_ = nullptr; // Task 20 AllReduce sum landing [8, 768]
     cudaStream_t s0c_ = nullptr; // dev0 copy stream (staged return path)
-    // staging (no P2P)
-    uint8_t* h_disp_ = nullptr;  // [T*10 ids | T*768 bf16]
-    float* h_ret_ = nullptr;     // [T*10, 768]
-    cudaEvent_t ev_in_ = nullptr, ev_out_ = nullptr, ev_yp_ = nullptr, ev_merge_ = nullptr;
-    bool merge_recorded_ = false;
+#if defined(STRATA_USE_HIP)
+    float* d_yp0_[2] = {nullptr, nullptr};     // double-buffered peer rows landing buffer [T*10, 768]
+    // staging (no P2P, double-buffered)
+    uint8_t* h_disp_[2] = {nullptr, nullptr};  // [T*10 ids | T*768 bf16]
+    float* h_ret_[2] = {nullptr, nullptr};     // [T*10, 768]
+    // HIP host-staged/P2P transport ring. HIP event re-recording cannot be assumed to snapshot
+    // an outstanding cross-device wait the way the CUDA path is written against. The input
+    // event makes the next layer's shared id/latent writes wait until the peer has consumed
+    // the current layer's inputs.
+    static constexpr int kPipeSlots = 256;
+    cudaEvent_t ev_in_[kPipeSlots] = {}, ev_out_[kPipeSlots] = {};
+    cudaEvent_t ev_yp_[kPipeSlots] = {}, ev_merge_[kPipeSlots] = {}, ev_rd_[kPipeSlots] = {};
+    unsigned long long pipe_seq_ = 0;
+    int cur_slot_[2] = {-1, -1};
+    int prev_slot_[2] = {-1, -1};
+    float *d_sum1_ = nullptr, *h_wts_[2] = {nullptr, nullptr};
+#else
+    float* d_yp0_[2] = {nullptr, nullptr};  // double-buffered peer rows landing buffer [T*10, 768]
+    // staging (no P2P, double-buffered)
+    uint8_t* h_disp_[2] = {nullptr, nullptr};  // [T*10 ids | T*768 bf16]
+    float* h_ret_[2] = {nullptr, nullptr};     // [T*10, 768]
+    cudaEvent_t ev_in_[2] = {nullptr, nullptr}, ev_out_[2] = {nullptr, nullptr};
+    cudaEvent_t ev_yp_[2] = {nullptr, nullptr}, ev_merge_[2] = {nullptr, nullptr};
+    bool merge_recorded_[2] = {false, false};
+    float *d_sum1_ = nullptr, *h_wts_[2] = {nullptr, nullptr};
+#endif
+    bool sum_ = false;
     bool inited_ = false;
     size_t sz_ids_ = 0, sz_lat_ = 0, sz_y_ = 0;
+    std::vector<uint8_t> lc1_, lc2_;  // per MoE slot expert codes (host copy, selects the sm_75 TC prefill path)
+
+    // 50/50 split LM head state on peer GPU (#12512, CUDA-only)
+    bool head_on_ = false;
+    int head_n0_ = 0, head_n1_ = 0, head_K_ = 3072;
+    int head_code_ = 0;
+    bool head_fwht_ = false, head_use_fused_ = false, head_sm120_v3_ = false;
+    size_t head_bytes_ = 0;
+    int8_t* d_hq1_ = nullptr;
+    float* d_hsc1_ = nullptr;
+    uint8_t* d_hraw1_ = nullptr;
+    uint8_t* d_hhi1_ = nullptr;
+    uint16_t* d_hsd1_ = nullptr;
+    uint32_t* d_hsu1_ = nullptr;
+    __nv_bfloat16* d_hbf1_ = nullptr;
+    void* cb1_ = nullptr;  // cublasHandle_t on dev1_ (only allocated when head is BF16)
+    __nv_bfloat16* d_hx1_ = nullptr;
+    float* d_hxh1_ = nullptr;
+    float* d_hlog1_ = nullptr;
+    int32_t* d_hamax_id1_ = nullptr;
+    float* d_hamax_val1_ = nullptr;
+    __nv_bfloat16* h_hx_ = nullptr;
+    float* h_hlog_ = nullptr;
+    size_t h_hlog_cap_ = 0;
+    int32_t* h_hamax_id_ = nullptr;
+    float* h_hamax_val_ = nullptr;
+    cudaEvent_t ev_hin_ = nullptr, ev_hout_ = nullptr;
 };
 
 }  // namespace ncx

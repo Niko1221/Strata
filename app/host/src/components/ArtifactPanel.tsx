@@ -1,21 +1,29 @@
 import { tr } from '../lib/i18n';
-import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { Dialog, Icon, IconBtn, Seg, type IconName } from './ui';
-import { CopyBtn } from './CopyBtn';
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
+import { Empty, ErrorNotice, Icon, IconBtn, Seg } from './ui';
+import { FileCollection, emptyView } from './FileCollection';
+import { FILES_ID, type ChatFile } from '../lib/file-index';
+import { CopyBtn, CopyMenuItem } from './CopyBtn';
 import { PreviewMarkdown } from './PreviewMarkdown';
 import { SyntaxCode } from './SyntaxCode';
 import { TablePreview } from './TablePreview';
-import { artifactFilename, artifactIcon, safePreviewUrl, type PreviewArtifact } from '../lib/artifacts';
+import { artifactFilename, safePreviewUrl, type PreviewArtifact } from '../lib/artifacts';
+import { clampMenuPoint, revealArtifactTarget, revealLabel, revealTargetOf } from '../lib/artifact-reveal';
+import { api } from '../lib/client';
 import { codeLanguageLabel } from '../lib/code-language';
-import { scrollBehavior } from '../lib/responsive';
+import { fileAction } from '../lib/deliverables';
+import { measureFrame } from '../lib/overlay-place';
 import { previewVersion } from '../lib/preview-merge';
+import { plainError, pushToast } from '../lib/store';
 
 const PdfPreview = lazy(() => import('./PdfPreview'));
 
 function countLines(value: string): number {
     if (!value) return 0;
-    const trimmed = value.endsWith('\n') ? value.slice(0, -1) : value;
-    return trimmed ? trimmed.split('\n').length : 1;
+    let lines = value.endsWith('\n') ? 0 : 1;
+    for (let n = value.indexOf('\n'); n !== -1; n = value.indexOf('\n', n + 1)) lines++;
+    return lines;
 }
 
 function artifactBadgeLabel(item: PreviewArtifact, filename: string): string {
@@ -26,103 +34,115 @@ function artifactBadgeLabel(item: PreviewArtifact, filename: string): string {
     if (item.kind === 'table') return 'Table';
     if (item.kind === 'image') return 'Image';
     if (item.kind === 'pdf') return 'PDF';
+    if (item.kind === 'video') return 'Video';
+    if (item.kind === 'audio') return 'Audio';
     const ext = filename.includes('.') ? filename.split('.').at(-1) ?? '' : '';
     const lang = ext ? codeLanguageLabel(ext) : '';
     return lang && lang !== ext ? lang : ext ? ext.toUpperCase() : 'Code';
 }
 
-function hostFromUrl(rawUrl: string | null): string {
-    if (!rawUrl || rawUrl.startsWith('/') || rawUrl.startsWith('blob:')) return '';
-    try {
-        return new URL(rawUrl).hostname.replace(/^www\./, '');
-    } catch {
-        return '';
-    }
+function PreviewLoading({ label }: { label: string }) {
+    return <div className="preview-state" role="status">
+        <Icon name="file" size={24}/>{label}
+        <div className="preview-lines" aria-hidden="true"><i/><i/><i/></div>
+    </div>;
 }
 
-export function ArtifactPanel({ items, selected, onSelect, onClose, onCloseTab, inline }: {
+function ImagePreview({ title, url, actual, onRetry }: { title: string; url: string; actual: boolean; onRetry: () => void }) {
+    const [state, setState] = useState<'loading' | 'loaded' | 'failed'>('loading');
+    if (state === 'failed') return <div className="preview-state">
+        <ErrorNotice message="Couldn’t load this image." action="Retry" onRetry={onRetry}/>
+    </div>;
+    return <div className="image-preview" data-size={actual ? 'actual' : 'fit'}>
+        {state === 'loading' && <div className="preview-state" role="status"><Icon name="image" size={26}/>{tr('Loading…')}</div>}
+        <img src={url} alt={title} hidden={state === 'loading'} onLoad={() => setState('loaded')} onError={() => setState('failed')}/>
+    </div>;
+}
+
+function Player({ item, url }: { item: PreviewArtifact; url: string }) {
+    const [error, setError] = useState(false);
+    const poster = item.poster ? safePreviewUrl(item.poster) : null;
+    return <div className="file-player">
+        {error ? <ErrorNotice message="Could not play this file." next="Check the file and media format."
+            action="Retry" onRetry={() => setError(false)}/> : item.kind === 'audio' ?
+            <audio src={url} controls preload="none" aria-label={item.title} onError={() => setError(true)}/> :
+            <video src={url} poster={poster ?? undefined} controls playsInline preload="none" aria-label={item.title} onError={() => setError(true)}/>}
+    </div>;
+}
+
+export function ArtifactPanel({ items, selected, inline, files, sessionId, onPreview, onJump, onRemovePreview }: {
+    files: ChatFile[];
+    sessionId?: string;
+    onPreview: (item: PreviewArtifact) => void;
+    onJump: (messageId: string) => void;
+    onRemovePreview?: (id: string) => void;
     items: PreviewArtifact[];
     selected: string | null;
-    onSelect: (id: string) => void;
-    onClose: () => void;
-    onCloseTab: (id: string) => void;
     inline: boolean;
 }) {
+    const view = useMemo(emptyView, [sessionId]);
+    const collection = selected === FILES_ID;
     const current = items.find(a => a.id === selected);
     // What the text loading depends on: the file's identity and its content version, not the object (the chat hands over new objects often).
     const version = useMemo(() => current ? previewVersion(current) : '', [current]);
-    const [text, setText] = useState('');
-    const [error, setError] = useState('');
+    // Associate the response with its file, so a slow request can never put the previous file
+    // under a new tab's title or leave its contents on the Copy button.
+    const [result, setResult] = useState<{ key: string; text?: string; error?: string } | null>(null);
     const [mode, setMode] = useState<'preview' | 'source'>('preview');
     const [revision, setRevision] = useState(0);
-    const [loading, setLoading] = useState(false);
     const [imageSize, setImageSize] = useState('fit');
     const [wrap, setWrap] = useState(false);
+    const [ctxMenu, setCtxMenu] = useState<{ left: number; top: number; selection: string } | null>(null);
+    const ctxMenuRef = useRef<HTMLDivElement>(null);
+    const url = current?.url ? safePreviewUrl(current.url) : null;
+    const key = useMemo(() => JSON.stringify([current?.id, version, revision]), [current?.id, version, revision]);
+    const readText = current && ['markdown', 'code', 'table'].includes(current.kind);
+    const needsText = current?.content === undefined && (readText || (current?.kind === 'website' && current.url?.startsWith('/')));
 
-    // A different file starts in the reading view; the same file with new content keeps the person's view.
+    // Updating a file in place preserves the selected view.
     useEffect(() => {
         setMode('preview');
         setImageSize('fit');
         setWrap(false);
+        setCtxMenu(null);
     }, [current?.id]);
 
     useEffect(() => {
-        setError('');
-        setLoading(false);
-        if (!current) {
-            setText('');
-            return;
-        }
-        if (current.kind === 'website') {
-            if (current.content !== undefined) {
-                setText(current.content);
-                return;
-            }
-            const localUrl = current.url && current.url.startsWith('/') ? safePreviewUrl(current.url) : null;
-            if (!localUrl) {
-                setText('');
-                return;
-            }
-            const abort = new AbortController();
-            fetch(localUrl, { signal: abort.signal, credentials: 'omit' })
-                .then(r => (r.ok ? r.text() : ''))
-                .then(content => {
-                    if (!abort.signal.aborted && content.length <= 500000)
-                        setText(content);
-                })
-                .catch(() => { });
-            return () => abort.abort();
-        }
-        if (!['markdown', 'code', 'table'].includes(current.kind)) {
-            setText('');
-            return;
-        }
-        if (current.content !== undefined) {
-            setText(current.content);
-            return;
-        }
-        const url = current.url && safePreviewUrl(current.url);
-        if (!url) {
-            setError('This file cannot be opened.');
+        if (!ctxMenu) return;
+        ctxMenuRef.current?.querySelector<HTMLElement>('[role="menuitem"]:not(:disabled)')?.focus();
+        const close = () => setCtxMenu(null);
+        const onPointerDown = (e: PointerEvent) => {
+            if (!ctxMenuRef.current?.contains(e.target as Node)) close();
+        };
+        const onKeyDown = (e: KeyboardEvent) => {
+            if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); close(); }
+        };
+        document.addEventListener('pointerdown', onPointerDown, true);
+        window.addEventListener('keydown', onKeyDown, true);
+        window.addEventListener('resize', close);
+        window.addEventListener('scroll', close, true);
+        return () => {
+            document.removeEventListener('pointerdown', onPointerDown, true);
+            window.removeEventListener('keydown', onKeyDown, true);
+            window.removeEventListener('resize', close);
+            window.removeEventListener('scroll', close, true);
+        };
+    }, [ctxMenu]);
+
+    useEffect(() => {
+        if (!needsText || !url) {
+            setResult(null);
             return;
         }
         const abort = new AbortController();
-        setLoading(true);
         fetch(url, { signal: abort.signal, credentials: 'omit' }).then(r => {
-            if (!r.ok)
-                throw new Error(`File returned ${r.status}`);
+            if (!r.ok) throw new Error(`HTTP ${r.status}`);
             return r.text();
         }).then(content => {
-            if (content.length > 500000)
-                throw new Error('This text file is too large to preview.');
-            if (!abort.signal.aborted)
-                setText(content);
+            if (abort.signal.aborted) return;
+            setResult(content.length > 500000 ? { key, error: 'This text file is too large to preview.' } : { key, text: content });
         }).catch(e => {
-            if (!abort.signal.aborted)
-                setError(e.message);
-        }).finally(() => {
-            if (!abort.signal.aborted)
-                setLoading(false);
+            if (!abort.signal.aborted) setResult({ key, error: e.message });
         });
         return () => abort.abort();
     }, [current?.id, version, revision]);
@@ -131,7 +151,7 @@ export function ArtifactPanel({ items, selected, onSelect, onClose, onCloseTab, 
     const hadCurrent = useRef(false);
     const [leaving, setLeaving] = useState(false);
     useEffect(() => {
-        if (current) { hadCurrent.current = true; setLeaving(false); return; }
+        if (current || collection) { hadCurrent.current = true; setLeaving(false); return; }
         if (!hadCurrent.current || !inline) return;
         hadCurrent.current = false;
         if (matchMedia('(prefers-reduced-motion: reduce)').matches || document.documentElement.dataset.motion === 'reduced') return;
@@ -139,52 +159,62 @@ export function ArtifactPanel({ items, selected, onSelect, onClose, onCloseTab, 
         // The leaving shell takes the 460 ms step of the motion scale (liquid.css); it is removed just after.
         const timer = setTimeout(() => setLeaving(false), 520);
         return () => clearTimeout(timer);
-    }, [!!current, inline]);
+    }, [!!current, inline, collection]);
 
+    const response = result?.key === key ? result : null;
+    const text = readText || current?.kind === 'website' ? current?.content ?? response?.text ?? '' : '';
+    const canToggleHtmlSource = current?.kind === 'website' && text.length > 0;
+    const canToggleMarkdownSource = current?.kind === 'markdown' && text.length > 0;
+    const isCodeView = current?.kind === 'code' || ((canToggleHtmlSource || canToggleMarkdownSource) && mode === 'source');
+    const lineCount = useMemo(() => isCodeView ? countLines(text) : 0, [isCodeView, text]);
+
+    useEffect(() => {
+        if (current && view.lastId === current.id) document.getElementById('artifact-content')?.focus({ preventScroll: true });
+    }, [current?.id, view]);
+
+    if (collection) return <FileCollection key={sessionId} sessionId={sessionId} files={files} onPreview={onPreview} onJump={onJump} onRemovePreview={onRemovePreview} view={view}/>;
     if (!current)
         return leaving ? <aside className="artifact-panel" data-leaving="true" aria-hidden="true"/> : null;
 
-    const url = current.url ? safePreviewUrl(current.url) : null;
+    const loading = needsText && url && !response;
+    const error = needsText && response?.error;
+    const source = files.find(f => f.id === selected);
+    const revealTarget = revealTargetOf(current, source, sessionId);
+    const revealActionLabel = revealLabel();
+    const runReveal = () => {
+        if (!revealTarget) return;
+        void revealArtifactTarget(revealTarget, {
+            openChatFolder: (sid, p) => fileAction.open(sid, p, 'folder'),
+            revealExample: p => api.post('/api/artifacts/open', { action: 'reveal', path: p }),
+        }).catch(e => {
+            pushToast('error', tr('Couldn’t open folder'), plainError(e));
+        });
+    };
+    const runOpenDefault = () => {
+        if (revealTarget?.kind !== 'chat-file') return;
+        void fileAction.open(revealTarget.sessionId, revealTarget.path, 'app').catch(e => {
+            pushToast('error', tr('Couldn’t open folder'), plainError(e));
+        });
+    };
     const filename = artifactFilename(current);
-    const htmlSource = current.kind === 'website' ? (current.content ?? text) : '';
-    const canToggleHtmlSource = current.kind === 'website' && htmlSource.length > 0;
-    const canToggleMarkdownSource = current.kind === 'markdown';
-    const isCodeView = current.kind === 'code' || ((canToggleHtmlSource || canToggleMarkdownSource) && mode === 'source');
-    const copyText = current.kind === 'code' || current.kind === 'markdown' || current.kind === 'table'
-        ? text
-        : canToggleHtmlSource
-            ? htmlSource
-            : '';
-    const lineCount = isCodeView ? countLines(copyText) : 0;
     const kindBadge = artifactBadgeLabel(current, filename);
-    const hostLabel = hostFromUrl(url);
-    const metaDetail = loading
-        ? 'Loading…'
-        : isCodeView && lineCount > 0
-            ? `${lineCount} ${lineCount === 1 ? 'line' : 'lines'}`
-            : current.kind === 'website'
-                ? (hostLabel || 'Live preview')
-                : current.kind === 'markdown'
-                    ? 'Formatted view'
-                    : current.kind === 'table'
-                        ? (text ? `${Math.max(0, countLines(text) - 1)} rows` : 'Spreadsheet view')
-                        : current.kind === 'image'
-                            ? (imageSize === '1' ? 'Actual size (100%)' : 'Fit to panel')
-                            : current.kind === 'pdf'
-                                ? 'Document viewer'
-                                : filename;
+    const metaDetail = loading ? tr('Loading…') : lineCount > 1 ? tr('{0} lines', [lineCount]) : filename;
+    const retry = () => setRevision(v => v + 1);
 
     const copyLabel = current.kind === 'markdown' ? 'Markdown' : current.kind === 'table' ? 'CSV' : 'Code';
-    const copyTitle = current.kind === 'markdown' ? 'Copy markdown' : current.kind === 'table' ? 'Copy table data' : 'Copy code';
+    // The file service may supply only its first 500 rows. Only promise the
+    // original when the GUI actually holds the whole document.
+    const tableCopy = current.id.startsWith('file:') ? 'Copy preview CSV' : 'Copy original';
+    const copyTitle = current.kind === 'markdown' ? 'Copy markdown' : current.kind === 'table' ? tableCopy : 'Copy code';
 
-    const content = <aside className="artifact-panel" aria-label={tr("{0} preview", [current.kind])}>
-        {tr(!inline ? <ArtifactTabs onCloseTab={onCloseTab} items={items} selected={selected} onSelect={onSelect}/> : null)}
+    return <aside className="artifact-panel" aria-label={tr("{0} preview", [current.kind])}>
         <div className="artifact-subbar" role="toolbar" aria-label={tr("Preview file actions")}>
             <div className="artifact-subbar__meta">
-                <span className="artifact-kind-badge">{tr(kindBadge)}</span>
-                <span className="artifact-subbar__detail" title={filename}>{tr(metaDetail)}</span>
+                <span className="artifact-kind-badge">{source?.origin === 'preview' ? tr('Preview only · Not sent') : tr(kindBadge)}</span>
+                <span className="artifact-subbar__detail" title={filename}>{metaDetail}</span>
             </div>
             <div className="artifact-subbar__actions">
+                {source?.messageId && <IconBtn name="chat" title={tr('Go to message')} size={15} onClick={() => onJump(source.messageId!)}/>}
                 {tr(canToggleHtmlSource ? (
                     <Seg ariaLabel={tr("Preview")} value={mode} options={[{ value: 'preview', label: 'Preview' }, { value: 'source', label: 'Code' }]} onChange={setMode}/>
                 ) : canToggleMarkdownSource ? (
@@ -192,126 +222,89 @@ export function ArtifactPanel({ items, selected, onSelect, onClose, onCloseTab, 
                 ) : current.kind === 'image' ? (
                     <Seg ariaLabel={tr("Image")} value={imageSize} options={[{ value: 'fit', label: 'Fit' }, { value: '1', label: '100%' }]} onChange={setImageSize}/>
                 ) : null)}
-                {tr(isCodeView ? (
-                    <button type="button" className={`st-btn st-btn--icon st-code__wrap${wrap ? ' is-on' : ''}`} data-open={wrap || undefined} aria-pressed={wrap} aria-label={wrap ? 'Unwrap lines' : 'Wrap lines'} title={wrap ? 'Unwrap lines' : 'Wrap lines'} onClick={() => setWrap(v => !v)}><Icon name="layers" size={15}/></button>
+                {tr(isCodeView && text ? (
+                    <button type="button" className={`st-btn st-btn--icon st-code__wrap${wrap ? ' is-on' : ''}`} data-open={wrap || undefined} aria-pressed={wrap} aria-label={tr(wrap ? 'Unwrap lines' : 'Wrap lines')} title={tr(wrap ? 'Unwrap lines' : 'Wrap lines')} onClick={() => setWrap(v => !v)}><Icon name="layers" size={15}/></button>
                 ) : null)}
-                {tr(copyText ? (
-                    <CopyBtn text={copyText} label={copyLabel} title={copyTitle} size={14} showLabel buttonLabel="Copy" className="artifact-subbar__copy" disabled={loading || !!error}/>
+                {tr(text ? (
+                    <CopyBtn key={key} text={text} label={copyLabel} title={copyTitle} size={14} showLabel buttonLabel={current.kind === 'table' ? tableCopy : 'Copy'} className="artifact-subbar__copy" disabled={!!loading || !!error}/>
                 ) : null)}
                 {tr(current.kind === 'website' && mode === 'preview' ? (
-                    <IconBtn name="refresh" size={15} title={tr("Reload preview")} onClick={() => setRevision(v => v + 1)}/>
+                    <IconBtn name="refresh" size={15} title={tr("Reload preview")} onClick={retry}/>
                 ) : null)}
+                {revealTarget ? (
+                    <IconBtn name="folder" size={15} title={tr(revealActionLabel)} onClick={runReveal}/>
+                ) : null}
                 {tr(url && !url.startsWith('blob:') ? (
                     <a className="st-btn st-btn--icon" href={url} target="_blank" rel="noreferrer" aria-label={tr("Open outside preview")} title={tr("Open outside preview")}><Icon name="link" size={15}/></a>
                 ) : null)}
             </div>
         </div>
-        <div key={current.id} id="artifact-content" role="tabpanel" aria-labelledby={`artifact-tab-${items.findIndex(a => a.id === selected)}`} className="artifact-content">
-            {tr(current.kind === 'website' ? (
-                mode === 'source' && htmlSource ? (
-                    <div className="st-code st-code--panel"><SyntaxCode text={htmlSource} language="html" lineNumbers wrap={wrap}/></div>
+        <div key={current.id} id="artifact-content" role="tabpanel" aria-labelledby="current-preview-tab" className="artifact-content" tabIndex={0}
+            onContextMenu={e => {
+                if (e.shiftKey || (!revealTarget && !text)) return;
+                e.preventDefault();
+                const sel = window.getSelection()?.toString() ?? '';
+                const { scale, viewport } = measureFrame();
+                const pos = clampMenuPoint(e.clientX / scale, e.clientY / scale, { width: viewport.width / scale, height: viewport.height / scale });
+                setCtxMenu({ left: pos.left, top: pos.top, selection: sel });
+            }}>
+            {tr(!url && current.content === undefined ? (
+                <div className="preview-state"><ErrorNotice message="This file cannot be opened."/></div>
+            ) : current.kind === 'pdf' ? (
+                url ? <Suspense fallback={<PreviewLoading label={tr("Opening PDF viewer…")}/>}>
+                    <PdfPreview key={key} url={url} onRetry={retry}/>
+                </Suspense> : <div className="preview-state"><ErrorNotice message="No PDF to display."/></div>
+            ) : current.kind === 'image' ? (
+                url ? <ImagePreview key={key} title={current.title} url={url} actual={imageSize === '1'} onRetry={retry}/> :
+                    <div className="preview-state"><ErrorNotice message="Couldn’t load this image."/></div>
+            ) : current.kind === 'video' || current.kind === 'audio' ? (
+                url ? <Player key={key} item={current} url={url}/> :
+                    <div className="preview-state"><ErrorNotice message="This file cannot be played."/></div>
+            ) : loading ? (
+                <PreviewLoading label={tr("Loading document…")}/>
+            ) : error ? (
+                <div className="preview-state">{error === 'This text file is too large to preview.' ?
+                    <ErrorNotice message={error}/> : <ErrorNotice message={error === 'HTTP 404' ? 'This file is no longer available.' : 'Could not read this file.'}
+                        next={error === 'HTTP 404' ? 'Check whether it was moved or deleted.' : undefined} detail={error} action="Retry" onRetry={retry}/>}</div>
+            ) : (readText || current.content !== undefined) && !text ? (
+                <div className="preview-state"><Empty icon="file" title="This file is empty."/></div>
+            ) : current.kind === 'website' ? (
+                mode === 'source' && text ? (
+                    <div className="st-code st-code--panel"><SyntaxCode text={text} language="html" lineNumbers wrap={wrap}/></div>
                 ) : (
                     <iframe key={`${current.id}-${revision}-${version}`} title={current.title} src={current.content ? undefined : url ?? undefined} srcDoc={current.content} sandbox="allow-scripts allow-pointer-lock" referrerPolicy="no-referrer"/>
                 )
-            ) : current.kind === 'pdf' ? (
-                url ? <Suspense fallback={<p className="muted preview-placeholder">{tr("Opening PDF viewer\u2026")}</p>}><PdfPreview key={`${current.id}-${revision}-${version}`} url={url}/></Suspense> : <p className="muted preview-placeholder">{tr("No PDF to display.")}</p>
-            ) : current.kind === 'image' ? (
-                <div className="image-preview" data-size={imageSize === '1' ? 'actual' : 'fit'}>{tr(url ? <img key={`${current.id}-${revision}-${version}`} src={url} alt={current.title} onError={() => setError('Couldn’t load this image.')}/> : null)}{tr(error ? <p role="alert">{tr(error)}</p> : null)}</div>
-            ) : loading ? (
-                <p className="muted preview-placeholder">{tr("Loading document\u2026")}</p>
-            ) : error ? (
-                <p role="alert" className="inline-error preview-placeholder">{tr(error)}</p>
             ) : current.kind === 'code' ? (
                 <div className="st-code st-code--panel"><SyntaxCode text={text} filename={filename} lineNumbers wrap={wrap}/></div>
             ) : current.kind === 'table' ? (
-                <TablePreview key={current.id} text={text}/>
+                <TablePreview key={current.id} text={text} draft={source?.origin === 'draft'}/>
             ) : mode === 'source' ? (
                 <div className="st-code st-code--panel"><SyntaxCode text={text} language="markdown" lineNumbers wrap={wrap}/></div>
             ) : (
-                <article className="document-markdown"><PreviewMarkdown text={text}/></article>
+                <article className="document-markdown" dir="auto"><PreviewMarkdown text={text}/></article>
             ))}
         </div>
+        {ctxMenu && typeof document !== 'undefined' && createPortal(
+            <div ref={ctxMenuRef} className="menu" role="menu" aria-label={tr('Preview file actions')}
+                style={{ left: ctxMenu.left, top: ctxMenu.top, zIndex: 'var(--layer-popover)', width: 220 }}
+                onKeyDown={e => {
+                    const nodes = Array.from(ctxMenuRef.current?.querySelectorAll<HTMLElement>('[role="menuitem"]:not(:disabled)') ?? []);
+                    const at = nodes.indexOf(document.activeElement as HTMLElement);
+                    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+                        e.preventDefault();
+                        nodes[(at + (e.key === 'ArrowDown' ? 1 : -1) + nodes.length) % nodes.length]?.focus();
+                    }
+                }}>
+                {revealTarget && <button type="button" role="menuitem" className="menu__item" onClick={() => { setCtxMenu(null); runReveal(); }}>
+                    <Icon name="folder" size={15}/>{tr(revealActionLabel)}
+                </button>}
+                {revealTarget?.kind === 'chat-file' && <button type="button" role="menuitem" className="menu__item" onClick={() => { setCtxMenu(null); runOpenDefault(); }}>
+                    <Icon name="link" size={15}/>{tr('Open in default app')}
+                </button>}
+                {ctxMenu.selection ? <CopyMenuItem text={ctxMenu.selection} label={copyLabel} onClose={() => setCtxMenu(null)}>Copy selection</CopyMenuItem>
+                    : text ? <CopyMenuItem text={text} label={copyLabel} onClose={() => setCtxMenu(null)}>{copyTitle}</CopyMenuItem> : null}
+            </div>,
+            document.body,
+        )}
     </aside>;
-
-    return inline ? content : <Dialog open title={tr("Preview")} onClose={onClose} sheet hideTitle>{tr(content)}</Dialog>;
-}
-
-export interface ExtraPreviewTab {
-    id: string;
-    title: string;
-    icon: IconName;
-    controls: string;
-}
-
-export function ArtifactTabs({ items, selected, onSelect, onCloseTab, extraTabs = [] }: {
-    items: PreviewArtifact[];
-    selected: string | null;
-    onSelect: (id: string) => void;
-    onCloseTab: (id: string) => void;
-    extraTabs?: ExtraPreviewTab[];
-}) {
-    const tabs = [...items.map(a => ({ id: a.id, title: artifactFilename(a), icon: artifactIcon(a), controls: 'artifact-content' })), ...extraTabs];
-    const ref = useRef<HTMLDivElement>(null), focusAfterClose = useRef(false);
-    const [edges, setEdges] = useState({ overflow: false, left: false, right: false });
-    const tabIds = tabs.map(t => t.id).join('|');
-    const revealSelected = useCallback(() => {
-        const strip = ref.current, tab = strip?.querySelector<HTMLButtonElement>('[aria-selected="true"]');
-        if (!strip || !tab)
-            return;
-        const r = tab.parentElement!.getBoundingClientRect(), box = strip.getBoundingClientRect();
-        if (r.left < box.left)
-            strip.scrollLeft -= box.left - r.left + 4;
-        else if (r.right > box.right)
-            strip.scrollLeft += r.right - box.right + 4;
-    }, []);
-    const measure = useCallback(() => {
-        const strip = ref.current;
-        if (!strip)
-            return;
-        const max = strip.scrollWidth - strip.clientWidth;
-        const next = { overflow: max > 1, left: strip.scrollLeft > 1, right: strip.scrollLeft < max - 1 };
-        setEdges(old => old.overflow === next.overflow && old.left === next.left && old.right === next.right ? old : next);
-    }, []);
-    useLayoutEffect(() => {
-        const strip = ref.current;
-        if (!strip)
-            return;
-        const observer = new ResizeObserver(() => { measure(); revealSelected(); });
-        observer.observe(strip);
-        for (const tab of strip.children)
-            observer.observe(tab);
-        measure();
-        return () => observer.disconnect();
-    }, [tabIds, measure, revealSelected]);
-    useEffect(() => {
-        const tab = ref.current?.querySelector<HTMLButtonElement>('[aria-selected="true"]');
-        revealSelected();
-        if (focusAfterClose.current) {
-            tab?.focus({ preventScroll: true });
-            focusAfterClose.current = false;
-        }
-        measure();
-    }, [selected, tabIds, edges.overflow, measure, revealSelected]);
-    function scroll(direction: number) {
-        const strip = ref.current;
-        if (strip)
-            strip.scrollBy({ left: direction * Math.max(120, strip.clientWidth * .8), behavior: scrollBehavior() });
-    }
-    function close(id: string) { focusAfterClose.current = true; onCloseTab(id); }
-    return <div className="artifact-tab-strip">{tr(edges.overflow ? <button type="button" className="st-btn st-btn--icon artifact-scroll artifact-scroll--left" aria-label={tr("Scroll preview tabs left")} title={tr("Scroll preview tabs left")} disabled={!edges.left} onClick={() => scroll(-1)}><Icon name="chevron" size={16}/></button> : null)}<div ref={ref} className="artifact-tabs" role="tablist" aria-label={tr("Open previews")} onScroll={measure}>{tr(tabs.map((a, i) => <div className="artifact-tab" role="presentation" data-selected={a.id === selected || undefined} key={a.id}>
-    <button className="artifact-tab__select" role="tab" title={a.title} aria-selected={a.id === selected} aria-controls={a.controls} id={`artifact-tab-${i}`} tabIndex={a.id === selected ? 0 : -1} onClick={() => onSelect(a.id)} onKeyDown={e => {
-                if (e.key === 'Delete') {
-                    e.preventDefault();
-                    close(a.id);
-                    return;
-                }
-                if (['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) {
-                    e.preventDefault();
-                    const next = e.key === 'Home' ? 0 : e.key === 'End' ? tabs.length - 1 : (i + (e.key === 'ArrowRight' ? 1 : -1) + tabs.length) % tabs.length;
-                    onSelect(tabs[next].id);
-                    ref.current?.querySelectorAll<HTMLButtonElement>('[role="tab"]')[next]?.focus();
-                }
-            }}><Icon name={a.icon} size={14}/><span>{a.title}</span></button>
-    <button className="artifact-tab__close" aria-label={tr("Close {0}", [a.title])} title={tr("Close {0}", [a.title])} tabIndex={a.id === selected ? 0 : -1} onClick={() => close(a.id)}><Icon name="x" size={12}/></button>
-  </div>))}</div>{tr(edges.overflow ? <button type="button" className="st-btn st-btn--icon artifact-scroll artifact-scroll--right" aria-label={tr("Scroll preview tabs right")} title={tr("Scroll preview tabs right")} disabled={!edges.right} onClick={() => scroll(1)}><Icon name="chevron" size={16}/></button> : null)}</div>;
 }

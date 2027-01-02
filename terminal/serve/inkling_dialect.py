@@ -69,6 +69,16 @@ def _parse_tool_body(header_name: str, body: str, kind: str, *, truncated: bool 
                     obj = json.loads(m.group(0))
                 except ValueError:
                     obj = None
+            if obj is None and not truncated and raw.startswith("{"):
+                # a complete call followed by stray text (the model closed one brace too many: `{"name":..,"args":{..}}}`): the
+                # greedy match above ends at the LAST brace and fails with it.  Keep the first complete object; what follows it
+                # may only be closers and blanks, so a call with real text after it is still not guessed at.
+                try:
+                    first, end = json.JSONDecoder().raw_decode(raw)
+                    if isinstance(first, dict) and not raw[end:].strip(" \t\r\n}]"):
+                        obj = first
+                except ValueError:
+                    obj = None
         if isinstance(obj, dict):
             name = str(obj.get("name") or fallback_name).strip()
             args = obj.get("args") if "args" in obj else obj.get("arguments")
@@ -122,7 +132,7 @@ def _parse_tool_body(header_name: str, body: str, kind: str, *, truncated: bool 
 class InklingDialect:
     """Stateful streaming translator: one instance per assistant reply."""
 
-    def __init__(self):
+    def __init__(self, *, parse_tools: bool = True):
         self.state = "idle"          # idle | header | think | think_end | text | text_end | tool_json | tool_text
         self.buf = ""
         self.header_acc = ""
@@ -132,6 +142,7 @@ class InklingDialect:
         self._emitted_visible = False
         self.calls = 0
         self._in_think = False
+        self.parse_tools = parse_tools
 
     def _tags_for(self):
         if self.state == "idle":
@@ -199,8 +210,12 @@ class InklingDialect:
         if self.buf:
             pending, self.buf = self.buf, ""
             self._emit_typed(pending, out)
+        # #10106: close think_end/text_end on non-whitespace, leaving separator whitespace absorbed
+        if self.state in ("think_end", "text_end") and piece.strip():
+            self._close_channel_typed(out)
+            self.state = "idle"
         if is_special and piece in ALL_CHANNEL_TAGS:
-            if piece in self._tags_for():
+            if piece in self._tags_for() or self.state in ("think", "text"):
                 self._handle_tag_typed(piece, out)
             else:
                 self._emit_typed(piece, out)
@@ -349,12 +364,28 @@ class InklingDialect:
         if tag == CONTENT_TOOL_JSON:
             if self.state in ("think", "think_end", "text_end"):
                 self._close_channel_typed(out)
+            if not self.parse_tools:
+                if self.header_acc:
+                    out.append(("content", self.header_acc))
+                    self.header_acc = ""
+                out.append(("content", tag))
+                self._emitted_visible = True
+                self.state = "text"
+                return
             self.state = "tool_json"
             self.tool_acc = ""
             return
         if tag in (CONTENT_TOOL_TEXT, CONTENT_XML):
             if self.state in ("think", "think_end", "text_end"):
                 self._close_channel_typed(out)
+            if not self.parse_tools:
+                if self.header_acc:
+                    out.append(("content", self.header_acc))
+                    self.header_acc = ""
+                out.append(("content", tag))
+                self._emitted_visible = True
+                self.state = "text"
+                return
             self.state = "tool_text"
             self.tool_acc = ""
             return

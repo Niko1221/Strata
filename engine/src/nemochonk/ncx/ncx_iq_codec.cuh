@@ -6,7 +6,7 @@
 #include <cstdint>
 #include <cstring>
 
-#if defined(__CUDACC__) || defined(STRATA_USE_HIP)
+#if defined(__CUDACC__) || defined(__HIP__)
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -42,7 +42,7 @@ enum : int {
     DC_R4_IQ1_16    = 46,  // 256 elems, 144 B lossless R4 repack (IQ1_M, 16x16)
 };
 
-#if defined(__CUDACC__) || defined(STRATA_USE_HIP)
+#if defined(__CUDACC__) || defined(__HIP__)
 #define NCX_HD_INLINE __host__ __device__ __forceinline__
 #else
 #define NCX_HD_INLINE inline
@@ -83,7 +83,7 @@ namespace iqtab {
 #include "strata/quant/strata-quant-common.h"
 }  // namespace iqtab
 
-#if defined(__CUDACC__) || defined(STRATA_USE_HIP)
+#if defined(__CUDACC__) || defined(__HIP__)
 
 __device__ __forceinline__ uint16_t iq_rd16(const uint8_t* p) {
     return *reinterpret_cast<const uint16_t*>(p);
@@ -466,20 +466,22 @@ __device__ __forceinline__ void iq_decode_lane(const uint8_t* __restrict__ sb, i
         const uint32_t aux = iq_rd32(sb + 66 + ib * 4);
         out.s0 = d * (0.5f + static_cast<float>(aux >> 28)) * 0.5f;
         const uint8_t sgn = iq_sign_byte((aux >> (7 * sub)) & 127u);
-        const uint32_t g0 = __ldg(&iqtab::iq3xxs_grid[sb[2 + lane * 2 + 0]]);
-        const uint32_t g1 = __ldg(&iqtab::iq3xxs_grid[sb[2 + lane * 2 + 1]]);
+        const uint32_t qw = __ldg(reinterpret_cast<const uint16_t*>(sb + 2 + lane * 2));
+        const uint32_t g0 = __ldg(&iqtab::iq3xxs_grid[qw & 0xFFu]);
+        const uint32_t g1 = __ldg(&iqtab::iq3xxs_grid[qw >> 8]);
         out.w0 = static_cast<int>(iq_neg_bytes(g0, iq_sign_mask4(sgn & 0xFu)));
         out.w1 = static_cast<int>(iq_neg_bytes(g1, iq_sign_mask4(sgn >> 4)));
     } else if constexpr (CODE == DC_IQ3_S) {
         const float d = iq_fp16(iq_rd16(sb));
-        const uint8_t scb = sb[106 + (ib >> 1)];
+        const uint8_t scb = __ldg(sb + 106 + (ib >> 1));
         out.s0 = d * static_cast<float>(1 + 2 * ((ib & 1) ? (scb >> 4) : (scb & 0x0Fu)));
-        const uint8_t hb = sb[66 + ib];
-        const uint32_t i0 = static_cast<uint32_t>(sb[2 + lane * 2 + 0]) | ((static_cast<uint32_t>(hb) << (8 - 2 * sub)) & 256u);
-        const uint32_t i1 = static_cast<uint32_t>(sb[2 + lane * 2 + 1]) | ((static_cast<uint32_t>(hb) << (7 - 2 * sub)) & 256u);
+        const uint8_t hb = __ldg(sb + 66 + ib);
+        const uint32_t qw = __ldg(reinterpret_cast<const uint16_t*>(sb + 2 + lane * 2));
+        const uint32_t i0 = (qw & 0xFFu) | ((static_cast<uint32_t>(hb) << (8 - 2 * sub)) & 256u);
+        const uint32_t i1 = (qw >> 8) | ((static_cast<uint32_t>(hb) << (7 - 2 * sub)) & 256u);
         const uint32_t g0 = __ldg(&iqtab::iq3s_grid[i0]);
         const uint32_t g1 = __ldg(&iqtab::iq3s_grid[i1]);
-        const uint8_t sgn = sb[74 + lane];
+        const uint8_t sgn = __ldg(sb + 74 + lane);
         out.w0 = static_cast<int>(iq_neg_bytes(g0, iq_sign_mask4(sgn & 0xFu)));
         out.w1 = static_cast<int>(iq_neg_bytes(g1, iq_sign_mask4(sgn >> 4)));
     } else if constexpr (CODE == DC_IQ4_XS) {
@@ -976,6 +978,6 @@ inline float iq_dot_sb_host(int code, const uint8_t* sb, const float* x) noexcep
     }
 }
 
-#endif  // __CUDACC__ || STRATA_USE_HIP
+#endif  // __CUDACC__ || __HIP__
 
 }  // namespace ncx

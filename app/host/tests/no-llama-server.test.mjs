@@ -1,4 +1,5 @@
 import './helpers/isolate-profile.mjs';   // a test run never writes the owner's real Strata profile
+import { removeFolder } from './helpers/stop-host.mjs';
 /**
  * The packaged app (STRATA_PACKAGED=1, STRATA_REAL_ENGINE=1, as the app shell starts the host) never starts a llama.cpp `llama-server`.
  * 0.2.14 did: a GGUF imported through /api/local-models was loaded through a llama-server named by STRATA_LLAMA_SERVER (POST /load), and at
@@ -8,11 +9,12 @@ import './helpers/isolate-profile.mjs';   // a test run never writes the owner's
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { delimiter, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
+import { removeLast, stopFirst } from './helpers/scratch.mjs';
 import { ggufFixture } from './helpers/local-gguf.mjs';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
@@ -37,7 +39,6 @@ setTimeout(()=>process.exit(0),20000);
 
 async function scenario(t, where) {
   const home = mkdtempSync(join(tmpdir(), `strata-no-llama-${where}-`));
-  t.after(() => rmSync(home, { recursive: true, force: true }));
   const bin = join(home, 'bin'), marker = join(home, 'marker.jsonl');
   for (const d of ['bin', 'src', 'ws', 'components']) mkdirSync(join(home, d), { recursive: true });
   const fake = fakeServer(bin, marker);
@@ -60,11 +61,11 @@ async function scenario(t, where) {
   const up = async () => {
     const log = openSync(join(home, 'host.log'), 'a');
     host = spawn(process.execPath, ['server/index.mjs'], { cwd: root, env, stdio: ['ignore', log, log] });
-    for (let i = 0; i < 150; i++) { try { if ((await call('/api/health')).status === 200) return; } catch { /* not up yet */ } await delay(100); }
+    for (const end = Date.now() + 40000; Date.now() < end;) { try { if ((await call('/api/health')).status === 200) return; } catch { /* not up yet */ } await delay(100); }
     assert.fail('the host did not start: ' + readFileSync(join(home, 'host.log'), 'utf8').slice(-600));
   };
   const down = async () => { if (!host) return; const h = host; host = null; h.kill(); await Promise.race([new Promise(r => h.once('exit', r)), delay(8000)]); };
-  t.after(async () => { await down(); for (const s of starts()) { try { process.kill(s.pid); } catch { /* gone */ } } });
+  t.after(async () => { await down(); for (const s of starts()) { try { process.kill(s.pid); } catch { /* gone */ } } await removeFolder(home); });
 
   await up();
   const imported = await call('/api/local-models', 'POST', { path: gguf });

@@ -88,9 +88,16 @@ test('runCli passes the arguments untouched (no shell) and reads JSON', async ()
   assert.equal(seen[0].options.env.STRATA_NO_ACQUIRE, '1');
 });
 
+test('Control running inside a macOS app bundle cannot write Python bytecode', () => {
+  const dir = join(tmpdir(), 'Strata.app', 'Contents', 'Resources', 'control');
+  const options = { env: {}, components: join(tmpdir(), 'components') };
+  assert.equal(controlEnvironment({ dir }, options).PYTHONDONTWRITEBYTECODE, '1');
+  assert.equal(controlEnvironment({ dir: join(options.components, 'control') }, options).PYTHONDONTWRITEBYTECODE, undefined);
+});
+
 // ---------------------------------------------------------------------------------- native-control in packaged mode
 
-function packagedFixture({ engineUsable = true, updater = null, repair = false, ids = ['iq2_xs', 'iq3_s'], controlVersion = '0.1.45', extraSizes = [], cliStartWait = 'old', installPoll = null, rpcHook = null } = {}) {
+function packagedFixture({ launchId, readMetrics, silentRemove = false, engineUsable = true, updater = null, repair = false, ids = ['iq2_xs', 'iq3_s'], controlVersion = '0.1.45', extraSizes = [], cliStartWait = 'old', installPoll = null, rpcHook = null, statfsImpl } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'strata-packaged-test-'));
   const install = join(root, 'install'), data = join(root, 'data');
   mkdirSync(install, { recursive: true });
@@ -134,8 +141,8 @@ function packagedFixture({ engineUsable = true, updater = null, repair = false, 
     },
     async importPlan(path) { calls.push(['importPlan', path]); return { file_set_status: 'plausible', candidate_selection: { family: 'qwen', model: 'IQ3_S' }, file_count: 2, total_bytes: 1e9, issues: [] }; },
     async saveProfile(name, path) { calls.push(['saveProfile', name, basename(path)]); saved.push(JSON.parse(readFileSync(path, 'utf8'))); return {}; },
-    async start(name, options) { calls.push(['start', name, options?.waitSeconds]); if (startFailure && startFailureLeft-- > 0) { const e = new Error(startFailure.message); e.output = startFailure.output; throw e; } return { ok: true, state: 'ready' }; },
-    async stop(name) { calls.push(['stop', name]); return { ok: true, state: 'stopped' }; },
+    async start(name, options) { calls.push(['start', name, options?.waitSeconds]); if (startFailure && startFailureLeft-- > 0) { const e = new Error(startFailure.message); e.output = startFailure.output; throw e; } return { ok: true, state: 'ready', instance_id: launchId }; },
+    async stop(name, ...options) { calls.push(['stop', name, ...options]); return { ok: true, state: 'stopped' }; },
     async killChildren() { calls.push(['killChildren']); return 0; },
     async status(name) { calls.push(['status', name]); return typeof statusAnswer === 'function' ? statusAnswer(name) : statusAnswer; },
     ...(repair ? { async repairAccess() { calls.push(['repairAccess']); return { ok: true }; } } : {}),
@@ -145,6 +152,7 @@ function packagedFixture({ engineUsable = true, updater = null, repair = false, 
   const fetcher = async url => {
     calls.push(['fetch', url.replace(/:\d+/, ':PORT')]);
     if (metricsDown && /\/(metrics|mcp)/.test(url)) throw new Error('the engine does not answer');
+    if (readMetrics && url.includes('/metrics')) return Response.json(readMetrics());
     if (healthDown && /\/health/.test(url)) throw new Error('the engine does not answer');
     return Response.json({ status: 'ok' });
   };
@@ -172,7 +180,11 @@ function packagedFixture({ engineUsable = true, updater = null, repair = false, 
       if (message.method === 'initialize') result = { protocolVersion: '2024-11-05' };
       else if (message.method === 'tools/list') result = { tools: ['strata_models', 'strata_status', 'strata_install', 'strata_remove'].map(name => ({ name })) };
       else if (message.params.name === 'strata_models') result = { structuredContent: catalog };
-      else if (message.params.name === 'strata_remove') result = { structuredContent: { summary: 'Deleted', plan: { gb: 1.2 }, failed: [] } };
+      else if (message.params.name === 'strata_remove') {
+        const removed = configs.findIndex(c => c.id === message.params.arguments.model);
+        if (removed >= 0 && !silentRemove) configs.splice(removed, 1);
+        result = { structuredContent: { summary: 'Deleted', plan: { gb: 1.2 }, failed: [] } };
+      }
       else if (message.params.name === 'strata_status') result = { structuredContent: { hardware, recommendation: catalog.recommendation, install: installJob, running: [], summary: 'x' } };
       else if (message.params.arguments?.confirm) { installJob = { running: false, exit_code: 0 }; result = { structuredContent: { summary: 'Install started', plan: { download_gb: 66.4 }, install: { running: true, step: 'downloading' } } }; }
       else if (message.params.arguments?.cancel === undefined && message.params.arguments?.confirm === undefined) result = { structuredContent: installPoll ?? { summary: 'Install finished', install: { running: false, exit_code: 0 } } };
@@ -184,7 +196,7 @@ function packagedFixture({ engineUsable = true, updater = null, repair = false, 
     } };
     return child;
   };
-  const native = createNativeControl({ control, directory: data, spawnProcess, fetcher, requests: () => requests });
+  const native = createNativeControl({ control, directory: data, spawnProcess, fetcher, requests: () => requests, statfsImpl });
   const others = () => spawned.filter(s => !String(s.args[0]).endsWith('strata_mcp.py'));
   return { native, calls, saved, tunedConfigs, spawned, others, rpc, setStatus: v => { statusAnswer = v; }, setMetricsDown: v => { metricsDown = v; }, setHealthDown: v => { healthDown = v; }, failStart: (v, times = Infinity) => { startFailure = v; startFailureLeft = times; }, catalog, hardware, install, root, cleanup: () => { if (earlierInstallEnv === undefined) delete process.env.STRATA_INSTALL_DIR; else process.env.STRATA_INSTALL_DIR = earlierInstallEnv; rmSync(root, { recursive: true, force: true }); } };
 }
@@ -337,6 +349,7 @@ test('createControl asks the CLI for the engine, models and runtime and reads th
   await control.saveProfile('app-1', 'C:\\x.json');
   await control.start('app-1');
   await control.stop('app-1');
+  await control.stop('app-1',{expectedInstanceId:'a'.repeat(32)});
   assert.deepEqual(seen, [
     'components engine --output json',
     'models list --installed --install-dir D:\\Strata --output json',
@@ -344,6 +357,7 @@ test('createControl asks the CLI for the engine, models and runtime and reads th
     'profile create app-1 --from-config C:\\x.json --output json',
     `runtime start --profile app-1 --wait 300 --shutdown-timeout 15 --die-with-pid ${process.pid} --output json`,
     'runtime stop --profile app-1 --wait 120 --output json',
+    `runtime stop --profile app-1 --if-instance-id ${'a'.repeat(32)} --wait 120 --output json`,
   ]);
   assert.equal(createControl({ control: null }), null);
 });
@@ -369,6 +383,7 @@ test('packaged: an engine that stops while loading keeps the code and the last e
     const job = await finish(f.native, f.native.operation('load', { model: 'iq2_xs' }).id);
     assert.equal(job.state, 'error');
     assert.match(job.error, /^server_exited: memory guard: 5\.1 GiB free/);
+    assert.deepEqual(f.native.state().instances, [], 'the model that did not start is not shown as loaded');
   } finally { await f.native.close(); f.cleanup(); }
 });
 
@@ -426,7 +441,7 @@ test('packaged: a Control whose wait ran out has not stopped the engine, so the 
       const job = await finish(f.native, f.native.operation('load', { model: 'iq2_xs' }).id);
       assert.equal(job.state, 'done', job.error);
       assert.equal(f.calls.filter(c => c[0] === 'start').length, 1, 'a wait that ran out is not a failure: no second try');
-      assert.equal(f.calls.filter(c => c[0] === 'stop').length, 1, 'the one stop is startWith clearing the slot; the loading engine is never stopped by the app');
+      assert.equal(f.calls.filter(c => c[0] === 'stop').length, 0, 'a fresh start never stops the slot or the loading engine');
       assert.equal(f.native.state().instances[0].status, 'ready', 'ready once /health answers');
       assert.ok(f.calls.some(c => c[0] === 'status' && c[1] === 'app-1'), 'Control was asked before the load was kept');
     } finally { await f.native.close(); f.cleanup(); }
@@ -454,6 +469,86 @@ test('packaged: an expired wait with an engine Control says is gone is a failure
     assert.equal(job.state, 'error');
     assert.match(String(job.error ?? ''), /server_exited/);
   } finally { await g.native.close(); g.cleanup(); }
+});
+
+test('packaged: legacy metrics use the launch owner on wake and reconnect, and stop stays guarded', async () => {
+  const launchId = 'a'.repeat(32);
+  const original = { ok: true, state: 'ready', instance_id: launchId };
+  const f = packagedFixture({ launchId });
+  try {
+    f.setStatus(original);
+    await f.native.refresh(true);
+    const job = await finish(f.native, f.native.operation('load', { model: 'iq2_xs' }).id);
+    assert.equal(job.state, 'done', job.error);
+    const id = job.result.instanceId;
+    assert.equal(f.native.resolveInstance(id).phase, 'idle');
+    await f.native.poll();
+    assert.equal(f.calls.filter(c => c[0] === 'status').length, 1, 'healthy polls reuse the owner check');
+    await f.native.resumeAfterSleep();
+    assert.equal(f.native.resolveInstance(id).phase, 'idle');
+    assert.equal(f.calls.filter(c => c[0] === 'status').length, 2);
+    f.setMetricsDown(true);
+    await f.native.poll();
+    f.setMetricsDown(false);
+    f.setStatus({ ok: true, state: 'ready' });
+    await f.native.poll();
+    assert.throws(() => f.native.resolveInstance(id), /not ready/);
+    f.setStatus(original);
+    await f.native.poll();
+    assert.equal(f.native.resolveInstance(id).phase, 'idle');
+    f.setStatus({ ...original, instance_id: 'b'.repeat(32) });
+    await f.native.resumeAfterSleep();
+    assert.throws(() => f.native.resolveInstance(id), /not ready/);
+    await f.native.unload(id);
+    assert.deepEqual(f.calls.find(c => c[0] === 'stop'), ['stop', 'app-1', { expectedInstanceId: launchId }]);
+  } finally { await f.native.close(); f.cleanup(); }
+});
+
+test('packaged: once metrics report an ID, Control status cannot excuse a missing or changed ID', async () => {
+  const launchId = 'a'.repeat(32);
+  let payload = {};
+  const f = packagedFixture({ launchId, readMetrics: () => payload });
+  try {
+    f.setStatus({ ok: true, state: 'ready', instance_id: launchId });
+    await f.native.refresh(true);
+    const job = await finish(f.native, f.native.operation('load', { model: 'iq2_xs' }).id);
+    assert.equal(job.state, 'done', job.error);
+    const id = job.result.instanceId;
+    payload = { instance_id: launchId };
+    await f.native.poll();
+    assert.equal(f.native.resolveInstance(id).phase, 'idle');
+    for (payload of [{}, { instance_id: 'b'.repeat(32) }]) {
+      await f.native.resumeAfterSleep();
+      assert.throws(() => f.native.resolveInstance(id), /not ready/);
+    }
+    assert.equal(f.calls.filter(c => c[0] === 'status').length, 1);
+  } finally { await f.native.close(); f.cleanup(); }
+});
+
+test('packaged: a pre-sleep Control reply cannot mark a recovered server stopped', async () => {
+  const launchId = 'a'.repeat(32);
+  const f = packagedFixture({ launchId, readMetrics: () => ({ instance_id: launchId, live: { state: 'idle' } }) });
+  try {
+    await f.native.refresh(true);
+    const job = await finish(f.native, f.native.operation('load', { model: 'iq2_xs' }).id);
+    const id = job.result.instanceId;
+    f.setMetricsDown(true);
+    await f.native.poll();
+    await f.native.poll();
+    // On the third miss Control is asked whether the process has stopped.
+    let reply;
+    f.setStatus(() => new Promise(resolve => { reply = resolve; }));
+    const pending = f.native.poll();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(typeof reply, 'function');
+    f.setMetricsDown(false);
+    await f.native.resumeAfterSleep();
+    assert.throws(() => f.native.resolveInstance(id), /not ready/);
+    reply({ state: 'stale' });
+    await pending;
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(f.native.resolveInstance(id).phase, 'idle');
+  } finally { await f.native.close(); f.cleanup(); }
 });
 
 test('packaged: a ready instance whose engine stopped answering is marked stopped once Control says so, and stays ready while the engine is only busy (#4973)', async () => {
@@ -517,6 +612,18 @@ test('packaged: deleting a downloaded model unloads it first, then the installer
   } finally { await f.native.close(); f.cleanup(); }
 });
 
+test('packaged: a success response with no files and an unchanged inventory is not a deletion', async () => {
+  const f = packagedFixture({silentRemove:true});
+  try {
+    await f.native.refresh(true);
+    assert.ok(f.native.state().installed.models.some(m => m.model === 'iq2_xs'));
+    const job = await finish(f.native, f.native.operation('remove', { model: 'iq2_xs' }).id);
+    assert.equal(job.state, 'error');
+    assert.match(job.error, /confirm removal/i);
+    assert.ok(f.rpc.some(c => c.name === 'strata_remove'));
+  } finally { await f.native.close(); f.cleanup(); }
+});
+
 test('packaged: a local GGUF folder is checked by Control, then installed from where it is (no download)', async () => {
   const f = packagedFixture();
   try {
@@ -561,22 +668,22 @@ test('#6875: picking a model (a download, or adopting files the person already h
   const f = packagedFixture({ engineUsable: true, updater: { report: chosen, async update() { throw new Error('the engine updater must not run for a chosen engine'); } } });
   try {
     await f.native.refresh(true);
-    for (const args of [{ family: 'qwen', model: 'Q2_0' }, { family: 'qwen', model: 'IQ3_S', gguf_dir: 'D:/models/iq3s' }]) {      // a model to download, and the person's own GGUF folder
+    for (const args of [{ family: 'qwen', model: 'Q2_0' }, { family: 'qwen', model: 'IQ3_S', gguf_dir: f.root }]) {      // a model to download, and the person's own GGUF folder
       const job = await finish(f.native, f.native.operation('install', args).id);
       assert.equal(job.state, 'done', job.error);
-      assert.equal(job.result.install.engine.state, 'current');
-      assert.match(job.result.install.engine.message, /^The engine you chose \(0\.1\.63\) stays in use\./);
+      assert.equal(job.result.install.engine, undefined, 'no engine step on an already usable installation');
+      assert.ok(!f.calls.some(c=>c[0]==='updateCheck'), 'no feed check');
     }
     assert.deepEqual(f.calls.filter(c => c[0] === 'update'), [], 'no engine download');
   } finally { await f.native.close(); f.cleanup(); }
-  // an engine nobody chose still follows the feed with the model (#4823), also when the model is adopted
+  // an unpinned engine also stays selected until an explicit update review
   const free = { engine: { ...chosen.engine, pinned: null } };
   const g = packagedFixture({ engineUsable: true, updater: { report: free, async update() { return { ok: true, results: [{ component: 'engine', status: 'updated', installed_after: { version: '0.1.66' } }] }; } } });
   try {
     await g.native.refresh(true);
-    const job = await finish(g.native, g.native.operation('install', { family: 'qwen', model: 'IQ3_S', gguf_dir: 'D:/models/iq3s' }).id);
+    const job = await finish(g.native, g.native.operation('install', { family: 'qwen', model: 'IQ3_S', gguf_dir: g.root }).id);
     assert.equal(job.state, 'done', job.error);
-    assert.deepEqual(g.calls.filter(c => c[0] === 'update'), [['update', true, false]]);
+    assert.deepEqual(g.calls.filter(c => ['update','updateCheck'].includes(c[0])), []);
   } finally { await g.native.close(); g.cleanup(); }
 });
 
@@ -899,6 +1006,27 @@ test('packaged: installing Hy4-Flash skips the Qwen strata-engine update step so
       const job = await finish(f.native, f.native.operation('install', { family: 'hy4-flash', model: 'SQ-64' }).id);
       assert.equal(job.state, 'done', `engineUsable=${engineUsable}: ${job.error}`);
       assert.equal(f.calls.some(c => c[0] === 'updateCheck' || c[0] === 'update'), false, `engineUsable=${engineUsable}: updateCheck/update must not be called`);
+    } finally { await f.native.close(); f.cleanup(); }
+  }
+});
+
+test('Chat download approval excludes the engine, including a newer engine and an engine that disappeared', async () => {
+  for (const engineUsable of [true, false]) {
+    const f = packagedFixture({ engineUsable, statfsImpl: () => ({ bsize: 1e9, bavail: 100, blocks: 250 }), updater: {
+      report: { engine: { status: engineUsable ? 'available' : 'install', offered: { version: '0.1.66' } } },
+      async update() { throw new Error('Unapproved engine download'); },
+    } });
+    try {
+      await f.native.refresh(true);
+      const args = { family: 'qwen', model: 'Q2_0', chatDownload: true, data_dir: f.root, loadAfter: false };
+      const { review } = await f.native.plan(args);
+      const job = await finish(f.native, f.native.operation('install', {
+        ...args, catalogId: 'q2_0', reviewKey: review.key, confirmedUnloadIds: [], confirmedUnloads: [],
+      }).id);
+      assert.equal(job.state, engineUsable ? 'done' : 'error', job.error);
+      if (!engineUsable) assert.match(job.error, /compatible engine/);
+      assert.equal(f.rpc.filter(r => r.name === 'strata_install' && r.arguments.confirm).length, Number(engineUsable));
+      assert.equal(f.calls.filter(c => c[0] === 'update').length, 0);
     } finally { await f.native.close(); f.cleanup(); }
   }
 });

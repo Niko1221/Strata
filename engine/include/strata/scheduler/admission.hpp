@@ -1,4 +1,10 @@
 #pragma once
+
+#pragma push_macro("min")
+#undef min
+#pragma push_macro("max")
+#undef max
+
 #include <algorithm>
 #include <cstdint>
 #include <cstddef>
@@ -9,7 +15,7 @@ struct WindowBudget {
     constexpr int limit() const {
         if(maximum<=0)return 0;
         if(explicit_cap<=0)return maximum;
-        return std::clamp(explicit_cap,std::min(8,maximum),maximum);
+        return std::clamp(explicit_cap,(std::min)(8,maximum),maximum);
     }
 };
 struct AdmissionPlan {
@@ -33,15 +39,18 @@ struct AdmissionPlan {
     template<class Rows> bool split(const Rows& rows,int64_t chunk) const {
         if (!allow_clone || allow_new_cut || rows.size()<3 || !aligned(chunk)) return false;
         auto cut=[this](const auto& a,const auto& b) {
-            auto end=std::min(a.size(),b.size());
+            auto end=(std::min)(a.size(),b.size());
             size_t i=0;
             while(i+1<end && a[i]==b[i])++i;
             return i>1?int64_t(i-1)/block*block:int64_t(0);
         };
         for(size_t i=1;i<rows.size();++i)if(cut(rows[0],rows[i])>=256)return false;
         int64_t common=cut(rows[1],rows[2]);
-        for(size_t i=2;i<rows.size();++i)common=std::min(common,cut(rows[1],rows[i]));
+        for(size_t i=2;i<rows.size();++i)common=(std::min)(common,cut(rows[1],rows[i]));
         return common==chunk && rows.size()-2>=size_t(1+2047/common);
     }
 };
 }
+
+#pragma pop_macro("max")
+#pragma pop_macro("min")

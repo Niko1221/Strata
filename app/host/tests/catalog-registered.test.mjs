@@ -1,5 +1,4 @@
-// Every catalog family file (src/locales/<family>-<lang>.json) must be loaded by that language's catalog (src/lib/catalog-<lang>.ts) and its English file
-// by i18n.ts. The Hebrew catalog did not load guic-he.json: every string of the 0.2.16 new-UI features (move a chat, Your rules, ...) showed in English.
+import { catalogSource, families as manifest } from '../scripts/catalogs.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readdirSync, readFileSync } from 'node:fs';
@@ -8,24 +7,28 @@ const locales = new URL('../src/locales/', import.meta.url);
 const lib = new URL('../src/lib/', import.meta.url);
 const files = readdirSync(locales);
 const families = [...new Set(files.map(f => /^(.+)-en\.json$/.exec(f)?.[1]).filter(Boolean))];
-const langs = ['zh', 'ja', 'de', 'fr', 'es', 'ru', 'pt', 'ko', 'he'];
+const langs = files.filter(f => /^[a-z]{2}\.json$/.test(f)).map(f => f.slice(0, 2));
 
-test('every catalog family is loaded by every language catalog, and its English file by i18n.ts', () => {
-  assert.ok(families.length >= 15, `families found: ${families.join(', ')}`);
-  const i18n = readFileSync(new URL('i18n.ts', lib), 'utf8');
-  for (const fam of families) assert.ok(i18n.includes(`'../locales/${fam}-en.json'`), `i18n.ts loads ${fam}-en.json`);
-  for (const lang of langs) {
-    const catalog = readFileSync(new URL(`catalog-${lang}.ts`, lib), 'utf8');
-    for (const fam of families) {
-      assert.ok(files.includes(`${fam}-${lang}.json`), `${fam}-${lang}.json exists`);
-      assert.ok(catalog.includes(`'../locales/${fam}-${lang}.json'`), `catalog-${lang}.ts loads ${fam}-${lang}.json`);
-    }
-  }
+test('every dictionary family appears once in the shared manifest', () => {
+  assert.ok(families.length >= 15);
+  assert.deepEqual(manifest.slice(1).sort(), families.sort());
 });
 
-test('the merged order in every catalog is the same list of families', () => {
-  const spread = text => (/export default \{([^}]*)\}/.exec(text)?.[1] ?? '').split(',').map(s => s.trim().replace(/^\.\.\./, '')).filter(Boolean);
-  const reference = spread(readFileSync(new URL('catalog-de.ts', lib), 'utf8'));
-  assert.ok(reference.length >= 15 && reference.includes('guic'));
-  for (const lang of langs) assert.deepEqual(spread(readFileSync(new URL(`catalog-${lang}.ts`, lib), 'utf8')), reference, `catalog-${lang}.ts merges the same families in the same order`);
+test('the texts have one source, the JSON files: no script carries an old list that would write over them', () => {
+  const scripts = new URL('../scripts/', import.meta.url), writes = /\bwriteFile(?:Sync)?\(|\.write_text\(|\bopen\([^)]*["']w/;
+  const text = f => readFileSync(new URL(f, scripts), 'utf8');
+  const found = readdirSync(scripts).filter(f => /\.(?:mjs|py)$/.test(f) && /\blocales\b/.test(text(f)) && writes.test(text(f)));
+  assert.deepEqual(found, ['catalogs.mjs'], 'only the import lists are generated');
+});
+
+test('each language has a complete catalog, loaded lazily in the same order', () => {
+  const loader = readFileSync(new URL('i18n.ts', lib), 'utf8');
+  assert.equal(langs.length, 13);
+  for (const lang of langs) {
+    for (const family of families) assert.ok(files.includes(family + '-' + lang + '.json'), family + '-' + lang);
+    const file = 'catalog-' + lang;
+    assert.ok(loader.includes("import('./" + file + "')"), file + ' is lazy');
+    const actual = readFileSync(new URL(file + '.ts', lib), 'utf8').replaceAll('\r\n', '\n');
+    assert.equal(actual, catalogSource(lang), 'Regenerate with node scripts/catalogs.mjs');
+  }
 });

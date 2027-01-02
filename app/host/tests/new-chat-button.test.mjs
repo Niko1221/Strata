@@ -10,14 +10,19 @@ const rule = (selector) => {
   return liquid.slice(start, liquid.indexOf('}', start));
 };
 
-test('light New chat is the shared primary: tinted surface, green text, no near-black ink', () => {
-  const light = rule('.nav-new.st-btn--primary');
-  assert.match(light, /background:\s*var\(--st-accent-surface\)/);
-  assert.match(light, /color:\s*var\(--st-accent-surface-ink\)/);
-  assert.ok(!/--st-accent-ink/.test(light), 'not the dark ink on a saturated fill');
-  assert.ok(!/background:\s*var\(--st-accent\)\s*;/.test(light), 'no full-strength #10b981 fill');
+test('New chat uses a neutral surface and label in both themes', () => {
+  const light = rule('.nav .nav-new.st-btn--primary');
+  const dark = rule("[data-theme='dark'] .nav .nav-new.st-btn--primary");
+  assert.match(light, /background:\s*var\(--st-surface\)/);
+  assert.match(dark, /background:\s*var\(--st-accent-surface\)/);
+  assert.match(liquid, /\[data-theme='dark'\]\s*\{[^}]*--st-accent-surface:\s*color-mix\(in srgb, var\(--st-ink\) \d+%, var\(--st-surface\)\)/);
+  for (const body of [light, dark]) assert.match(body, /color:\s*var\(--st-ink\)/);
 });
 
-test('its hover also uses the shared primary token', () => {
-  assert.match(rule('.nav-new.st-btn--primary:hover:not(:disabled)'), /var\(--st-accent-surface-hover\)/);
+test('hover keeps the button neutral and distinguishes it from rest', () => {
+  const light = rule('.nav .nav-new.st-btn--primary:hover:not(:disabled)');
+  const dark = rule("[data-theme='dark'] .nav .nav-new.st-btn--primary:hover:not(:disabled)");
+  assert.match(light, /background:\s*color-mix\(in srgb, var\(--st-ink\) \d+%, var\(--st-surface\)\)/);
+  assert.match(dark, /background:\s*var\(--st-accent-surface-hover\)/);
+  for (const body of [light, dark]) assert.doesNotMatch(body, /var\(--st-accent(?:-text|-tint)?\)/);
 });

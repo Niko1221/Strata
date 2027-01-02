@@ -9,6 +9,9 @@
 #include "strata/core/progress.hpp"
 #include "strata/core/rdna23_opt.hpp"
 #include "strata/platform/memory.hpp"
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+#include "strata/core/sm120_fill_stats.hpp"
+#endif
 
 #include <cerrno>
 #include <cmath>
@@ -24,7 +27,13 @@
 #endif
 #include <algorithm>
 #include <atomic>
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+#include <chrono>
+#endif
 #include <mutex>
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+#include <optional>
+#endif
 #include <thread>
 #include <vector>
 #include <stdexcept>
@@ -49,6 +58,16 @@ namespace {
 /// The A/B arm.  Host-token-path only, so it needs no atomics; see the note on `ple_prefetch_enable`.
 bool g_ple_prefetch = true;
 
+#if defined(STRATA_Q4_LITE)
+inline bool ple_dedup_enabled() noexcept {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_PLE_DEDUP");
+        return v == nullptr || v[0] != '0';
+    }();
+    return on;
+}
+#endif
+
 inline void prefetch_row_lines(const uint8_t* p, size_t rb) {
 #if defined(_MSC_VER) && (defined(_M_IX86) || defined(_M_X64))
     _mm_prefetch((const char*) p, _MM_HINT_T0);
@@ -67,6 +86,62 @@ inline void prefetch_row_lines(const uint8_t* p, size_t rb) {
     (void) rb;
 #endif
 }
+
+#if !defined(_WIN32) && defined(STRATA_Q4_LITE)
+// Ask the kernel to read the pages of a mapped table's rows ahead, all at once. For a table that was touched at open but
+// is NOT locked (RLIMIT_MEMLOCK too small): its pages are reclaimable, and a cache-line prefetch of an evicted page does
+// nothing, so each row of the window was a blocking major fault, one after another (5 tokens = 80 rows, 68% evicted, NVMe:
+// 14 ms; with these hints 0.5 ms, 0.04 ms when all pages are present). A hint cannot change a value.
+inline void hint_row_pages(const uint8_t* data, uint64_t n_rows, size_t rb, const uint32_t* rows, size_t n) {
+    for (size_t i = 0; i < n; ++i) {
+        if (rows[i] >= n_rows) continue;
+        const uintptr_t r0 = (uintptr_t) (data + (size_t) rows[i] * rb);
+        const uintptr_t p0 = r0 & ~(uintptr_t) 4095;
+        (void) madvise((void*) p0, (size_t) (r0 + rb - p0), MADV_WILLNEED);
+    }
+}
+#endif
+
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+// STRATA_PLE_FAST=1: a table that was read into RAM at open but could not be locked (the usual case on Linux: RLIMIT_MEMLOCK) is read like a locked one, with cache-line prefetches
+// instead of one read-ahead system call per row: 16 calls a token, before the card starts and again while it waits, 131,072 for a prompt chunk of 8,192 tokens.
+// Whether that was right the system says itself: a read that had to wait for the disk is a major page fault. After a gather with such a fault the read-ahead calls come back for
+// the next kPleHold gathers. The values are the same either way.
+bool ple_fast_env() {
+    static const bool on = [] { const char* v = std::getenv("STRATA_PLE_FAST"); return v != nullptr && v[0] == '1'; }();
+    return on;
+}
+constexpr int kPleHold = 256;
+
+inline void prefetch_whole_row(const uint8_t* p, size_t rb) {
+    const uint8_t* const end = p + rb;
+    for (const uint8_t* q = (const uint8_t*) ((uintptr_t) p & ~(uintptr_t) 63); q < end; q += 64) {
+#if defined(_MSC_VER) && (defined(_M_IX86) || defined(_M_X64))
+        _mm_prefetch((const char*) q, _MM_HINT_T0);
+#elif defined(__GNUC__) || defined(__clang__)
+        __builtin_prefetch(q, 0, 3);
+#endif
+    }
+}
+
+/// Did the reads since its construction have to wait for the disk? Linux counts major page faults (`all`: of every thread, for gathers on several threads); elsewhere a gather
+/// that took far longer than reads from RAM can.
+struct DiskWatch {
+#if defined(__linux__)
+    int who;
+    long before;
+    static long faults(int who) { struct rusage ru {}; return getrusage(who, &ru) == 0 ? ru.ru_majflt : 0; }
+    explicit DiskWatch(bool all) : who(all ? RUSAGE_SELF : RUSAGE_THREAD), before(faults(who)) {}
+    bool waited(size_t) const { return faults(who) > before; }
+#else
+    std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+    explicit DiskWatch(bool) {}
+    bool waited(size_t rows) const {
+        return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() > 200.0 + 20.0 * (double) rows;
+    }
+#endif
+};
+#endif
 }  // namespace
 
 void ple_prefetch_enable(bool on) { g_ple_prefetch = on; }
@@ -386,8 +461,89 @@ struct PleTable::Impl {
     std::vector<uint32_t> batch_rows;
     uint8_t* batch_out_raw = nullptr;
 #endif
+#if defined(STRATA_Q4_LITE)
+    // Reusable scratch buffers for gather_raw_direct() (guarded by `mu`): avoids per-chunk heap allocations.
+    std::vector<uint32_t> raw_unique_rows;
+    std::vector<uint32_t> raw_row_map;
+    std::vector<uint32_t> raw_ht_key;
+    std::vector<uint32_t> raw_ht_val;
+    std::vector<uint8_t> raw_dedup_buf;
+    // Builds deduplicated row list and index map in reusable scratch buffers (caller holds `mu`).
+    void build_raw_dedup(const uint32_t* rows, size_t n) {
+        raw_unique_rows.clear();
+        if (raw_unique_rows.capacity() < n) raw_unique_rows.reserve(n);
+        raw_row_map.resize(n);
+        size_t cap = 1024;
+        while (cap < n * 2) cap <<= 1;
+        const uint32_t mask = (uint32_t) (cap - 1);
+        raw_ht_key.assign(cap, 0xFFFFFFFFu);
+        raw_ht_val.assign(cap, 0u);
+        uint32_t sentinel_idx = 0xFFFFFFFFu;
+        for (size_t i = 0; i < n; ++i) {
+            const uint32_t r = rows[i];
+            if (r == 0xFFFFFFFFu) {
+                if (sentinel_idx == 0xFFFFFFFFu) {
+                    sentinel_idx = (uint32_t) raw_unique_rows.size();
+                    raw_unique_rows.push_back(r);
+                }
+                raw_row_map[i] = sentinel_idx;
+                continue;
+            }
+            uint32_t h = (r * 0x9e3779b1u) & mask;
+            for (;;) {
+                const uint32_t k = raw_ht_key[h];
+                if (k == 0xFFFFFFFFu) {
+                    const uint32_t idx = (uint32_t) raw_unique_rows.size();
+                    raw_ht_key[h] = r;
+                    raw_ht_val[h] = idx;
+                    raw_unique_rows.push_back(r);
+                    raw_row_map[i] = idx;
+                    break;
+                }
+                if (k == r) {
+                    raw_row_map[i] = raw_ht_val[h];
+                    break;
+                }
+                h = (h + 1u) & mask;
+            }
+        }
+    }
+    bool gather_raw_direct(const uint32_t* rows, size_t n, size_t row_b, uint8_t* out) {
+        std::string err;
+        if ((ple_dedup_enabled() || strata::core::rdna23_cpu_active()) && n >= 512) {
+            build_raw_dedup(rows, n);
+            raw_dedup_buf.resize(raw_unique_rows.size() * row_b);
+            const auto t = reader.issue(raw_unique_rows.data(), raw_unique_rows.size(), raw_dedup_buf.data());
+            if (!reader.collect(t, err)) {
+                std::fprintf(stderr, "PleTable::gather_raw: %s\n", err.c_str());
+                return false;
+            }
+            for (size_t i = 0; i < n; ++i)
+                std::memcpy(out + i * row_b, raw_dedup_buf.data() + (size_t) raw_row_map[i] * row_b, row_b);
+            bytes_read += (uint64_t) raw_unique_rows.size() * row_b;
+            return true;
+        }
+        const auto t = reader.issue(rows, n, out);
+        if (!reader.collect(t, err)) {
+            std::fprintf(stderr, "PleTable::gather_raw: %s\n", err.c_str());
+            return false;
+        }
+        bytes_read += (uint64_t) n * row_b;
+        return true;
+    }
+#endif
     bool locked = false;
     bool faulted = false;   // true when --ple-io ram already touched/locked every page in RAM (skip per-row madvise!)
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+    bool touched = false;             // --ple-io ram read every page at open, but the lock failed (STRATA_PLE_FAST)
+    mutable int hold = 0;             // > 0: so many gathers still ask for read-ahead, because a page had to come from the disk (under `mu`)
+    bool fast() const { return touched && hold <= 0 && ple_fast_env(); }
+    bool fast_gather() const {        // once per gather
+        if (!touched || !ple_fast_env()) return false;
+        if (hold > 0) { --hold; return false; }
+        return true;
+    }
+#endif
     // the table is shared by the prompt path and the decode windows; they can use it at once (one on a worker thread)
     std::recursive_mutex mu;
     uint32_t rows[PLE_N_HEADS] = {};
@@ -698,7 +854,15 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
                                      "but may be reclaimed\n", std::strerror(why));
         }
 #endif
-        impl_->faulted = true;
+        // A24.3 (#11078): only treat the mapped table as permanently resident (`faulted = true`) when the OS
+        // lock succeeded. If locking failed (RLIMIT_MEMLOCK / working-set cap), keep `faulted = false` so
+        // `prefetch_rows` / `issue` / `gather` / `gather_raw_*` issue parallel OS read-ahead (`PrefetchVirtualMemory`
+        // / `madvise(MADV_WILLNEED)`) instead of suffering 16 serial demand page faults per token (155 -> 196 tok/s).
+        impl_->faulted = impl_->locked;
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+        impl_->touched = !impl_->locked && impl_->data != nullptr;
+        impl_->hold = 0;
+#endif
     }
     impl_->mode = io.mode;
     return true;
@@ -724,14 +888,28 @@ void PleTable::prefetch_rows(const uint32_t* rows16) {
         return;
     }
     if (impl_->data != nullptr && (impl_->locked || impl_->faulted)) {
+#if !defined(_WIN32) && defined(STRATA_Q4_LITE)
+        if (g_ple_prefetch && !impl_->locked) {
+            hint_row_pages(impl_->data, impl_->n_rows, impl_->rb, rows16, (size_t) PLE_N_HEADS);
+            return;
+        }
+#endif
         for (int h = 0; h < PLE_N_HEADS; ++h) {
             if (rows16[h] < impl_->n_rows)
                 prefetch_row_lines(impl_->data + (size_t) rows16[h] * impl_->rb, impl_->rb);
         }
         return;
     }
-#if defined(_WIN32)
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+    if (impl_->data != nullptr && impl_->fast()) {   // STRATA_PLE_FAST
+        strata::core::sm120_fill::hit(strata::core::sm120_fill::kPleFast);
+        for (int h = 0; h < PLE_N_HEADS; ++h)
+            if (rows16[h] < impl_->n_rows) prefetch_whole_row(impl_->data + (size_t) rows16[h] * impl_->rb, impl_->rb);
+        return;
+    }
+#endif
     if (impl_->data != nullptr && g_ple_prefetch && !impl_->locked && !impl_->faulted) {
+#if defined(_WIN32)
         WIN32_MEMORY_RANGE_ENTRY ranges[PLE_N_HEADS];
         ULONG_PTR n = 0;
         for (int h = 0; h < PLE_N_HEADS; ++h) {
@@ -741,8 +919,15 @@ void PleTable::prefetch_rows(const uint32_t* rows16) {
             ++n;
         }
         if (n > 0) (void) PrefetchVirtualMemory(GetCurrentProcess(), n, ranges, 0);
-    }
+#else
+        for (int h = 0; h < PLE_N_HEADS; ++h) {
+            if (rows16[h] >= impl_->n_rows) continue;
+            const uintptr_t r0 = (uintptr_t) (impl_->data + (size_t) rows16[h] * impl_->rb);
+            const uintptr_t p0 = r0 & ~(uintptr_t) 4095;
+            (void) madvise((void*) p0, (size_t) (r0 + impl_->rb - p0), MADV_WILLNEED);
+        }
 #endif
+    }
 }
 
 void PleTable::close() {
@@ -760,6 +945,9 @@ void PleTable::close() {
     impl_->pending = false;
     impl_->locked = false;   // the unmap below releases the lock
     impl_->faulted = false;
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+    impl_->touched = false;
+#endif
     impl_->mode = PleIo::Mmap;
     delete impl_->file;
     impl_->file = nullptr;
@@ -829,8 +1017,8 @@ bool PleTable::issue(const uint32_t* rows16) {
         impl_->pending = true;
         return true;
     }
-#if defined(_WIN32)
     if (impl_->data != nullptr && g_ple_prefetch && !impl_->locked && !impl_->faulted) {
+#if defined(_WIN32)
         WIN32_MEMORY_RANGE_ENTRY ranges[PLE_N_HEADS];
         ULONG_PTR n = 0;
         for (int h = 0; h < PLE_N_HEADS; ++h) {
@@ -840,8 +1028,15 @@ bool PleTable::issue(const uint32_t* rows16) {
             ++n;
         }
         if (n > 0) (void) PrefetchVirtualMemory(GetCurrentProcess(), n, ranges, 0);
-    }
+#else
+        for (int h = 0; h < PLE_N_HEADS; ++h) {
+            if (rows16[h] >= impl_->n_rows) continue;
+            const uintptr_t r0 = (uintptr_t) (impl_->data + (size_t) rows16[h] * impl_->rb);
+            const uintptr_t p0 = r0 & ~(uintptr_t) 4095;
+            (void) madvise((void*) p0, (size_t) (r0 + impl_->rb - p0), MADV_WILLNEED);
+        }
 #endif
+    }
     impl_->pending = true;
     return true;
 }
@@ -1032,6 +1227,40 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
     // each row reads immutable `impl_->data` and writes disjoint `out + i * PLE_HEAD_DIM` via `impl_->decode`, so the
     // decoded floats are bit-for-bit identical to the serial loop while eliminating the ~40 ms single-thread FP8/BF16
     // PLE dequant stall on NVFP4 and non-IQ4_NL tables.
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+    if (impl_->data != nullptr && !impl_->locked && !impl_->faulted && impl_->fast_gather()) {   // STRATA_PLE_FAST
+        strata::core::sm120_fill::hit(strata::core::sm120_fill::kPleFast);
+        const uint8_t* const data = impl_->data;
+        const uint64_t n_rows = impl_->n_rows;
+        const size_t rb = impl_->rb;
+        const unsigned cores = std::max(1u, std::thread::hardware_concurrency());
+        const unsigned team = n >= 2048 ? std::min({cores, 16u, (unsigned) (n / 1024)}) : 1u;
+        const DiskWatch watch(team > 1u);
+        auto work = [&](size_t lo, size_t hi) {
+            constexpr size_t kAhead = 24;   // rows: about as many misses as a core keeps under way
+            for (size_t i = lo; i < std::min(hi, lo + kAhead); ++i)
+                if (rows[i] < n_rows) prefetch_whole_row(data + (size_t) rows[i] * rb, rb);
+            for (size_t i = lo; i < hi; ++i) {
+                if (i + kAhead < hi && rows[i + kAhead] < n_rows) prefetch_whole_row(data + (size_t) rows[i + kAhead] * rb, rb);
+                if (rows[i] >= n_rows) std::memset(out + i * PLE_HEAD_DIM, 0, (size_t) PLE_HEAD_DIM * sizeof(float));
+                else impl_->decode(data + (size_t) rows[i] * rb, out + i * PLE_HEAD_DIM);
+            }
+        };
+        if (team > 1u) {
+            std::vector<std::thread> workers;
+            workers.reserve(team - 1u);
+            for (unsigned t = 1u; t < team; ++t) workers.emplace_back(work, n * t / team, n * (t + 1u) / team);
+            work(0, n / team);
+            for (auto& th : workers) th.join();
+        } else {
+            work(0, n);
+        }
+        if (watch.waited(n)) impl_->hold = kPleHold;
+        strata::core::progress_beat();
+        impl_->bytes_read += (uint64_t) n * rb;
+        return true;
+    }
+#endif
     const unsigned max_thr = std::thread::hardware_concurrency();
     const unsigned n_thr = (impl_->data != nullptr && n >= 2048 && max_thr > 1) ? std::min(8u, max_thr) : 1u;
     if (n_thr > 1u) {
@@ -1111,6 +1340,9 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
         const uint64_t n_rows = impl_->n_rows;
         const size_t rb = impl_->rb;
         uint64_t valid_rows = 0;
+#if !defined(_WIN32) && defined(STRATA_Q4_LITE)
+        if (g_ple_prefetch && !impl_->locked) hint_row_pages(data, n_rows, rb, rows, n);
+#endif
         const size_t pf = n >= 64 ? 16 : 4;
         for (size_t i = 0; i < n; ++i) {
             if (i + pf < n && rows[i + pf] < n_rows)
@@ -1140,6 +1372,27 @@ bool PleTable::gather_raw_iq4nl(const uint32_t* rows, size_t n_tokens, uint8_t* 
     std::lock_guard<std::recursive_mutex> lk(impl_->mu);
     if (impl_->data == nullptr || impl_->fmt->id != PleFormat::IQ4_NL || impl_->rb != PLE_ROW_BYTES) return false;
     const size_t n = n_tokens * (size_t) PLE_N_HEADS;
+    if (g_ple_prefetch && !impl_->locked && !impl_->faulted) {
+#if defined(_WIN32)
+        std::vector<WIN32_MEMORY_RANGE_ENTRY> ranges;
+        ranges.reserve(n);
+        for (size_t i = 0; i < n; ++i) {
+            if (rows[i] >= impl_->n_rows) continue;
+            WIN32_MEMORY_RANGE_ENTRY e;
+            e.VirtualAddress = (PVOID) (impl_->data + (size_t) rows[i] * PLE_ROW_BYTES);
+            e.NumberOfBytes = PLE_ROW_BYTES;
+            ranges.push_back(e);
+        }
+        if (!ranges.empty()) (void) PrefetchVirtualMemory(GetCurrentProcess(), (ULONG_PTR) ranges.size(), ranges.data(), 0);
+#else
+        for (size_t i = 0; i < n; ++i) {
+            if (rows[i] >= impl_->n_rows) continue;
+            const uintptr_t r0 = (uintptr_t) (impl_->data + (size_t) rows[i] * PLE_ROW_BYTES);
+            const uintptr_t p0 = r0 & ~(uintptr_t) 4095;
+            (void) madvise((void*) p0, (size_t) (r0 + PLE_ROW_BYTES - p0), MADV_WILLNEED);
+        }
+#endif
+    }
     for (size_t i = 0; i < n; ++i) {
         uint8_t* o = out + i * PLE_ROW_BYTES;
         if (rows[i] >= impl_->n_rows) {
@@ -1299,22 +1552,72 @@ void prefetch_raw_rows(const uint8_t* data, uint64_t n_rows, size_t rb, const ui
 
 bool PleTable::gather_raw_q8_0(const uint32_t* rows, size_t n_tokens, uint8_t* out) const {
     std::lock_guard<std::recursive_mutex> lk(impl_->mu);
+#if defined(STRATA_Q4_LITE)
+    if (impl_->fmt->id != PleFormat::Q8_0 || impl_->rb != PLE_ROW_BYTES_Q8_0) return false;
+    const size_t n = n_tokens * (size_t) PLE_N_HEADS;
+    if (impl_->mode == PleIo::Direct) {
+        if (n == 0) return true;
+        if (rows == nullptr || out == nullptr || impl_->pending || !impl_->reader.is_open()) return false;
+#if defined(STRATA_Q4_PLE_BATCH_BUILD)
+        if (impl_->batch_pending) return false;
+#endif
+        const_cast<PleTable*>(this)->wait_prefetches();
+        return impl_->gather_raw_direct(rows, n, PLE_ROW_BYTES_Q8_0, out);
+    }
+    if (impl_->data == nullptr) return false;
+#else
     if (impl_->data == nullptr || impl_->fmt->id != PleFormat::Q8_0 || impl_->rb != PLE_ROW_BYTES_Q8_0) return false;
     const size_t n = n_tokens * (size_t) PLE_N_HEADS;
+#endif
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+    const bool fast = !impl_->locked && !impl_->faulted && impl_->fast_gather();   // STRATA_PLE_FAST
+    if (g_ple_prefetch && !impl_->locked && !impl_->faulted && !fast)
+        prefetch_raw_rows(impl_->data, impl_->n_rows, PLE_ROW_BYTES_Q8_0, rows, n);
+    std::optional<DiskWatch> watch;
+    if (fast) { strata::core::sm120_fill::hit(strata::core::sm120_fill::kPleFast); watch.emplace(true); }
+    copy_raw_rows(impl_->data, impl_->n_rows, PLE_ROW_BYTES_Q8_0, rows, n, out);
+    if (fast && watch->waited(n)) impl_->hold = kPleHold;
+#else
     if (g_ple_prefetch && !impl_->locked && !impl_->faulted)
         prefetch_raw_rows(impl_->data, impl_->n_rows, PLE_ROW_BYTES_Q8_0, rows, n);
     copy_raw_rows(impl_->data, impl_->n_rows, PLE_ROW_BYTES_Q8_0, rows, n, out);
+#endif
     impl_->bytes_read += (uint64_t) n * PLE_ROW_BYTES_Q8_0;
     return true;
 }
 
 bool PleTable::gather_raw_bf16(const uint32_t* rows, size_t n_tokens, uint8_t* out) const {
     std::lock_guard<std::recursive_mutex> lk(impl_->mu);
+#if defined(STRATA_Q4_LITE)
+    if (impl_->fmt->id != PleFormat::BF16 || impl_->rb != PLE_ROW_BYTES_BF16) return false;
+    const size_t n = n_tokens * (size_t) PLE_N_HEADS;
+    if (impl_->mode == PleIo::Direct) {
+        if (n == 0) return true;
+        if (rows == nullptr || out == nullptr || impl_->pending || !impl_->reader.is_open()) return false;
+#if defined(STRATA_Q4_PLE_BATCH_BUILD)
+        if (impl_->batch_pending) return false;
+#endif
+        const_cast<PleTable*>(this)->wait_prefetches();
+        return impl_->gather_raw_direct(rows, n, PLE_ROW_BYTES_BF16, out);
+    }
+    if (impl_->data == nullptr) return false;
+#else
     if (impl_->data == nullptr || impl_->fmt->id != PleFormat::BF16 || impl_->rb != PLE_ROW_BYTES_BF16) return false;
     const size_t n = n_tokens * (size_t) PLE_N_HEADS;
+#endif
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+    const bool fast = !impl_->locked && !impl_->faulted && impl_->fast_gather();   // STRATA_PLE_FAST
+    if (g_ple_prefetch && !impl_->locked && !impl_->faulted && !fast)
+        prefetch_raw_rows(impl_->data, impl_->n_rows, PLE_ROW_BYTES_BF16, rows, n);
+    std::optional<DiskWatch> watch;
+    if (fast) { strata::core::sm120_fill::hit(strata::core::sm120_fill::kPleFast); watch.emplace(true); }
+    copy_raw_rows(impl_->data, impl_->n_rows, PLE_ROW_BYTES_BF16, rows, n, out);
+    if (fast && watch->waited(n)) impl_->hold = kPleHold;
+#else
     if (g_ple_prefetch && !impl_->locked && !impl_->faulted)
         prefetch_raw_rows(impl_->data, impl_->n_rows, PLE_ROW_BYTES_BF16, rows, n);
     copy_raw_rows(impl_->data, impl_->n_rows, PLE_ROW_BYTES_BF16, rows, n, out);
+#endif
     impl_->bytes_read += (uint64_t) n * PLE_ROW_BYTES_BF16;
     return true;
 }
@@ -1363,8 +1666,15 @@ void PleTable::gather(const uint32_t* rows16, float* out2560) const {
     // `PrefetchVirtualMemory` issues all sixteen in ONE call and lets them complete in parallel.  It is a hint
     // and cannot change the answer - a range it does not fetch is simply faulted in by the read that follows -
     // so the only risk is that it does nothing.
-#if defined(_WIN32)
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+    if (impl_->data != nullptr && impl_->fast()) {   // STRATA_PLE_FAST
+        strata::core::sm120_fill::hit(strata::core::sm120_fill::kPleFast);
+        for (int h = 0; h < PLE_N_HEADS; ++h)
+            if (rows16[h] < impl_->n_rows) prefetch_whole_row(impl_->data + (size_t) rows16[h] * impl_->rb, impl_->rb);
+    } else
+#endif
     if (impl_->data != nullptr && g_ple_prefetch && !impl_->locked && !impl_->faulted) {
+#if defined(_WIN32)
         WIN32_MEMORY_RANGE_ENTRY ranges[PLE_N_HEADS];
         ULONG_PTR n = 0;
         for (int h = 0; h < PLE_N_HEADS; ++h) {
@@ -1375,8 +1685,15 @@ void PleTable::gather(const uint32_t* rows16, float* out2560) const {
             ++n;
         }
         if (n > 0) (void) PrefetchVirtualMemory(GetCurrentProcess(), n, ranges, 0);
-    }
+#else
+        for (int h = 0; h < PLE_N_HEADS; ++h) {
+            if (rows16[h] >= impl_->n_rows) continue;
+            const uintptr_t r0 = (uintptr_t) (impl_->data + (size_t) rows16[h] * impl_->rb);
+            const uintptr_t p0 = r0 & ~(uintptr_t) 4095;
+            (void) madvise((void*) p0, (size_t) (r0 + impl_->rb - p0), MADV_WILLNEED);
+        }
 #endif
+    }
     // HEAD-SLOWEST, which is what `ggml_get_rows` does and what the source's own comment says: head h's 160
     // values occupy [h*160, (h+1)*160).  A head-fastest layout would put element (d, h) at d*16 + h and needs
     // a real transpose - a reshape of the same flat buffer compares equal and would make the check vacuous.

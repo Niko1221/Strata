@@ -43,7 +43,7 @@ public:
     ~ExpertStream();
     // On when STRATA_METAL_STREAM=1, or (unset / auto) when the GGUF's experts do not fit in the GPU working set
     // with room to spare.  =0: never (the whole GGUF wrapped).
-    static bool wanted(const gguf::File& f, const mtl::Context& cx);
+    static bool wanted(const gguf::File& f, const mtl::Context& cx, int64_t max_cells = 0);
     // The GGUF's descriptor alone (F_NOCACHE, no read-ahead), without the per-layer expert table.  `load_dense`
     // needs only the descriptor, and a model whose first block has no routed experts (hy4-flash's leading dense
     // block) cannot pass open(); open() calls this first, so the Qwen path is unchanged.
@@ -95,6 +95,10 @@ public:
     void begin_layer(int l, int T, int topk, const int32_t* ids, const float* pred, const float* pred2 = nullptr);
     void finish_layer();
     bool pending(int l, int e) const;
+#if defined(STRATA_Q4_LITE)
+    // #12066: Fills is_miss[i] = true iff expert ids[i] at layer l is not resident or in-flight (opt-in STRATA_ROUTE_TAIL_SKIP).
+    void check_misses(int l, int n, const int32_t* ids, bool* is_miss);
+#endif
     // the smap value expert e of ordinal l has, or will have once its read completes (~0 when it has no slot)
     uint32_t slot_code_of(int l, int e) const {
         const int s = where_[(size_t) (l * 512 + e)];
@@ -286,11 +290,15 @@ public:
     // many whole layers as its live slots allow beside a pool for the rest (STRATA_METAL_HELD_POOL of each other
     // layer's experts, default 0.25), queues reads for their missing experts at the lowest priority, and marks the
     // held layers whose every expert is in a slot: skip(l) - the window needs no host turn there (victim() never
-    // takes a held layer's slot). STRATA_METAL_HELD=0 turns it off.
+    // takes a held layer's slot). STRATA_METAL_HELD=1 turns it on (default 0, Q4-09).
     void hold();
     bool skip(int l) const { return (size_t) l < skip_.size() && skip_[(size_t) l] != 0; }
     bool holding() const { return held_on_; }
+#if defined(STRATA_Q4_LITE)
+    void note_window() { ++windows_; }
+#endif
     bool complete() const { return full_ && missing_ == 0 && shed_.empty(); }
+    bool released() const { return released_; }
     // Between requests (STRATA_METAL_IDLE_RELEASE_MS, an arena that is not elastic): release() empties every slot,
     // unwires the arena and gives its pages back to macOS (MADV_FREE_REUSABLE); refill() reads the profile's ranked pairs
     // back in, as the first fill did (not wired again: an idle arena is released, not compressed). Both only while no
@@ -321,7 +329,11 @@ private:
     bool wired_ = false, released_ = false;
     struct Gone { int slot, layer, e; };   // a shed slot and what it held (layer -1: was empty)
     std::vector<Gone> shed_;   // shrink()'s slots, coldest first (grow() takes them from the back)
+#if defined(STRATA_Q4_LITE)
+    struct DenseRead { uint64_t dst, len, src; bool narrow_bf16 = false; };
+#else
     struct DenseRead { uint64_t dst, len, src; };
+#endif
     std::vector<DenseRead> dense_reads_;   // load_dense's reads, for reload_dense
     uint64_t shed_bytes_ = 0;
     int min_slots_ = 64;
@@ -352,7 +364,7 @@ private:
     std::vector<uint8_t> bg_mark_;   // the slots it fills: not shed-resident (reclaimable) memory while it runs
     std::deque<Job> fill_q_;   // a held layer's missing experts, read when nothing else waits
     std::vector<uint8_t> hold_, skip_;   // per layer: held (victim() skips it); held and whole
-    bool held_on_ = true;
+    bool held_on_ = false;
     double held_pool_ = 0.25;
     int held_n_ = -1, skip_n_ = -1;   // last logged
     void drop_queued();   // the queued reads not started (read-ahead and fill), their slots freed; mu_ held

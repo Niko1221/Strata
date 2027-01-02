@@ -135,7 +135,11 @@ void df2_record_kv_all(const Df2KvLayerDesc* layers, int n_layers, int heads, co
 
 /// Top-16 per row of logits [rows][n] (value-descending; ties to the lower index).  idx_map (optional) maps a column to a token id.
 /// scratch: rows * kDf2TopBlocks * 16 * 2 words.  Outputs val[rows][16] and tok[rows][16].  n <= 4096 * kDf2TopBlocks.
+#if defined(STRATA_Q4_LITE)
+void df2_topk(const float* logits, int n, const int32_t* idx_map, int rows, uint32_t* scratch, float* val, int32_t* tok, void* stream, int ld = 0);
+#else
 void df2_topk(const float* logits, int n, const int32_t* idx_map, int rows, uint32_t* scratch, float* val, int32_t* tok, void* stream);
+#endif
 
 /// Repack `n_rows` rows of target head (`head_type`: 2=Q4_0, 8=Q8_0, 14=Q6_K) into row-scaled INT8 (out_i8, out_sc).
 /// If `row_ids != nullptr`, gathers rows `row_ids[0..n_rows-1]` from `head_w`; otherwise repacks contiguous `[0..n_rows)`.
@@ -217,5 +221,16 @@ void df2_select_tree16(const float* hp, const float* unary, const int32_t* tok,
                        const int32_t* anchor_tok, int32_t* out_tok, int32_t* out_parent,
                        int32_t* out_depth, uint32_t* out_anc, float* out_reach,
                        void* stream, bool q4_cb = false, const float* log_z_tail = nullptr);
+
+#if defined(STRATA_Q4_LITE) && defined(STRATA_RTX30_CUDA)
+/// Calibrated multi-CTA probability lattice + exact best-first Tree-16 selector (T <= 16, rows in [1, 14]).
+/// `prob_lattice` is device scratch of at least `(size_t) rows * 256` floats.
+void df2_select_tree16_calibrated(const float* hp, const float* unary, const int32_t* tok,
+                                  const uint16_t* pred_cb, const uint16_t* succ_cb, int rank, int rows, int max_nodes,
+                                  const int32_t* anchor_tok, float tau, float beta0, float beta_deep, float gamma,
+                                  float* prob_lattice, int32_t* out_tok, int32_t* out_parent,
+                                  int32_t* out_depth, uint32_t* out_anc, float* out_reach,
+                                  void* stream, bool q4_cb = false, const float* log_z_tail = nullptr);
+#endif  // STRATA_RTX30_CUDA
 
 }  // namespace strata::kernels

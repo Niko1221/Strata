@@ -33,7 +33,7 @@ SCHEMA = 1
 EXTENSIONS = (".gguf", ".strata", ".safetensors")
 MAX_FILES = 5000
 SHARD = re.compile(r"^(?P<base>.+)-(?P<no>\d{5})-of-(?P<count>\d{5})\.gguf$", re.I)
-KNOWN_ARCHS = {"qwen4exp", "qwen35moe", "hy_v4_flash", "inkling2", "inkling2_loop", "qwen3vl_moe", "qwen3moe", "bailing_moe_v3", "muse-glimmer"}
+KNOWN_ARCHS = {"qwen4exp", "qwen35moe", "hy_v4_flash", "inkling2", "inkling2_loop", "qwen3vl_moe", "qwen3moe", "bailing_moe_v3", "muse-glimmer", "nemochonk"}
 PLE_TENSOR = re.compile(r"per_layer_token_embd|ple_embd|ngram", re.I)
 MTP_TENSOR = re.compile(r"(^|\.)mtp\.|nextn|eh_proj", re.I)
 
@@ -146,7 +146,10 @@ def role_from_content(ident: dict, name: str) -> str:
             return "mmproj"
         if ident.get("tensors", 0) <= 3 and names and all(PLE_TENSOR.search(n) for n in names):
             return "ple"
-        if ident.get("tensors", 0) and ident.get("tensors", 0) <= 64 and any(MTP_TENSOR.search(n) for n in names) or arch.endswith("mtp") or low.startswith("mtp"):
+        if (arch in ("hy_v4_next_dfly", "hy_v4_flash_dfly21") or "dfly" in arch
+                or low.startswith("dfly") or "-dfly" in low or "_dfly" in low):
+            return "mtp"
+        if ident.get("tensors", 0) and ident.get("tensors", 0) <= 64 and any(MTP_TENSOR.search(n) for n in names) or arch.endswith("mtp") or arch in ("dflash", "dflash2") or low.startswith(("mtp", "dflash")):
             return "mtp"
         if arch in KNOWN_ARCHS or ident.get("tensors", 0) == 0 or ident.get("split_count"):
             return "model"
@@ -226,15 +229,22 @@ def build_sets(setup=None) -> list[dict]:
                 n, size, sha = _f[role]
                 return _pin(n, size, sha, fam, _b, role, opt, _s, alt_shas=q4.gguf_earlier_shas(_b, role))
             quant = q4.GGUF_QUANTS[build]
-            # a GSQ-RCO build also reads ISTA-DASLab's BF16 table (its model card's recommended one): a second pin of the same slot
+            # C4 (#10943): accept all three shared PLE tables (IQ4_NL, Q5_1, Q8_0) for EVERY Qwen4 GGUF build,
+            # including GSQ-RCO rows (the engine reads all three; the first pin remains the default download).
             ple_pins = [gp("shard2")] + [_pin(n, size, sha, fam, build, "shard2", False, src) for n, size, sha in q4.gguf_ple_files_of(build)[1:]]
-            if build not in q4.GSQ_BUILDS:
-                # Unsloth publishes its per-layer table in three precisions (IQ4_NL, Q5_1, Q8_0) that go with any quant: a Q4_K_XL folder with the Q8_0 table
-                # is complete, and setup takes the table the scan found (--gguf-file shard2=...). Only the first pin is what a missing table is downloaded as.
-                have = {p["name"] for p in ple_pins}
-                ple_pins += [_pin(v[0], v[1], v[2], fam, build, "shard2", False, src) for v in q4.GGUF_PLE_SHARDS.values() if v[0] not in have]
+            have = {p["name"] for p in ple_pins}
+            ple_pins += [_pin(v[0], v[1], v[2], fam, build, "shard2", False, src) for v in q4.GGUF_PLE_SHARDS.values() if v[0] not in have]
+            shard1_pins = [gp("shard1")]
+            seen_s1 = {(files["shard1"][0], files["shard1"][1])}
+            alt_s1 = q4.gguf_shard1_pins(build)[1:]
+            for alt_name, alt_size, alt_sha in alt_s1:
+                if (alt_name, alt_size) in seen_s1:
+                    continue
+                seen_s1.add((alt_name, alt_size))
+                same_size_alts = tuple(s for _n, sz, s in alt_s1 if sz == alt_size and s != alt_sha)
+                shard1_pins.append(_pin(alt_name, alt_size, alt_sha, fam, build, "shard1", False, src, alt_shas=same_size_alts))
             sets.append({"family": fam, "model": build, "title": f"Qwen4-35B-A3B {build}", "slots": [
-                {"role": "shard1", "pins": [gp("shard1")], "optional": False},
+                {"role": "shard1", "pins": shard1_pins, "optional": False},
                 {"role": "shard2", "pins": ple_pins, "optional": False},
                 # the picture reader: the pinned Unsloth file, or the kquants' own copy (the same tensors under another header: qwen4_family.KQ_MMPROJ_ALT), never downloaded
                 # GGUF_MMPROJ_F16_ALT skips name fallback because the shared F16 name alone belongs to other families too
@@ -255,13 +265,13 @@ def build_sets(setup=None) -> list[dict]:
             if modname == "hy4_gguf":
                 from strata_control import hy4_family
                 fam = hy4_family.FAMILY
-                builds = list(mod.BUILDS)
+                builds = list(mod.ALL_ORDER)
                 names_of = lambda b: mod.files_of(b, True, dfly=True)
             elif modname == "ling32_family":
                 builds = [mod.BUILD]
                 names_of = lambda b: mod.files_of(b)
             elif modname == "nemochonk_family":
-                builds = list(mod.BUILDS)
+                builds = list(mod.ALL_BUILDS)
                 names_of = lambda b: mod.files_of(b, True, True)
             elif modname == "glimmer_family":
                 builds = list(mod.ALL_BUILDS)
@@ -274,13 +284,27 @@ def build_sets(setup=None) -> list[dict]:
                 for n in names_of(b):
                     size = mod.size_of(n)
                     low = n.lower()
-                    role = "vision" if ("vision" in low or "mmproj" in low) else "mtp" if (re.search(r"[-_.]d?mtp5?[-_.]", low) or low.startswith("dflash-")) else "model"
+                    role = "vision" if ("vision" in low or "mmproj" in low) else "mtp" if (re.search(r"[-_.]d?mtp5?[-_.]", low) or low.startswith("dflash-") or "dfly" in low) else "model"
                     sha = (mod.pin_of(n)[1] if mod.pin_of(n) else None) if hasattr(mod, "pin_of") else mod.sha256_of(n)
-                    src_label = (f"Hugging Face {mod.build_repo(b)[0]}" if role == "model" else f"Hugging Face {mod.gsq_repo()}") if modname == "glimmer_family" else (
+                    src_label = (f"Hugging Face {mod.repo_of_file(n)}" if modname == "hy4_gguf" else
+                        (f"Hugging Face {mod.build_repo(b)[0]}" if role == "model" else f"Hugging Face {mod.gsq_repo()}") if modname == "glimmer_family" else (
                         f"Hugging Face {mod.CHIPS_REPO}" if (modname == "nemochonk_family" and role == "model" and mod.is_chips_build(b)) else "Strata files"
-                    )
-                    slots.append({"role": role, "optional": role != "model",
-                                  "pins": [_pin(n, size, sha, fam, b, role, role != "model", src_label)]})
+                    ))
+                    if modname == "glimmer_family" and role != "model":
+                        companions = mod.MMPROJ_FILES if role == "vision" else mod.DFLASH_FILES
+                        slot_pins = []
+                        for cn in (n, *(x for x in companions if x != n)):
+                            pinfo = mod.pin_of(cn)
+                            if pinfo is None:
+                                continue
+                            csrc = f"Hugging Face {mod.gsq_repo()}" if cn in mod.GSQ_FILES else (
+                                f"Hugging Face {mod.UNSLOTH_REPO}" if cn in mod.UNSLOTH_FILES else f"Hugging Face {mod.COMPANION_REPO}"
+                            )
+                            slot_pins.append(_pin(cn, pinfo[0], pinfo[1], fam, b, role, True, csrc, alt_shas=mod.COMPANION_ALT_SHAS.get(cn, ())))
+                        slots.append({"role": role, "optional": True, "pins": slot_pins})
+                    else:
+                        slots.append({"role": role, "optional": role != "model",
+                                      "pins": [_pin(n, size, sha, fam, b, role, role != "model", src_label)]})
                 if slots:
                     prepared = []
                     if modname == "nemochonk_family":         # the tokenizer folder (tekken.json for the engine, tokenizer.json + chat_template.jinja for serve): beside the pack, else setup fetches it (pinned)
@@ -327,15 +351,39 @@ class Registry:
         self.generic = _generic_pins(setup if setup is not None else _load_setup())
         self.by_size: dict[int, list[dict]] = {}
         self.by_name: dict[str, list[dict]] = {}
+        self.by_sha: dict[str, list[dict]] = {}
         for p in self.pins + self.generic:
             if p["size"]:
                 self.by_size.setdefault(p["size"], []).append(p)
             if not p.get("no_name_fallback"):
                 self.by_name.setdefault(p["name"].lower(), []).append(p)
+            for h in (p.get("sha"), p.get("sha256"), *(p.get("alt_shas") or ())):
+                if h:
+                    self.by_sha.setdefault(str(h).lower(), []).append(p)
 
-    def match(self, name: str, size: int, role_hint: str) -> tuple[dict | None, str]:
-        """(the pin a file is, how it was found). By exact size first (a file that was renamed is still its pin), the name breaks ties; a file with
-        the name of a pin but another size is that pin's file with a wrong size ("mismatch")."""
+    def match_by_hash(self, sha256: str) -> dict | None:
+        """C3 (#8719/#9416): recognize a renamed official file strictly by its full SHA-256."""
+        needle = str(sha256 or "").strip().lower()
+        if not needle:
+            return None
+        by_sha = getattr(self, "by_sha", None)
+        if by_sha is None:
+            by_sha = {}
+            for p in getattr(self, "pins", ()) + getattr(self, "generic", ()):
+                for h in (p.get("sha"), p.get("sha256"), *(p.get("alt_shas") or ())):
+                    if h:
+                        by_sha.setdefault(str(h).lower(), []).append(p)
+            self.by_sha = by_sha
+        hits = by_sha.get(needle) or []
+        return hits[0] if hits else None
+
+    def match(self, name: str, size: int, role_hint: str, *, sha256: str | None = None) -> tuple[dict | None, str]:
+        """(the pin a file is, how it was found). C3 (#8719/#9416): full SHA-256 wins first (recognizing renamed
+        files and distinguishing fine-tunes that share a size with an official file), then exact size, then name."""
+        if sha256:
+            by_h = self.match_by_hash(sha256)
+            if by_h is not None:
+                return by_h, "sha256"
         cands = self.by_size.get(size) or []
         if cands:
             same = [p for p in cands if p["name"].lower() == name.lower()]
@@ -480,7 +528,17 @@ def scan(path, verify: str = "size", dest: str | None = None, *, setup=None, on_
             continue
         ident = identity(p)
         role = role_from_content(ident, p.name)
+        key = _key(p, st)
+        kept = cache.get(key)
         pin, how = reg.match(p.name, st.st_size, role)
+        if verify == "sha" and pin is None and not ident.get("error"):
+            if kept is None:
+                kept = sha256_of(p, (lambda d, t, n=p.name: on_progress({"event": "verify", "name": n, "done_bytes": d, "total_bytes": t})) if on_progress else None)
+                cache[key] = kept
+                dirty = True
+            by_h = reg.match_by_hash(kept)
+            if by_h is not None:
+                pin, how = by_h, "sha256"
         row = {"name": p.name, "path": str(p), "bytes": st.st_size, "role": role, "format": ident.get("format"), "arch": ident.get("arch"),
                "quant": ident.get("file_type"), "split": ({"no": ident["split_no"], "count": ident["split_count"]} if ident.get("split_count") else None),
                "family": None, "build": None, "verified": "not_pinned", "matched_by": None, "note": "", "pinned_name": None}
@@ -499,8 +557,6 @@ def scan(path, verify: str = "size", dest: str | None = None, *, setup=None, on_
                 if pin.get("generation") == "v2":
                     row["note"] = V2_NOTE
                     row["update"] = "v3"
-                key = _key(p, st)
-                kept = cache.get(key)
                 if verify == "sha" and pin["sha"]:
                     if kept is None:
                         kept = sha256_of(p, (lambda d, t, n=p.name: on_progress({"event": "verify", "name": n, "done_bytes": d, "total_bytes": t})) if on_progress else None)
@@ -510,7 +566,13 @@ def scan(path, verify: str = "size", dest: str | None = None, *, setup=None, on_
                     if kept in (pin["sha"], *pin.get("alt_shas", ())):
                         row["verified"] = "yes"
                     else:
-                        row.update(verified="mismatch", note=f"{p.name} is not the published file (its checksum differs). It may be another version or a fine-tune. Your file is not changed.")
+                        alt_pin = reg.match_by_hash(kept)
+                        if alt_pin is not None:
+                            pin = alt_pin
+                            row.update(family=pin["family"], build=pin["model"] if pin["role"] in ("model", "shard1") else None,
+                                       pinned_name=pin["name"], matched_by="sha256", verified="yes", note="")
+                        else:
+                            row.update(verified="mismatch", note=f"{p.name} is not the published file (its checksum differs). It may be another version or a fine-tune. Your file is not changed.")
                 elif pin["sha"] is None and verify != "none":
                     row["verified"] = "size"
                 else:
@@ -574,8 +636,11 @@ def scan(path, verify: str = "size", dest: str | None = None, *, setup=None, on_
             r["note"] = r["note"] or f"A {ROLE_WORDS.get(r['role'], r['role'])} file, not a model."
         result["other"].append(r["path"])
     if not builds:
-        guess = _unpinned_models(rows)
+        guess = _unpinned_models(rows, result["problems"], picked_file=raw if raw.is_file() else None)
         builds += guess
+        if guess:
+            guess_used = {f["path"] for b in guess for f in b.get("files") or ()}
+            result["other"] = [p for p in result["other"] if p not in guess_used]
     result["files"] = rows
     result["builds"] = builds
     if not builds:
@@ -662,23 +727,137 @@ def _generic_sets(rows: list[dict], reg: Registry, write_to: Path, used: set, se
     return out
 
 
-def _unpinned_models(rows: list[dict]) -> list[dict]:
-    """A model file Strata has no pin for (a fine-tune, another maker's quantization): the family it has the layout of, when Control's own checker can tell."""
+def _unpinned_models(rows: list[dict], problems: list[str] | None = None,
+                     picked_file: Path | None = None) -> list[dict]:
+    """A model file Strata has no pin for (a fine-tune, another maker's quantization, or local Hy4.1 GSQ-RCO
+    single-file trunks paired with `ngram.gguf`): the family it has the layout of, when Control's own checker can tell."""
     out = []
     models_here = [r for r in rows if r["role"] == "model" and r["format"] == "gguf"]
     if not models_here:
         return out
+    # Local / own-file Hy4.1-Flash GGUF trunks (including GSQ-RCO `2.25.gguf`/`2.75.gguf`/`3.0.gguf`/`3.5.gguf`
+    # or any user-supplied `hy_v4_flash` GGUF) paired with a separate Engram GGUF (`ngram.gguf` in BF16, IQ4_NL, etc.)
+    # + optional DFly drafter (`dfly-Q8_0.gguf` / `dfly-BF16.gguf`) + Vision (`mmproj-Hy4.1-flash-bf16.gguf`).
+    hy4_models = [r for r in models_here if (r.get("arch") or "").lower() == "hy_v4_flash"]
+    if picked_file is not None and hy4_models:
+        picked_norm = os.path.normcase(str(picked_file))
+        hy4_models = [r for r in hy4_models if os.path.normcase(r["path"]) == picked_norm] or hy4_models
+    if hy4_models:
+        try:
+            from strata_control import hy4_gguf, models as _models
+            ple_rows = [x for x in rows if x["role"] in ("ple", "shard2")]
+            mtp_rows = [x for x in rows if x["role"] == "mtp"]
+            mmproj_rows = [x for x in rows if x["role"] in ("mmproj", "vision")]
+            valid_engram_row = None
+            hy40_rejected_msg = None
+            for pr in ple_rows:
+                try:
+                    hy4_gguf.verify_engram_gguf(pr["path"])
+                    valid_engram_row = pr
+                    break
+                except ValueError as exc:
+                    if "Hy4.0" in str(exc):
+                        pr["verified"] = "mismatch"
+                        pr["note"] = str(exc)
+                        hy40_rejected_msg = str(exc)
+            if hy40_rejected_msg and problems is not None and hy40_rejected_msg not in problems:
+                problems.append(hy40_rejected_msg)
+            for r in hy4_models:
+                plan = _models.plan_import(r["path"])
+                sel = plan.get("candidate_selection")
+                if not sel or sel.get("family") != "hy4-flash":
+                    if plan.get("issues") and "hy40_engram_rejected" in plan["issues"]:
+                        for msg in plan.get("messages") or ():
+                            if "Hy4.0" in msg and problems is not None and msg not in problems:
+                                problems.append(msg)
+                    continue
+                files_list = [{"role": "model", "name": r["name"], "path": r["path"], "bytes": r["bytes"], "verified": r["verified"]}]
+                if valid_engram_row is not None:
+                    files_list.append({"role": "engram", "name": valid_engram_row["name"], "path": valid_engram_row["path"],
+                                       "bytes": valid_engram_row["bytes"], "verified": valid_engram_row["verified"]})
+                elif sel.get("engram_path"):
+                    ep = Path(sel["engram_path"])
+                    if ep.is_file():
+                        files_list.append({"role": "engram", "name": ep.name, "path": str(ep), "bytes": ep.stat().st_size, "verified": "not_pinned"})
+                default_mtp_rows = [m for m in mtp_rows if hy4_gguf.is_default_dfly_candidate(m["path"])]
+                if default_mtp_rows:
+                    d0 = default_mtp_rows[0]
+                    files_list.append({"role": "mtp", "name": d0["name"], "path": d0["path"], "bytes": d0["bytes"], "verified": d0["verified"]})
+                if mmproj_rows:
+                    v0 = mmproj_rows[0]
+                    files_list.append({"role": "mmproj", "name": v0["name"], "path": v0["path"], "bytes": v0["bytes"], "verified": v0["verified"]})
+                can_start = not plan.get("issues") and hy40_rejected_msg is None
+                out.append({
+                    "family": "hy4-flash",
+                    "model": sel["model"],
+                    "title": f"Tencent Hy4.1-Flash {sel['model']}",
+                    "state": "complete" if can_start else "partial",
+                    "can_start": can_start,
+                    "custom": True,
+                    **({"gsq_rco": True} if sel.get("gsq_rco") else {}),
+                    "files": files_list,
+                    "missing": [],
+                    "optional_missing": [],
+                    "download_gb": 0.0,
+                    "prepared": [],
+                })
+            if out:
+                return out
+        except Exception:                                 # noqa: BLE001
+            pass
     try:
         from strata_control import models
         plan = models.plan_import(models_here[0]["path"])
         sel = plan.get("candidate_selection")
         if sel and not plan.get("issues"):
+            files_list = [{"role": "model", "name": r["name"], "path": r["path"], "bytes": r["bytes"], "verified": "not_pinned"} for r in models_here]
+            if sel["family"] == "glimmer":
+                for r in rows:
+                    if r["role"] in ("mtp", "mmproj", "vision"):
+                        files_list.append({"role": r["role"], "name": r["name"], "path": r["path"], "bytes": r["bytes"], "verified": r["verified"]})
             out.append({"family": sel["family"], "model": sel["model"], "title": f"{sel.get('family_title') or sel['family']} {sel['model']}", "state": "complete",
                         "can_start": True, "custom": True,
-                        "files": [{"role": "model", "name": r["name"], "path": r["path"], "bytes": r["bytes"], "verified": "not_pinned"} for r in models_here],
+                        "files": files_list,
                         "missing": [], "optional_missing": [], "download_gb": 0.0, "prepared": []})
     except Exception:                                     # noqa: BLE001
         pass
+    if not out:
+        # C3 (#9416/#9232/#9817/#11171): recognize custom Qwen4-35B-A3B fine-tunes and single-file 912-tensor bundles
+        # (and 911/882-tensor variants) by header validation before copying. Never route qwen35moe (#11492) or
+        # 512-expert Flash-Next (#11873) here.
+        try:
+            from strata_control import gguf_preflight as _gp, qwen4_family as q4
+            for r in models_here:
+                if (r.get("arch") or "").lower() != "qwen4exp":
+                    continue
+                geom = _gp.arch_geometry(Path(r["path"]))
+                if geom.get("expert_count") == 512 or (geom.get("block_count") is not None and geom["block_count"] >= 48):
+                    continue
+                hdr = q4.validate_gguf_header_before_copy(Path(r["path"]))
+                if not hdr.get("ok"):
+                    r["note"] = hdr.get("error") or r.get("note") or ""
+                    continue
+                single = bool(hdr.get("single_file_bundle"))
+                files_list = [{"role": "shard1", "name": r["name"], "path": r["path"], "bytes": r["bytes"], "verified": "not_pinned"}]
+                if single:
+                    files_list.append({"role": "shard2", "name": r["name"], "path": r["path"], "bytes": r["bytes"], "verified": "not_pinned"})
+                else:
+                    ple_here = [x for x in rows if x["role"] in ("ple", "shard2")]
+                    if ple_here:
+                        p0 = ple_here[0]
+                        files_list.append({"role": "shard2", "name": p0["name"], "path": p0["path"], "bytes": p0["bytes"], "verified": p0["verified"]})
+                has_ple = any(f["role"] == "shard2" for f in files_list)
+                out.append({
+                    "family": q4.FAMILY, "model": q4.GGUF_BUILD,
+                    "title": f"{q4.TITLE} (custom: {Path(r['name']).stem})",
+                    "state": "complete" if has_ple else "partial",
+                    "can_start": has_ple, "custom": True,
+                    "single_file_bundle": single, "tensor_count": hdr.get("tensor_count"),
+                    "files": files_list, "missing": [], "optional_missing": [], "download_gb": 0.0, "prepared": [],
+                })
+                break
+        except Exception:                                 # noqa: BLE001
+            pass
     return out
 
 

@@ -123,7 +123,7 @@ The kit supplies the surface; DSH supplies the shape of the product:
 | slash commands | composer `/` menu |
 | tool approval takeover | `ToolCard`, Enter approves / Esc denies |
 | per-conversation sampling | `SamplingDrawer`, bound to engine expert params |
-| right-hand rail | `ContextPanel` — context window, tools in reach, engine |
+| conversation context | `HeaderContextMeter` in the chat toolbar opens context, speed and hardware details |
 | file browsing | `Workspace`, a tree with a detail pane |
 | keyboard shortcuts dialog | `Shortcuts`, every listed binding wired |
 

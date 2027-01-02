@@ -42,9 +42,10 @@ test('GSQ-RCO builds, filenames, sizes and release switch mirror Python and nemo
   assert.equal(NEMOCHONK_GSQRCO_RELEASED, true);
   assert.equal(cat.NEMOCHONK_GSQRCO_RELEASED, true);
   assert.equal(sourcesJson.gsqrco_released, true);
-  assert.equal(sourcesJson.gsqrco_sources.length, 2);
+  assert.equal(sourcesJson.gsqrco_sources.length, 3);
   assert.match(sourcesJson.gsqrco_sources[0].base, /ISTA-DASLab\/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF\/resolve\/e91443894077fb5c48c426c242fe05e277bf9137/);
   assert.match(sourcesJson.gsqrco_sources[1].base, /ISTA-DASLab\/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF\/resolve\/main$/);
+  assert.match(sourcesJson.gsqrco_sources[2].base, /modelscope\.cn\/models\/ISTA-DASLab\/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF\/resolve\/master$/);
   assert.match(python, /^GSQRCO_RELEASED = True/m);
   assert.match(python, /^GSQRCO_SOURCE_BASE = ""/m);
 
@@ -80,11 +81,11 @@ test('GSQ-RCO GGUFs use unified ncx pack-style flags (--vision / --vision-mode),
     assert.deepEqual(nemochonkPictureArgs(cfg, V, 'cpu'), ['--vision', V, '--vision-mode', 'cpu']);
     assert.deepEqual(nemochonkPictureArgs(cfg, V, 'gpu'), ['--vision', V, '--vision-mode', 'gpu']);
 
-    const syncedCpu = nemochonkVisionSync({ ...cfg, args: [...cfg.args, '--vision', V] }, card(16));
+    const syncedCpu = nemochonkVisionSync({ ...cfg, nemochonk_vision_device: 'cpu', args: [...cfg.args, '--vision', V] }, card(16));
     assert.equal(syncedCpu.nemochonk_vision_device, 'cpu');
     assert.deepEqual(syncedCpu.args.slice(4), ['--vision', V, '--vision-mode', 'cpu']);
 
-    const syncedGpu = nemochonkVisionSync({ ...cfg, args: [...cfg.args, '--vision', V] }, card(24));
+    const syncedGpu = nemochonkVisionSync({ ...cfg, args: [...cfg.args, '--vision', V] }, card(16));
     assert.equal(syncedGpu.nemochonk_vision_device, 'gpu');
     assert.deepEqual(syncedGpu.args.slice(4), ['--vision', V, '--vision-mode', 'gpu']);
   }

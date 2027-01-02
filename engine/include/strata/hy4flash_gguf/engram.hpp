@@ -55,4 +55,7 @@ void engram_layer(const float* x, const float* rows, const float* valid, const E
                   int n_embd, int hc, int head_dim, int columns, int n_tok, float* out, void* scratch,
                   void* stream, MatCtx* mc = nullptr);
 
+/// Stage W3 telemetry: number of Engram calls that took the in-place KV norm + dead-reduction skip fast path.
+uint64_t engram_norm_skip_count() noexcept;
+
 }  // namespace strata::hy4_flash

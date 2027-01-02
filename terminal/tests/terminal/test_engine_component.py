@@ -262,11 +262,42 @@ class Where(unittest.TestCase):
         def fake_run(command, **kw):
             calls.append(Path(command[0]).stem.lower())
             return subprocess.CompletedProcess(command, 0, stdout="NVIDIA GeForce RTX 3060\n", stderr="")
-        with mock.patch.object(ec.shutil, "which", lambda name: name), \
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(ec.shutil, "which", lambda name: name), \
                 mock.patch.object(ec.subprocess, "run", fake_run), \
                 mock.patch.object(ec, "host_platform", return_value="linux-x86_64"):
-            self.assertEqual(ec.detect_backend({}), ("cuda", "nvidia-smi"))
+            ec._BACKEND_CACHE.clear()
+            self.assertEqual(ec.detect_backend({"STRATA_COMPONENTS_DIR": tmp}), ("cuda", "nvidia-smi"))
+            self.assertEqual(ec.detect_backend({"STRATA_COMPONENTS_DIR": tmp}), ("cuda", "nvidia-smi"))   # the probe is not re-run in the same command
         self.assertEqual(calls, ["nvidia-smi"])
+
+    def test_disk_hit_does_not_slide_the_timestamp(self):
+        # A disk hit populates the in-process cache only: re-writing the entry would slide its timestamp forward and
+        # keep a (possibly transient) answer alive indefinitely, past the 24 h TTL.
+        import json, time
+        calls = []
+
+        def fake_run(command, **kw):
+            calls.append(command[0])
+            return subprocess.CompletedProcess(command, 0, stdout="NVIDIA GeForce RTX 3060\n", stderr="")
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {"STRATA_COMPONENTS_DIR": tmp}
+            with mock.patch.object(ec.shutil, "which", lambda name: name), \
+                    mock.patch.object(ec.subprocess, "run", fake_run), \
+                    mock.patch.object(ec, "host_platform", return_value="linux-x86_64"):
+                ec._BACKEND_CACHE.clear()
+                self.assertEqual(ec.detect_backend(env), ("cuda", "nvidia-smi"))
+                cache_file = Path(tmp) / ".backend-cache.json"
+                first_ts = json.loads(cache_file.read_text())["ts"]
+                ec._BACKEND_CACHE.clear()                                   # a new launch: memory cache empty
+                self.assertEqual(ec.detect_backend(env), ("cuda", "nvidia-smi"))
+                self.assertEqual(len(calls), 1)                             # disk hit, no re-probe
+                self.assertEqual(json.loads(cache_file.read_text())["ts"], first_ts)   # ... and no sliding write
+                data = json.loads(cache_file.read_text())                   # past the TTL from the original probe
+                data["ts"] = time.time() - ec._BACKEND_DISK_TTL_S - 1
+                cache_file.write_text(json.dumps(data))
+                ec._BACKEND_CACHE.clear()
+                self.assertEqual(ec.detect_backend(env), ("cuda", "nvidia-smi"))
+                self.assertEqual(len(calls), 2)                             # expired: probed again
 
 
 class WindowsAmd(unittest.TestCase):
@@ -286,14 +317,32 @@ class WindowsAmd(unittest.TestCase):
     RADEON_780M_AND_CARD = [{"vendor": "1002", "device": 0x15BF, "name": "AMD Radeon 780M Graphics", "vram_gb": 0.5},
                             {"vendor": "1002", "device": 0x744C, "name": "AMD Radeon RX 7900 XTX", "vram_gb": 24.0}]
 
-    def test_a_removed_nvidia_card_left_in_the_registry_does_not_win(self):      # #3892
+    def test_a_removed_nvidia_card_left_in_the_registry_does_not_win(self):      # #3892 / #8780 / #10418
         old = {"vendor": "10de", "device": 0x2684, "name": "NVIDIA GeForce RTX 4090", "vram_gb": 24.0}
         new = self.TESTER_A[0]
-        with mock.patch.object(ec, "_windows_display_adapters_registry", return_value=[old, new]),                 mock.patch.object(ec, "_windows_adapters_cim", return_value=[dict(new)]):
+        arc = {"vendor": "8086", "device": 0xE20B, "name": "Intel(R) Arc(TM) B580 Graphics", "vram_gb": 12.0}
+        # Native cfgmgr32 presence takes precedence without spawning PowerShell
+        with mock.patch.object(ec, "_windows_display_adapters_registry", return_value=[old, new]), \
+                mock.patch.object(ec, "_windows_present_adapters_native", return_value=[dict(new)]), \
+                mock.patch.object(ec, "_windows_adapters_cim", side_effect=AssertionError("must not spawn PowerShell")):
             self.assertEqual(ec._windows_vendor_backend(), "hip")
-        with mock.patch.object(ec, "_windows_display_adapters_registry", return_value=[old, new]),                 mock.patch.object(ec, "_windows_adapters_cim", return_value=[dict(old), dict(new)]):
+        # #8780: removed NVIDIA card beside Intel Arc is also filtered out
+        with mock.patch.object(ec, "_windows_display_adapters_registry", return_value=[old, arc]), \
+                mock.patch.object(ec, "_windows_present_adapters_native", return_value=[dict(arc)]), \
+                mock.patch.object(ec, "_windows_adapters_cim", side_effect=AssertionError("must not spawn PowerShell")):
+            self.assertEqual(ec.adapter_makes(ec.windows_display_adapters()), {"sycl"})
+        # When native cfgmgr32 returns empty, PowerShell/CIM fallback handles presence filtering
+        with mock.patch.object(ec, "_windows_display_adapters_registry", return_value=[old, new]), \
+                mock.patch.object(ec, "_windows_present_adapters_native", return_value=[]), \
+                mock.patch.object(ec, "_windows_adapters_cim", return_value=[dict(new)]):
+            self.assertEqual(ec._windows_vendor_backend(), "hip")
+        with mock.patch.object(ec, "_windows_display_adapters_registry", return_value=[old, new]), \
+                mock.patch.object(ec, "_windows_present_adapters_native", return_value=[]), \
+                mock.patch.object(ec, "_windows_adapters_cim", return_value=[dict(old), dict(new)]):
             self.assertEqual(ec._windows_vendor_backend(), "cuda")                  # both really there: NVIDIA first, as before
-        with mock.patch.object(ec, "_windows_display_adapters_registry", return_value=[old, new]),                 mock.patch.object(ec, "_windows_adapters_cim", return_value=[]):
+        with mock.patch.object(ec, "_windows_display_adapters_registry", return_value=[old, new]), \
+                mock.patch.object(ec, "_windows_present_adapters_native", return_value=[]), \
+                mock.patch.object(ec, "_windows_adapters_cim", return_value=[]):
             self.assertEqual(ec._windows_vendor_backend(), "cuda")                  # Windows could not say: nothing is dropped
 
     def test_nvidia_wins_and_an_integrated_radeon_is_not_a_card(self):
@@ -324,8 +373,11 @@ class WindowsAmd(unittest.TestCase):
         self.assertEqual(cards, [{"arch": "", "name": "AMD Radeon RX Future", "device": 0x9999}])
 
     def test_detect_backend_on_windows_uses_the_adapters_when_no_tool_answers(self):
-        with mock.patch.object(ec.shutil, "which", lambda name: None), mock.patch.object(ec.os, "name", "nt"),                 mock.patch.object(ec, "host_platform", return_value="windows-x86_64"),                 mock.patch.object(ec, "windows_display_adapters", return_value=self.TESTER_A):
-            self.assertEqual(ec.detect_backend({}), ("hip", "display adapters"))
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(ec.shutil, "which", lambda name: None), mock.patch.object(ec.os, "name", "nt"), \
+                mock.patch.object(ec, "host_platform", return_value="windows-x86_64"), \
+                mock.patch.object(ec, "windows_display_adapters", return_value=self.TESTER_A):
+            ec._BACKEND_CACHE.clear()
+            self.assertEqual(ec.detect_backend({"STRATA_COMPONENTS_DIR": tmp}), ("hip", "display adapters"))
 
     def test_the_rx6600_is_an_rx6000_card(self):
         """#5174: an RX 6600 / 6600 XT / 6650 XT (Navi 23, gfx1032) is known by its Windows device id and its name, belongs to the RX 6000 family,

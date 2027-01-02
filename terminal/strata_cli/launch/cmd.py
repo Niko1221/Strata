@@ -50,10 +50,30 @@ def _effort(value: str) -> str:
     low = str(value or "").strip().lower()
     if low in ("medium", "med"):
         return "medium"
+    if low in ("no_think", "no-think", "nothink"):
+        return "off"
+    if low in ("max", "maximum"):
+        return "xhigh"
     got = qwen4_family.effort_of(value)
     if got is None:
         raise argparse.ArgumentTypeError(f"'{value}' is not a thinking effort. Choose one of: {', '.join(qwen4_family.EFFORTS)}, medium.")
     return got
+
+
+def _kv_resident(value: str) -> int:
+    raw = str(value).strip().lower().replace(" ", "").replace("_", "").replace(",", "")
+    if raw in ("0", "off", "none"):
+        return 0
+    try:
+        return S.parse_context(raw)
+    except ValueError:
+        try:
+            n = int(raw)
+        except ValueError:
+            raise argparse.ArgumentTypeError(f"'{value}' is not a KV resident cell count. Use 0 (off) or a token count such as 16k, 32k, 32768.") from None
+        if n < 0:
+            raise argparse.ArgumentTypeError("--kv-resident must be 0 or a positive number of tokens.")
+        return n
 
 
 def _context(value: str) -> int:
@@ -79,6 +99,13 @@ def _tier(value: str) -> str:
     if word in S.TIER_MODES:
         return word
     raise argparse.ArgumentTypeError(f"'{value}' is not a memory tier. Choose one of: {', '.join(S.TIER_MODES)}.")
+
+
+def _tp(value: str) -> str:
+    try:
+        return S.normalize_tp(value)
+    except ValueError as e:
+        raise argparse.ArgumentTypeError(str(e)) from None
 
 
 def _positive_float(value: str) -> float:
@@ -120,6 +147,16 @@ def _disk_free(catalog) -> float | None:
         return None
 
 
+def _vision_tokens(value: str) -> int:
+    try:
+        tokens = int(value)
+        if tokens > 0:
+            return tokens
+    except ValueError:
+        pass
+    raise argparse.ArgumentTypeError("Use a positive number of image tokens, for example 1024.")
+
+
 def _parallel(value: str) -> int:
     try:
         p = int(value)
@@ -147,6 +184,8 @@ def add_parsers(sp: argparse._SubParsersAction) -> list[argparse.ArgumentParser]
     g.add_argument("--custom-label", metavar="NAME", help="with --model-path: the name your own build is listed under (default: the file's own name). It gets a run config of its own; the official build is never replaced and your files are never copied or deleted")
     g.add_argument("--engine-path", metavar="FILE", help="hy4-flash: locally built Strata engine (default: build-local-h20/strata or build/strata)")
     g.add_argument("--pack-path", metavar="DIR", help="hy4-flash: prepared pack (default: pack beside the GGUF); missing packs are prepared locally")
+    g.add_argument("--engram", dest="engram_path", metavar="GGUF", help="hy4-flash: separate Engram GGUF file (e.g. ngram.gguf; auto-discovered beside single-file trunks)")
+    g.add_argument("--engram-quant", choices=("bf16", "iq4_nl"), help="hy4-flash GSQ-RCO: Engram precision: bf16 (126.7 GB, default) or iq4_nl (35.6 GB / 33.2 GiB, saves ~91 GB)")
     g.add_argument("--expert-vram", type=float, metavar="GiB", help="hy4-flash: resident GPU expert budget")
     g.add_argument("--resident-experts", action=argparse.BooleanOptionalAction, default=None,
                    help="hy4-flash: split trunk experts across GPU and RAM (default: full host preload)")
@@ -157,6 +196,8 @@ def add_parsers(sp: argparse._SubParsersAction) -> list[argparse.ArgumentParser]
                    help="with --data-dir: move the models you already have into the new folder. Without it nothing is moved: your models stay "
                         "where they are and stay usable, and the new folder gets the new downloads")
     g.add_argument("--context", type=_context, metavar="SIZE", help="how much text it remembers at once: 32k, 64k, 128k, 256k or a number of tokens")
+    g.add_argument("--kv-resident", type=_kv_resident, metavar="CELLS", help="tokens of KV cache kept resident in VRAM (0 = off, or e.g. 16k, 32k; auto-engaged on tight VRAM at 128K+)")
+    g.add_argument("--kv-grow", action=argparse.BooleanOptionalAction, default=None, help="elastic VMM KV cache growth (--kv-grow / --no-kv-grow) for Qwen4 and NemoChonk")
     g.add_argument("--kv", type=_choice("a memory format", S.KV_MODES), metavar="FORMAT", help="conversation memory format: int8 (default), q4_0 (half the memory), k8v4, fp16 (Inkling-2-Mini: fp16, fp8; CUDA also k8v8, k8v4)")
     g.add_argument("--vision", type=_choice("a picture setting", S.VISION_MODES), metavar="off|on|gpu|cpu",
                    help="let the model read pictures. Default: on when the model can read pictures and the engine has the picture reader. "
@@ -164,6 +205,8 @@ def add_parsers(sp: argparse._SubParsersAction) -> list[argparse.ArgumentParser]
                         "other families: CPU under 24 GB, GPU from 24 GB); gpu / cpu choose one; off turns pictures off")
     g.add_argument("--vision-mode", type=_choice("a picture device", ("cpu", "gpu")), metavar="cpu|gpu",
                    help="choose where the picture encoder runs (cpu or gpu; alias for --vision cpu|gpu so users on 20 GB+ cards can move NemoChonk vision to GPU anytime)")
+    g.add_argument("--vision-tokens", type=_vision_tokens, metavar="N",
+                   help="maximum image tokens per picture when a separate picture reader is on, e.g. 1024")
     g.add_argument("--parallel", type=_parallel, metavar="N", help="requests answered at the same time, 1 to 64 (Inkling-2-Mini runs up to 64; the Qwen engine keeps 16 on NVIDIA and AMD cards and 8 elsewhere; Hy4-Flash answers one; default: fit to your graphics card; one request at a time with the DFlash2 drafter)")
     g.add_argument("--mtp", type=_choice("a draft layer setting", S.MTP_MODES), metavar="on|off|auto",
                    help="the draft layer that makes answers faster. off starts without it: about 1 GB less graphics memory and less RAM, "
@@ -183,11 +226,14 @@ def add_parsers(sp: argparse._SubParsersAction) -> list[argparse.ArgumentParser]
                    help="NVIDIA, two or more cards: the engine that splits every layer across the cards (faster answers). auto (the default) uses it by itself "
                         "where it is supported and starts the normal layer split everywhere else; on asks for it and says in one line why it cannot run; "
                         "off never uses it. Your choice is saved with the preset")
+    g.add_argument("--tp", type=_tp, metavar="auto|on|off|2|1",
+                   help="Two identical cards: tensor parallelism across both GPUs (auto = engine decides, on/2 = enable TP=2, off/1 = disable TP). "
+                        "Translated to each engine's native --tp syntax and saved with the preset")
     g.add_argument("--thinking", type=_choice("a thinking setting", S.THINKING_MODES), metavar="on|off",
-                   help="Ling-3.2-Air only (Qwen4-35B-A3B: same as --effort high | off): whether it thinks before it answers. off (the default for Ling) answers at once; on shows its thinking as reasoning_content first. "
+                   help="Ling-3.2-Air, Qwen4-35B-A3B, and Hy4.1-Flash (same as --effort high | off): whether it thinks before it answers. off answers at once; on shows its thinking as reasoning_content first. "
                         "A request can still ask the other way (enable_thinking or reasoning_effort)")
     g.add_argument("--effort", type=_effort, metavar="off|low|high|xhigh",
-                   help="Qwen4-35B-A3B only: how hard it thinks before it answers. high is the default; low and xhigh think less and more, all show the thinking as reasoning_content; off answers at once. "
+                   help="Qwen4-35B-A3B, Hy4.1-Flash, NemoChonk, and Muse-Glimmer: how hard it thinks before it answers. high is the default; off (or no_think) answers at once; low/max apply on models whose template supports them. "
                         "--thinking on means high, --thinking off means off. A request can still ask for another level (reasoning_effort)")
     g.add_argument("--loop", type=_choice("a Loop setting", S.LOOP_MODES), metavar="on|off",
                    help="Qwen4-35B-A3B only, Strata's own builds: Loop (2 steps). " + qwen4_family.LOOP_WORDS.replace("%", "%%"))
@@ -339,7 +385,7 @@ def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSet
             s.draft_tokens = None
     elif s.dfly_model and (a.drafting not in (None, "dfly") or (a.mtp == "on" and a.drafting is None)):
         s.dfly_model = s.drafting = s.draft_tokens = s.mtp = None
-    for key in ("engine_path", "pack_path", "expert_vram", "resident_experts", "draft_tokens", "dfly_model"):
+    for key in ("engine_path", "pack_path", "engram_path", "engram_quant", "expert_vram", "resident_experts", "draft_tokens", "dfly_model", "kv_resident", "kv_grow"):
         value = getattr(a, key, None)
         if value is not None:
             setattr(s, key, value)
@@ -360,7 +406,7 @@ def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSet
         if catalog is None:
             raise ValueError("The model list is not available in this Terminal; run it from the full Terminal install.")
         from strata_cli.launch import custom
-        found = custom.find(catalog, a.model)                       # one of the person's own builds, by its id or the name they gave it
+        found = custom.find(catalog, a.model, family=a.family)      # one of the person's own builds, by its id or the name they gave it
         if found is not None:
             custom.use_installed(s, found)
         else:
@@ -375,10 +421,13 @@ def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSet
         s.custom_label = custom.clean_label(a.custom_label) or None
         if not s.custom_label:
             raise ValueError("--custom-label needs a name to list your build under.")
-    elif a.family and (s.model or a.family in ("hy4-flash", "nemochonk", "glimmer", "deepseek41")):         # auto-recommend build when only --family is passed
+        if a.family and not s.family:
+            s.family = a.family
+    elif a.family and (s.model or a.family in ("hy4-flash", "nemochonk", "glimmer", "deepseek41", "inkling-2-mini", "ling-3.2-air")):         # auto-recommend build when only --family is passed
         s.family = a.family
         if S.is_hy4_gguf(s) and not s.model:
-            s.model = "Q4_K_M"
+            from strata_control import hy4_flash
+            s.model = hy4_flash.detect_build(s) or (None if s.model_path else "Q4_K_M")
     if a.data_dir:
         from strata_control import folders
         found = folders.problem(a.data_dir)
@@ -395,6 +444,8 @@ def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSet
         s.vision = a.vision
     if getattr(a, "vision_mode", None) and s.vision not in ("off", "no"):
         s.vision = a.vision_mode
+    if a.vision_tokens is not None:
+        s.vision_tokens = a.vision_tokens
     if a.parallel:
         s.parallel = a.parallel
     if a.mtp:
@@ -405,6 +456,8 @@ def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSet
         s.draft_vocab = a.draft_vocab
     if getattr(a, "split_engine", None):
         s.split_engine = a.split_engine
+    if getattr(a, "tp", None):
+        s.tp = a.tp
     if getattr(a, "thinking", None):                         # Ling-3.2-Air (strata_control/ling32_family.py): the chat template's thinking switch, serve's default
         s.thinking = a.thinking
     if getattr(a, "effort", None):                           # Qwen4-35B-A3B: the thinking effort (strata_control/qwen4_family.py EFFORTS)
@@ -453,20 +506,34 @@ def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSet
         s.port = a.port
     if a.api_key:
         s.api_key = a.api_key
+        s.api_key_env = None
     if a.api_key_env:
         val = os.environ.get(a.api_key_env)
         if not val:
             raise ValueError(f"The environment variable {a.api_key_env} is empty or not set.")
         s.api_key = val
+        s.api_key_env = a.api_key_env
     if a.no_api_key:
         if a.api_key or a.api_key_env:
             notices.append(S.Notice("warn", "An API key was given as well as --no-api-key, so the key is kept.", ""))
         else:
-            s.api_key, s.no_key = None, True             # also drops a key a saved preset had
-    elif s.api_key:
+            s.api_key, s.api_key_env, s.no_key = None, None, True  # also drops a key a saved preset had
+    elif s.api_key or s.api_key_env:
         s.no_key = False
     if a.set:
-        s.extra = {**s.extra, **S.settings_from_pairs(a.set)}
+        from strata_cli.launch import params as P
+        pairs = S.settings_from_pairs(a.set)
+        known = P.known_flags()
+        for key in pairs:
+            warning = P.check_name(key, known)
+            if warning:
+                notices.append(S.Notice("warn", warning, ""))
+        s.extra = {**s.extra, **pairs}
+        s.set_keys = tuple(dict.fromkeys([*s.set_keys, *pairs]))    # the names --set supplied: the launch checks them against the engine's own flag list (an unknown name is warned and dropped, never fabricated into an engine flag)
+    # #11387: refuse --effort medium once the model family is known to be Qwen4 (Muse-Glimmer keeps medium).
+    if getattr(s, "effort", None) == "medium" and str(s.family or a.family or "").lower() in ("qwen4-35b-a3b", "qwen4"):
+        from strata_control import qwen4_family
+        raise ValueError(f"'medium' is not a thinking effort for Qwen4-35B-A3B. Choose one of: {', '.join(qwen4_family.EFFORTS)}.")
     if getattr(a, "vram_reserve_mib", None) is not None:
         s.extra.pop("--vram-reserve-mib", None)
         s.extra["--vram-reserve-mib"] = str(a.vram_reserve_mib)
@@ -552,8 +619,8 @@ def apply_defaults(s: S.LaunchSettings, catalog) -> tuple[S.LaunchSettings, list
                                     "A card with more memory takes 128K; --context sets another size."))
     elif not S.is_hy4_gguf(s) and s.drafting == "dfly":
         raise ValueError("--drafting dfly requires --family hy4-flash and --dfly-model GGUF")
-    elif not S.is_hy4_gguf(s) and (s.resident_experts or any(getattr(s, k) is not None for k in ("engine_path", "pack_path", "expert_vram", "dfly_model"))):
-        raise ValueError("--engine-path, --pack-path, --expert-vram, --dfly-model and --resident-experts are currently hy4-flash launch options.")
+    elif not S.is_hy4_gguf(s) and (s.resident_experts or any(getattr(s, k) is not None for k in ("engine_path", "pack_path", "engram_path", "expert_vram", "dfly_model"))):
+        raise ValueError("--engine-path, --pack-path, --engram, --expert-vram, --dfly-model and --resident-experts are currently hy4-flash launch options.")
     if s.family == "hy4-flash" and not s.model and not s.model_path:
         from strata_control import hy4_family, hy4_fit, hy4_gguf
         cards = comp.usable_gpus
@@ -591,7 +658,65 @@ def apply_defaults(s: S.LaunchSettings, catalog) -> tuple[S.LaunchSettings, list
         cards = comp.usable_gpus
         is_uma = bool(hw.get("mac") or any(card.get("unified_gb") or card.get("uma") for card in cards))
         s.model = dsv41_fit.recommend(comp.main_vram_gb, comp.ram_gb or 64.0, is_uma=is_uma, gpus=max(1, len(cards)))
-    if not (s.family and s.model) and not s.model_path:
+    ink_hw = hw
+    if s.family == "inkling-2-mini" and (s.gpus or s.gpu_roles):
+        if s.gpu_roles:
+            from strata_control import gpu_roles
+            role_cards = gpu_roles.rows(comp.gpus, comp.engine_vendor)
+            by_idx = {int(card.get("index")): card for card in role_cards if card.get("index") is not None}
+            named = {int(k): str(v) for k, v in s.gpu_roles.items()}
+            missing = [idx for idx in named if idx not in by_idx]
+            unusable = [idx for idx, r in named.items() if idx in by_idx and r != "off" and by_idx[idx].get("usable") is False]
+            if missing or unusable:
+                if missing and not comp.engine_vendor:
+                    have_ids = ", ".join(str(idx) for idx in sorted(by_idx)) or "none"
+                    bad_ids = ", ".join(str(i) for i in missing)
+                    notices.append(S.Notice("error", f"There is no card {bad_ids} that this build of Strata can use.",
+                                            f"Cards: {have_ids}."))
+                if unusable:
+                    bad_ids = ", ".join(str(i) for i in unusable)
+                    usable_ids = ", ".join(str(idx) for idx in sorted(by_idx) if by_idx[idx].get("usable") is not False) or "none"
+                    notices.append(S.Notice("error", f"Card {bad_ids} cannot be used by this build of Strata.",
+                                            f"Usable cards: {usable_ids}."))
+                ink_hw = None
+            else:
+                roles = gpu_roles.normalize({idx: named.get(idx, "off") for idx in by_idx}, role_cards)
+                main_cards = [by_idx[i] for i, r in roles.items() if r == "main"]
+                helper_cards = [by_idx[i] for i, r in roles.items() if r == "helper"]
+                ink_hw = {**hw, "gpus": main_cards + helper_cards}
+        else:
+            usable_by_idx = {int(card.get("index")): card for card in comp.usable_gpus if card.get("index") is not None}
+            missing = [idx for idx in s.gpus if idx not in usable_by_idx]
+            if missing:
+                have_ids = ", ".join(str(idx) for idx in usable_by_idx) or "none"
+                bad_ids = ", ".join(str(i) for i in missing)
+                notices.append(S.Notice("error", f"There is no card {bad_ids} that this build of Strata can use.",
+                                        f"Cards: {have_ids}."))
+                ink_hw = None
+            else:
+                selected = [usable_by_idx[idx] for idx in dict.fromkeys(s.gpus)]
+                ink_hw = {**hw, "gpus": selected}
+    if s.family == "inkling-2-mini" and not s.model and not s.model_path and ink_hw is not None:
+        from strata_control import inkling_fit
+        explicit_cards = bool(s.gpus or s.gpu_roles)
+        cards = list(ink_hw.get("gpus") or []) if explicit_cards else comp.usable_gpus
+        unified = bool(hw.get("mac") or any(
+            card.get("unified_gb") or card.get("uma") or card.get("unified") or card.get("unified_memory")
+            for card in cards
+        ))
+        vram = None if unified else (float(cards[0].get("vram_gb") or 0.0) if cards else (0.0 if explicit_cards else comp.main_vram_gb))
+        extra_vram = 0.0 if unified else sum(float(card.get("vram_gb") or 0.0) for card in cards[1:])
+        arch = str(cards[0].get("arch") or "") if cards else None
+        igpu = bool(cards and (cards[0].get("igpu") or cards[0].get("integrated")))
+        s.model = inkling_fit.recommend(
+            vram, comp.ram_gb or 0, unified, s.context,
+            vision=s.vision not in ("off", "no"),
+            igpu=igpu, arch=arch or None, extra_vram_gib=extra_vram,
+        )["build"]
+    if s.family == "ling-3.2-air" and not s.model and not s.model_path:
+        from strata_control import ling32_family
+        s.model = ling32_family.BUILD
+    if not (s.family and s.model) and not s.model_path and not (s.family == "inkling-2-mini" and ink_hw is None):
         rec = catalog.recommendation(hw)
         if rec.get("model"):
             s.family, s.model = rec["family"], rec["model"]
@@ -612,13 +737,15 @@ def apply_defaults(s: S.LaunchSettings, catalog) -> tuple[S.LaunchSettings, list
         notices.append(S.Notice("warn", broken, ""))
     if s.family and s.model:
         if s.family == "inkling-2-mini" and s.model:
+            ctx_hw = ink_hw if ink_hw is not None else hw
+            explicit_ctx = bool((s.gpus or s.gpu_roles) and ink_hw is not None)
             if s.context is None:       # 128K, or the largest size that fits with one plain line saying so (owner, 2026-12-02)
-                dc = catalog.inkling_context(str(s.model), hw)
+                dc = catalog.inkling_context(str(s.model), ctx_hw, explicit_gpus=explicit_ctx)
                 s.context = dc["context"]
                 if dc["note"]:
                     notices.append(S.Notice("warn", dc["note"], ""))
             else:                       # a context named or saved (a preset) is never changed; refused only when it cannot load (nothing that ran in 0.2.24 is refused), else said
-                chk = catalog.inkling_context(str(s.model), hw, int(s.context))
+                chk = catalog.inkling_context(str(s.model), ctx_hw, int(s.context), explicit_gpus=explicit_ctx)
                 if chk["message"]:
                     notices.append(S.Notice("error" if chk["refuse"] else "warn", chk["message"], ""))
         elif s.context is None:
@@ -648,6 +775,8 @@ def apply_defaults(s: S.LaunchSettings, catalog) -> tuple[S.LaunchSettings, list
             if s.family != "hy4-flash" and s.vision not in (None, "off") and not r.images:
                 notices.append(S.Notice("warn", f"{r.title} cannot read pictures yet, so pictures are off.", ""))
                 s.vision = "off"
+            if s.vision is None and s.model and catalog.app_pictures_off(s.family, s.model, s.custom_id) is True:
+                s.vision = "off"                             # #11697: nobody chose here, and the app's Read pictures box is off
             if s.vision is None:                             # nobody chose: on when the model and the engine can, silently off otherwise
                 s.vision = ("on" if r.images else "off") if s.family in ("hy4-flash", "ling-3.2-air", "nemochonk", "glimmer", S.QWEN4_FAMILY) else catalog.picture_default(r.images)
                 if s.vision == "off" and r.images and s.family not in ("hy4-flash", "ling-3.2-air", "nemochonk", "glimmer", S.QWEN4_FAMILY) and catalog.reader_state() == "missing":
@@ -668,7 +797,7 @@ def apply_defaults(s: S.LaunchSettings, catalog) -> tuple[S.LaunchSettings, list
     notices += S.check_cpu_isa()
     notices += S.check_access(s)
     vram = comp.main_vram_gb or None
-    notices += S.check_parallel(s, vram_gb=vram, ram_gb=comp.ram_gb, vendor=comp.engine_vendor)
+    notices += S.check_parallel(s, vram_gb=vram, ram_gb=comp.ram_gb, vendor=comp.engine_vendor, cards=comp.usable_gpus)
     notices += S.check_nemochonk(s, vram_gb=vram, ram_gb=comp.ram_gb, unified=S._cards_unified(comp.gpus, comp.engine_vendor), vendor=comp.engine_vendor, cards=comp.gpus)
     notices += S.check_glimmer(s, vram_gb=vram, ram_gb=comp.ram_gb, unified=bool(comp.usable_gpus and (comp.usable_gpus[0].get("unified_gb") or comp.usable_gpus[0].get("uma"))), vendor=comp.engine_vendor, cards=comp.gpus)
     notices += S.check_ling32(s, vram_gb=vram, ram_gb=comp.ram_gb, disk_free_gb=_disk_free(catalog), vendor=comp.engine_vendor, cards=comp.gpus)
@@ -704,16 +833,37 @@ def roles_line(s: S.LaunchSettings, catalog) -> str | None:
         return None
 
 
+def _installed_hip_archs() -> tuple[str, ...] | None:
+    """Architectures compiled into the installed Qwen4 or general HIP engine package, or None if unavailable."""
+    try:
+        from strata_control import engine_component as ec, qwen4_family, shape_engine
+        for finder in (lambda: shape_engine.find(qwen4_family.SHAPE, backend="hip", full=False),
+                       lambda: ec.resolve(backend="hip", full=False)):
+            try:
+                found = finder()
+                if found and getattr(found, "hip_archs", None):
+                    return tuple(found.hip_archs)
+            except Exception:                                # noqa: BLE001
+                continue
+    except Exception:                                        # noqa: BLE001
+        pass
+    return None
+
+
 def split_across_card_families(s: S.LaunchSettings, comp) -> "S.Notice | None":
     """An error notice when the cards named for this launch (--gpu with two or more cards, or two or more roles that are on) are AMD cards of different engine families: no single engine
-    package has code for both, so the launch is refused before anything is saved, with the best single card offered. None when it is fine (or the cards are not AMD / not known)."""
+    package has code for both, so the launch is refused before anything is saved, with the best single card offered. None when it is fine (or the cards are not AMD / not known, or the
+    Windows / installed multi-arch HIP package covers all chosen cards, #8244)."""
     if str(comp.engine_vendor or "").lower() != "amd":
         return None
     named = {int(i) for i in (s.gpus or [])} | {int(k) for k, v in (s.gpu_roles or {}).items() if v != "off"}
     if len(named) < 2:
         return None
     from strata_control import qwen4_fit
-    words = qwen4_fit.split_refusal_words([c for c in comp.usable_gpus if int(c.get("index", -1)) in named])
+    is_win = str(getattr(comp, "os", "") or "").lower().startswith("win")
+    built_archs = None if is_win else _installed_hip_archs()
+    words = qwen4_fit.split_refusal_words([c for c in comp.usable_gpus if int(c.get("index", -1)) in named],
+                                          built_archs=built_archs, windows=is_win)
     return S.Notice("error", words[0], words[1]) if words else None
 
 
@@ -1088,11 +1238,12 @@ def run_launch(a: argparse.Namespace) -> int:
             else:
                 for i in items:
                     sm = store.summary(i)
+                    fam = str(sm.get("family") or i.family or "")
                     is_hy4 = i.family == "hy4-flash"
                     is_native = i.family in ("hy4-flash", "inkling-2-mini")
                     req = "1 request" if is_hy4 else ((str(i.parallel) + ' request' + ('s' if i.parallel != 1 else '')) if i.parallel else 'fit to card')
                     tuned = "built-in" if is_native else (('tuned ' + (i.tuned_at or '')) if i.is_tuned else 'not tuned')
-                    _say(f"{i.name:<28} {sm['model']:<14} {S.context_label(i.context):<6} "
+                    _say(f"{i.name:<28} {fam:<18} {sm['model']:<14} {S.context_label(i.context):<6} "
                          f"{req:<14} "
                          f"{tuned:<16} {i.last_used or ''}")
             return 0
@@ -1171,7 +1322,7 @@ def run_launch(a: argparse.Namespace) -> int:
             notices.append(S.Notice("warn", backend_note, ""))
         if not machine:
             _interrupted_move_notice()
-        have_choices = bool(a.preset or a.family or a.model or a.model_path or a.context or a.vision or getattr(a, "vision_mode", None) or a.parallel or a.access or a.tune or a.drafting or a.draft_vocab or
+        have_choices = bool(a.preset or a.family or a.model or a.model_path or a.context or a.vision or getattr(a, "vision_mode", None) or a.vision_tokens or a.parallel or a.access or a.tune or a.drafting or a.draft_vocab or
                             getattr(a, "split_engine", None))
         interactive = sys.stdin.isatty() and sys.stdout.isatty() and not a.no_tui and not machine and not a.plan
         plain_questions = False
@@ -1207,6 +1358,10 @@ def run_launch(a: argparse.Namespace) -> int:
         except LaunchError as e:
             return fail(f"{e.text}" + (f" {e.next}" if e.next else ""), e.code)
         s, notes = apply_defaults(s, catalog)
+        # #11387: also refuse --effort medium when default_settings resolved the family to Qwen4.
+        if getattr(s, "effort", None) == "medium" and str(s.family or "").lower() in ("qwen4-35b-a3b", "qwen4"):
+            from strata_control import qwen4_family
+            return fail(f"'medium' is not a thinking effort for Qwen4-35B-A3B. Choose one of: {', '.join(qwen4_family.EFFORTS)}.", 2)
         notes = [*notices, *notes]                           # what the flags themselves said (a --pool-cores list that could not be read, a key beside --no-api-key)
         held = [n for n in notes if n.after_write]           # "A new API key was made": said when the run config holding it has been written, never in the plan or before a refusal
         notes = [n for n in notes if not n.after_write]
@@ -1386,15 +1541,25 @@ def _connect_write(harness, out, a, machine: bool):
             return results, 1, f"Could not write {path}: {exc.strerror or exc}."
     return results, 0, ("Dry run: nothing was written." if dry_run else None)
 
-def _connect_vision(url: str, model: str) -> bool:
+def _connect_health(url: str) -> dict | None:
     from strata_cli.client import ClientError, Endpoint
     from strata_cli.launch.harness import server_root
 
     try:
         health = Endpoint(server_root(url), timeout=1.0).get("/health")
     except (ClientError, ValueError):
-        return False
-    return health.get("service") == "strata" and health.get("model") == model and health.get("images") is True
+        return None
+    if not isinstance(health, dict) or health.get("service") != "strata":
+        return None
+    return health
+
+
+def _url_matches_info(url: str, info: dict) -> bool:
+    from strata_cli.launch.harness import server_root
+
+    want = server_root(url).lower()
+    candidates = info.get("urls") or ([info["url"]] if info.get("url") else [])
+    return any(server_root(str(u)).lower() == want for u in candidates if u)
 
 
 def run_connect(a: argparse.Namespace) -> int:
@@ -1420,11 +1585,25 @@ def run_connect(a: argparse.Namespace) -> int:
         print(f"strata: {msg}", file=sys.stderr)
         return 2
     info = launch_info(a.preset) or {}
+    if a.url and not a.preset and info and not _url_matches_info(a.url, info):
+        info = {}
     url = a.url or info.get("url") or f"http://127.0.0.1:{S.DEFAULT_PORT}"
     key = a.key or (os.environ.get(a.key_env) if a.key_env else None) or info.get("key") or ""
-    model = a.model or info.get("model") or "strata"
-    context = a.context or info.get("context") or 32768
-    tgt = harness.target(url, key, model, context, vision=h.id == "opencode" and _connect_vision(url, model))
+    model = a.model or info.get("model")
+    context = a.context or info.get("context")
+    health = _connect_health(url) if (h.id == "opencode" or not model or not context) else None
+    raw_model = (health or {}).get("model")
+    health_model = raw_model.strip() if isinstance(raw_model, str) and raw_model.strip() else None
+    if not model and health_model:
+        model = health_model
+    model = model or "strata"
+    raw_ctx = (health or {}).get("max_context")
+    health_ctx = raw_ctx if isinstance(raw_ctx, int) and not isinstance(raw_ctx, bool) and raw_ctx > 0 else None
+    if not context and health_ctx and (not health_model or health_model == model):
+        context = health_ctx
+    context = context or 32768
+    vision = h.id == "opencode" and bool(health and health_model == model and health.get("images") is True)
+    tgt = harness.target(url, key, model, context, vision=vision)
     out = harness.render(h, tgt)
     shown_key = key if a.show_key else None
     if machine:
@@ -1466,7 +1645,7 @@ def run_connect(a: argparse.Namespace) -> int:
         print(json.dumps(payload))
         return 0
     _say(f"{h.title}  ({h.speaks}; {h.status})")
-    if not info.get("running") and not a.url:
+    if not info.get("running") and not a.url and health is None:
         _say("[!] No running Strata server was found, so this uses the default address. Start one with: strata launch")
     for f in out["files"]:
         _say("")

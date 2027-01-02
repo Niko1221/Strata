@@ -477,10 +477,14 @@ bool Window::df2_bind(const std::string& vocab_file, std::string& err) {
     if ((d.nd + DF2_TOPB - 1) / DF2_TOPB > 4096) { err = "dflash2: the head has too many rows for the top-k"; return false; }
     // ---- the mask token's embedding (constant)
     {
+        d.mask_emb.resize(N);
+#if defined(STRATA_Q4_LITE)
+        dequant_embd_row(d.mask_token, d.mask_emb.data());
+#else
         const gguf::Tensor& te = T("token_embd.weight");
         const size_t rb = ref::row_bytes(te.type, N);
-        d.mask_emb.resize(N);
         ref::dequant(te.type, (const uint8_t*) W_.ptr + te.offset + (size_t) d.mask_token * rb, d.mask_emb.data(), N);
+#endif
     }
     // ---- buffers
     const size_t q_dim = (size_t) d.NH * 128;
@@ -812,6 +816,10 @@ bool Window::df2_context(const mtl::Buffer& taps, size_t taps_off, int64_t n, in
         static const bool st2 = std::getenv("STRATA_DF2_STATS") != nullptr;
         if (st2 && nb > 16) std::fprintf(stderr, "strata metal: DFlash2 context graph of %d rows: %zu dispatches, built in %.1f ms, run %.1f ms\n", nb, ds.size(), tg0 - tc0, now_ms() - tg0);
     }
+#if defined(STRATA_Q4_LITE)
+    if (n > 0 && pos0 > d.ring_hi && (d.ring_hi <= d.floor || pos0 - d.ring_hi > 256))
+        d.floor = std::max<int64_t>(d.floor, pos0);   // #11001: tail-only prompt prefill skipped earlier rows: do not admit unwritten prefix slots on a later rewind
+#endif
     d.ring_hi = std::max<int64_t>(d.ring_hi, pos0 + n);
     if (!d.dump_path.empty()) df2_dump_rows(taps, taps_off, n, pos0);
     return true;
@@ -870,10 +878,14 @@ bool Window::df2_draft(int n_new, int64_t pos0, int32_t anchor, int32_t* drafts,
     df2_rope_rows(bp, 8, d.theta, d.rtb.as<float>());
     float* h = d.h.as<float>();
     {
+#if defined(STRATA_Q4_LITE)
+        dequant_embd_row(anchor, h);
+#else
         const gguf::Tensor& te = T("token_embd.weight");
         const size_t rb = ref::row_bytes(te.type, N);
         if (const float* img = nullptr) (void) img;
         ref::dequant(te.type, (const uint8_t*) W_.ptr + te.offset + (size_t) anchor * rb, h, N);
+#endif
         for (int i = 1; i < DF2_ROWS; ++i) std::memcpy(h + (size_t) i * N, d.mask_emb.data(), (size_t) N * 4);
     }
     if (!d.dump_path.empty()) {
@@ -933,10 +945,15 @@ bool Window::df2_draft_block_overlap(int64_t s_start, const int32_t* prefix_toks
     df2_rope_rows(bp, 8, d.theta, d.rtb.as<float>());
     float* h = d.h.as<float>();
     {
+#if defined(STRATA_Q4_LITE)
+        for (int i = 0; i < n_prefix; ++i)
+            dequant_embd_row(prefix_toks[i], h + (size_t) i * N);
+#else
         const gguf::Tensor& te = T("token_embd.weight");
         const size_t rb = ref::row_bytes(te.type, N);
         for (int i = 0; i < n_prefix; ++i)
             ref::dequant(te.type, (const uint8_t*) W_.ptr + te.offset + (size_t) prefix_toks[i] * rb, h + (size_t) i * N, N);
+#endif
         for (int i = n_prefix; i < DF2_ROWS; ++i)
             std::memcpy(h + (size_t) i * N, d.mask_emb.data(), (size_t) N * 4);
     }
@@ -1042,7 +1059,16 @@ void Window::df2_set_cap(int n) {
     for (int i = 0; i <= DF2_ROWS; ++i) { df2_->built[i] = false; df2_->list[i].clear(); }
     for (int i = 0; i < 5; ++i) { df2_->built_blk[i] = false; df2_->list_blk[i].clear(); }
 }
+#if defined(STRATA_Q4_LITE)
+void Window::df2_set_floor(int64_t pos, int64_t hi) {
+    if (!df2_) return;
+    df2_->floor = pos;
+    if (hi >= 0) df2_->ring_hi = std::max<int64_t>(hi, pos);
+    else if (df2_->ring_hi < pos) df2_->ring_hi = pos;
+}
+#else
 void Window::df2_set_floor(int64_t pos) { if (df2_) { df2_->floor = pos; if (df2_->ring_hi < pos) df2_->ring_hi = pos; } }
+#endif
 int64_t Window::df2_floor() const { return df2_ ? df2_->floor : 0; }
 
 // A restored or edited conversation: the drafter's current lineage (token history cur_hist, rows up to cur_hi) is stashed with its row log, and a
@@ -1313,14 +1339,51 @@ void Dflash2Drafter::set_max_drafts(int n) {
     if (strata::metal_engine::Window* w = strata::metal_engine::g_window) w->df2_set_cap(n);
 }
 
+int64_t Dflash2Drafter::prefix_lcp_with_images(const int32_t* hist, size_t hist_n,
+                                               const ImageKey* hist_imgs, size_t hist_n_imgs,
+                                               const int32_t* ids, int64_t resume,
+                                               const ImageKey* req_imgs, size_t req_n_imgs) noexcept {
+    int64_t l = 0;
+    const int64_t lim = std::min<int64_t>((int64_t) hist_n, std::max<int64_t>(0, resume));
+    while (l < lim && hist[(size_t) l] == ids[l]) ++l;
+    if (l <= 0) return 0;
+    size_t ia = 0, ib = 0;
+    while (ia < hist_n_imgs || ib < req_n_imgs) {
+        const bool ha = ia < hist_n_imgs && hist_imgs[ia].pos < l;
+        const bool hb = ib < req_n_imgs && req_imgs[ib].pos < l;
+        if (!ha && !hb) break;
+        if (ha && hb && hist_imgs[ia].pos == req_imgs[ib].pos) {
+            if (hist_imgs[ia].hash != req_imgs[ib].hash) return std::max<int64_t>(0, hist_imgs[ia].pos);
+            ++ia;
+            ++ib;
+        } else {
+            const int64_t diff_pos = ha && hb ? std::min(hist_imgs[ia].pos, req_imgs[ib].pos)
+                                              : (ha ? hist_imgs[ia].pos : req_imgs[ib].pos);
+            return std::max<int64_t>(0, diff_pos);
+        }
+    }
+    return l;
+}
+
 // Serve: the same bookkeeping as the CUDA drafter (src/core/dflash2.cpp).  The ring has no slot tags here: a lineage change moves a floor instead,
 // the first position written after the restart (attention never looks below it).
-bool Dflash2Drafter::begin_request(const int32_t* ids, int64_t n, int64_t resume, bool* cold) {
+bool Dflash2Drafter::begin_request(const int32_t* ids, int64_t n, int64_t resume, bool* cold,
+                                   const ImageKey* imgs, size_t n_imgs) {
     resume = std::max<int64_t>(0, std::min(resume, n));
-    int64_t lcp = 0;
-    const int64_t lim = std::min<int64_t>((int64_t) cur_.hist.size(), resume);
-    while (lcp < lim && cur_.hist[(size_t) lcp] == ids[lcp]) ++lcp;
+    std::vector<ImageKey> req_imgs;
+    if (imgs != nullptr && n_imgs > 0) {
+        req_imgs.reserve(n_imgs);
+        for (size_t i = 0; i < n_imgs; ++i)
+            if (imgs[i].pos >= 0 && imgs[i].pos < n) req_imgs.push_back(imgs[i]);
+        std::sort(req_imgs.begin(), req_imgs.end(), [](const ImageKey& a, const ImageKey& b) { return a.pos < b.pos; });
+    }
+    const int64_t lcp = prefix_lcp_with_images(cur_.hist.data(), cur_.hist.size(), cur_.imgs.data(), cur_.imgs.size(),
+                                               ids, resume, req_imgs.data(), req_imgs.size());
+#if defined(STRATA_Q4_LITE)
+    const bool stale = lcp < resume;
+#else
     const bool stale = ring_hi_ > lcp && lcp < resume;
+#endif
     bool rebuilt = false;
     if (stale) {
         // another conversation's state was restored under this one: its lineage is stashed with its row log, and the stashed lineage that matches the
@@ -1331,13 +1394,30 @@ bool Dflash2Drafter::begin_request(const int32_t* ids, int64_t n, int64_t resume
         ++epoch_;
         ring_hi_ = rebuilt ? resume : 0;
     }
-    if (rebuilt) { if (cold) *cold = false; cur_.hist.assign(ids, ids + n); return true; }   // (the whole prompt: its rows reach the ring through the tap callback, which carries no tokens)
-    if (strata::metal_engine::Window* w = strata::metal_engine::g_window)
+    if (rebuilt) { if (cold) *cold = false; cur_.hist.assign(ids, ids + n); cur_.imgs = std::move(req_imgs); return true; }   // (the whole prompt: its rows reach the ring through the tap callback, which carries no tokens)
+    if (strata::metal_engine::Window* w = strata::metal_engine::g_window) {
+#if defined(STRATA_Q4_LITE)
+        if (stale) {
+            w->df2_set_floor(resume, resume);
+        } else {
+            // #11001: the ring has DF2_RING slots indexed by pos % DF2_RING with no slot tags: on a same-lineage
+            // rewind (ring_hi_ > resume), rows below ring_hi_ - DF2_RING are no longer in the ring and must be excluded.
+            int64_t floor = std::min<int64_t>(w->df2_floor(), resume);
+            if (ring_hi_ > resume) {
+                floor = std::min<int64_t>(resume, std::max<int64_t>(floor, ring_hi_ - strata::metal_engine::DF2_RING));
+                ring_hi_ = resume;
+            }
+            w->df2_set_floor(floor, ring_hi_);
+        }
+#else
         // The ring's valid rows are [floor, ring_hi): a restarted lineage (stale) has no rows below `resume`; a request that goes on from the
         // same history keeps the floor of its conversation (it is lowered when the request restarts earlier, never left high for a shorter prompt)
         w->df2_set_floor(stale ? resume : std::min<int64_t>(w->df2_floor(), resume));
+#endif
+    }
     if (cold) *cold = stale;
     cur_.hist.assign(ids, ids + n);
+    cur_.imgs = std::move(req_imgs);
     return true;
 }
 

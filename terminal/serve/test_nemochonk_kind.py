@@ -155,6 +155,12 @@ class KindTest(unittest.TestCase):
         self.assertNotIn("predict", StrataEngine.sampling_keys({"strata_predict": [5, "x"]}, nemochonk=True))
         self.assertNotIn("predict", StrataEngine.sampling_keys({"strata_predict": [5]}, ling32=True))
 
+    def test_strata_prefix_reaches_the_engine_as_pin(self):
+        from serve.server import StrataEngine
+        self.assertIn(" pin=25855", StrataEngine.sampling_keys({"strata_prefix": {"tokens": 25855}}, nemochonk=True))
+        for unresolved in ({}, {"tokens": 0}, {"tokens": True}, None):
+            self.assertNotIn("pin=", StrataEngine.sampling_keys({"strata_prefix": unresolved}, nemochonk=True))
+
     def test_sampled_nemochonk_gets_fresh_random_seed_when_omitted(self):
         from serve.server import StrataEngine
         # Greedy requests (temperature omitted or 0) stay untouched (no random seed added).
@@ -295,7 +301,7 @@ class DraftingDefaultNote(unittest.TestCase):
         self.assertEqual(got[got.index("--vram-gib") + 1], "31.05")                       # 31.4 - 0.35 Fast Partial-MTP (no pictures)
         vis = {**dm, "nemochonk_vision": "C:/m/V.strata", "nemochonk_vision_device": "gpu"}
         got, _ = self.args({"args": list(self.PACK_ARGS), **vis}, self.RTX5090, 31.4)
-        self.assertEqual(got[got.index("--vram-gib") + 1], "29.15")                       # 31.4 - 0.35 - 1.9 for GPU picture reader
+        self.assertEqual(got[got.index("--vram-gib") + 1], "31.05")                       # 31.4 - 0.35 Fast Partial-MTP (0.00 GiB idle elastic Vision)
         cpu = {**vis, "nemochonk_vision_device": "cpu"}
         got, _ = self.args({"args": list(self.PACK_ARGS), **cpu}, self.RTX5090, 31.4)
         self.assertEqual(got[got.index("--vram-gib") + 1], "31.05")
@@ -308,7 +314,7 @@ class DraftingDefaultNote(unittest.TestCase):
         self.assertNotIn("--vram-gib", plain)                                              # no drafter, no pictures: ALL the card
         pics = {"nemochonk_vision": "C:/m/V.strata", "nemochonk_vision_device": "gpu"}
         plainpic, _ = self.args({"args": list(self.PACK_ARGS), **pics}, self.RTX5090, 31.4)
-        self.assertEqual(plainpic[plainpic.index("--vram-gib") + 1], "29.5")               # no drafter, pictures on the card, 40 % resident: the picture room
+        self.assertNotIn("--vram-gib", plainpic)                                           # no drafter, dynamic elastic GPU pictures: 0.00 GiB idle holdback
         cpupic, _ = self.args({"args": list(self.PACK_ARGS), **pics, "nemochonk_vision_device": "cpu"}, self.RTX5090, 31.4)
         self.assertNotIn("--vram-gib", cpupic)
         mine, _ = self.args({"args": list(self.PACK_ARGS), **dm, "user_args": ["--vram-gib", "20"]}, self.RTX5090, 31.4)
@@ -336,11 +342,66 @@ class DraftingDefaultNote(unittest.TestCase):
         got_ua, _ = self.args(ua_cfg, self.RTX5090, 31.4)
         self.assertEqual(got_ua[got_ua.index("--vision") + 1], "C:/m/V.strata")
         self.assertEqual(got_ua[got_ua.index("--vision-mode") + 1], "gpu")
-        # Metal strips --vision / --vision-mode without crashing
-        metal_cfg = {"args": [*self.PACK_ARGS, "--vision", "C:/m/V.strata", "--vision-mode", "gpu"], "backend": "metal", "nemochonk_vision": "C:/m/V.strata"}
+        # Metal forwards --vision from nemochonk_vision (#12287) and forwards kv_resident & kv_grow to nc_engine.mm
+        metal_cfg = {"args": [*self.PACK_ARGS, "--vision", "C:/m/V.strata", "--vision-mode", "gpu"], "backend": "metal", "nemochonk_vision": "C:/m/V.strata",
+                     "kv_resident": 0, "kv_grow": False}
         got_m = K.engine_args(metal_cfg, announce=False)
-        self.assertNotIn("--vision", got_m)
+        self.assertEqual(got_m[got_m.index("--vision") + 1], "C:/m/V.strata")
         self.assertNotIn("--vision-mode", got_m)
+        for dev in ("gpu", "cpu"):
+            got_md = K.engine_args({**metal_cfg, "nemochonk_vision_device": dev}, announce=False)
+            self.assertEqual(got_md[got_md.index("--vision-mode") + 1], dev)
+        # user_args --vision path override does not skip nemochonk_vision_device; explicit user_args --vision-mode still wins
+        for extra in ({"backend": "metal"}, {}):
+            got_path_ua, _ = self.args({"args": [*self.PACK_ARGS, "--vision", "C:/m/V.strata", "--vision-mode", "gpu"],
+                                        "nemochonk_vision_device": "cpu", "user_args": ["--vision", "C:/m/manual.strata"], **extra},
+                                       self.RTX5090, 31.4)
+            self.assertEqual(got_path_ua[got_path_ua.index("--vision") + 1], "C:/m/manual.strata")
+            self.assertEqual(got_path_ua[got_path_ua.index("--vision-mode") + 1], "cpu")
+            got_path_auto, _ = self.args({"args": [*self.PACK_ARGS, "--vision", "C:/m/V.strata", "--vision-mode", "gpu"],
+                                          "user_args": ["--vision", "C:/m/manual.strata"], **extra},
+                                         self.RTX5090, 31.4)
+            self.assertEqual(got_path_auto[got_path_auto.index("--vision") + 1], "C:/m/manual.strata")
+            self.assertNotIn("--vision-mode", got_path_auto)
+            got_both_ua, _ = self.args({"args": [*self.PACK_ARGS, "--vision", "C:/m/V.strata"],
+                                        "nemochonk_vision_device": "cpu",
+                                        "user_args": ["--vision", "C:/m/manual.strata", "--vision-mode", "gpu"], **extra},
+                                       self.RTX5090, 31.4)
+            self.assertEqual(got_both_ua[got_both_ua.index("--vision") + 1], "C:/m/manual.strata")
+            self.assertEqual(got_both_ua[got_both_ua.index("--vision-mode") + 1], "gpu")
+        self.assertEqual(got_m[got_m.index("--kv-resident") + 1], "0")
+        self.assertIn("--no-kv-grow", got_m)
+        # Metal with no nemochonk_vision strips any stale --vision / --vision-mode cleanly
+        got_m_off = K.engine_args({"args": [*self.PACK_ARGS, "--vision", "C:/m/V.strata", "--vision-mode", "gpu"], "backend": "metal"}, announce=False)
+        self.assertNotIn("--vision", got_m_off)
+        self.assertNotIn("--vision-mode", got_m_off)
+        got_m2 = K.engine_args({"args": list(self.PACK_ARGS), "backend": "metal", "kv_resident": 16384, "kv_grow": True}, announce=False)
+        self.assertEqual(got_m2[got_m2.index("--kv-resident") + 1], "16384")
+        self.assertIn("--kv-grow", got_m2)
+
+    def test_nemochonk_template_preserve_reasoning_cap_uses_self_template(self):
+        """#105 P2-1: frontend.py:298 must call self.template.render (not self.tpl.render) so caps detects preserve_thinking."""
+        import tempfile
+        from pathlib import Path
+        from serve import frontend
+        tpl_src = (
+            "[MODEL_SETTINGS]{{ reasoning_effort | default('high') }}[/MODEL_SETTINGS]"
+            "{% if tools %}[AVAILABLE_TOOLS]{{ tools }}[/AVAILABLE_TOOLS]{% endif %}"
+            "{% for m in messages %}"
+            "{% if m.role == 'assistant' %}"
+            "{% if m.reasoning_content and (preserve_thinking is not defined or preserve_thinking) %}[THINK]{{ m.reasoning_content }}[/THINK]{% endif %}"
+            "{% if m.tool_calls %}{% for tc in m.tool_calls %}[TOOL_CALLS]{{ tc.function.name }}[ARGS]{{ tc.function.arguments | tojson }}{% endfor %}{% endif %}"
+            "{{ m.content }}"
+            "{% elif m.role == 'tool' %}[TOOL_RESULTS]{{ m.content }}[/TOOL_RESULTS]"
+            "{% else %}[INST]{{ m.content }}[/INST]{% endif %}"
+            "{% endfor %}"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "nemo.jinja"
+            p.write_text(tpl_src, encoding="utf-8")
+            ct = frontend.ChatTemplate(p)
+            self.assertTrue(ct._is_nemochonk)
+            self.assertTrue(ct.caps["supports_preserve_reasoning"])
 
     def test_layer_split_of_is_always_false_for_nemochonk(self):
         from serve.server_parts.engines import layer_split_of
@@ -454,6 +515,51 @@ class DraftingDefaultNote(unittest.TestCase):
                     mock.patch("builtins.print"):
                 got2 = K.engine_args({"args": list(self.PACK_ARGS), "backend": "hip", "nemochonk_dmtp5": "/m/D.strata"}, announce=False)
                 self.assertNotIn("--dmtp5", got2)
+
+    def test_tool_choice_none_omits_tools_from_prompt_on_nemochonk(self):
+        """#12326: NemoChonk has no logit_bias ban for [TOOL_CALLS], so tool_choice='none' omits tools from the prompt."""
+        import json as _json
+        import urllib.request
+        from serve import server as S
+        from serve.test_logit_bias import RecordingBiasEngine, SpecialTokTokenizer
+
+        tok = SpecialTokTokenizer({"[TOOL_CALLS]": 5})
+        eng = RecordingBiasEngine(tok)
+        eng.nemochonk_engine = True
+        svc = S.Service(eng, tok, S.ChatTemplate(Path(__file__).parent / "chat_template.jinja"))
+        seen_tools: list = []
+        orig_prepare = svc.prepare
+
+        def spy_prepare(messages, tools, *a, **kw):
+            seen_tools.append(tools)
+            return orig_prepare(messages, tools, *a, **kw)
+
+        svc.prepare = spy_prepare
+        httpd = S.serve(svc, port=0)
+        base = f"http://127.0.0.1:{httpd.server_address[1]}"
+        tool = [{"type": "function", "function": {"name": "wetter", "description": "weather",
+                                                  "parameters": {"type": "object", "properties": {"stadt": {"type": "string"}}}}}]
+        try:
+            for path, body in (
+                ("/v1/chat/completions", {"model": "m", "max_tokens": 8, "tool_choice": "none",
+                                          "messages": [{"role": "user", "content": "hi"}], "tools": tool}),
+                ("/v1/messages", {"model": "m", "max_tokens": 8, "tool_choice": {"type": "none"},
+                                  "messages": [{"role": "user", "content": "hi"}],
+                                  "tools": [{"name": "wetter", "description": "weather",
+                                             "input_schema": {"type": "object", "properties": {"stadt": {"type": "string"}}}}]}),
+                ("/v1/responses", {"model": "m", "input": "hi", "max_output_tokens": 8, "tool_choice": "none",
+                                   "tools": [{"type": "function", "name": "wetter",
+                                              "parameters": {"type": "object", "properties": {"stadt": {"type": "string"}}}}]}),
+            ):
+                seen_tools.clear()
+                req = urllib.request.Request(base + path, data=_json.dumps(body).encode(),
+                                             headers={"Content-Type": "application/json"})
+                with urllib.request.urlopen(req, timeout=30) as r:
+                    self.assertEqual(r.status, 200)
+                self.assertEqual(seen_tools, [None], f"{path} must omit tools from prompt when tool_choice=none on NemoChonk")
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
 
 
 if __name__ == "__main__":

@@ -1,16 +1,5 @@
-/**
- * The engine comes with the model.
- *
- * A model install job (packaged app) also makes sure this PC has a usable engine: if none is installed, or the signed feed offers
- * a newer compatible one, the job runs Control's component updater for the engine (same feed, signature and hash checks, staged
- * test start) next to the model files. It reports through the job's own progress fields, so the UI shows one combined total.
- *
- * It never throws: a failed engine download leaves the model files alone and becomes `engine.state === 'failed'` with a retry
- * message. Loading, starting and serving never download (STRATA_NO_ACQUIRE stays on for them); this runs only inside the install
- * job the user started. Contract: see phaseA-tests/notes-split-s6.md ("Job contract").
- */
-
-import { plainUpdateError, PHASE_TEXT } from './update-messages.mjs';
+/** First engine only. Model jobs never replace an installed engine, even when it follows recommendations. */
+import { plainUpdateError, formatUpdatePhase, resolveUpdatePercent, PHASE_TEXT } from './update-messages.mjs';
 
 const GB = 1e9;
 const round = (value, digits = 2) => Math.round(value * 10 ** digits) / 10 ** digits;
@@ -26,55 +15,51 @@ export function createEngineStep({ control, signal = null, onChange = () => {} }
     if (!control || typeof control.update !== 'function') { set({ state: 'skipped', message: 'This build has no component updater.' }); return { ...part }; }
     try {
       set({ state: 'checking', message: 'Checking the engine for this PC…' });
-      let usable = false;
-      try { usable = !!(await control.engine()).usable; } catch { /* treated as not usable */ }
-      let report = null;
-      try {
-        report = await control.updateCheck({ wantEngine: true });   // this step runs for a Qwen model: the Strata engine is wanted even on an Inkling-only PC (rc1 fix #8)
-      } catch (error) {
-        if (usable) {   // the check failed (feed down, signature, rejected package): said so, never "installed". The engine on disk stays in use; the model is ready.
-          const plain = plainUpdateError(error, 'engine');
-          note = `Your model is ready. Strata could not check for a newer engine, so the engine you have stays in use. ${plain.next}`;
-          set({ state: 'failed', error: plain.headline, details: plain.details, retry: RETRY, message: note });
-          return { ...part };
-        }
-        throw error;
-      }
-      const engine = report.engine ?? {};
-      /* #6830: an engine the person chose or went back to (`strata components rollback`, Settings > Engine, `components use`) is pinned. A model's install or a change
-         of its settings never switches it: the job used to run the updater for the newer engine still on disk, which dropped the pin and the skipped list and put the
-         broken release back. The newer one stays offered in Settings > Engine and by `strata update`. */
-      if (engine.status === 'available' && (engine.person_chose === true || (usable && engine.pinned))) {   // person_chose: Control's own word for it (5907fe7ff); pinned alone covers a pin whose newer engine is not on disk
-        const here = engine.installed?.version ?? null, offered = engine.offered?.version ?? null;
-        set({ state: 'current', version: here, percent: 100, message: `The engine you chose${here ? ` (${here})` : ''} stays in use.${offered ? ` A newer one (${offered}) is offered: Settings > Engine switches to it.` : ''}` });
+      const local = await control.engine();
+      if (local.usable) {
+        set({ state: 'current', version: local.engine?.version ?? null, percent: 100, message: 'Your installed engine stays in use.' });
         return { ...part };
       }
-      const wanted = engine.status === 'install' || engine.status === 'available';
+      if (local.pinned) throw new Error('Review your kept engine in Models > Engines.');
+      const report = await control.updateCheck({ wantEngine: true });
+      const engine = report.engine ?? {};
+      if (engine.person_chose || engine.pinned || engine.installed || engine.status === 'available') {
+        throw new Error('Review your installed engine in Models > Engines.');
+      }
+      const wanted = engine.status === 'install';
       if (!wanted) {
-        if (!usable && engine.status !== 'current') throw new Error(engine.reasons?.[0] ?? 'The update feed has no engine for this PC.');
+        if (engine.status !== 'current') throw new Error(engine.reasons?.[0] ?? 'The update feed has no engine for this PC.');
         set({ state: 'current', version: engine.installed?.version ?? null, message: 'The engine for this PC is ready.', percent: 100 });
         return { ...part };
       }
       const version = engine.offered?.version ?? null;
-      // An engine already works here: say what is about to change and that it can be undone (#4823), not only "downloading".
-      const before = engine.installed?.version ?? null;
-      const change = before && version && before !== version ? `Updating the engine from ${before} to ${version}. The engine you have now is kept, and Settings can go back to it.` : null;
-      set({ state: 'downloading', version, name: `Engine ${version ?? ''}`.trim(), total_gb: round((engine.download_bytes ?? 0) / GB), message: change ?? 'Downloading the engine for this PC…' });
+      set({ state: 'downloading', version, name: `Engine ${version ?? ''}`.trim(), total_gb: round((engine.download_bytes ?? 0) / GB), message: 'Downloading the engine for this PC…' });
       const result = await control.update({
         engine: true, control: false, wantEngine: true, signal,
         onEvent: event => {
+          const pct = resolveUpdatePercent(event);
+          const extra = {
+            ...(typeof event.stage === 'string' && event.stage ? { stage: event.stage } : {}),
+            ...(typeof event.elapsed_s === 'number' && Number.isFinite(event.elapsed_s) ? { elapsed_s: Math.round(event.elapsed_s) } : {}),
+          };
           if (event.event === 'progress') {
-            set({ state: 'downloading', percent: event.percent ?? 0, done_gb: round((event.done ?? 0) / GB), total_gb: round((event.total ?? 0) / GB), message: `${change ? `Updating the engine from ${before} to ${version}` : 'Downloading the engine for this PC'}: ${event.percent ?? 0}%` });
+            const phase = typeof event.phase === 'string' && event.phase ? event.phase : 'download';
+            if (phase === 'download') {
+              set({ state: 'downloading', phase: 'download', percent: pct ?? 0, done_gb: round((event.done ?? 0) / GB), total_gb: round((event.total ?? 0) / GB), ...extra, message: `Downloading the engine for this PC: ${pct ?? 0}%` });
+            } else {
+              const mapped = { verify: 'verifying', extract: 'verifying', unpack: 'verifying', install: 'switching', place: 'switching', move: 'switching', test: 'testing', 'test-start': 'testing', probe: 'testing', switch: 'switching' }[phase] ?? part.state;
+              set({ state: mapped, phase, ...(pct !== null ? { percent: pct } : {}), ...extra, message: formatUpdatePhase(phase, event) || part.message });
+            }
           } else if (event.event === 'phase') {
-            const state = { verify: 'verifying', test: 'testing', switch: 'switching' }[event.phase];
-            if (state) set({ state, message: PHASE_TEXT[event.phase] ?? part.message });
+            const state = { verify: 'verifying', extract: 'verifying', unpack: 'verifying', install: 'switching', place: 'switching', move: 'switching', test: 'testing', 'test-start': 'testing', probe: 'testing', switch: 'switching' }[event.phase];
+            if (state) set({ state, phase: event.phase, ...(pct !== null ? { percent: pct } : {}), ...extra, message: formatUpdatePhase(event.phase, event) || PHASE_TEXT[event.phase] || part.message });
           } else if (event.event === 'waiting') {
-            set({ message: 'Waiting for the model to stop before finishing the engine…' });
+            set({ phase: 'waiting', message: 'Waiting for the model to stop before finishing the engine…' });
           }
         },
       });
       const done = (result.results ?? []).find(r => r.component === 'engine');
-      set({ state: 'done', percent: 100, done_gb: part.total_gb, version: done?.installed_after?.version ?? version, message: change ? `The engine was updated from ${before} to ${version}. Settings can go back to the one you had.` : 'The engine for this PC is ready.' });
+      set({ state: 'done', percent: 100, done_gb: part.total_gb, version: done?.installed_after?.version ?? version, message: 'The engine for this PC is ready.' });
     } catch (error) {
       const plain = plainUpdateError(error, 'engine');
       note = `Your model is ready. The engine for this PC couldn't be downloaded. ${plain.next}`;

@@ -29,12 +29,14 @@ import os
 import subprocess
 import sys
 import threading
+import urllib.parse
 from pathlib import Path
 
 #: Where the feed is read when nothing else is set: the files of the latest GitHub release of Niko1221/Strata (the same folder the
 #: one-line installers use). Only a feed signed with a key in update_keys.json (or STRATA_UPDATE_TRUSTED_KEYS) is accepted.
 DEFAULT_FEED = "https://github.com/Niko1221/Strata/releases/latest/download/strata-feed.json"
 ENV_FEED = "STRATA_UPDATE_FEED"
+ENV_MIRROR = "STRATA_UPDATE_MIRROR"
 
 ENV_APP_VERSION = "STRATA_APP_VERSION"
 ENV_AFTER_CONTROL_UPDATE = "STRATA_AFTER_CONTROL_UPDATE"
@@ -49,6 +51,7 @@ def default_feed() -> str:
 
 def _common(p: argparse.ArgumentParser) -> None:
     p.add_argument("--feed", default=None, help=f"where the signed update feed is (URL or folder). Default: ${ENV_FEED}, the feed used last, or the project's")
+    p.add_argument("--mirror", default=None, help=f"mirror base URL(s) for the update feed and archives (default: ${ENV_MIRROR} or download-source.json)")
     p.add_argument("--components-dir", default=None, help="the component folder (default: the per-user one, or STRATA_COMPONENTS_DIR)")
     p.add_argument("--backend", default=None, help="choose an engine family instead of detecting this PC's GPU")
     p.add_argument("--wait", type=float, default=None, metavar="SECONDS",
@@ -62,11 +65,15 @@ def _common(p: argparse.ArgumentParser) -> None:
 def add_parsers(sp, components_sp) -> list:
     update = sp.add_parser("update", help="download and install the engine for this PC (and Control) from the signed feed; switches only after a test start")
     _common(update)
+    reviewed = update.add_mutually_exclusive_group()
+    reviewed.add_argument("--stage-control", metavar="SHA256", help="download and verify this Control package without installing it (with --no-engine)")
+    reviewed.add_argument("--expected-control", metavar="SHA256", help="install exactly this Control package, staged before (with --no-engine)")
     update.add_argument("--check", action="store_true", help="only read the feed and say what would change")
     update.add_argument("--app", action="store_true", help="also download and verify the desktop app's installer")
     update.add_argument("--app-version", default=None, help=f"the installed app's version (default: ${ENV_APP_VERSION})")
     update.add_argument("--no-engine", action="store_true")
     update.add_argument("--want-engine", action="store_true", help="the Strata engine is wanted even on a PC that has only a model shape's engine (a Qwen launch passes this)")
+    update.add_argument("--want-shape", action="append", default=None, metavar="SHAPE", help="install or update a specific model-shape engine (e.g. hy4, nemochonk, q4_lite)")
     update.add_argument("--no-control", action="store_true")
     update.add_argument("--yes", action="store_true", help="ask nothing (a script); a loaded model is not stopped by this alone, see --stop-model")
     update.add_argument("--stop-model", action="store_true", help="let the update stop a loaded model first (the script's yes to the question a terminal asks)")
@@ -79,6 +86,7 @@ def add_parsers(sp, components_sp) -> list:
     comp_update.add_argument("--app-version", default=None)
     comp_update.add_argument("--no-engine", action="store_true")
     comp_update.add_argument("--want-engine", action="store_true", help="the Strata engine is wanted even on a PC that has only a model shape's engine (a Qwen launch passes this)")
+    comp_update.add_argument("--want-shape", action="append", default=None, metavar="SHAPE", help="install or update a specific model-shape engine (e.g. hy4, nemochonk, q4_lite)")
     comp_update.add_argument("--no-control", action="store_true")
     comp_update.add_argument("--yes", action="store_true", help="ask nothing (a script); a loaded model is not stopped by this alone, see --stop-model")
     comp_update.add_argument("--stop-model", action="store_true", help="let the update stop a loaded model first (the script's yes to the question a terminal asks)")
@@ -123,7 +131,15 @@ _ENGINE_FAMILIES = _EngineFamilies(("qwen",))
 
 def _emit_factory(a, lines: list):
     machine = a.output in ("json", "jsonl")
-    state = {"pct": -10}
+    state = {"pct": -10, "phase": None}
+    phase_verbs = {
+        "download": "downloading",
+        "extract": "extracting",
+        "verify": "verifying",
+        "install": "installing",
+        "switch": "installing",
+        "test": "testing",
+    }
 
     def emit(event: dict) -> None:
         if a.output == "jsonl":
@@ -132,13 +148,25 @@ def _emit_factory(a, lines: list):
         if machine:
             return
         if event.get("event") == "progress":
+            phase = str(event.get("phase") or "download")
+            verb = phase_verbs.get(phase, phase)
             pct = event.get("percent", 0)
-            if sys.stdout.isatty():
-                print(f"\r  downloading {event.get('label', '')}: {pct}%  ({event['done'] // 1_000_000} of {event['total'] // 1_000_000} MB)   ",
-                      end="" if pct < 100 else "\n", flush=True)
-            elif pct >= state["pct"] + 10 or pct == 100:
-                state["pct"] = pct
-                print(f"  downloading {event.get('label', '')}: {pct}%", flush=True)
+            if phase != state["phase"]:
+                state["phase"], state["pct"] = phase, -10
+            label = event.get("message") or f"{verb} {event.get('label', '')}".strip()
+            if phase == "download" and event.get("total"):
+                if sys.stdout.isatty():
+                    print(f"\r  downloading {event.get('label', '')}: {pct}%  ({event['done'] // 1_000_000} of {event['total'] // 1_000_000} MB)   ",
+                          end="" if pct < 100 else "\n", flush=True)
+                elif pct >= state["pct"] + 10 or pct == 100:
+                    state["pct"] = pct
+                    print(f"  downloading {event.get('label', '')}: {pct}%", flush=True)
+            else:
+                if sys.stdout.isatty():
+                    print(f"\r  {label}: {pct}%   ", end="" if pct < 100 else "\n", flush=True)
+                elif pct >= state["pct"] + 25 or pct == 100:
+                    state["pct"] = pct
+                    print(f"  {label}: {pct}%", flush=True)
         elif event.get("event") == "phase" and event.get("phase") != "download":
             print(f"  {event['message']}", flush=True)
         elif event.get("event") == "waiting":
@@ -146,23 +174,60 @@ def _emit_factory(a, lines: list):
     return emit
 
 
-def _feed_source(a, root: Path) -> str:
+def feed_plan(a, root: Path, *, home=None, env=None) -> tuple[str, tuple[str, ...]]:
+    """Resolve `(primary_feed, mirror_feeds)` honoring `--feed`, `--mirror`, `STRATA_UPDATE_FEED`,
+    `STRATA_UPDATE_MIRROR`, `download-source.json` (`update_source` / `update_feed_url` / `update_mirror_base`),
+    and the remembered https feed in `state.json`."""
     from strata_control import updater
-    if a.feed:
-        return a.feed
-    if os.environ.get(ENV_FEED):
-        return os.environ[ENV_FEED]
+    from tools import download_source as ds
+    e = os.environ if env is None else env
     remembered = (updater.State(root).data.get("feed") or {}).get("source")
     if remembered == DEFAULT_FEED:                    # the common feed remembered from before: a Linux ARM64 machine reads its own file
-        return default_feed()
-    return remembered if _may_be_remembered(remembered) else default_feed()
+        remembered = default_feed()
+    elif not _may_be_remembered(remembered):
+        remembered = None
+    return ds.update_feed_plan(
+        default_feed(),
+        home=home,
+        feed_override=getattr(a, "feed", None),
+        mirror_override=getattr(a, "mirror", None),
+        remembered=remembered,
+        env=e,
+    )
+
+
+def _feed_source(a, root: Path) -> str:
+    return feed_plan(a, root)[0]
+
+
+def _is_pinned_project_release_feed(source: str) -> bool:
+    """True when `source` points to a tag-specific upstream GitHub release feed URL
+    (e.g. `https://github.com/Niko1221/Strata/releases/download/v0.2.41/strata-feed.json`).
+    Reusing such a remembered URL in automatic mode locks future checks to that old release (#12388)."""
+    try:
+        parsed = urllib.parse.urlparse(source)
+    except ValueError:
+        return False
+    if parsed.scheme.lower() != "https" or (parsed.hostname or "").lower() != "github.com":
+        return False
+    parts = [p for p in parsed.path.split("/") if p]
+    return (
+        len(parts) >= 6
+        and parts[0].lower() == "niko1221"
+        and parts[1].lower() == "strata"
+        and parts[2].lower() == "releases"
+        and parts[3].lower() == "download"
+    )
 
 
 def _may_be_remembered(source) -> bool:
-    """Only an https address is carried over to later runs. A loopback address or a folder is what a test of an update feed uses; once
-    one such run had been made on a PC, every later check (the app's Settings included) tried that dead address and said "No internet
-    connection". Those runs name their feed again each time (--feed or STRATA_UPDATE_FEED)."""
-    return isinstance(source, str) and source.lower().startswith("https://")
+    """Only an https address that is NOT a version-specific official GitHub release feed (#12388) is carried over to
+    later runs. A loopback address or a folder is what a test of an update feed uses, and a version-pinned
+    `.../releases/download/v.../strata-feed*.json` would trap automatic checks on an older release forever."""
+    if not isinstance(source, str) or not source.lower().startswith("https://"):
+        return False
+    from tools import download_source as ds
+    return not (_is_pinned_project_release_feed(source) or ds.is_pinned_official_release_feed(source))
 
 
 def _source_version() -> str | None:
@@ -348,7 +413,7 @@ def _handoff_argv(a, raw_argv: list[str] | None = None) -> list[str]:
                 args.append(FLAG_AFTER_CONTROL_UPDATE)
             return args
     args = ["components", "update"] if getattr(a, "components_command", None) == "update" else ["update"]
-    for flag, attr in (("--feed", "feed"), ("--components-dir", "components_dir"), ("--backend", "backend"),
+    for flag, attr in (("--feed", "feed"), ("--mirror", "mirror"), ("--components-dir", "components_dir"), ("--backend", "backend"),
                        ("--model-config", "model_config"), ("--app-version", "app_version"), ("--channel", "channel")):
         val = getattr(a, attr, None)
         if val:
@@ -358,6 +423,9 @@ def _handoff_argv(a, raw_argv: list[str] | None = None) -> list[str]:
     output = getattr(a, "output", "human")
     if output and output != "human":
         args += ["--output", str(output)]
+    for shape in (getattr(a, "want_shape", None) or []):
+        if shape:
+            args += ["--want-shape", str(shape)]
     for flag, attr in (("--force", "force"), ("--app", "app"), ("--no-engine", "no_engine"),
                        ("--want-engine", "want_engine"), ("--no-control", "no_control"),
                        ("--yes", "yes"), ("--stop-model", "stop_model"), ("--start-again", "start_again")):
@@ -442,9 +510,14 @@ def run(a) -> int:
         hardware = requested_hardware(a.backend) if a.backend else updater.detect_hardware()
         lines: list = []
         cancel = threading.Event()
+        ctx_env = dict(os.environ)
+        if getattr(a, "mirror", None):
+            prev = ctx_env.get(ENV_MIRROR, "").strip()
+            ctx_env[ENV_MIRROR] = f"{a.mirror},{prev}" if prev else str(a.mirror)
         ctx = updater.Context(components=root, source="", trusted={}, hardware=hardware, emit=_emit_factory(a, lines), cancel=cancel,
                               force=getattr(a, "force", False), run_config=a.model_config, wait=a.wait or 0.0,
-                              app_version=getattr(a, "app_version", None) or os.environ.get(ENV_APP_VERSION))
+                              app_version=getattr(a, "app_version", None) or os.environ.get(ENV_APP_VERSION),
+                              environ=ctx_env)
         if getattr(a, "components_command", None) == "rollback":
             ctx.serving = updater.serving_now
             _maybe_wait(a, ctx, machine)
@@ -478,10 +551,15 @@ def run(a) -> int:
         trusted = signing.load_trusted_keys()
         ctx.trusted = trusted
         ctx.source = _feed_source(a, root)
+        ctx.stage_control, ctx.expected_control = getattr(a, "stage_control", None), getattr(a, "expected_control", None)
+        if (ctx.stage_control is not None or ctx.expected_control is not None) and (
+                not (ctx.stage_control or ctx.expected_control) or a.check or getattr(a, "stop_model", False)):
+            raise updater.UpdateError("A reviewed Control update needs the package's SHA-256 and cannot stop a model.", 2)
         if signing.extra_keys_in_effect() and not machine:
             print(f"note: trusting the extra keys in {os.environ.get(signing.ENV_EXTRA_KEYS)} (a test setup)", file=sys.stderr)
+        want_shapes = tuple(str(s).strip() for s in (getattr(a, "want_shape", None) or []) if str(s).strip())
         if a.check:
-            report = updater.check(ctx, want_engine=bool(getattr(a, "want_engine", False)))
+            report = updater.check(ctx, want_engine=bool(getattr(a, "want_engine", False)), want_shapes=want_shapes)
             if machine:
                 print(json.dumps({"schema_version": 1, "ok": True, **report}, ensure_ascii=False))
             else:
@@ -497,7 +575,8 @@ def run(a) -> int:
         out = engine_update.update_with_models(ctx, _gate_for(a, ctx, machine), show=None if machine else _show_results,
                                                on_control_handoff=handoff_cb,
                                                engine=not a.no_engine, control=not a.no_control, app=a.app,
-                                               want_engine=bool(getattr(a, "want_engine", False)))
+                                               want_engine=bool(getattr(a, "want_engine", False)),
+                                               want_shapes=want_shapes)
         if out.get("handed_off"):
             if not machine and out["exit_code"] == engine_update.EXIT_NOT_RESTARTED:
                 print("The update is done. A model that was stopped for it did not start again (see above); the new engine is in use.")
@@ -567,11 +646,17 @@ def _add_build_command(a, ctx, machine: bool, root: Path) -> int:
         added = local_engine.add_build(root, Path(a.folder), backend=a.backend, detected=None if a.backend else ctx.hardware.get("backend"))
     except local_engine.AddBuildError as exc:
         raise updater.UpdateError(str(exc), exc.exit_code) from None
-    out = lib.use_engine(ctx, lib.QWEN, added["folder"])
+    shape = added.get("shape")                           # a build of another model shape (`strata --geometry`): that shape's engine, switched in its own folder
+    out = lib.use_engine(ctx, lib.SHAPE_PREFIX + shape if shape else lib.QWEN, added["folder"])
     if machine:
         print(json.dumps({"schema_version": 1, "ok": True, "added": added, **out}, ensure_ascii=False))
         return 0
-    print(f"Engine {added['version']} from {Path(a.folder).expanduser()} is added as a local build ({added['folder']}) and is now in use.")
+    if shape:
+        from strata_control import shape_engine
+        print(f"Engine {added['version']} from {Path(a.folder).expanduser()} is added as a local build of the engine for {shape_engine.label(shape, backend=added['backend'])} ({added['folder']}) "
+              "and is now in use for that model. The Strata engine is unchanged.")
+    else:
+        print(f"Engine {added['version']} from {Path(a.folder).expanduser()} is added as a local build ({added['folder']}) and is now in use.")
     print("It is not signed by Strata: it runs because you chose it, and Strata never picks it by itself.")
     print("`strata components use newest` goes back to the released engines; `strata components remove "
           f"{added['folder']}` deletes it (after switching away from it).")

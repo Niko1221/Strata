@@ -6,10 +6,13 @@
 // =============================================================================
 #include "ncsy_kernels.hpp"
 #include "ncsy_iq_esimd.hpp"
+#include "ncsy_xe2.hpp"
+#include "ncsy_kv_stream.hpp"
 #include "ncsy_xmx.hpp"
 #include "ncsy_xmx_i8.hpp"
 #include "ncsy_cpu_moe.hpp"
 #include "ncsy_mtp.hpp"
+#include "../../ncx/ncx_vision_cpu.hpp"  // ncxv::CpuVision: CPU Pixtral encoder shared with ncx (host-only)
 
 #include <atomic>
 #include <chrono>
@@ -127,7 +130,8 @@ struct MappedFile {
 };
 
 struct Opts {
-    std::string pack, idx, dmtp5;
+    std::string pack, idx, dmtp5, vision;
+    bool vision_gpu = false;    // --vision-mode gpu requested (ncsy implements CPU vision only; falls back with a warning)
     int max_ctx = 32768;
     int chunk = 1024;
     double ram_gib = -1;          // pinned RAM tier for non-resident experts (-1: auto)
@@ -136,8 +140,15 @@ struct Opts {
     double vram_gib = 0;          // total VRAM budget cap (0: the whole card): the expert pool gets what is left of it after the trunk and state
     bool prof = false;
     bool spec = false;            // speculative decoding with Fast Partial-MTP (auto-enabled when --dmtp5 is given unless --spec 0)
+    bool alloc_rb = false;        // allocate GDP rollback history without loading drafter weights (GPU 0 in dual-GPU MTP)
     int mtp_depth = 0;            // chained MTP depth 1..3 (0 = default 3)
     float dcut = -1.f;            // confidence threshold for chaining depth 2..3 (<0 = default 0.45)
+    int dev_idx = 0;              // Level Zero GPU index (single-GPU or pipeline stage)
+    int layer_begin = 0;          // inclusive block index owned by this Engine stage
+    int layer_end = -1;           // exclusive block index (-1 = all blocks)
+    int parallel = 1;             // concurrent conversation slots (1..8, --parallel N)
+    int kv_resident = -1;         // --kv-resident <cells>: -1=auto, 0=off, >0=VRAM resident hot window (floor 4096)
+    int kv_grow = -1;             // --kv-grow (1) / --no-kv-grow (0) / auto (-1): elastic growable VRAM DSA KV
 };
 
 struct Prof {
@@ -207,7 +218,14 @@ struct Pool {
 
 class Engine {
 public:
+    static std::vector<sycl::device> enumerate_l0_gpus();
     sycl::queue q;
+    int dev_idx = 0;
+    int layer_begin = 0;
+    int layer_end = -1;
+    bool owns_layer_idx(int bi) const {
+        return bi >= layer_begin && (layer_end < 0 || bi < layer_end);
+    }
     Opts o;
     MappedFile mf;
     std::unique_ptr<ncx::Pack> gpack;   // kept alive for GGUF (owns mmap + synth_bufs + split expert pread)
@@ -215,6 +233,7 @@ public:
     bool has_e8p = false;
     bool exp_host_soa = false;          // true when GGUF Tier-1 pinned exp_host slabs are pre-transposed to SOA-16
     IqTables iq_tbl{};                  // 33 KB device USM GGUF IQ* codebook tables
+    Xe2State xe2{};                     // Wave-3 Intel Arc Pro B70/B580 ESIMD adapters (strictly A/B-gated)
     Q81Blk* iq_qraw = nullptr;          // quantized activations for ESIMD IQ* decode/verify MoE
     Q81Tile8* iq_qt8 = nullptr;         // 8-row XMX tiles for ESIMD IQ* dense + bucketed prefill MoE (aliases iq_qraw arena)
     Q81Tile8Split* iq_qsp8 = nullptr;   // unused (in-register in_halves DPAS)
@@ -250,6 +269,14 @@ public:
     sycl::event pf_ring_ev[kPfring];
     bool pf_ring_used[kPfring] = {};
     int pf_ring_idx = 0;
+    struct StageCopy {
+        const uint8_t* src;
+        uint8_t* dst;
+        size_t bytes;
+    };
+    bool pinned_grid = false;
+    StageCopy* stage_list = nullptr;
+    StageCopy* stage_host = nullptr;
     sycl::event pf_bank_q_ev[2];
     sycl::event pf_bank_qc_ev[2];
     bool pf_bank_used[2] = {};
@@ -257,8 +284,12 @@ public:
     bool pf_early_active = false;
     float *y1 = nullptr, *xall = nullptr;
     sycl::half *xh = nullptr, *xall_h = nullptr, *y1_h = nullptr;
-    // matrix product Y[M][N] = X[M][K] . W[N][K]^T: ESIMD Xe2 INT8 XMX for GGUF IQ*/R4, XMX (int8/fp16 DPAS) for .strata prefill, vectorized GEMV for .strata decode
+    // matrix product Y[M][N] = X[M][K] . W[N][K]^T: Wave-3 Xe2 IQX/IQA, Wave-2 ESIMD Xe2 INT8 XMX, XMX (int8/fp16 DPAS), vectorized GEMV
     void mm(int code, const uint8_t* W, int N, int K, const float* X, float* Y, int M) {
+        if (is_xe2_iq(code)) {
+            if (xe2.iq_gemm(q, code, W, X, Y, M, N, K)) return;
+            throw std::runtime_error("xe2 iq_gemm failed for code " + std::to_string(code));
+        }
         if (is_r4_soa(code) || is_native_soa(code)) {
             if (M == 1) {
                 iq_quant_x(q, X, 1, K, iq_qraw, nullptr, nullptr);
@@ -320,6 +351,8 @@ public:
     int n_resident = 0;
 
     // Dynamic size-class LRU/freq VRAM cache + async promotion overlapped with lm_head
+    // Replacement scans only the suffix after these stable slots.
+    static size_t fixed_slots(size_t count) { return count * 3 / 4; }
     struct VramSlot {
         uint8_t* ptr = nullptr;
         int owner = -1;
@@ -347,6 +380,21 @@ public:
     uint64_t cache_tick = 1;
     bool dyn_cache = true;
     long n_promotions = 0;
+    struct SavedVramSlot {
+        uint32_t cls_key = 0;
+        int slot_idx = -1;
+        size_t off = 0;
+        int orig_owner = -1;
+    };
+    struct ExpPoolChunk {
+        uint8_t* ptr = nullptr;
+        size_t bytes = 0;
+        bool trimmed = false;
+        std::vector<SavedVramSlot> saved_slots;
+    };
+    std::vector<ExpPoolChunk> exp_pool_chunks;
+    bool trim_one_expert_chunk();
+    void restore_trimmed_expert_chunks();
     uint32_t slab_class(int i) const {
         const uint32_t bb = is_gguf ? layer_gpu_bytes[static_cast<size_t>(i / 512)] : ents[static_cast<size_t>(i)].body_bytes;
         return static_cast<uint32_t>((bb + 15u) & ~15u);
@@ -361,6 +409,38 @@ public:
     void record_miss_expert(int i);
     void launch_pending_promos();
     void complete_active_promos();
+
+    // Adaptive expert cache (#11874, NCSY_ADAPTIVE_CACHE=0 restores the hits/tail policy above): every routed expert collects a
+    // decaying use count ("heat", half-life in tokens) seeded from the pack prior. After each decode pass the hottest
+    // missed experts replace colder resident ones; after a prompt one bulk exchange fits VRAM to what the prompt used.
+    bool adaptive_cache = true;
+    double heat_half = 2048.0;           // half-life in tokens (NCSY_HEAT_HALF)
+    int promo_step = 8;                  // swaps per decode pass, <= kPromoPin (NCSY_PROMO_STEP)
+    int promo_bulk = 512;                // swaps after a prompt (NCSY_PROMO_BULK)
+    std::vector<double> exp_heat;        // scaled by heat_gain, so an unused entry needs no update
+    double heat_gain = 1.0;              // weight of a use now: 2^(tokens / heat_half), renormalised before it overflows
+    double heat_time = 0.0;              // tokens since the last renormalisation
+    std::vector<int> miss_list;          // distinct experts missed in this pass
+    std::vector<uint8_t> miss_seen;
+    bool bulk_due = false;               // a prompt chunk ran since the last bulk exchange
+    static constexpr int kPromoPin = 16;
+    uint8_t* promo_pin[kPromoPin] = {};  // staging of candidates without a device-layout pinned copy
+    // Exchange (native packs): the victim is copied out into a spare pinned slab and the promoted expert's slab becomes the
+    // next spare, so the RAM tier does not grow. A GGUF expert has another layout in VRAM and needs its RAM copy instead.
+    std::unordered_map<uint32_t, std::vector<uint8_t*>> spare_slabs;  // per size class
+    bool backed(int i) const { return exp_host[static_cast<size_t>(i)] != nullptr || exp_page[static_cast<size_t>(i)] != nullptr; }
+    long n_bulk = 0, n_cpu_jobs = 0, n_staged = 0;
+    bool adaptive_on() const { return adaptive_cache && dyn_cache && !async_ok && !exp_heat.empty(); }
+    void heat_init();
+    void heat_advance(int tokens);
+    void heat_add(int i, double uses) { if (!exp_heat.empty()) exp_heat[static_cast<size_t>(i)] += uses * heat_gain; }
+    struct Swap { int cand; int slot_idx; uint32_t cls_key; double gain; };
+    void pick_swaps(std::vector<int>& cands, size_t max_n, bool idle, std::vector<Swap>& out);
+    sycl::event start_swap(const Swap& s, uint8_t* staged);
+    std::vector<uint8_t> moved;      // experts that changed place (NCSY_CACHE_VERIFY)
+    void verify_cache();             // compares every moved expert with the pack, byte by byte
+    std::vector<std::pair<uint32_t, uint8_t*>> swapped_out;  // slabs of promoted experts, spare again when their copy is done
+    void bulk_exchange();
 
     // Concurrent CPU miss compute + ring-buffered pinned host staging (zero q.wait() across verify/decode layers!)
     CpuMoePool* cpu_moe = nullptr;
@@ -381,7 +461,7 @@ public:
     bool vbank_used[2] = {};
     int vbank_idx = 0;
     int32_t* am_h = nullptr;        // pinned host [16]
-    ExpDev* ed_upd_h = nullptr;     // pinned host [8] for dynamic ed_d updates
+    ExpDev* ed_upd_h = nullptr;     // pinned host [2 * kPromoPin] for dynamic ed_d updates
 
     // Borrowed pp-pool (CH_PP = 4096/2048 from tail VRAM expert slab during >=2048-token prefills, restored before decode!)
     int pp_chunk = 0;
@@ -409,8 +489,10 @@ public:
     // Early ShortcutMoE state for overlapped GPU/CPU miss compute during mixer+shared (T=1..8)
     struct EarlyMoeState {
         bool active = false;
+        bool has_ev_idx = false;
         int slot = 0;
         int Tn = 1;
+        sycl::event ev_idx;
         sycl::event ev_route;
         CpuMoeJob jobs[32];
         alignas(32) float z_rot[8][768]{};
@@ -419,10 +501,48 @@ public:
     void moe_early_finish(int lid, int Tn);
 
     // state
+    static constexpr int kMaxParallel = 8;
+    struct SlotState {
+        int past = 0;
+        std::vector<float*> gdp_S;
+        std::vector<float*> gdp_prev;
+        std::vector<uint16_t*> kc, vc, ikc;
+    };
     int past = 0;
     std::vector<float*> gdp_S, gdp_prev;
     std::vector<uint16_t*> kc, vc, ikc;  // BF16 per DSA layer (10 KiB/tok -> 5 GiB @ 512K, 10 GiB @ 1M)
     std::unordered_map<int, int> gdp_idx, dsa_idx;
+    std::vector<SlotState> slots;        // per-conversation state (slots[0] aliases default buffers)
+    int num_slots = 1;
+    int bound_slot = 0;
+    const int* multi_slots = nullptr;    // non-null during batched multi-slot decode (1 token per slot)
+    int multi_B = 0;
+
+    // Streamed host-pinned DSA KV (--kv-resident) & elastic growable VRAM KV (--kv-grow)
+    bool kv_stream_on = false;
+    bool kv_host_dma = true;
+    bool kv_host_lazy = true;
+    int kv_resident_cells = 0;
+    int kv_stream_high = 0;
+    uint64_t kv_host_pin_cap = 0;
+    size_t kv_stream_host_bytes = 0;
+    size_t kv_stream_vram_bytes = 0;
+    std::vector<KvStreamLayer> kv_stream;
+    KvStreamStage kv_stage;
+
+    bool kv_grow_on = false;
+    bool kv_grow_paused_async = false;
+    bool kv_grow_prev_cpu_moe = false;
+    int kv_cap_cells = 0;
+    int kv_grow_init_cells = kKvGrowMinCells;
+    size_t kv_vram_bytes = 0;
+    std::vector<int> kv_k_cap, kv_v_cap, kv_ik_cap;
+
+    bool kv_ensure_capacity(int need_cells);
+    bool kv_stream_ensure_host(int need_cells);
+    bool kv_grow_ensure(int need_cells);
+    void kv_grow_shrink_reset();
+    void kv_stream_rewind(int new_past);
 
     // Fast Partial-MTP (DMTP-5) state & unrotated final hidden buffer
     MtpState mtp;
@@ -434,6 +554,16 @@ public:
     uint8_t* emb_raw_d = nullptr;
     uint8_t* emb_raw_h = nullptr;  // pinned [CH * emb_row_bytes]
     void gather_embed(const int32_t* ids, int n, float* dst_emb);
+
+    // CPU Pixtral vision (optional, --vision PACK): encoder + per-request embedding splice state.
+    // img_rows are consumed in order by gather_embed at [IMG] (token 10) positions of the prompt
+    // being forwarded; serve sets them per image request and disables prefix-cache reuse and
+    // speculative decode for such requests (v1 semantics, mirrors ncx).
+    std::unique_ptr<ncxv::CpuVision> vis;
+    const uint16_t* img_rows = nullptr;
+    size_t img_total = 0, img_next = 0;
+    std::vector<float> img_stage;  // persistent staging for the splice copies (async memcpy sources must outlive the queue work)
+    bool has_vision() const { return vis != nullptr; }
 
     // activation buffers
     int CH = 1024;
@@ -459,17 +589,41 @@ public:
         return sycl::property_list{sycl::property::queue::in_order(), sycl::ext::intel::property::queue::immediate_command_list()};
     }
     Engine();
+    Engine(const sycl::device& dev, int dev_idx, int layer_begin, int layer_end);
     ~Engine();
 
     template <class T>
     T* dalloc(size_t n) {
-        void* p = sycl::malloc_device(n * sizeof(T), q);
-        if (!p) throw std::runtime_error("device allocation failed (" + std::to_string(n * sizeof(T) / 1048576) + " MiB)");
-        tracked_bytes += n * sizeof(T);
+        const size_t bytes = n * sizeof(T);
+        void* p = bytes > 0 ? sycl::aligned_alloc_device(64, bytes, q) : sycl::malloc_device(64, q);
+        if (!p) throw std::runtime_error("device allocation failed (" + std::to_string(bytes / 1048576) + " MiB)");
+        tracked_bytes += bytes;
         return static_cast<T*>(p);
     }
 
-    size_t tracked_bytes = 0;  // device bytes allocated through dalloc
+    template <typename T>
+    T* halloc(size_t n) {
+        const size_t bytes = n * sizeof(T);
+        void* p = sycl::malloc_host(bytes > 0 ? bytes : 64u, q);
+        if (!p) throw std::runtime_error("host pinned allocation failed (" + std::to_string((bytes + 1048575u) / 1048576u) + " MiB)");
+        return static_cast<T*>(p);
+    }
+
+    // 1-launch Wave-3 fused F32 router (when NCSY_XE2_ROUTER=1) or standard 2-launch gate + moe_route
+    void route_moe(const std::string& pf, const float* x_in, int Tn) {
+        const Tensor& tg = T(pf + "gate.weight");
+        const float* bias_d = reinterpret_cast<const float*>(T(pf + "router_biases").dev);
+        if (xe2.router_on && tg.code == C_F32 && !tg.fwht &&
+            xe2.fused_router_f32(q, reinterpret_cast<const float*>(tg.dev), x_in, bias_d, glog, idx_d, wts,
+                                 Tn, tg.rows, tg.cols, 10, 3.16f)) {
+            return;
+        }
+        mm(tg.code, tg.dev, tg.rows, tg.cols, x_in, glog, Tn);
+        moe_route(q, glog, bias_d, idx_d, wts, Tn, 3.16f);
+    }
+
+    size_t tracked_bytes = 0;   // device bytes allocated through dalloc
+    size_t vram_cap_bytes = 0;  // physical VRAM cap (o.vram_gib or global_mem - reserve) enforced by kv-grow trim/restore
     double free_gib() {
         double by_count = q.get_device().get_info<sycl::info::device::global_mem_size>() / 1073741824.0 - tracked_bytes / 1073741824.0 - 0.3;
         try {
@@ -503,9 +657,17 @@ public:
 
     void load(const Opts& op);
     void alloc_state();
+    void alloc_extra_slots();
     void reset();
+    void bind_slot(int s);
+    void reset_slot(int s);
     // returns logits of the last `nlog` positions (host, [nlog][V]) when out != nullptr
     void forward(const int32_t* ids, int n, std::vector<float>* out, int nlog);
+    void forward_stage0(const int32_t* ids, int n, float* host_cur_out);
+    void forward_stage1(const float* host_cur_in, int n, std::vector<float>* out, int nlog, bool want_logits = true);
+    void forward_multi(const int* slot_ids, const int32_t* ids, int B);
+    void forward_stage0_multi(const int* slot_ids, const int32_t* ids, int B, float* host_cur_out);
+    void forward_stage1_multi(const int* slot_ids, const float* host_cur_in, int B);
     void forward_prompt_mtp(const int32_t* ids, int n);  // prefill prompt + populate MTP 8K KV ring tail + 512 context arena
     int32_t next_token_greedy();  // argmax of the last logits row (device)
     int32_t next_token_greedy_from(const float* l) const {

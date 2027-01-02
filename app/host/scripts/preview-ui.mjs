@@ -22,5 +22,5 @@ for(let attempt=0;attempt<100;attempt++){
 }
 if(!stopping){
  run(['tests/fixtures/onboarding-ui-host.mjs'],{STRATA_UI_PREVIEW:'1',STRATA_ONBOARDING_UPSTREAM:`http://127.0.0.1:${hostPort}`,STRATA_ONBOARDING_PORT:String(webPort),STRATA_ONBOARDING_START:'ready',STRATA_ONBOARDING_SCENARIO:'telemetry',STRATA_ONBOARDING_PREVIEW:'1'});
- console.log(`\nUI PREVIEW ONLY — hardware, models and telemetry are simulated.\nOpen http://localhost:${webPort}/#/models\nOnboarding: http://localhost:${webPort}/#/setup\nTemporary preview data: ${home}\nCtrl+C stops both preview processes.\n`);
+ console.log(`\nUI PREVIEW ONLY — hardware, models and telemetry are simulated.\nOpen http://localhost:${webPort}/#/models\nChat: http://localhost:${webPort}/#/chat\nTemporary preview data: ${home}\nCtrl+C stops both preview processes.\n`);
 }

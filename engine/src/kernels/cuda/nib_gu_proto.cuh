@@ -85,6 +85,11 @@ __global__ void __launch_bounds__(256) nibx_gu_kernel(const unsigned long long* 
         const int e0 = grp_start[g], e1 = grp_start[g + 1];
         const int nt = e1 - e0;
         if (nt <= 0) continue;   // an empty group: nothing to write (block-uniform, no barrier skipped unevenly)
+        if (slot == nullptr) {
+            iq_record_null_expert();
+            iq_zero_gu_rows(gate, up, (int) nibk::kNFf, rb0 * 16, RB * 16, e0, e1, threadIdx.x, 256);
+            continue;
+        }
         if (nt <= GRP_NC) {
             nibx_stage(s_x, ent_tok, xq, e0, nt);
 #pragma unroll 1

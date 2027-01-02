@@ -32,8 +32,8 @@ def stage_body(name):
 
 class Kit(unittest.TestCase):
     def test_shell_syntax(self):
-        if not BASH:
-            self.skipTest("no bash")
+        if not BASH or subprocess.run([BASH, "-c", "true"], capture_output=True).returncode != 0:
+            self.skipTest("no usable bash")
         for f in KIT.glob("*.sh"):
             r = subprocess.run([BASH, "-n", str(f)], capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, "%s: %s" % (f.name, r.stderr))
@@ -139,6 +139,15 @@ class Stages(unittest.TestCase):
         t = (KIT / "chroot_build.sh").read_text(encoding="utf-8")
         self.assertIn("-fuse-ld=bfd", t)
         self.assertIn("check_harness_bundle.py --platform linux", t)
+
+    def test_fcitx5_immodule_bundled_and_cache_regenerated(self):
+        # #12787: AppImage bundles fcitx5-frontend-gtk3 (im-fcitx5.so) and regenerates GTK3 immodules.cache.
+        pkgs = stage_body("chroot-pkgs")
+        self.assertIn("fcitx5-frontend-gtk3", pkgs)
+        b2 = stage_body("build2")
+        self.assertIn("im-fcitx5.so", b2)
+        self.assertIn("gtk-query-immodules-3.0", b2)
+        self.assertIn("immodules.cache", b2)
 
     def test_list_option_runs(self):
         if not BASH or os.name == "nt":

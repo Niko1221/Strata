@@ -15,6 +15,8 @@ transcripts: every prompt token count equal, 8 turns up to 55,708 tokens):
 """
 from __future__ import annotations
 
+import re
+
 SIGNATURE = "Reasoning effort is set to"            # the system header every Qwen4 prompt starts with (template source)
 EFFORTS = ("xhigh", "high", "low", "off")
 EOS_IDS = (248046, 248044)                          # <|im_end|>, <|endoftext|>
@@ -30,6 +32,33 @@ REASONING_WRAP_UP = "\n\nI have thought about this long enough; time to give my 
 #: a client's word -> the template's `reasoning_effort` (None: thinking off)
 EFFORT = {"none": None, "off": None, "minimal": None, "disabled": None, "false": None,
           "low": "low", "medium": "high", "high": "high", "xhigh": "xhigh", "max": "xhigh", "maximum": "xhigh"}
+
+
+# The app already writes effort_position=end. Moving the trained header needs a
+# separate opt-in, and only pays for long prompts. The limit is in rendered characters.
+TAIL_MIN_CHARS = 8192
+_SYSTEM = "<|im_start|>system\n"
+_END = "<|im_end|>\n"
+_ASSISTANT = "<|im_start|>assistant\n<think>"
+# Keep off in the trained position, including on pinned prefixes. Closing
+# <think> alone is not equivalent to the model's explicit off instruction.
+_LEVEL = re.compile(r"^<\|im_start\|>system\n(Reasoning effort is set to (?:xhigh|high|low)\.)(\n\n|<\|im_end\|>\n)")
+
+
+def tail_effort(text: str, *, starts_with=None) -> str:
+    """Move just the level, never the tools. A pinned head follows the full prompt's choice."""
+    if starts_with is None and (len(text) < TAIL_MIN_CHARS or "<|vision_start|>" in text):
+        return text
+    head = _LEVEL.match(text)
+    if not head:
+        return text
+    start = _SYSTEM if head[2] == "\n\n" else ""
+    if starts_with is not None:
+        # The head can itself be short even when the full prompt moved its level.
+        return text if starts_with(head[0]) else start + text[head.end():]
+    if len(text) - head.end() - len(_ASSISTANT) < TAIL_MIN_CHARS or not text.endswith(_ASSISTANT):
+        return text
+    return "".join((start, text[head.end():-len(_ASSISTANT)], _SYSTEM, head[1], _END, _ASSISTANT))
 
 
 def is_qwen4_template(source: str) -> bool:

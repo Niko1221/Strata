@@ -2,10 +2,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
-import { transform } from 'esbuild';
+import { loadGpuLib } from './helpers/load-gpu-lib.mjs';
 
-const { code } = await transform(await readFile(new URL('../src/lib/gpu-roles.ts', import.meta.url), 'utf8'), { loader: 'ts', format: 'esm' });
-const R = await import(`data:text/javascript;base64,${Buffer.from(code).toString('base64')}`);
+const R = await loadGpuLib('gpu-roles');
 const S = await import('../server/gpu-roles.mjs');
 const V = JSON.parse(await readFile(new URL('../../../terminal/tests/data/gpu_roles_vectors.json', import.meta.url), 'utf8'));
 const roles = d => d === null || d === undefined ? d : Object.fromEntries(Object.entries(d).map(([k, v]) => [Number(k), v]));
@@ -42,16 +41,15 @@ test('order: Helpers first, Main LAST, Off left out; one card is a number in the
   assert.deepEqual(S.mirror({ 0: 'off', 1: 'off' }, V.hw.two), none);
 });
 
-test('warnings: only built-in graphics as Main, a card the engine cannot run, too little memory, CPU only', () => {
+test('warnings: only built-in graphics as Main, a card the engine cannot run, too little memory, no usable GPU', () => {
   for (const c of V.warnings) {
     const w = R.warnings(roles(c.roles), V.hw[c.hw], { spillGb: c.spill_gb ?? 0 });
-    assert.deepEqual(w.map(x => x.code), c.codes, JSON.stringify(c));
+    assert.deepEqual(w.map(x => x.code), c.codes.map(code => code === 'cpu_only' ? 'no_gpu' : code), JSON.stringify(c));
     if (c.fix) assert.deepEqual(w[0].fix, c.fix);
     for (const x of w) assert.ok(x.text.length < 90, x.text);
   }
   // a slower card as Main is understood by people: no warning
   assert.deepEqual(R.warnings({ 0: 'main', 1: 'helper' }, V.hw.two), []);
-  assert.equal(R.warnings({ 0: 'off', 1: 'off' }, V.hw.two, { engineRunsCpuOnly: true })[0].text, 'Performance is degraded on CPU only.');
   assert.equal(R.warnings({ 0: 'off', 1: 'off' }, V.hw.two)[0].text, R.NO_CARD_LINE);
 });
 

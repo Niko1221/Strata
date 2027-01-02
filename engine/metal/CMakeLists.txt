@@ -58,7 +58,12 @@ option(STRATA_BUILD_HY4_FLASH_METAL "Build the HY4-Flash GGUF Metal engine (opt-
 file(GLOB STRATA_METAL_TESTS CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/*.cpp)
 list(REMOVE_ITEM STRATA_METAL_TESTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/runtime_hello.cpp
      ${CMAKE_CURRENT_SOURCE_DIR}/tests/shared_kv_gate_test.cpp
-     ${CMAKE_CURRENT_SOURCE_DIR}/tests/hy4_own_quant_test.cpp ${CMAKE_CURRENT_SOURCE_DIR}/tests/hy4_quant_gpu_test.cpp)
+     ${CMAKE_CURRENT_SOURCE_DIR}/tests/cvec_host_test.cpp
+     ${CMAKE_CURRENT_SOURCE_DIR}/tests/hy4_own_quant_test.cpp ${CMAKE_CURRENT_SOURCE_DIR}/tests/hy4_quant_gpu_test.cpp
+     ${CMAKE_CURRENT_SOURCE_DIR}/tests/hy4_g3g4_test.cpp ${CMAKE_CURRENT_SOURCE_DIR}/tests/hy4_metal_v2_test.cpp
+     ${CMAKE_CURRENT_SOURCE_DIR}/tests/hy4_metal_v3_opt2_test.cpp
+     ${CMAKE_CURRENT_SOURCE_DIR}/tests/hy4_metal_pp_turbo_test.cpp
+     ${CMAKE_CURRENT_SOURCE_DIR}/tests/hy4_metal_review_w0123_test.cpp)
 enable_testing()
 foreach(src ${STRATA_METAL_TESTS})
   get_filename_component(t ${src} NAME_WE)
@@ -77,7 +82,27 @@ foreach(src ${STRATA_METAL_TESTS})
   if(t STREQUAL "prompt_v6_types_test")
     add_test(NAME prompt_v6_types COMMAND prompt_v6_types_test)
   endif()
+  # f16_auto_test: per-generation automatic STRATA_METAL_F16 selection (src/engine/f16_auto.h); plain logic, no device
+  if(t STREQUAL "f16_auto_test")
+    add_test(NAME f16_auto COMMAND f16_auto_test)
+  endif()
+  # mtp_rows_test: the draft layer's prompt rows and the checkpoints they are kept for (strata/core/mtp_rows.hpp); arithmetic, no device
+  if(t STREQUAL "mtp_rows_test")
+    add_test(NAME mtp_rows COMMAND mtp_rows_test)
+  endif()
 endforeach()
+
+# cvec_host_test / cvec_metal_test: control-vector host state and Metal cvec_apply numerical parity (#11166)
+add_executable(cvec_host_test tests/cvec_host_test.cpp src/engine/cvec.cpp)
+target_include_directories(cvec_host_test PRIVATE ${STRATA_ROOT}/include)
+add_test(NAME cvec_host COMMAND cvec_host_test)
+
+add_executable(cvec_metal_test tests/cvec_metal_test.mm)
+target_compile_options(cvec_metal_test PRIVATE -fobjc-arc)
+target_compile_definitions(cvec_metal_test PRIVATE STRATA_METAL_KERNELS_DEFAULT="${CMAKE_CURRENT_SOURCE_DIR}/kernels")
+target_link_libraries(cvec_metal_test PRIVATE "-framework Metal" "-framework Foundation")
+add_test(NAME cvec_metal COMMAND cvec_metal_test)
+set_tests_properties(cvec_metal PROPERTIES SKIP_RETURN_CODE 77)
 
 # tqp_parity: the TQP5/6/7 pair trellis against the agention fork's CPU reference, compiled straight out of
 # the fork's ggml-quants.c (STRATA_FORK_GGML_SRC = the fork checkout's ggml/src) - no fork ggml build; without
@@ -119,7 +144,8 @@ if(STRATA_BUILD_HY4_FLASH_METAL)
 # them.  Every source is named, so a new one has to be added here on purpose.
 set(STRATA_HY4_FLASH_METAL_HOST_SOURCES
   ${STRATA_ROOT}/src/hy4flash_gguf/geometry.cpp ${STRATA_ROOT}/src/hy4flash_gguf/engram.cpp
-  ${STRATA_ROOT}/src/hy4flash_gguf/engram_io.cpp ${STRATA_ROOT}/src/hy4flash_gguf/sampler.cpp
+  ${STRATA_ROOT}/src/hy4flash_gguf/engram_io.cpp ${STRATA_ROOT}/src/hy4flash_gguf/host_memory.cpp
+  ${STRATA_ROOT}/src/hy4flash_gguf/sampler.cpp
   ${STRATA_ROOT}/src/kernels/ngram.cpp ${STRATA_ROOT}/src/ngram/ple_reader.cpp
   ${STRATA_ROOT}/src/platform/direct_file.cpp ${STRATA_ROOT}/src/platform/memory.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/src/engine/stream.cpp
@@ -131,14 +157,39 @@ set(STRATA_HY4_FLASH_METAL_HOST_SOURCES
   ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf/serve.cpp ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf/vision.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf/vis_tower.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf/vis_pos.cpp
-  ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf/vis_bundle.cpp)
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf/vis_bundle.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf/resident_uma_v2.cpp)
 list(APPEND STRATA_HY4_FLASH_METAL_HOST_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf/own_quant.cpp)
+set_source_files_properties(${STRATA_ROOT}/src/hy4flash_gguf/engram_io.cpp PROPERTIES
+  COMPILE_OPTIONS "-include;${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf/macos_ssd_compat.h")
 add_library(strata_hy4_flash_metal_host STATIC ${STRATA_HY4_FLASH_METAL_HOST_SOURCES})
 target_include_directories(strata_hy4_flash_metal_host PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf
                            ${CMAKE_CURRENT_SOURCE_DIR}/src/engine)
+# Derive default engine version from engine/CMakeLists.txt `project(strata VERSION X.Y.Z ...)` so `strata-hy4 --version`
+# tracks release version bumps automatically (overridable via -DSTRATA_VERSION_STR=... or -DSTRATA_ENGINE_VERSION=...).
+set(_strata_hy4_ver_default "0.1.96")
+if(EXISTS "${STRATA_ROOT}/CMakeLists.txt")
+  file(STRINGS "${STRATA_ROOT}/CMakeLists.txt" _strata_proj_lines REGEX "^[ \t]*project\\(strata[ \t]+VERSION[ \t]+[0-9]+\\.[0-9]+\\.[0-9]+")
+  if(_strata_proj_lines)
+    list(GET _strata_proj_lines 0 _strata_proj_line)
+    if(_strata_proj_line MATCHES "VERSION[ \t]+([0-9]+\\.[0-9]+\\.[0-9]+)")
+      set(_strata_hy4_ver_default "${CMAKE_MATCH_1}")
+    endif()
+  endif()
+endif()
+if(NOT DEFINED STRATA_VERSION_STR OR STRATA_VERSION_STR STREQUAL "")
+  if(DEFINED STRATA_ENGINE_VERSION AND NOT STRATA_ENGINE_VERSION STREQUAL "")
+    set(STRATA_VERSION_STR "${STRATA_ENGINE_VERSION}")
+  else()
+    set(STRATA_VERSION_STR "${_strata_hy4_ver_default}")
+  endif()
+endif()
+
 # The MSL the engine compiles at run time: msl/hy4_flash_kernels.h reads STRATA_METAL_HY4_FLASH_KERNELS, else this.
 target_compile_definitions(strata_hy4_flash_metal_host PUBLIC
-  STRATA_METAL_HY4_FLASH_KERNELS_DEFAULT="${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf/msl")
+  STRATA_METAL_HY4_FLASH_KERNELS_DEFAULT="${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf/msl"
+  STRATA_VERSION_STR="${STRATA_VERSION_STR}"
+  STRATA_ENGINE_VERSION="${STRATA_VERSION_STR}")
 target_include_directories(strata_hy4_flash_metal_host PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf/msl)
 target_compile_options(strata_hy4_flash_metal_host PRIVATE -Wno-unused-parameter -Wno-deprecated-declarations)
 target_link_libraries(strata_hy4_flash_metal_host PUBLIC mtl_rt_core)   # not mtl_rt: no ref_quant (nor ggml-common) behind this engine
@@ -153,6 +204,18 @@ add_executable(strata-hy4 ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf/main.cpp
                ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf/gguf_geometry_own.cpp)
 target_link_libraries(strata-hy4 PRIVATE strata_hy4_flash_metal_host)
 
+# [Sec 4.4] Stage ALL 31 Hy4.1-Flash Metal kernels beside the compiled binaries (`metal/kernels/hy4/`)
+# so packaged macOS builds run cleanly without the source tree or STRATA_METAL_HY4_FLASH_KERNELS env var!
+file(GLOB STRATA_HY4_FLASH_MSL_FILES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf/msl/*.metal")
+set(STRATA_HY4_STAGE_MSL_DIR "${CMAKE_CURRENT_BINARY_DIR}/metal/kernels/hy4")
+add_custom_target(strata_hy4_stage_kernels ALL
+  COMMAND ${CMAKE_COMMAND} -E make_directory "${STRATA_HY4_STAGE_MSL_DIR}"
+  COMMAND ${CMAKE_COMMAND} -E copy_if_different ${STRATA_HY4_FLASH_MSL_FILES} "${STRATA_HY4_STAGE_MSL_DIR}/"
+  DEPENDS ${STRATA_HY4_FLASH_MSL_FILES}
+  COMMENT "Staging Hy4.1-Flash Metal kernels -> metal/kernels/hy4/")
+add_dependencies(strata_hy4_flash_metal strata_hy4_stage_kernels)
+add_dependencies(strata-hy4 strata_hy4_stage_kernels)
+
 # hy4_own_quant_test: own_quant.* against the golden vectors of FORMAT-SPEC.md; a plain host program (no device, no model).
 add_executable(hy4_own_quant_test tests/hy4_own_quant_test.cpp src/hy4flash_gguf/own_quant.cpp)
 target_include_directories(hy4_own_quant_test PRIVATE src/hy4flash_gguf)
@@ -160,15 +223,59 @@ target_compile_definitions(hy4_own_quant_test PRIVATE HY4_VECTOR_DIR="${CMAKE_CU
 enable_testing()
 add_test(NAME hy4_own_quant COMMAND hy4_own_quant_test)
 
-# hy4_quant_gpu_test: every format of the hy4-flash library (msl/hy4_flash_quant.metal, _units, _gemv) through the dense GEMV
-# on the golden vectors, against a float64 dot product.  Needs a Metal device; no model.
-add_executable(hy4_quant_gpu_test tests/hy4_quant_gpu_test.cpp src/hy4flash_gguf/own_quant.cpp
-               src/hy4flash_gguf/gguf_geometry_own.cpp)
+# hy4_g3g4_test: G3 exact reply-token preservation + G4 image-hash prefix reuse; plain host test (no device, no model).
+add_executable(hy4_g3g4_test tests/hy4_g3g4_test.cpp src/hy4flash_gguf/vis_pos.cpp src/hy4flash_gguf/vision.cpp
+               src/hy4flash_gguf/own_quant.cpp src/hy4flash_gguf/gguf_geometry_own.cpp)
+target_include_directories(hy4_g3g4_test PRIVATE src/hy4flash_gguf ${STRATA_ROOT}/include)
+target_link_libraries(hy4_g3g4_test PRIVATE mtl_rt_core)
+add_test(NAME hy4_g3g4 COMMAND hy4_g3g4_test)
+
+# hy4_quant_gpu_test: every format of the hy4-flash library (dense GEMV/MM, MoE GEMV/split/MM, multi-format Engram,
+# and single-file trunk + sibling ngram.gguf / --engram loader) verified on Metal against float64 oracles.
+add_executable(hy4_quant_gpu_test tests/hy4_quant_gpu_test.cpp src/hy4flash_gguf/gguf_geometry_own.cpp)
 target_include_directories(hy4_quant_gpu_test PRIVATE src/hy4flash_gguf src/hy4flash_gguf/msl)
 target_compile_definitions(hy4_quant_gpu_test PRIVATE
   HY4_VECTOR_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/hy4_format_vectors"
   STRATA_METAL_HY4_FLASH_KERNELS_DEFAULT="${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf/msl")
-target_link_libraries(hy4_quant_gpu_test PRIVATE mtl_rt_core)
+target_link_libraries(hy4_quant_gpu_test PRIVATE strata_hy4_flash_metal_host)
+add_test(NAME hy4_quant_gpu COMMAND hy4_quant_gpu_test)
+
+# hy4_metal_v2_test: dual-mode M5 MPP + M1-M4 Metal 3 v2 kernels (dense MPP, MoE gu7/down7/m3, GPU route, 128K
+# indexer, FP16 MLA, split-KV DFly2.1 MLA, gemv16, ResidentUmaArena, WindowGraphCache, EngramThreadPool).
+add_executable(hy4_metal_v2_test tests/hy4_metal_v2_test.cpp src/hy4flash_gguf/gguf_geometry_own.cpp)
+target_include_directories(hy4_metal_v2_test PRIVATE src/hy4flash_gguf src/hy4flash_gguf/msl src/engine)
+target_compile_definitions(hy4_metal_v2_test PRIVATE
+  STRATA_METAL_HY4_FLASH_KERNELS_DEFAULT="${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf/msl")
+target_link_libraries(hy4_metal_v2_test PRIVATE strata_hy4_flash_metal_host)
+add_test(NAME hy4_metal_v2 COMMAND hy4_metal_v2_test)
+
+# hy4_metal_v3_opt2_test: v3 Split-K MPP/SIMD trunk MLA, 2-dispatch iHC + dual FP16/FP32 RMSNorm, dfly_slim IQ4_NL,
+# SuffixSamV2 priority bypass, <2K engaged=0 clamp, dual <think> Platt + CostLearner, MoeSlotsFlat, M1-M4 fallback.
+add_executable(hy4_metal_v3_opt2_test tests/hy4_metal_v3_opt2_test.cpp src/hy4flash_gguf/gguf_geometry_own.cpp)
+target_include_directories(hy4_metal_v3_opt2_test PRIVATE src/hy4flash_gguf src/hy4flash_gguf/msl src/engine ${STRATA_ROOT}/include)
+target_compile_definitions(hy4_metal_v3_opt2_test PRIVATE
+  STRATA_METAL_HY4_FLASH_KERNELS_DEFAULT="${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf/msl")
+target_link_libraries(hy4_metal_v3_opt2_test PRIVATE strata_hy4_flash_metal_host)
+add_test(NAME hy4_metal_v3_opt2 COMMAND hy4_metal_v3_opt2_test)
+
+# hy4_metal_pp_turbo_test: v4 Metal Prefill Turbo kernels (Unabsorbed SWA MPP + M1-M4 M3, Absorbed DSA MPP,
+# Multi-Bucket 64/32/16 mixed-quant MoE MPP + SwiGLU + Combine-F16, MPP Indexer + M3 causal skip, fused iHC + Post-HC).
+add_executable(hy4_metal_pp_turbo_test tests/hy4_metal_pp_turbo_test.cpp src/hy4flash_gguf/gguf_geometry_own.cpp)
+target_include_directories(hy4_metal_pp_turbo_test PRIVATE src/hy4flash_gguf src/hy4flash_gguf/msl src/engine ${STRATA_ROOT}/include)
+target_compile_definitions(hy4_metal_pp_turbo_test PRIVATE
+  STRATA_METAL_HY4_FLASH_KERNELS_DEFAULT="${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf/msl")
+target_link_libraries(hy4_metal_pp_turbo_test PRIVATE strata_hy4_flash_metal_host)
+add_test(NAME hy4_metal_pp_turbo COMMAND hy4_metal_pp_turbo_test)
+
+# hy4_metal_review_w0123_test: Sec 4.4 packaging/binary-adjacent search, X1 O(V) no-sort sampler & lossless SpecInfer,
+# X3 async 3-tier session save & vision image-span persistence (X11), X4 MTP exclusion on 96 GB Macs, X9 k=0 backoff,
+# X10 context-scaling UMA reserve & fallible try_alloc, X12 penalties & Engram recovery.
+add_executable(hy4_metal_review_w0123_test tests/hy4_metal_review_w0123_test.cpp src/hy4flash_gguf/gguf_geometry_own.cpp)
+target_include_directories(hy4_metal_review_w0123_test PRIVATE src/hy4flash_gguf src/hy4flash_gguf/msl src/engine ${STRATA_ROOT}/include)
+target_compile_definitions(hy4_metal_review_w0123_test PRIVATE
+  STRATA_METAL_HY4_FLASH_KERNELS_DEFAULT="${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf/msl")
+target_link_libraries(hy4_metal_review_w0123_test PRIVATE strata_hy4_flash_metal_host)
+add_test(NAME hy4_metal_review_w0123 COMMAND hy4_metal_review_w0123_test)
 endif()
 
 # ---- the device runtime and the engine (mac-design) ---------------------------------------------------------------
@@ -295,6 +402,7 @@ target_link_libraries(strata PRIVATE strata_metal_kernels strata_metal_host stra
 if(STRATA_BUILD_HY4_FLASH_METAL)
   target_link_libraries(strata PRIVATE strata_hy4_flash_metal_host)
   target_compile_definitions(strata PRIVATE STRATA_HAVE_HY4_FLASH=1)
+  add_dependencies(strata strata_hy4_stage_kernels)
 endif()
 # the decode window on its own (probe/window_probe.cpp): the engine's process state without the engine, for looking at a Metal fault
 add_executable(window_probe probe/window_probe.cpp)
@@ -362,7 +470,8 @@ if(STRATA_BUILD_DS4_METAL AND EXISTS "${STRATA_ROOT}/src/dsv41/ds4_main.cpp")
     ${DS4}
     ${CMAKE_CURRENT_SOURCE_DIR}/src
   )
-  target_compile_definitions(strata_ds4 PRIVATE STRATA_METAL=1 STRATA_GPU_METAL=1)
+  target_compile_definitions(strata_ds4 PRIVATE STRATA_METAL=1 STRATA_GPU_METAL=1
+    STRATA_METAL_ENGINE_KERNELS_DEFAULT="${CMAKE_CURRENT_SOURCE_DIR}/src/engine/msl")
   target_compile_options(strata_ds4 PRIVATE -Wno-unused-parameter -Wno-deprecated-declarations)
   target_link_libraries(strata_ds4 PRIVATE strata_metal_kernels strata_metal_host strata_quant)
   if(NOT STRATA_BUILD_ID AND EXISTS "${STRATA_ROOT}/BUILD_ID")
