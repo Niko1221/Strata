@@ -5,11 +5,20 @@
 #include "glimmer_execution.hpp"
 #include "glimmer_kv_pool.hpp"
 #include "glimmer_lines.hpp"
+#include "glimmer_lanes.hpp"
+#include "glimmer_planner.hpp"
 #include "glimmer_protocol.hpp"
 #include "glimmer_slot_cache.hpp"
 #include "glimmer_suffix.hpp"
 
 #include <cmath>
+#ifndef _WIN32
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+#include <thread>
+#include <chrono>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -598,6 +607,237 @@ static void test_serve_schedule_validation() {
     std::printf("[PASS] test_serve_schedule_validation\n");
 }
 
+void test_layer_split_parse() {
+    std::vector<int> v;
+    CHECK(glimmer_parse_layer_counts("18,18,16", v).empty() && v == std::vector<int>({18, 18, 16}), "parse: 18,18,16");
+    CHECK(glimmer_parse_layer_counts("52", v).empty() && v == std::vector<int>({52}), "parse: 52");
+    CHECK(glimmer_parse_layer_counts("0,0,0", v).empty(), "parse: zeros parse (rejected later by the range check)");
+    for (const char* bad : {"18x,18,16", "18,18,16.5", "18,18,16,", ",18,18,16", "18,,16", "", "+18,18,16", "-1,26,27", " 18,18,16", "1000,1,1"})
+        CHECK(!glimmer_parse_layer_counts(bad, v).empty(), (std::string("parse: rejects '") + bad + "'").c_str());
+    std::printf("[PASS] test_layer_split_parse\n");
+}
+
+void test_ncard_layer_split_and_placement() {
+    std::vector<int> dev;
+    // --layer-split: positive counts, one per card, exactly kGlimmerLayers in total (checked before any allocation).
+    CHECK(glimmer_layer_split_from_counts({52}, 1, dev).empty() && dev.size() == 52, "split: 52 on one card is valid");
+    CHECK(!glimmer_layer_split_from_counts({1}, 1, dev).empty() && dev.empty(), "split: 1 layer on one card is rejected");
+    CHECK(!glimmer_layer_split_from_counts({0, 0, 0}, 3, dev).empty(), "split: zero counts are rejected");
+    CHECK(!glimmer_layer_split_from_counts({26, 26, 0}, 3, dev).empty(), "split: an empty card is rejected");
+    CHECK(!glimmer_layer_split_from_counts({-1, 27, 26}, 3, dev).empty(), "split: negative counts are rejected");
+    CHECK(!glimmer_layer_split_from_counts({40, 40, 40}, 3, dev).empty(), "split: a total above 52 is rejected");
+    CHECK(!glimmer_layer_split_from_counts({18, 18, 15}, 3, dev).empty(), "split: a total below 52 is rejected");
+    CHECK(!glimmer_layer_split_from_counts({26, 26}, 3, dev).empty(), "split: count must match the cards");
+    CHECK(glimmer_layer_split_from_counts({18, 18, 16}, 3, dev).empty() && dev.size() == 52 && dev[17] == 0 &&
+              dev[18] == 1 && dev[35] == 1 && dev[36] == 2 && dev.back() == 2,
+          "split: 18,18,16 maps contiguous layers");
+
+    auto req_for = [](std::initializer_list<int> gib) {
+        GlimmerPlacementRequest r;
+        r.n_gpus = static_cast<int>(gib.size());
+        int d = 0;
+        for (int g : gib) r.vram_bytes[d++] = static_cast<uint64_t>(g) * kGiB;
+        r.sm_major = 8; r.sm_minor = 6; r.sm_count = 28;
+        r.host_ram_available_bytes = 64ull * kGiB;
+        r.requested_ctx = 131072;
+        r.kv_override = GlimmerKvFormat::Fp16;
+        r.draft_policy = GlimmerDraftPolicy::On;
+        r.total_active_bytes = 185ull * kGiB / 10ull;
+        return r;
+    };
+    auto ordered = [](const GlimmerPlacementPlan& pl, int n) {
+        int prev = 0;
+        for (int l = 0; l < kGlimmerLayers; ++l) {
+            const int c = pl.layer_dev[static_cast<size_t>(l)];
+            if (c < prev || c > prev + 1 || c >= n) return false;
+            prev = c;
+        }
+        return pl.layer_dev[0] == 0 && pl.layer_dev[kGlimmerLayers - 1] == n - 1;
+    };
+    // Equal 12 GB cards: a valid, ordered placement with every card used.
+    const auto eq = plan_glimmer_placement(req_for({12, 12, 12}));
+    CHECK(eq.placement_error.empty() && ordered(eq, 3), "placement: 3x12 GiB is ordered and fits");
+    // A 4 GiB tail cannot hold even one layer plus the head and drafter (review counterexample): reject, do not load.
+    const auto small_tail = plan_glimmer_placement(req_for({24, 24, 4}));
+    CHECK(!small_tail.placement_error.empty(), "placement: 24/24/4 GiB with the tail overfilled is rejected");
+    // The small card first: layers move to the big cards, no error.
+    const auto small_first = plan_glimmer_placement(req_for({4, 24, 24}));
+    CHECK(small_first.placement_error.empty() && ordered(small_first, 3), "placement: 4/24/24 GiB fits");
+    std::printf("[PASS] test_ncard_layer_split_and_placement\n");
+}
+
+void test_staggered_prefill_gate() {
+    // No drafter: the drafter card (default 0) must not block the staggered path on 2, 3 or 8 cards.
+    for (int n : {2, 3, 8})
+        CHECK(glimmer_staggered_prefill_ok(n, false, false, false, /*use_dflash=*/false, /*draft_device=*/0, false, true),
+              "staggered: runs without a drafter");
+    CHECK(glimmer_staggered_prefill_ok(3, false, false, false, true, 2, false, true), "staggered: drafter on the tail");
+    CHECK(!glimmer_staggered_prefill_ok(3, false, false, false, true, 0, false, true), "staggered: drafter off the tail");
+    CHECK(!glimmer_staggered_prefill_ok(1, false, false, false, false, 0, false, true), "staggered: one card");
+    CHECK(!glimmer_staggered_prefill_ok(2, true, false, false, false, 0, false, true), "staggered: tensor parallel");
+    CHECK(!glimmer_staggered_prefill_ok(3, false, false, false, false, 0, true, true), "staggered: CPU FFN");
+    CHECK(!glimmer_staggered_prefill_ok(3, false, false, false, false, 0, false, false), "staggered: no GPU embedding");
+    std::printf("[PASS] test_staggered_prefill_gate\n");
+}
+
+#ifndef _WIN32
+void test_sm86_pool_choice() {
+    const uint64_t M = 1024ull * 1024ull, large = 256 * M;
+    // 3+ cards: the budget decides; 3 GiB free alone no longer promotes the pool (review table: 3071/3072/3073 MiB).
+    for (uint64_t f : {3071ull, 3072ull, 3073ull})
+        CHECK(glimmer_sm86_pool_bytes(3, f * M, 4000 * M, 32 * M, large) == 64 * M, "pool: 3 cards, budget short -> 64 MiB");
+    CHECK(glimmer_sm86_pool_bytes(3, 5000 * M, 4000 * M, 32 * M, large) == large, "pool: 3 cards, budget fits -> 256 MiB");
+    CHECK(glimmer_sm86_pool_bytes(8, 900 * M, 4000 * M, 32 * M, large) == 32 * M, "pool: little free -> unchanged");
+    // 1-2 cards keep the 3 GiB rule.
+    CHECK(glimmer_sm86_pool_bytes(2, 3072 * M, ~0ull, 32 * M, large) == large, "pool: 2 cards, 3 GiB -> 256 MiB");
+    CHECK(glimmer_sm86_pool_bytes(2, 3071 * M, 0, 32 * M, large) == 64 * M, "pool: 2 cards, under 3 GiB -> 64 MiB");
+    // Work estimate counts only the layers placed on the card.
+    GlimmerPlacementPlan pl;
+    pl.kv_resident_layers = 13;
+    pl.global_kv_vram_bytes = 13 * 100 * M;
+    pl.swa_kv_bytes = static_cast<uint64_t>(kGlimmerSwaLayers) * 10 * M;
+    const uint64_t a = glimmer_card_work_bytes(pl, 4, 12, 1024, false), b = glimmer_card_work_bytes(pl, 3, 13, 1024, false);
+    CHECK(a - b == 90 * M, "work: one global layer more, one SWA layer less = +90 MiB");
+    CHECK(glimmer_card_work_bytes(pl, 4, 12, 1024, true) - a == 256 * M, "work: the last card adds the drafter buffers");
+    // Review case: 4 global + 14 SWA layers; the planner budgets 3 MiB per SWA layer (3,072 positions), the engine allocates
+    // 4 MiB (4,096 with rollback slack). At the boundary the planner estimate picks the large pool, the allocated size does not.
+    {
+        GlimmerPlacementPlan p2 = pl;
+        p2.swa_kv_bytes = static_cast<uint64_t>(kGlimmerSwaLayers) * 3 * M;
+        const uint64_t est = glimmer_card_work_bytes(p2, 4, 14, 1024, false);
+        const uint64_t alloc = glimmer_card_work_bytes(p2, 4, 14, 1024, false, 4 * M);
+        CHECK(alloc - est == 14 * M, "work: allocated SWA ring adds 14 MiB over the estimate");
+        const uint64_t reserve = 512 * M, free_b = est + large + reserve + 5 * M;
+        CHECK(glimmer_sm86_pool_bytes(3, free_b, est + large + reserve, 32 * M, large) == large, "pool: estimate alone would pick 256 MiB");
+        CHECK(glimmer_sm86_pool_bytes(3, free_b, alloc + large + reserve, 32 * M, large) == 64 * M, "pool: allocated SWA picks 64 MiB");
+    }
+    // 1-2 cards: the user work reserve still raises the bar (reserve + pool + 512 MiB when above 3 GiB), as on main.
+    CHECK(glimmer_sm86_pool_bytes(2, 3500 * M, 0, 32 * M, large, 3072 * M) == 64 * M, "pool: 2 cards, user reserve 3 GiB -> 64 MiB");
+    CHECK(glimmer_sm86_pool_bytes(2, 3840 * M, 0, 32 * M, large, 3072 * M) == large, "pool: 2 cards, reserve + pool + 512 MiB -> 256 MiB");
+    std::printf("[PASS] test_sm86_pool_choice\n");
+}
+
+// ---- Request lanes: same-slot reuse right after a lane frees its slot (host stub engine) ----
+struct LaneStubStats { int cached_tokens = 0; double pp_s = 0.0; int drafts_accepted = 0; int drafts_offered = 0; };
+struct LaneStubFatal : std::runtime_error { using std::runtime_error::runtime_error; };
+struct LaneStubOpts { WireSampleOptions operator()(const WireSampleOptions& w) const { return w; } };
+struct LaneStubEngine {
+    std::function<void()> after_first;
+    template <class Opt, class OnDelta, class OnPrefill, class X>
+    void generate(const std::vector<int32_t>&, int max_new, const Opt&, bool, LaneStubStats&, OnDelta&& on_delta, int,
+                  OnPrefill&&, X) {
+        for (int i = 0; i < max_new; ++i) {
+            if (!on_delta(std::vector<int32_t>{100 + i})) break;
+            if (i == 0 && after_first) after_first();
+        }
+    }
+    void invalidate_cache() {}
+};
+using StubPool = LanePoolT<LaneStubEngine, LaneStubStats, LaneStubFatal, LaneStubOpts>;
+
+BgenCommand lane_job(int n_ids, int max_new) {
+    BgenCommand b;
+    b.slot = 0;
+    b.req.max_new = max_new;
+    b.req.ignore_eos = true;
+    b.req.ids.assign(static_cast<size_t>(n_ids), 7);
+    return b;
+}
+
+// Runs fn with stdout (and stderr too with both=true) sent to a temp file and returns what was written.
+template <class Fn> std::string capture_stdout(Fn&& fn, bool both = false) {
+    std::fflush(stdout);
+    std::fflush(stderr);
+    char path[] = "/tmp/glimmer_lanes_XXXXXX";
+    const int fd = mkstemp(path);
+    const int saved = fd >= 0 ? dup(1) : -1;
+    const int saved2 = both && fd >= 0 ? dup(2) : -1;
+    if (fd < 0 || saved < 0 || dup2(fd, 1) < 0 || (both && (saved2 < 0 || dup2(fd, 2) < 0))) {
+        if (saved >= 0) { dup2(saved, 1); close(saved); }
+        if (saved2 >= 0) { dup2(saved2, 2); close(saved2); }
+        if (fd >= 0) { close(fd); unlink(path); }
+        return "SKIP";
+    }
+    fn();
+    std::fflush(stdout);
+    std::fflush(stderr);
+    if (saved2 >= 0) { dup2(saved2, 2); close(saved2); }
+    dup2(saved, 1);
+    close(saved);
+    std::string out;
+    lseek(fd, 0, SEEK_SET);
+    char buf[4096];
+    for (ssize_t n; (n = read(fd, buf, sizeof buf)) > 0;) out.append(buf, static_cast<size_t>(n));
+    close(fd);
+    unlink(path);
+    return out;
+}
+
+void test_lane_same_slot_reuse() {
+    // 1. One-token path: the slot is reused the moment it is freed; each DONE must report its own prompt (7, then 41).
+    {
+        LaneStubEngine eng;
+        std::vector<LaneStubEngine*> engines{&eng};
+        std::string out = capture_stdout([&] {
+            StubPool pool(engines, -1, -1);
+            std::atomic<int> released{0};
+            pool.on_release = [&](int) { if (released++ == 0) pool.submit(lane_job(41, 1)); };
+            pool.submit(lane_job(7, 1));
+            for (int i = 0; i < 400 && (released < 2 || pool.busy(0)); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        });
+        if (out == "SKIP") { std::printf("[SKIP] test_lane_same_slot_reuse (no temp file)\n"); return; }
+        const size_t a = out.find("DONE 1 7 "), b = out.find("DONE 1 41 ");
+        CHECK(a != std::string::npos && b != std::string::npos && a < b, "lanes: same-slot reuse keeps each request's prompt");
+    }
+    // 2. A cancelled lane ends with BDONE ... cancel even if the slot is reused (and its cancel flag reset) at once.
+    {
+        LaneStubEngine eng;
+        std::vector<LaneStubEngine*> engines{&eng};
+        std::string out = capture_stdout([&] {
+            StubPool pool(engines, -1, -1);
+            std::atomic<int> released{0};
+            eng.after_first = [&] { pool.stop(0); };
+            pool.on_release = [&](int) { if (released++ == 0) { eng.after_first = nullptr; pool.submit(lane_job(41, 1)); } };
+            pool.submit(lane_job(7, 8));
+            for (int i = 0; i < 400 && (released < 2 || pool.busy(0)); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }, true);
+        if (out == "SKIP") { std::printf("[SKIP] test_lane_same_slot_reuse case 2 (no temp file)\n"); return; }
+        CHECK(out.find("BDONE 0 1 cancel") != std::string::npos, "lanes: BDONE says cancel after a same-slot submit");
+        // The finished request's log line is written after the slot is freed: it must still report its own prompt.
+        CHECK(out.find("lane 0: prompt 7 ") != std::string::npos, "lanes: a cancelled request keeps its prompt after a same-slot submit");
+        CHECK(out.find("DONE 1 41 ") != std::string::npos, "lanes: the next request on the slot still runs");
+    }
+    // 3. Sequence tracking from main: a BSTOP read by Lines ends the running request (BDONE ... cancel), and the next
+    //    request on the same slot, with its own sequence number, is not stopped by it.
+    {
+        LaneStubEngine eng;
+        std::vector<LaneStubEngine*> engines{&eng};
+        Lines in;
+        auto take = [&](const std::string& line) {
+            in.take(line);
+            std::string got;
+            uint64_t seq = 0;
+            bool eof = false;
+            in.try_next(got, seq, eof);
+            return seq;
+        };
+        std::string out = capture_stdout([&] {
+            StubPool pool(engines, -1, -1);
+            std::atomic<int> released{0};
+            eng.after_first = [&] { in.take("BSTOP 0"); };
+            pool.on_release = [&](int) {
+                if (released++ == 0) { eng.after_first = nullptr; pool.submit(lane_job(41, 3), take("BGEN 0 3 4,5,6"), &in); }
+            };
+            pool.submit(lane_job(7, 8), take("BGEN 0 8 1,2,3"), &in);
+            for (int i = 0; i < 400 && (released < 2 || pool.busy(0)); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        });
+        CHECK(out.find("BDONE 0 1 cancel") != std::string::npos, "lanes: a BSTOP through Lines ends the running request");
+        CHECK(out.find("BDONE 0 3 length") != std::string::npos, "lanes: the next request on the slot is not stopped by it");
+    }
+    std::printf("[PASS] test_lane_same_slot_reuse\n");
+}
+
+#endif  // !_WIN32
 } // namespace
 
 int main() {
@@ -611,6 +851,13 @@ int main() {
     test_e9_wide24_wide32_suffix_burst();
     test_format_lp_line();
     test_serve_schedule_validation();
+    test_layer_split_parse();
+    test_ncard_layer_split_and_placement();
+    test_staggered_prefill_gate();
+#ifndef _WIN32
+    test_lane_same_slot_reuse();
+    test_sm86_pool_choice();
+#endif
     if (g_fails > 0) {
         std::fprintf(stderr, "glimmer_protocol_tests FAILED (%d failures)\n", g_fails);
         return 1;

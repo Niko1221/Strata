@@ -18,6 +18,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <vector>
 
 namespace strata::glimmer {
 
@@ -317,6 +318,55 @@ inline uint64_t glimmer_effective_vram_reserve(uint64_t vram_bytes, bool is_uma,
     return is_floor ? std::max(base, override_bytes) : override_bytes;
 }
 
+// Parses "A,B,..." for --layer-split: every field must be a plain non-negative decimal number, consumed completely
+// (rejects "18x", "16.5", "+3", empty fields and a trailing comma). Range and sum are checked by glimmer_layer_split_from_counts.
+inline std::string glimmer_parse_layer_counts(const std::string& text, std::vector<int>& out) {
+    out.clear();
+    size_t start = 0;
+    while (true) {
+        const size_t comma = text.find(',', start);
+        const std::string f = text.substr(start, comma == std::string::npos ? std::string::npos : comma - start);
+        if (f.empty()) return "--layer-split: empty field in '" + text + "'";
+        if (f.size() > 3) return "--layer-split: '" + f + "' is not a layer count";
+        int v = 0;
+        for (char ch : f) {
+            if (ch < '0' || ch > '9') return "--layer-split: '" + f + "' is not a whole number";
+            v = v * 10 + (ch - '0');
+        }
+        out.push_back(v);
+        if (comma == std::string::npos) return {};
+        start = comma + 1;
+    }
+}
+
+// --layer-split A,B,...: one positive count per card, summing to kGlimmerLayers. Fills out[l] = card of layer l.
+// Returns an empty string on success, else the reason (checked before anything is allocated).
+inline std::string glimmer_layer_split_from_counts(const std::vector<int>& counts, int n_gpus, std::vector<int>& out) {
+    out.clear();
+    if (static_cast<int>(counts.size()) != n_gpus)
+        return "--layer-split needs one layer count per card (" + std::to_string(counts.size()) + " given for " +
+               std::to_string(n_gpus) + " cards)";
+    int total = 0;
+    for (int d = 0; d < n_gpus; ++d) {
+        const int c = counts[static_cast<size_t>(d)];
+        if (c < 1) return "--layer-split: every card needs at least one layer (card " + std::to_string(d) + " has " + std::to_string(c) + ")";
+        if (c > kGlimmerLayers - total) return "--layer-split adds up to more than " + std::to_string(kGlimmerLayers) + " layers";
+        total += c;
+    }
+    if (total != kGlimmerLayers)
+        return "--layer-split adds up to " + std::to_string(total) + " layers; it must be " + std::to_string(kGlimmerLayers);
+    for (int d = 0; d < n_gpus; ++d) out.insert(out.end(), static_cast<size_t>(counts[static_cast<size_t>(d)]), d);
+    return {};
+}
+
+// The staggered multi-card prefill (every card reads its own chunk at once) runs when the layers are split over 2+ cards
+// without tensor parallel, paged batching, profiling or CPU FFN, with GPU embedding. Its steps capture no drafter taps,
+// so only a drafter in use must sit on the tail card; without one the drafter card is irrelevant.
+inline bool glimmer_staggered_prefill_ok(int n_cards, bool tp, bool paged, bool profiling, bool use_dflash,
+                                         int draft_device, bool cpu_ffn, bool gpu_embed) {
+    return n_cards >= 2 && !tp && !paged && !profiling && (!use_dflash || draft_device == n_cards - 1) && !cpu_ffn && gpu_embed;
+}
+
 struct GlimmerPlacementRequest {
     uint64_t vram_bytes[kGlimmerMaxGpus] = {};
     int n_gpus = 1;
@@ -411,6 +461,7 @@ struct GlimmerPlacementPlan {
 
     // Human-readable diagnostic summary.
     std::string note;
+    std::string placement_error;   // 3+ cards: non-empty when even the smallest contiguous placement overfills a card
 };
 
 inline uint64_t estimate_global_kv_bytes(int ctx, int parallel, GlimmerKvFormat fmt) noexcept {
@@ -435,10 +486,28 @@ inline uint64_t estimate_swa_kv_bytes(int swa_ring_tokens, int parallel,
 }
 
 // What one request still allocates on a card after the weights: KV cache of its layers, scratch, and the drafter's buffers on the last card.
-inline uint64_t glimmer_card_work_bytes(const GlimmerPlacementPlan& plan, int n_layers, int chunk, bool last_card) noexcept {
-    return plan.global_kv_vram_bytes / kGlimmerGlobalLayers * static_cast<uint64_t>(std::min(n_layers, kGlimmerGlobalLayers)) +
-           plan.swa_kv_bytes / kGlimmerSwaLayers * static_cast<uint64_t>(n_layers) + estimate_prefill_scratch_bytes(chunk) +
-           (last_card ? 256ull * kMiB : 0ull);
+inline uint64_t glimmer_card_work_bytes(const GlimmerPlacementPlan& plan, int n_global, int n_swa, int chunk, bool last_card,
+                                        uint64_t swa_layer_bytes = 0) noexcept {
+    // What one request needs on a card after its weights: KV of the global and SWA layers placed there (resolved formats; global
+    // layers counted only up to the number kept in VRAM), prefill scratch at this chunk, drafter buffers on the last card.
+    // swa_layer_bytes: K+V of one SWA layer as the engine allocates it (ring incl. rollback slack, resolved row size); 0 = planner estimate.
+    const int res = std::max(0, plan.kv_resident_layers);
+    const uint64_t g_layer = res > 0 ? plan.global_kv_vram_bytes / static_cast<uint64_t>(res) : 0ull;
+    return g_layer * static_cast<uint64_t>(std::min(std::max(0, n_global), res)) +
+           (swa_layer_bytes ? swa_layer_bytes : plan.swa_kv_bytes / kGlimmerSwaLayers) * static_cast<uint64_t>(std::max(0, n_swa)) +
+           estimate_prefill_scratch_bytes(chunk) + (last_card ? 256ull * kMiB : 0ull);
+}
+
+// sm_86 tile unpack pool of a card. 1-2 cards: the large pool with 3 GiB free, or the user work reserve + pool + 512 MiB if
+// larger (unchanged). 3+ cards: only when the card's budget covers it for every lane
+// (need_for_large = lanes * (work + large) + reserve); the 3 GiB rule alone no longer decides there.
+inline uint64_t glimmer_sm86_pool_bytes(int num_gpus, uint64_t free_bytes, uint64_t need_for_large, uint64_t current,
+                                        uint64_t large, uint64_t user_reserve = 0) noexcept {
+    const uint64_t min_free_large = std::max<uint64_t>(3072ull * kMiB, user_reserve + large + 512ull * kMiB);
+    const bool big = num_gpus > 2 ? (free_bytes >= need_for_large) : (free_bytes >= min_free_large);
+    if (big && current < large) return large;
+    if (free_bytes >= std::max<uint64_t>(1024ull * kMiB, user_reserve + 256ull * kMiB) && current < 64ull * kMiB) return 64ull * kMiB;
+    return current;
 }
 
 // Computes the whole-PC placement plan without silently shrinking ctx or parallel.
@@ -950,6 +1019,15 @@ inline GlimmerPlacementPlan plan_glimmer_placement(const GlimmerPlacementRequest
             for (int d = 0; d + 1 < n_gpus; ++d)   // a last forward pass, only into cards with room left
                 while (load(d) > room[d] && first_of(d) != last_of(d) && load(d + 1) + layer_b[last_of(d)] <= room[d + 1])
                     plan.layer_dev[static_cast<size_t>(last_of(d))] = d + 1;
+        }
+        // Still over after rebalancing (or the layers never fit): loading would run a card out of memory, so say which.
+        for (int d = 0; d < n_gpus && plan.placement_error.empty(); ++d) {
+            uint64_t b = 0;
+            for (int l = 0; l < kGlimmerLayers; ++l) if (plan.layer_dev[static_cast<size_t>(l)] == d) b += layer_b[l];
+            if (b > room[d])
+                plan.placement_error = "card " + std::to_string(d) + " needs " + std::to_string(b / kMiB) +
+                                       " MiB for its layers but has " + std::to_string(room[d] / kMiB) + " MiB" +
+                                       (d == n_gpus - 1 ? " left after the output head and drafter" : "") + "; use fewer cards (--gpus), put a larger card last, or set --layer-split";
         }
     }
 

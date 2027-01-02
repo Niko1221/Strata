@@ -1157,8 +1157,9 @@ __global__ void __launch_bounds__(128) k_dequant_q4k_tiled(
     }
 }
 
-// Q6_K tile (16 rows, all columns) -> INT8 with one scale per row, same rounding as BF16 + k_bf16_to_i8_rowscale but without
-// the BF16 panel between.  One block of 8 warps per tile: first the largest weight of each row, then the rounded weights.
+// Q6_K tile (16 rows, all columns) -> INT8 with one scale per row, bit-identical to k_dequant_q6k_tiled<bf16> followed by
+// k_bf16_to_i8_rowscale but without the BF16 panel in memory: each weight is still rounded to BF16 (d*sc*(q-32)) before
+// the row maximum and before the INT8 rounding.  One block of 8 warps per tile: first the row maxima, then the weights.
 __global__ void __launch_bounds__(256) k_dequant_q6k_tiled_i8_rowscale(
     const Q6KTiledChunk* __restrict__ src, int8_t* __restrict__ dst_i8,
     float* __restrict__ w_scale, int row0, int tile_n, int K) {
@@ -1176,9 +1177,10 @@ __global__ void __launch_bounds__(256) k_dequant_q6k_tiled_i8_rowscale(
         const int c = abs(static_cast<int>((u >> 16) & 0x3Fu) - 32), d = abs(static_cast<int>((u >> 24) & 0x3Fu) - 32);
         return static_cast<float>(max(max(a, b), max(c, d)));
     };
-    auto pack = [](uint32_t u, float s) -> uint32_t {
-        auto one = [s](uint32_t v) -> uint32_t {
-            const int q = __float2int_rn(s * static_cast<float>(static_cast<int>(v & 0x3Fu) - 32));
+    auto rbf = [](float x) -> float { return __bfloat162float(__float2bfloat16_rn(x)); };   // the BF16 panel rounding
+    auto pack = [rbf](uint32_t u, float dw, float inv) -> uint32_t {
+        auto one = [=](uint32_t v) -> uint32_t {
+            const int q = __float2int_rn(rbf(dw * static_cast<float>(static_cast<int>(v & 0x3Fu) - 32)) * inv);
             return static_cast<uint32_t>(max(-127, min(127, q))) & 0xFFu;
         };
         return one(u) | (one(u >> 8) << 8) | (one(u >> 16) << 16) | (one(u >> 24) << 24);
@@ -1199,10 +1201,10 @@ __global__ void __launch_bounds__(256) k_dequant_q6k_tiled_i8_rowscale(
                 for (int hi = 0; hi < 2; ++hi) {
                     const int b = 4 * n + p + 2 * hi;
                     const uint32_t sh = static_cast<uint32_t>(2 * (p + 2 * hi));
-                    amax0 = fmaxf(amax0, d0 * abs(static_cast<int>(__ldg(&wc.sc[2 * b][g]))) * top(u6x4(ql.x, qh.x, hi, sh)));
-                    amax0 = fmaxf(amax0, d0 * abs(static_cast<int>(__ldg(&wc.sc[2 * b + 1][g]))) * top(u6x4(ql.y, qh.y, hi, sh)));
-                    amax1 = fmaxf(amax1, d1 * abs(static_cast<int>(__ldg(&wc.sc[2 * b][g + 8]))) * top(u6x4(ql.z, qh.z, hi, sh)));
-                    amax1 = fmaxf(amax1, d1 * abs(static_cast<int>(__ldg(&wc.sc[2 * b + 1][g + 8]))) * top(u6x4(ql.w, qh.w, hi, sh)));
+                    amax0 = fmaxf(amax0, rbf(d0 * abs(static_cast<int>(__ldg(&wc.sc[2 * b][g]))) * top(u6x4(ql.x, qh.x, hi, sh))));
+                    amax0 = fmaxf(amax0, rbf(d0 * abs(static_cast<int>(__ldg(&wc.sc[2 * b + 1][g]))) * top(u6x4(ql.y, qh.y, hi, sh))));
+                    amax1 = fmaxf(amax1, rbf(d1 * abs(static_cast<int>(__ldg(&wc.sc[2 * b][g + 8]))) * top(u6x4(ql.z, qh.z, hi, sh))));
+                    amax1 = fmaxf(amax1, rbf(d1 * abs(static_cast<int>(__ldg(&wc.sc[2 * b + 1][g + 8]))) * top(u6x4(ql.w, qh.w, hi, sh))));
                 }
             }
         }
@@ -1230,8 +1232,8 @@ __global__ void __launch_bounds__(256) k_dequant_q6k_tiled_i8_rowscale(
 
     for (int chunk = warp; chunk < chunks; chunk += 8) {
         const Q6KTiledChunk& wc = w_tile[chunk];
-        const float d0 = __half2float(__ushort_as_half(__ldg(&wc.d_f16[g]))) * inv0;
-        const float d1 = __half2float(__ushort_as_half(__ldg(&wc.d_f16[g + 8]))) * inv1;
+        const float d0 = __half2float(__ushort_as_half(__ldg(&wc.d_f16[g])));
+        const float d1 = __half2float(__ushort_as_half(__ldg(&wc.d_f16[g + 8])));
 #pragma unroll
         for (int n = 0; n < 2; ++n) {
             const uint4 qh = __ldg(&wc.qh[n][lane]);
@@ -1244,10 +1246,10 @@ __global__ void __launch_bounds__(256) k_dequant_q6k_tiled_i8_rowscale(
                     const uint4 ql = p ? ql1 : ql0;
                     const int b = 4 * n + p + 2 * hi;
                     const uint32_t sh = static_cast<uint32_t>(2 * (p + 2 * hi));
-                    s_i8[warp][g][p * 8 + tig]         = pack(u6x4(ql.x, qh.x, hi, sh), d0 * static_cast<float>(__ldg(&wc.sc[2 * b][g])));
-                    s_i8[warp][g][p * 8 + tig + 4]     = pack(u6x4(ql.y, qh.y, hi, sh), d0 * static_cast<float>(__ldg(&wc.sc[2 * b + 1][g])));
-                    s_i8[warp][g + 8][p * 8 + tig]     = pack(u6x4(ql.z, qh.z, hi, sh), d1 * static_cast<float>(__ldg(&wc.sc[2 * b][g + 8])));
-                    s_i8[warp][g + 8][p * 8 + tig + 4] = pack(u6x4(ql.w, qh.w, hi, sh), d1 * static_cast<float>(__ldg(&wc.sc[2 * b + 1][g + 8])));
+                    s_i8[warp][g][p * 8 + tig]         = pack(u6x4(ql.x, qh.x, hi, sh), d0 * static_cast<float>(__ldg(&wc.sc[2 * b][g])), inv0);
+                    s_i8[warp][g][p * 8 + tig + 4]     = pack(u6x4(ql.y, qh.y, hi, sh), d0 * static_cast<float>(__ldg(&wc.sc[2 * b + 1][g])), inv0);
+                    s_i8[warp][g + 8][p * 8 + tig]     = pack(u6x4(ql.z, qh.z, hi, sh), d1 * static_cast<float>(__ldg(&wc.sc[2 * b][g + 8])), inv1);
+                    s_i8[warp][g + 8][p * 8 + tig + 4] = pack(u6x4(ql.w, qh.w, hi, sh), d1 * static_cast<float>(__ldg(&wc.sc[2 * b + 1][g + 8])), inv1);
                 }
                 __syncwarp();
                 const size_t col_off = static_cast<size_t>(chunk) * 256u + static_cast<size_t>(n * 128 + hi * 64);

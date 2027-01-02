@@ -3067,14 +3067,12 @@ struct GlimmerEngine::Impl {
                                        ? opts.split_layer
                                        : ((opts.gpus == 2) ? plan.split_layer : 0);
         if (!opts.layer_counts.empty()) {
-            if (static_cast<int>(opts.layer_counts.size()) != opts.gpus) {
-                throw std::runtime_error("--layer-split needs one layer count per card");
-            }
-            for (int d = 0; d < opts.gpus; ++d) {
-                load_opts.layer_dev.insert(load_opts.layer_dev.end(),
-                                           static_cast<size_t>(std::max(0, opts.layer_counts[static_cast<size_t>(d)])), d);
-            }
+            std::vector<int> layer_dev;
+            const std::string bad = glimmer_layer_split_from_counts(opts.layer_counts, opts.gpus, layer_dev);
+            if (!bad.empty()) throw std::runtime_error(bad);
+            if (opts.gpus > 1) load_opts.layer_dev = std::move(layer_dev);   // one card: a valid split changes nothing
         } else if (opts.gpus > 2) {
+            if (!plan.placement_error.empty()) throw std::runtime_error("cannot place the layers: " + plan.placement_error);
             load_opts.layer_dev.assign(plan.layer_dev.begin(), plan.layer_dev.end());
         }
 
@@ -3586,19 +3584,18 @@ struct GlimmerEngine::Impl {
                     // 3..8 cards: the last one also holds the drafter and easily misses the 3 GiB.  A 64 MiB pool there cuts every product
                     // into four times as many jobs and holds up all the cards, so give it the large one whenever the rest still fits.
                     const uint64_t n_req = static_cast<uint64_t>(std::max(1, options.lanes));
-                    int n_layers = 0;
-                    for (const auto& lw : model.layers) n_layers += (lw.device == d);
-                    const uint64_t work = glimmer_card_work_bytes(plan, n_layers, kMaxChunk, d == model.num_gpus - 1);
-                    const uint64_t reserve_eff = std::max<uint64_t>(plan.vram_safety_reserve_bytes, user_reserve_b);
-                    const bool fits = model.num_gpus > 2 &&
-                                      free_amp >= n_req * (work + target_pool) + reserve_eff;
-                    const size_t min_free_amp = std::max<size_t>(3072ull * kMiB, user_reserve_b + target_pool + 512ull * kMiB);
-                    if ((free_amp >= min_free_amp || fits) && w.tile_deq_pool_bytes < target_pool) {
-                        w.tile_deq_pool_bytes = target_pool;
-                    } else if (free_amp >= std::max<size_t>(1024ull * kMiB, user_reserve_b + 256ull * kMiB) &&
-                               w.tile_deq_pool_bytes < 64ull * kMiB) {
-                        w.tile_deq_pool_bytes = 64ull * kMiB;
+                    int n_global = 0, n_swa = 0;
+                    for (int l = 0; l < cfg.n_layers; ++l) {
+                        if (model.layers[static_cast<size_t>(l)].device != d) continue;
+                        (cfg.sw_pattern[l] == 0 ? n_global : n_swa) += 1;
                     }
+                    // SWA as allocated below (non-paged: K and V rings of target_swa_alloc_cap rows each), not the planner's estimate.
+                    const uint64_t swa_layer = 2ull * static_cast<uint64_t>(target_swa_alloc_cap) *
+                                               kv_row_bytes_for_mode(swa_kv_mode, local_n_kv(), cfg.head_dim);
+                    const uint64_t work = glimmer_card_work_bytes(plan, n_global, n_swa, kMaxChunk, d == model.num_gpus - 1, swa_layer);
+                    const uint64_t reserve_eff = std::max<uint64_t>(plan.vram_safety_reserve_bytes, user_reserve_b);
+                    w.tile_deq_pool_bytes = glimmer_sm86_pool_bytes(model.num_gpus, free_amp, n_req * (work + target_pool) + reserve_eff,
+                                                                    w.tile_deq_pool_bytes, target_pool, user_reserve_b);
                 }
             }
             // Expand tile dequant pool on Turing (sm_75), Volta (sm_70), and Pascal (sm_6x) when VRAM
@@ -4177,8 +4174,7 @@ struct GlimmerEngine::Impl {
             const char* hm_env = std::getenv("STRATA_GLIMMER_KV_HEADMAJOR");
             const bool want_hm = (hm_env != nullptr && std::atoi(hm_env) != 0);
             if (want_hm && !paged_batch_active && !elastic && global_kv_mode == KvMode::Fp16 &&
-                ws[0].sm120_w2.has(sm120w2::kGqa128Fp16) &&
-                (model.num_gpus == 1 || ws[1].sm120_w2.has(sm120w2::kGqa128Fp16))) {
+                [&] { for (int d = 0; d < model.num_gpus; ++d) if (!ws[d].sm120_w2.has(sm120w2::kGqa128Fp16)) return false; return true; }()) {
                 kv_headmajor_fp16 = true;
                 std::fprintf(stderr, "[glimmer] sm120_gqa128_fp16 head-major global KV enabled (max_ctx=%d, n_kv_local=%d)\n",
                              max_ctx, local_n_kv());
@@ -4266,7 +4262,7 @@ struct GlimmerEngine::Impl {
                      "draft=%d(host_sel=%d,ring=%d) suffix=%d(strict=%d) df2_sel=%d(tau=%.2f,b0=%.2f,bd=%.2f,g=%.2f,lz=%.2f,tr=%.2f,adapt=%d) fp8_pf=%d nvfp4_pf=%d sm86_pf=%d nvfp4_fast=%d inplace_tiles=%d tile_mib=%zu bp_head=%d gpu_emb=%d cpu_ffn=%d/%d paged_pages=%lld tp=%d(ar=%s) slot_cache_mib=%d vram_reserve_mib=%.0f\n",
                      rt_info.arch_class.c_str(), rt_info.global_kv_name.c_str(),
                      kv_resident_layers, n_global_layers,
-                     static_cast<double>(ws[0].host_kv_bytes + (model.num_gpus > 1 ? ws[1].host_kv_bytes : 0u)) / (1024.0 * 1024.0),
+                     [&] { size_t b = 0; for (int d = 0; d < model.num_gpus; ++d) b += ws[d].host_kv_bytes; return static_cast<double>(b); }() / (1024.0 * 1024.0),
                      kv_headmajor_fp16 ? 1 : 0,
                      static_cast<double>(rt_info.kv_tier2_ssd_bytes) / (1024.0 * 1024.0),
                      tiered_kv.ssd_spill_active() ? 1 : 0,
@@ -12491,10 +12487,11 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
     }
     int pp_chunks = 0;   // recorded since the tail card was last waited for
     int pp_off = (pos0_override >= 0 ? 0 : cached);
-    if (n_cards >= 2 && !impl_->tp_active && !impl_->paged_batch_active && !prof && impl_->model.draft_device == n_cards - 1 &&
-        !impl_->has_cpu_ffn && !impl_->prof_ops_active && impl_->can_gpu_embed()) {
+    if (glimmer_staggered_prefill_ok(n_cards, impl_->tp_active, impl_->paged_batch_active, prof || impl_->prof_ops_active,
+                                     use_dflash, impl_->model.draft_device, impl_->has_cpu_ffn, impl_->can_gpu_embed())) {
         // Staggered: in step s card d gets chunk s - d, and no step is handed out before every card has finished the
         // one kWaveDeep steps earlier.  Chunks that feed the drafter or give the first word stay with the loop below.
+        // forward_step captures no drafter taps, so only a drafter in use has to sit on the tail card.
         int n_wave = 0;
         while (pp_off + (n_wave + 1) * chunk_cap < n_prompt && (!use_dflash || pos + (n_wave + 1) * chunk_cap <= tap_start_pos)) ++n_wave;
         if (n_wave >= 2) {

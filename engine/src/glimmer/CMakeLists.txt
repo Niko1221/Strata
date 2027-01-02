@@ -295,6 +295,8 @@ if(APPLE)
       tests/glimmer_protocol_tests.cpp
     )
     target_include_directories(glimmer_protocol_tests PRIVATE ${_glimmer_metal_includes})
+    find_package(Threads REQUIRED)
+    target_link_libraries(glimmer_protocol_tests PRIVATE Threads::Threads)
     set_target_properties(glimmer_protocol_tests PROPERTIES
       RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
     )
@@ -612,6 +614,8 @@ if(STRATA_BUILD_TESTS)
     tests/glimmer_protocol_tests.cpp
   )
   target_include_directories(glimmer_protocol_tests PRIVATE ${_glimmer_includes})
+  find_package(Threads REQUIRED)
+  target_link_libraries(glimmer_protocol_tests PRIVATE Threads::Threads)
   set_target_properties(glimmer_protocol_tests PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
   )
