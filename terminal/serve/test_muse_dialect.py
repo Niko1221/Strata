@@ -1050,7 +1050,7 @@ class UnclosedTagBoundaryTest(unittest.TestCase):
             def decode(self, ids, skip_special_tokens=False):
                 return "".join(chr(i) for i in ids)
 
-        def _run_with_script(scripts, **kw):
+        def _run_with_script(scripts):
             prompts = []
             class _Eng:
                 muse_engine = True
@@ -1076,7 +1076,7 @@ class UnclosedTagBoundaryTest(unittest.TestCase):
             svc.stop_ids = set()
             svc.parser_cls = MuseOutputParser
             tools = [{"name": "submit_answer", "parameters": {"type": "object", "properties": {"answer": {"type": "string"}}}}]
-            evs = list(svc.run([ord("x")], True, tools, 512, {"thinking_budget": 8}, threading.Event(), **kw))
+            evs = list(svc.run([ord("x")], True, tools, 512, {"thinking_budget": 8}, threading.Event()))
             return evs, prompts
 
         # Case 1: after budget wrap, model picks `submit_answer<|message|>...` -> clean tool_call, zero planning in content
@@ -1104,10 +1104,67 @@ class UnclosedTagBoundaryTest(unittest.TestCase):
         self.assertTrue(prompts2[2].endswith("<|eom|><|start|>assistant to=user<|message|>"))
         self.assertEqual("".join(x.text for k, x in evs2 if k == "event" and x.kind == "content"), "Final answer.")
 
-        # Case 3: tool_choice "none" keeps the tools in the prompt, but no call is read: the answer is opened, as without tools
-        evs3, prompts3 = _run_with_script([" to=self" + MSG + "long reasoning plan", "Final answer.<|eot|>"], parse_tools=False)
-        self.assertTrue(prompts3[1].endswith("<|eom|><|start|>assistant to=user<|message|>"))
-        self.assertEqual("".join(x.text for k, x in evs3 if k == "event" and x.kind == "content"), "Final answer.")
+
+class ToolChoiceNoneTest(unittest.TestCase):
+    """tool_choice "none": the tools stay in the prompt and the model may still write a call; the client gets the answer without it."""
+
+    TOOLS = [{"name": "submit_answer", "parameters": {"type": "object", "properties": {"answer": {"type": "string"}}}}]
+    CALL = ('<atem:function_calls>\n<atem:invoke name="submit_answer">\n<atem:parameter name="answer">837</atem:parameter>\n'
+            '</atem:invoke>\n</atem:function_calls>')
+    QWEN = "<tool_call>\n<function=submit_answer>\n<parameter=answer>\n837\n</parameter>\n</function>\n</tool_call>"
+
+    def answer(self, body, want, reason="stop", end="<|eot|>", parse_tools=False):
+        """The answer by character, whole, at every split, and token by token."""
+        text = " to=user" + MSG + body + end
+        for stream in (False, True):
+            for pieces in [list(text), [text]] + [[text[:i], text[i:]] for i in range(1, len(text))]:
+                p = MuseOutputParser(tools=self.TOOLS, stream_tools=stream, parse_tools=parse_tools)
+                ev = [e for x in pieces for e in p.feed(x)] + p.finish(reason)
+                self.assertEqual("".join(e.text for e in ev if e.kind == "content"), want, pieces[0])
+                self.assertEqual([e.kind for e in ev if e.kind.startswith("tool")], [])
+            for step in (1, 3, 7):
+                p = MuseOutputParser(tools=self.TOOLS, stream_tools=stream, parse_tools=parse_tools)
+                ev = p.feed_token(" to=user", is_special=False) + p.feed_token(MSG, is_special=True)
+                for i in range(0, len(body), step):
+                    ev += p.feed_token(body[i:i + step], is_special=False)
+                ev += (p.feed_token(end, is_special=True) if end else []) + p.finish(reason)
+                self.assertEqual("".join(e.text for e in ev if e.kind == "content"), want, step)
+
+    def test_an_answer_keeps_its_text_and_loses_the_call(self):
+        for body, want in (
+            ("31 * 27 = 837" + self.CALL, "31 * 27 = 837"),                      # Burntgogi's case
+            (self.CALL, ""),
+            ("Before. " + self.CALL + "\nAfter.", "Before. \nAfter."),
+            ("837" + self.CALL + self.CALL, "837"),
+            ("837 " + self.QWEN, "837 "),
+            ('837 <atem:invoke name="submit_answer"><atem:parameter name="answer">837</atem:parameter></atem:invoke>', "837 "),
+            ("837" + self.CALL.replace("837", "x</atem:function_calls>y"), "837"),
+        ):
+            with self.subTest(body):
+                self.answer(body, want)
+
+    def test_text_about_calls_stays(self):
+        for body in ("```xml\n" + self.CALL + "\n```\nThat is a call.", "Write `" + self.CALL.replace("\n", "") + "` for it.",
+                     "> " + self.CALL.replace("\n", "") + "\nso it says", 'x = "' + self.CALL.replace("\n", "").replace('"', "") + '"',
+                     "The <atem:function_calls> tag opens a call and </atem:function_calls> ends it.",
+                     "Use <tool_call> here.", "a <atem:function_calls>", "if (a < b) { f<T>(); }", "<function> is a word", "837\n"):
+            with self.subTest(body):
+                self.answer(body, body)
+
+    def test_a_call_that_is_not_finished(self):
+        opened = self.CALL.split("</atem:parameter>")[0]
+        self.answer("837" + opened, "837")                                       # left open after its value (#11397)
+        self.answer("837" + opened, "837", reason="length", end="")              # cut by the token limit
+        for body in ('Put <atem:invoke name="x"> first, then its parameters.',
+                     'Write <atem:function_calls><atem:invoke name="x"> first, then its parameters.'):
+            self.answer(body, body)
+
+    def test_with_calls_allowed_nothing_changes(self):
+        for body in ("31 * 27 = 837" + self.CALL,):
+            p = MuseOutputParser(tools=self.TOOLS, stream_tools=False)
+            ev = p.feed(" to=user" + MSG + body + "<|eot|>") + p.finish("stop")
+            self.assertEqual([e.call.arguments for e in ev if e.kind == "tool_call"], [{"answer": "837"}])
+            self.assertEqual("".join(e.text for e in ev if e.kind == "content"), "31 * 27 = 837")
 
 
 class CallEndedAfterItsJsonTest(unittest.TestCase):

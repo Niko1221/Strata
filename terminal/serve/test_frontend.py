@@ -457,21 +457,22 @@ class ParseToolsOff(unittest.TestCase):
             self.assertEqual("".join(e.text for e in events if e.kind == "content"),
                              'Answer: [TOOL_CALLS]search[ARGS]{"q": "2+2"}')
 
-        # Muse-Glimmer: reasoning separated, tool channel + ATEM + <tool_call> stay plain text
-        for raw, expect_reason, expect_in_content in (
+        # Muse-Glimmer: reasoning separated, no call read.  Its openers are ordinary text that no engine can ban, so a complete
+        # call is left out of the answer (test_muse_dialect.py, ToolChoiceNoneTest)
+        for raw, expect_reason, expect_content in (
             (' to=self<|message|>plan<|eom|> to=search<|message|><atem:function_calls>'
              '<atem:invoke name="search"><atem:parameter name="q">2+2</atem:parameter></atem:invoke>'
-             '</atem:function_calls><|eot|>', "plan", '<atem:invoke name="search">'),
+             '</atem:function_calls><|eot|>', "plan", ""),
             (' to=user<|message|>Here: <atem:function_calls><atem:invoke name="search">'
              '<atem:parameter name="q">2+2</atem:parameter></atem:invoke></atem:function_calls><|eot|>',
-             "", "<atem:function_calls>"),
-            (' to=user<|message|>' + self.CALL + '<|eot|>', "", "<function=search>"),
+             "", "Here: "),
+            (' to=user<|message|>' + self.CALL + '<|eot|>', "", ""),
         ):
             p = MuseOutputParser(thinking=True, tools=self.TOOLS, stream_tools=True, recover=True, parse_tools=False)
             events = self.feed_all(p, raw, chunk=5)
             self.assertEqual([e.kind for e in events if e.kind in ("tool_call", "tool_start", "tool_args")], [])
             self.assertEqual("".join(e.text for e in events if e.kind == "reasoning"), expect_reason)
-            self.assertIn(expect_in_content, "".join(e.text for e in events if e.kind == "content"))
+            self.assertEqual("".join(e.text for e in events if e.kind == "content"), expect_content)
 
         # DeepSeek-V4.1 (DSML): reasoning separated, DSML call stays verbatim text
         p = dsml.DsmlOutputParser(thinking=True, tools=self.TOOLS, stream_tools=True, recover=True, parse_tools=False)
