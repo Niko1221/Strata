@@ -833,14 +833,25 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
         dn.indirect = &b.meta;
         dn.ind_off = 5 * 4;
         ds.push_back(dn);
-        const uint32_t ca[4] = {(uint32_t) nT, N, TOPK, 0};
-        D(P_(b.lib, "mm_combine"), {mtl::Arg::B(b.YE), mtl::Arg::B(b.pos), mtl::Arg::B(b.sw), mtl::Arg::B(b.yr), mtl::Arg::V(ca)},
-          (nT * N + 255) / 256, 1, 256);
         }
-        if (sx_on_) gemm(b.hh, b.Wshd, b.ys, nT, N, NFF);
-        const uint32_t oa[2] = {(uint32_t) nT, N};
-        D(P_(b.lib, "moe_out"), {mtl::Arg::B(b.yr), mtl::Arg::B(b.ys), mtl::Arg::B(b.sgv), mtl::Arg::B(b.bo), mtl::Arg::V(oa)},
-          (nT * N + 255) / 256, 1, 256);
+        if (!sx_on_ && (N & 3) == 0 && TOPK <= 16) {
+            const uint32_t ca[4] = {(uint32_t) nT, N, TOPK, 0};
+            D(P_(b.lib, "mm_combine_moe_out"),
+              {mtl::Arg::B(b.YE), mtl::Arg::B(b.pos), mtl::Arg::B(b.sw), mtl::Arg::B(b.ys), mtl::Arg::B(b.sgv),
+               mtl::Arg::B(b.bo), mtl::Arg::V(ca)},
+              ((N >> 2) + 255) / 256, (uint32_t) nT, 256);
+        } else {
+            if (sx_on_) {
+                gemm(b.hh, b.Wshd, b.ys, nT, N, NFF);
+            } else {
+                const uint32_t ca[4] = {(uint32_t) nT, N, TOPK, 0};
+                D(P_(b.lib, "mm_combine"), {mtl::Arg::B(b.YE), mtl::Arg::B(b.pos), mtl::Arg::B(b.sw), mtl::Arg::B(b.yr), mtl::Arg::V(ca)},
+                  (nT * N + 255) / 256, 1, 256);
+            }
+            const uint32_t oa[2] = {(uint32_t) nT, N};
+            D(P_(b.lib, "moe_out"), {mtl::Arg::B(b.yr), mtl::Arg::B(b.ys), mtl::Arg::B(b.sgv), mtl::Arg::B(b.bo), mtl::Arg::V(oa)},
+              (nT * N + 255) / 256, 1, 256);
+        }
         if (taps_on_ && !tap_block_input_ && tap_slot_[l] >= 0) tap_dispatch(ds, l, b.R, b.bo, b.inj[cur_inj], tap_pro_buf(b.C + MAXT), nT);   // DFlash2
 #if defined(STRATA_Q4_LITE)
         if (strata::kernels::cvec().covers(l)) {
@@ -1393,9 +1404,6 @@ bool Window::pc_chunk_multi(const std::vector<MultiSeg>& chunk_segs, int nT, std
         dn.indirect = &b.meta;
         dn.ind_off = 5 * 4;
         ds.push_back(dn);
-        const uint32_t ca[4] = {(uint32_t) nT, N, TOPK, 0};
-        D(P_(b.lib, "mm_combine"), {mtl::Arg::B(b.YE), mtl::Arg::B(b.pos), mtl::Arg::B(b.sw), mtl::Arg::B(b.yr), mtl::Arg::V(ca)},
-          (nT * N + 255) / 256, 1, 256);
         gemm(b.mixh, b.Wshg, b.gsh, nT, NFF, N);
         gemm(b.mixh, b.Wshu, b.ush, nT, NFF, N);
         const uint32_t nh = (uint32_t) nT * NFF;
@@ -1403,9 +1411,20 @@ bool Window::pc_chunk_multi(const std::vector<MultiSeg>& chunk_segs, int nT, std
         rot16(b.hh, NFF);
         gemm(b.hh, b.Wshd, b.ys, nT, N, NFF);
         gemm(b.mixh, b.Wsg, b.sgv, nT, 1, N);
-        const uint32_t oa[2] = {(uint32_t) nT, N};
-        D(P_(b.lib, "moe_out"), {mtl::Arg::B(b.yr), mtl::Arg::B(b.ys), mtl::Arg::B(b.sgv), mtl::Arg::B(b.bo), mtl::Arg::V(oa)},
-          (nT * N + 255) / 256, 1, 256);
+        if ((N & 3) == 0 && TOPK <= 16) {
+            const uint32_t ca[4] = {(uint32_t) nT, N, TOPK, 0};
+            D(P_(b.lib, "mm_combine_moe_out"),
+              {mtl::Arg::B(b.YE), mtl::Arg::B(b.pos), mtl::Arg::B(b.sw), mtl::Arg::B(b.ys), mtl::Arg::B(b.sgv),
+               mtl::Arg::B(b.bo), mtl::Arg::V(ca)},
+              ((N >> 2) + 255) / 256, (uint32_t) nT, 256);
+        } else {
+            const uint32_t ca[4] = {(uint32_t) nT, N, TOPK, 0};
+            D(P_(b.lib, "mm_combine"), {mtl::Arg::B(b.YE), mtl::Arg::B(b.pos), mtl::Arg::B(b.sw), mtl::Arg::B(b.yr), mtl::Arg::V(ca)},
+              (nT * N + 255) / 256, 1, 256);
+            const uint32_t oa[2] = {(uint32_t) nT, N};
+            D(P_(b.lib, "moe_out"), {mtl::Arg::B(b.yr), mtl::Arg::B(b.ys), mtl::Arg::B(b.sgv), mtl::Arg::B(b.bo), mtl::Arg::V(oa)},
+              (nT * N + 255) / 256, 1, 256);
+        }
 #if defined(STRATA_Q4_LITE)
         if (strata::kernels::cvec().covers(l)) {
             cvec_dispatch(ds, lib_, "", l, b.R, b.bo, b.inj[cur_inj], nT, true);
