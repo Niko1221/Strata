@@ -1,6 +1,7 @@
 // src/ling32/ling32_vision_gpu.cu - see ling32_vision_gpu.hpp.  float32 kernels: tiled SGEMM (BF16 or float weights), LayerNorm, 2-D rope, an online-softmax attention (no S x S matrix),
 // GELU, the position-grid interpolation.  Written for this encoder from the model's definition (nothing taken from other engines).
 #include "ling32_vision_gpu.hpp"
+#include "strata/core/vision_layer_stream.hpp"
 
 #include <cuda_runtime.h>
 
@@ -221,7 +222,18 @@ struct VisionGpu::Dev {
         float *n1w, *n1b, *n2w, *n2b, *qkv_b, *proj_b, *fc1_b, *fc2_b;
         uint16_t *qkv_w, *proj_w, *fc1_w, *fc2_w;
     };
+    struct BlkOff { uint64_t n1w, n1b, n2w, n2b, qkv_b, proj_b, fc1_b, fc2_b, qkv_w, proj_w, fc1_w, fc2_w; } boff{};
     std::vector<Blk> blk;
+    strata::core::VisionLayerStream stream;
+    cudaStream_t compute_s = nullptr;
+    Blk blk_at(uint8_t* base) const {
+        return {reinterpret_cast<float*>(base + boff.n1w), reinterpret_cast<float*>(base + boff.n1b),
+                reinterpret_cast<float*>(base + boff.n2w), reinterpret_cast<float*>(base + boff.n2b),
+                reinterpret_cast<float*>(base + boff.qkv_b), reinterpret_cast<float*>(base + boff.proj_b),
+                reinterpret_cast<float*>(base + boff.fc1_b), reinterpret_cast<float*>(base + boff.fc2_b),
+                reinterpret_cast<uint16_t*>(base + boff.qkv_w), reinterpret_cast<uint16_t*>(base + boff.proj_w),
+                reinterpret_cast<uint16_t*>(base + boff.fc1_w), reinterpret_cast<uint16_t*>(base + boff.fc2_w)};
+    }
 };
 
 uint64_t vision_gpu_total_bytes(int device) {
@@ -273,6 +285,8 @@ void VisionGpu::unload() {
 void VisionGpu::unload_locked() {
     if (!d_) return;
     cudaSetDevice(device_);
+    d_->stream.reset();
+    if (d_->compute_s) { cudaStreamSynchronize(d_->compute_s); cudaStreamDestroy(d_->compute_s); d_->compute_s = nullptr; }
     cudaDeviceSynchronize();
     cudaFree(d_->arena);
     delete d_;
@@ -305,27 +319,50 @@ bool VisionGpu::load_locked(std::string& err) {
     cfg_ = W.c;
     if (!cuok(cudaSetDevice(device_), "cudaSetDevice", err)) return false;
     auto up = [](uint64_t& total, size_t n) { const uint64_t o = total; total += (n + 255) & ~size_t(255); return o; };
-    // sizes
-    uint64_t total = 0;
     struct Item { const void* src; size_t bytes; uint64_t off; };
+    uint64_t small_total = 0;
     std::vector<Item> items;
-    auto add = [&](const void* p, size_t n) { items.push_back({p, n, up(total, n)}); return items.size() - 1; };
+    auto add = [&](const void* p, size_t n) { items.push_back({p, n, up(small_total, n)}); return items.size() - 1; };
     const size_t i_patch_w = add(W.patch_w.data(), W.patch_w.size() * 2), i_patch_b = add(W.patch_b.data(), W.patch_b.size() * 4), i_pos = add(W.pos.data(), W.pos.size() * 2),
                  i_mw = add(W.merger_w.data(), W.merger_w.size() * 4), i_mb = add(W.merger_b.data(), W.merger_b.size() * 4), i_l0w = add(W.lp0_w.data(), W.lp0_w.size() * 2),
                  i_l0b = add(W.lp0_b.data(), W.lp0_b.size() * 4), i_l2w = add(W.lp2_w.data(), W.lp2_w.size() * 2), i_l2b = add(W.lp2_b.data(), W.lp2_b.size() * 4);
-    struct BI { size_t n1w, n1b, n2w, n2b, qkv_b, proj_b, fc1_b, fc2_b, qkv_w, proj_w, fc1_w, fc2_w; };
-    std::vector<BI> bi;
-    for (const auto& b : W.blk)
-        bi.push_back({add(b.n1w.data(), b.n1w.size() * 4), add(b.n1b.data(), b.n1b.size() * 4), add(b.n2w.data(), b.n2w.size() * 4), add(b.n2b.data(), b.n2b.size() * 4),
-                      add(b.qkv_b.data(), b.qkv_b.size() * 4), add(b.proj_b.data(), b.proj_b.size() * 4), add(b.fc1_b.data(), b.fc1_b.size() * 4), add(b.fc2_b.data(), b.fc2_b.size() * 4),
-                      add(b.qkv_w.data(), b.qkv_w.size() * 2), add(b.proj_w.data(), b.proj_w.size() * 2), add(b.fc1_w.data(), b.fc1_w.size() * 2), add(b.fc2_w.data(), b.fc2_w.size() * 2)});
+    Dev::BlkOff boff{};
+    uint64_t blk_bytes = 0;
+    if (!W.blk.empty()) {
+        const auto& b0 = W.blk[0];
+        boff = {up(blk_bytes, b0.n1w.size() * 4), up(blk_bytes, b0.n1b.size() * 4), up(blk_bytes, b0.n2w.size() * 4), up(blk_bytes, b0.n2b.size() * 4),
+                up(blk_bytes, b0.qkv_b.size() * 4), up(blk_bytes, b0.proj_b.size() * 4), up(blk_bytes, b0.fc1_b.size() * 4), up(blk_bytes, b0.fc2_b.size() * 4),
+                up(blk_bytes, b0.qkv_w.size() * 2), up(blk_bytes, b0.proj_w.size() * 2), up(blk_bytes, b0.fc1_w.size() * 2), up(blk_bytes, b0.fc2_w.size() * 2)};
+    }
+    auto pack_blk = [&](uint8_t* dst, const VisionBlock& b) {
+        std::memcpy(dst + boff.n1w, b.n1w.data(), b.n1w.size() * 4); std::memcpy(dst + boff.n1b, b.n1b.data(), b.n1b.size() * 4);
+        std::memcpy(dst + boff.n2w, b.n2w.data(), b.n2w.size() * 4); std::memcpy(dst + boff.n2b, b.n2b.data(), b.n2b.size() * 4);
+        std::memcpy(dst + boff.qkv_b, b.qkv_b.data(), b.qkv_b.size() * 4); std::memcpy(dst + boff.proj_b, b.proj_b.data(), b.proj_b.size() * 4);
+        std::memcpy(dst + boff.fc1_b, b.fc1_b.data(), b.fc1_b.size() * 4); std::memcpy(dst + boff.fc2_b, b.fc2_b.data(), b.fc2_b.size() * 4);
+        std::memcpy(dst + boff.qkv_w, b.qkv_w.data(), b.qkv_w.size() * 2); std::memcpy(dst + boff.proj_w, b.proj_w.data(), b.proj_w.size() * 2);
+        std::memcpy(dst + boff.fc1_w, b.fc1_w.data(), b.fc1_w.size() * 2); std::memcpy(dst + boff.fc2_w, b.fc2_w.data(), b.fc2_w.size() * 2);
+    };
+    const uint64_t full_total = small_total + blk_bytes * static_cast<uint64_t>(W.blk.size());
+    bool want_stream = strata::core::vision_should_stream(full_total, static_cast<int>(W.blk.size()));
     uint8_t* arena = nullptr;
-    if (!cuok(cudaMalloc(reinterpret_cast<void**>(&arena), total), "cudaMalloc (vision weights)", err)) return false;
+    uint64_t total = full_total;
+    if (!want_stream && cudaMalloc(reinterpret_cast<void**>(&arena), full_total) != cudaSuccess) {
+        (void)cudaGetLastError();
+        if (strata::core::vision_stream_env() == strata::core::VisionStreamPolicy::Resident || W.blk.size() <= 2) {
+            err = "cudaMalloc (vision weights): out of memory"; return false;
+        }
+        want_stream = true;
+    }
+    if (want_stream) {
+        total = small_total + 2 * blk_bytes;
+        if (!cuok(cudaMalloc(reinterpret_cast<void**>(&arena), total), "cudaMalloc (vision 2-slot stream)", err)) return false;
+    }
     for (const Item& it : items)
         if (!cuok(cudaMemcpy(arena + it.off, it.src, it.bytes, cudaMemcpyHostToDevice), "cudaMemcpy (vision weights)", err)) { cudaFree(arena); return false; }
     Dev* d = new Dev;
     d->arena = arena;
     d->bytes = total;
+    d->boff = boff;
     auto P = [&](size_t i) { return arena + items[i].off; };
     d->patch_w = reinterpret_cast<uint16_t*>(P(i_patch_w));
     d->patch_b = reinterpret_cast<float*>(P(i_patch_b));
@@ -336,10 +373,24 @@ bool VisionGpu::load_locked(std::string& err) {
     d->lp0_b = reinterpret_cast<float*>(P(i_l0b));
     d->lp2_w = reinterpret_cast<uint16_t*>(P(i_l2w));
     d->lp2_b = reinterpret_cast<float*>(P(i_l2b));
-    for (const BI& b : bi)
-        d->blk.push_back({reinterpret_cast<float*>(P(b.n1w)), reinterpret_cast<float*>(P(b.n1b)), reinterpret_cast<float*>(P(b.n2w)), reinterpret_cast<float*>(P(b.n2b)),
-                          reinterpret_cast<float*>(P(b.qkv_b)), reinterpret_cast<float*>(P(b.proj_b)), reinterpret_cast<float*>(P(b.fc1_b)), reinterpret_cast<float*>(P(b.fc2_b)),
-                          reinterpret_cast<uint16_t*>(P(b.qkv_w)), reinterpret_cast<uint16_t*>(P(b.proj_w)), reinterpret_cast<uint16_t*>(P(b.fc1_w)), reinterpret_cast<uint16_t*>(P(b.fc2_w))});
+    if (want_stream) {
+        if (!cuok(cudaStreamCreateWithFlags(&d->compute_s, cudaStreamNonBlocking), "cudaStreamCreate (vision)", err) ||
+            !d->stream.init(static_cast<int>(W.blk.size()), blk_bytes, arena + small_total, arena + small_total + blk_bytes, err)) {
+            if (d->compute_s) cudaStreamDestroy(d->compute_s);
+            cudaFree(arena); delete d; return false;
+        }
+        for (size_t il = 0; il < W.blk.size(); ++il) pack_blk(d->stream.host_layer(static_cast<int>(il)), W.blk[il]);
+    } else {
+        std::vector<uint8_t> tmp(static_cast<size_t>(blk_bytes), 0);
+        for (size_t il = 0; il < W.blk.size(); ++il) {
+            pack_blk(tmp.data(), W.blk[il]);
+            uint8_t* dst = arena + small_total + blk_bytes * static_cast<uint64_t>(il);
+            if (!cuok(cudaMemcpy(dst, tmp.data(), static_cast<size_t>(blk_bytes), cudaMemcpyHostToDevice), "cudaMemcpy (vision blocks)", err)) {
+                cudaFree(arena); delete d; return false;
+            }
+            d->blk.push_back(d->blk_at(dst));
+        }
+    }
     d_ = d;
     return true;
 }
@@ -366,6 +417,8 @@ bool VisionGpu::encode(const PreparedImage& img, std::vector<float>& out, std::s
     struct Free { float* b; int* i; ~Free() { cudaFree(b); cudaFree(i); } } fr{buf, ipos};
     float *x = buf, *h = x + n_x, *att = h + n_x, *qkv = att + n_x, *mlp = qkv + n_qkv, *pix = mlp + n_mlp, *p0 = pix + n_pix, *dout = p0 + n_p0;
     int *prow = ipos, *pcol = ipos + S;
+    Dev& W = *d_;
+    cudaStream_t s = W.stream.active() ? W.compute_s : static_cast<cudaStream_t>(0);
     {
         std::vector<int> hr(static_cast<size_t>(S)), hc(static_cast<size_t>(S));
         const int M2 = c.merge, gh = img.gh, gw = img.gw;
@@ -377,20 +430,22 @@ bool VisionGpu::encode(const PreparedImage& img, std::vector<float>& out, std::s
                         hr[i] = br * M2 + dy;
                         hc[i] = bc * M2 + dx;
                     }
-        cudaMemcpy(prow, hr.data(), static_cast<size_t>(S) * 4, cudaMemcpyHostToDevice);
-        cudaMemcpy(pcol, hc.data(), static_cast<size_t>(S) * 4, cudaMemcpyHostToDevice);
-        cudaMemcpy(pix, img.pix.data(), n_pix * 4, cudaMemcpyHostToDevice);
+        cudaMemcpyAsync(prow, hr.data(), static_cast<size_t>(S) * 4, cudaMemcpyHostToDevice, s);
+        cudaMemcpyAsync(pcol, hc.data(), static_cast<size_t>(S) * 4, cudaMemcpyHostToDevice, s);
+        cudaMemcpyAsync(pix, img.pix.data(), n_pix * 4, cudaMemcpyHostToDevice, s);
+        if (W.stream.active()) (void)cudaStreamSynchronize(s);
     }
-    cudaStream_t s = 0;
-    const Dev& W = *d_;
-    auto fetch = [&](std::vector<float>& v, const float* dp, size_t n) { v.resize(n); cudaMemcpy(v.data(), dp, n * 4, cudaMemcpyDeviceToHost); };
+    auto fetch = [&](std::vector<float>& v, const float* dp, size_t n) {
+        v.resize(n);
+        cudaMemcpyAsync(v.data(), dp, n * 4, cudaMemcpyDeviceToHost, s);
+        cudaStreamSynchronize(s);
+    };
     gemm(S, D, PV, pix, PV, W.patch_w, true, PV, W.patch_b, x, D, false, s);
     pos_embed_kernel<<<S, 128, 0, s>>>(x, W.pos, img.gh, img.gw, c.pos_side, D, c.merge);
     if (ck) fetch(ck->embed, x, n_x);
     const int ln_blocks = (S + 7) / 8;
     const float scale = 1.0f / std::sqrt(static_cast<float>(AHD));
-    for (int il = 0; il < c.depth; ++il) {
-        const Dev::Blk& B = W.blk[static_cast<size_t>(il)];
+    auto run_blk = [&](int il, const Dev::Blk& B) {
         layernorm_kernel<<<ln_blocks, 256, 0, s>>>(x, B.n1w, B.n1b, h, S, D, c.eps);
         gemm(S, 3 * D, D, h, D, B.qkv_w, true, D, B.qkv_b, qkv, 3 * D, false, s);
         rope_kernel<<<S, 128, 0, s>>>(qkv, prow, pcol, H, AHD, D);
@@ -401,6 +456,12 @@ bool VisionGpu::encode(const PreparedImage& img, std::vector<float>& out, std::s
         gelu_tanh_kernel<<<1024, 256, 0, s>>>(mlp, n_mlp);
         gemm(S, D, F, mlp, F, B.fc2_w, true, F, B.fc2_b, x, D, true, s);
         if (ck && (il == 0 || il == 13 || il == 26)) fetch(il == 0 ? ck->blk0 : il == 13 ? ck->blk13 : ck->blk26, x, n_x);
+        return true;
+    };
+    if (W.stream.active()) {
+        if (!W.stream.for_each_layer(s, [&](int il, uint8_t* sp, cudaStream_t) { return run_blk(il, W.blk_at(sp)); }, err)) return false;
+    } else {
+        for (int il = 0; il < c.depth; ++il) run_blk(il, W.blk[static_cast<size_t>(il)]);
     }
     layernorm_kernel<<<ln_blocks, 256, 0, s>>>(x, W.merger_w, W.merger_b, h, S, D, c.eps);
     if (ck) fetch(ck->merged, h, n_x);
@@ -408,8 +469,8 @@ bool VisionGpu::encode(const PreparedImage& img, std::vector<float>& out, std::s
     gelu_erf_kernel<<<1024, 256, 0, s>>>(p0, n_p0);
     gemm(T, O, MID, p0, MID, W.lp2_w, true, MID, W.lp2_b, dout, O, false, s);
     out.resize(n_out);
-    cudaMemcpy(out.data(), dout, n_out * 4, cudaMemcpyDeviceToHost);
-    const cudaError_t e = cudaDeviceSynchronize();
+    cudaMemcpyAsync(out.data(), dout, n_out * 4, cudaMemcpyDeviceToHost, s);
+    const cudaError_t e = W.stream.active() ? cudaStreamSynchronize(s) : cudaDeviceSynchronize();
     if (e != cudaSuccess) { err = std::string("vision gpu: ") + cudaGetErrorString(e); return false; }
     if (const cudaError_t e2 = cudaGetLastError(); e2 != cudaSuccess) { err = std::string("vision gpu: ") + cudaGetErrorString(e2); return false; }
     if (st) {

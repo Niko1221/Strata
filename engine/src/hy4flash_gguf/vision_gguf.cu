@@ -4,6 +4,7 @@
 #include "strata/hy4flash_gguf/vision.hpp"
 #include "strata/hy4flash_gguf/arch_tuning.hpp"
 #include "strata/artifact/gguf_reader.hpp"
+#include "strata/core/vision_layer_stream.hpp"
 #include <cublas_v2.h>
 #include <math_constants.h>
 #include "vision_kernels.cuh"
@@ -167,7 +168,12 @@ struct Weights {
             if (!load)
                 return;
             auto src = file.tensor_data(*t);
+            uint8_t* hdst = cur_host_dst;
             if (!matrix) {
+                if (hdst && t->type == 0) {
+                    std::memcpy(hdst, src, size_t(n) * 4);
+                    return;
+                }
                 auto dst = std::make_unique<Buffer<float>>(n);
                 if (t->type == 0) {
                     dst->upload(reinterpret_cast<const float*>(src), n);
@@ -180,8 +186,13 @@ struct Weights {
                         bf16_u16_to_float<<<blocks(n), threads>>>(reinterpret_cast<const uint16_t*>(raw.ptr), dst->ptr, n);
                     check(cudaGetLastError());
                 }
+                if (hdst) { check(cudaMemcpy(hdst, dst->ptr, size_t(n) * 4, cudaMemcpyDeviceToHost)); return; }
                 vectors.emplace(name, std::move(dst));
             } else {
+                if (hdst && t->type == 1) {
+                    std::memcpy(hdst, src, size_t(n) * 2);
+                    return;
+                }
                 auto dst = std::make_unique<Buffer<__half>>(n);
                 if (t->type == 1)
                     dst->upload(reinterpret_cast<const __half*>(src), n);
@@ -197,25 +208,45 @@ struct Weights {
                                                                  n);
                     check(cudaGetLastError());
                 }
+                if (hdst) { check(cudaMemcpy(hdst, dst->ptr, size_t(n) * 2, cudaMemcpyDeviceToHost)); return; }
                 matrices.emplace(name, std::move(dst));
             }
         };
         tensor("v.patch_embd.weight", {16, 16, 3, hidden}, true);
         tensor("v.patch_embd.bias", {hidden});
         tensor("v.position_embd.weight", {hidden, edge * edge});
+        uint64_t lbytes = 0;
+        auto reg_off = [&](const char* k, size_t b) { loff[k] = static_cast<size_t>(lbytes); lbytes += (b + 255u) & ~uint64_t(255u); };
+        for (auto nm : {"ln1.weight", "ln1.bias", "ln2.weight", "ln2.bias"}) reg_off(nm, size_t(hidden) * 4);
+        for (auto nm : {"attn_q", "attn_k", "attn_v", "attn_out", "ffn_up", "ffn_down"}) {
+            const size_t in = !strcmp(nm, "ffn_down") ? ffn : hidden, out = !strcmp(nm, "ffn_up") ? ffn : hidden;
+            reg_off((std::string(nm) + ".weight").c_str(), in * out * 2);
+            reg_off((std::string(nm) + ".bias").c_str(), out * 4);
+        }
+        const bool use_stream = load && strata::core::vision_should_stream(lbytes * static_cast<uint64_t>(layers), layers);
+        if (use_stream) {
+            std::string serr;
+            if (!vstream.init_owned(layers, lbytes, serr)) throw std::runtime_error(serr);
+        }
         for (int i = 0; i < layers; ++i) {
             auto prefix = "v.blk." + std::to_string(i) + ".";
+            uint8_t* hbase = use_stream ? vstream.host_layer(i) : nullptr;
             for (auto name : {"ln1", "ln2"}) {
+                cur_host_dst = hbase ? hbase + loff[std::string(name) + ".weight"] : nullptr;
                 tensor(prefix + name + ".weight", {hidden});
+                cur_host_dst = hbase ? hbase + loff[std::string(name) + ".bias"] : nullptr;
                 tensor(prefix + name + ".bias", {hidden});
             }
             for (auto name : {"attn_q", "attn_k", "attn_v", "attn_out", "ffn_up", "ffn_down"}) {
                 uint64_t in = !strcmp(name, "ffn_down") ? ffn : hidden;
                 uint64_t out = !strcmp(name, "ffn_up") ? ffn : hidden;
+                cur_host_dst = hbase ? hbase + loff[std::string(name) + ".weight"] : nullptr;
                 tensor(prefix + name + ".weight", {in, out}, true);
+                cur_host_dst = hbase ? hbase + loff[std::string(name) + ".bias"] : nullptr;
                 tensor(prefix + name + ".bias", {out});
             }
         }
+        cur_host_dst = nullptr;
         tensor("mm.pre_norm.weight", {hidden});
         tensor("mm.0.weight", {2, 2, hidden, 4 * hidden}, true);
         tensor("mm.0.bias", {4 * hidden});
@@ -223,6 +254,9 @@ struct Weights {
         tensor("mm.2.bias", {output});
         tensor("v.image_newline", {output});
     }
+    uint8_t* cur_host_dst = nullptr;
+    std::map<std::string, size_t> loff;
+    mutable strata::core::VisionLayerStream vstream;
     const float* vec(const std::string& name) const { return vectors.at(name)->ptr; }
 };
 
@@ -230,16 +264,21 @@ struct Encoder {
     const Weights& w;
     Blas blas;
 
-    void linear(const std::string& name, const __half* x, float* y, int rows, int in, int out,
-                Activation activation = Activation::linear, bool residual = false) {
+    void linear_ptr(const __half* wt, const float* bias, const __half* x, float* y, int rows, int in, int out,
+                    cudaStream_t s, Activation activation = Activation::linear, bool residual = false) {
         const float one = 1, beta = residual ? 1.f : 0.f;
         check(cublasGemmEx(blas.handle, CUBLAS_OP_T, CUBLAS_OP_N, out, rows, in, &one,
-                           w.matrices.at(name + ".weight")->ptr, CUDA_R_16F, in, x, CUDA_R_16F, in, &beta, y,
+                           wt, CUDA_R_16F, in, x, CUDA_R_16F, in, &beta, y,
                            CUDA_R_32F, out, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
-        epilogue<<<blocks(rows * out), threads>>>(y, w.vec(name + ".bias"), rows * out, out, activation);
+        epilogue<<<blocks(rows * out), threads, 0, s>>>(y, bias, rows * out, out, activation);
     }
 
-    void attention(const float* q, const float* k, const float* v, float* result, int n, float* scores) {
+    void linear(const std::string& name, const __half* x, float* y, int rows, int in, int out,
+                Activation activation = Activation::linear, bool residual = false, cudaStream_t s = nullptr) {
+        linear_ptr(w.matrices.at(name + ".weight")->ptr, w.vec(name + ".bias"), x, y, rows, in, out, s, activation, residual);
+    }
+
+    void attention(const float* q, const float* k, const float* v, float* result, int n, float* scores, cudaStream_t s = nullptr) {
         constexpr int head_dim = hidden / heads;
         const float scale = 1.f / std::sqrt(float(head_dim)), zero = 0, one = 1;
         // Tile the query axis so even a 2048x2048 image needs O(patches) scratch.
@@ -249,7 +288,7 @@ struct Encoder {
             check(cublasSgemmStridedBatched(blas.handle, CUBLAS_OP_T, CUBLAS_OP_N, n, queries, head_dim, &scale, k,
                                             hidden, head_dim, q + offset * hidden, hidden, head_dim, &zero, scores,
                                             n, stride, heads));
-            softmax<<<queries * heads, threads>>>(scores, n);
+            softmax<<<queries * heads, threads, 0, s>>>(scores, n);
             check(cublasSgemmStridedBatched(blas.handle, CUBLAS_OP_N, CUBLAS_OP_N, head_dim, queries, n, &one, v,
                                             hidden, head_dim, scores, n, stride, &zero, result + offset * hidden,
                                             hidden, head_dim, heads));
@@ -258,43 +297,64 @@ struct Encoder {
 
     void image(const std::vector<unsigned char>& rgb, int width, int height, float* result) {
         int gw = width / 16, gh = height / 16, n = gw * gh, rows = n / 4;
+        cudaStream_t cs = nullptr;
+        if (w.vstream.active()) {
+            check(cudaStreamCreateWithFlags(&cs, cudaStreamNonBlocking));
+            check(cublasSetStream(blas.handle, cs));
+        }
+        struct StreamGuard {
+            cublasHandle_t h;
+            cudaStream_t s;
+            ~StreamGuard() { if (s) { (void)cudaStreamSynchronize(s); (void)cublasSetStream(h, nullptr); (void)cudaStreamDestroy(s); } }
+        } sg{blas.handle, cs};
         Buffer<float> x(n * hidden);
         Buffer<__half> input(n * ffn);
         {
             Buffer<unsigned char> pixels(rgb.size());
             pixels.upload(rgb.data(), rgb.size());
-            patchify<<<n, threads>>>(pixels.ptr, input.ptr, width);
-            linear("v.patch_embd", input.ptr, x.ptr, n, 768, hidden);
-            add_position<<<n, threads>>>(x.ptr, w.vec("v.position_embd.weight"), gh, gw);
+            patchify<<<n, threads, 0, cs>>>(pixels.ptr, input.ptr, width);
+            linear("v.patch_embd", input.ptr, x.ptr, n, 768, hidden, Activation::linear, false, cs);
+            add_position<<<n, threads, 0, cs>>>(x.ptr, w.vec("v.position_embd.weight"), gh, gw);
         }
         {
             Buffer<float> q(n * hidden), k(n * hidden), v(n * hidden), work(n * ffn);
             Buffer<float> scores(size_t(heads) * std::min(n, 64) * n);
-            for (int i = 0; i < layers; ++i) {
+            auto run_layer = [&](int i, uint8_t* sp) {
                 auto p = "v.blk." + std::to_string(i) + ".";
-                normalize<<<n, threads>>>(x.ptr, w.vec(p + "ln1.weight"), w.vec(p + "ln1.bias"), input.ptr,
-                                          w.epsilon, gw);
-                linear(p + "attn_q", input.ptr, q.ptr, n, hidden, hidden);
-                linear(p + "attn_k", input.ptr, k.ptr, n, hidden, hidden);
-                linear(p + "attn_v", input.ptr, v.ptr, n, hidden, hidden);
-                attention(q.ptr, k.ptr, v.ptr, work.ptr, n, scores.ptr);
-                as_half<<<blocks(n * hidden), threads>>>(work.ptr, input.ptr, n * hidden);
-                linear(p + "attn_out", input.ptr, x.ptr, n, hidden, hidden, Activation::linear, true);
-                normalize<<<n, threads>>>(x.ptr, w.vec(p + "ln2.weight"), w.vec(p + "ln2.bias"), input.ptr,
-                                          w.epsilon, gw);
-                linear(p + "ffn_up", input.ptr, work.ptr, n, hidden, ffn, Activation::gelu_tanh);
-                as_half<<<blocks(n * ffn), threads>>>(work.ptr, input.ptr, n * ffn);
-                linear(p + "ffn_down", input.ptr, x.ptr, n, ffn, hidden, Activation::linear, true);
+                auto vf = [&](const char* kname) -> const float* {
+                    return sp ? reinterpret_cast<const float*>(sp + w.loff.at(kname)) : w.vec(p + kname);
+                };
+                auto wm = [&](const char* kname) -> const __half* {
+                    return sp ? reinterpret_cast<const __half*>(sp + w.loff.at(kname)) : w.matrices.at(p + kname)->ptr;
+                };
+                normalize<<<n, threads, 0, cs>>>(x.ptr, vf("ln1.weight"), vf("ln1.bias"), input.ptr, w.epsilon, gw);
+                linear_ptr(wm("attn_q.weight"), vf("attn_q.bias"), input.ptr, q.ptr, n, hidden, hidden, cs);
+                linear_ptr(wm("attn_k.weight"), vf("attn_k.bias"), input.ptr, k.ptr, n, hidden, hidden, cs);
+                linear_ptr(wm("attn_v.weight"), vf("attn_v.bias"), input.ptr, v.ptr, n, hidden, hidden, cs);
+                attention(q.ptr, k.ptr, v.ptr, work.ptr, n, scores.ptr, cs);
+                as_half<<<blocks(n * hidden), threads, 0, cs>>>(work.ptr, input.ptr, n * hidden);
+                linear_ptr(wm("attn_out.weight"), vf("attn_out.bias"), input.ptr, x.ptr, n, hidden, hidden, cs, Activation::linear, true);
+                normalize<<<n, threads, 0, cs>>>(x.ptr, vf("ln2.weight"), vf("ln2.bias"), input.ptr, w.epsilon, gw);
+                linear_ptr(wm("ffn_up.weight"), vf("ffn_up.bias"), input.ptr, work.ptr, n, hidden, ffn, cs, Activation::gelu_tanh);
+                as_half<<<blocks(n * ffn), threads, 0, cs>>>(work.ptr, input.ptr, n * ffn);
+                linear_ptr(wm("ffn_down.weight"), vf("ffn_down.bias"), input.ptr, x.ptr, n, ffn, hidden, cs, Activation::linear, true);
+            };
+            if (w.vstream.active()) {
+                std::string serr;
+                if (!w.vstream.for_each_layer(cs, [&](int i, uint8_t* sp, cudaStream_t) { run_layer(i, sp); return true; }, serr))
+                    throw std::runtime_error(serr);
+            } else {
+                for (int i = 0; i < layers; ++i) run_layer(i, nullptr);
             }
         }
-        normalize<<<n, threads>>>(x.ptr, w.vec("mm.pre_norm.weight"), nullptr, input.ptr, w.epsilon, gw);
+        normalize<<<n, threads, 0, cs>>>(x.ptr, w.vec("mm.pre_norm.weight"), nullptr, input.ptr, w.epsilon, gw);
         Buffer<float> intermediate(rows * 4 * hidden), projected(rows * output);
-        linear("mm.0", input.ptr, intermediate.ptr, rows, 4 * hidden, 4 * hidden, Activation::gelu_erf);
-        as_half<<<blocks(n * hidden), threads>>>(intermediate.ptr, input.ptr, n * hidden);
-        linear("mm.2", input.ptr, projected.ptr, rows, 4 * hidden, output);
-        add_newlines<<<rows + gh / 2, threads>>>(projected.ptr, w.vec("v.image_newline"), result, gw / 2);
+        linear("mm.0", input.ptr, intermediate.ptr, rows, 4 * hidden, 4 * hidden, Activation::gelu_erf, false, cs);
+        as_half<<<blocks(n * hidden), threads, 0, cs>>>(intermediate.ptr, input.ptr, n * hidden);
+        linear("mm.2", input.ptr, projected.ptr, rows, 4 * hidden, output, Activation::linear, false, cs);
+        add_newlines<<<rows + gh / 2, threads, 0, cs>>>(projected.ptr, w.vec("v.image_newline"), result, gw / 2);
         check(cudaGetLastError());
-        check(cudaStreamSynchronize(nullptr));
+        check(cudaStreamSynchronize(cs));
     }
 };
 

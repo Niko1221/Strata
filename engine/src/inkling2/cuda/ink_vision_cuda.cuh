@@ -21,6 +21,7 @@
 #include "ink_manifest.h"   // the tensor formats ink_vision.h uses (F_BF16 ...)
 #include "ink_vision.h"
 #include "strata/artifact/strata_reader.hpp"
+#include "strata/core/vision_layer_stream.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -350,6 +351,7 @@ public:
         if (!t_patch || !t_cls || !t_clsp || !t_pos || !t_lnw || !t_lnb || !t_pin || !t_pout) return false;
         const int i_patch = add({t_patch}, true), i_lnw = add({t_lnw}, false), i_lnb = add({t_lnb}, false);
         const int i_pin = add({t_pin}, true), i_pout = add({t_pout}, true);
+        const size_t small_pieces = pieces.size(), small_bf = (bf_bytes + 255) & ~(size_t)255, small_f = (f_bytes + 255) & ~(size_t)255;
         for (int il = 0; il < c.layers; ++il) {
             const std::string p = bb + "layers." + std::to_string(il);
             const ink2::VitTensor *wq = N1(p + ".self_attn.q_proj.weight"), *wk = N1(p + ".self_attn.k_proj.weight"), *wv = N1(p + ".self_attn.v_proj.weight");
@@ -371,32 +373,74 @@ public:
         bf_bytes = (bf_bytes + 255) & ~(size_t)255;
         f_bytes = (f_bytes + 255) & ~(size_t)255;
 
-        // 2. the card: two allocations
-        if (!ck(cudaMalloc(&d_bf_, bf_bytes), "weights", err)) { release(); return false; }
-        if (!ck(cudaMalloc(&d_f_, f_bytes), "small weights", err)) { release(); return false; }
-        w_bytes_ = bf_bytes + f_bytes;
+        // 2. the card: full resident or 2-slot async streaming when VRAM is tight
+        bool want_stream = strata::core::vision_should_stream(bf_bytes + f_bytes, c.layers);
+        if (!want_stream) {
+            if (cudaMalloc(&d_bf_, bf_bytes) != cudaSuccess || cudaMalloc(&d_f_, f_bytes) != cudaSuccess) {
+                (void)cudaGetLastError();
+                if (d_bf_) { cudaFree(d_bf_); d_bf_ = nullptr; }
+                if (d_f_)  { cudaFree(d_f_);  d_f_  = nullptr; }
+                if (strata::core::vision_stream_env() == strata::core::VisionStreamPolicy::Resident || c.layers <= 2) {
+                    err = "vision: out of memory allocating weights"; release(); return false;
+                }
+                want_stream = true;
+            }
+        }
+        if (want_stream) {
+            if (!ck(cudaMalloc(&d_bf_, small_bf), "weights", err) || !ck(cudaMalloc(&d_f_, small_f), "small weights", err)) { release(); return false; }
+        }
         std::vector<uint16_t> hb;
         std::vector<float> hf;
-        for (const Piece& p : pieces) {
+        auto pack_piece = [&](const Piece& p, void* dst, bool to_dev) -> bool {
             if (p.bf) {
                 std::vector<uint16_t> all;
                 for (auto* t : p.src) { to_bf16(*t, hb); all.insert(all.end(), hb.begin(), hb.end()); }
-                if (!ck(cudaMemcpy((char*)d_bf_ + p.off, all.data(), all.size() * 2, cudaMemcpyHostToDevice), "weight upload", err)) { release(); return false; }
-            } else {
-                std::vector<float> all;
-                for (auto* t : p.src) { to_f32(*t, hf); all.insert(all.end(), hf.begin(), hf.end()); }
-                if (!ck(cudaMemcpy((char*)d_f_ + p.off, all.data(), all.size() * 4, cudaMemcpyHostToDevice), "weight upload", err)) { release(); return false; }
+                if (to_dev) return ck(cudaMemcpy(dst, all.data(), all.size() * 2, cudaMemcpyHostToDevice), "weight upload", err);
+                std::memcpy(dst, all.data(), all.size() * 2);
+                return true;
             }
+            std::vector<float> all;
+            for (auto* t : p.src) { to_f32(*t, hf); all.insert(all.end(), hf.begin(), hf.end()); }
+            if (to_dev) return ck(cudaMemcpy(dst, all.data(), all.size() * 4, cudaMemcpyHostToDevice), "weight upload", err);
+            std::memcpy(dst, all.data(), all.size() * 4);
+            return true;
+        };
+        const size_t n_upload = want_stream ? small_pieces : pieces.size();
+        for (size_t pi = 0; pi < n_upload; ++pi) {
+            const Piece& p = pieces[pi];
+            if (!pack_piece(p, (char*)(p.bf ? d_bf_ : d_f_) + p.off, true)) { release(); return false; }
         }
         auto B = [&](int i) { return (const __nv_bfloat16*)((const char*)d_bf_ + pieces[i].off); };
         auto F = [&](int i) { return (const float*)((const char*)d_f_ + pieces[i].off); };
         w_patch_ = B(i_patch); ln_pre_w_ = F(i_lnw); ln_pre_b_ = F(i_lnb); w_pin_ = B(i_pin); w_pout_ = B(i_pout);
-        layers_.resize(c.layers);
-        for (int il = 0; il < c.layers; ++il) {
-            const LayerIdx& L = lidx[il];
-            Layer& o = layers_[il];
-            o.w_qkv = B(L.qkv); o.b_qkv = F(L.bqkv); o.w_o = B(L.o); o.b_o = F(L.bo); o.w_fc = B(L.fc); o.b_fc = F(L.bfc); o.w_pr = B(L.pr); o.b_pr = F(L.bpr);
-            o.ln1w = F(L.ln1w); o.ln1b = F(L.ln1b); o.ln2w = F(L.ln2w); o.ln2b = F(L.ln2b); o.ls1 = F(L.ls1); o.ls2 = F(L.ls2);
+        if (want_stream) {
+            size_t lbytes = 0;
+            auto bump = [&](int idx) { const size_t o = lbytes; lbytes += (pieces[idx].count * (pieces[idx].bf ? 2u : 4u) + 255u) & ~(size_t)255u; return o; };
+            const LayerIdx& L0 = lidx[0];
+            loff_ = {bump(L0.qkv), bump(L0.o), bump(L0.fc), bump(L0.pr), bump(L0.bqkv), bump(L0.bo), bump(L0.bfc), bump(L0.bpr),
+                     bump(L0.ln1w), bump(L0.ln1b), bump(L0.ln2w), bump(L0.ln2b), bump(L0.ls1), bump(L0.ls2)};
+            if (!vstream_.init_owned(c.layers, lbytes, err)) { release(); return false; }
+            for (int il = 0; il < c.layers; ++il) {
+                uint8_t* hd = vstream_.host_layer(il);
+                const LayerIdx& L = lidx[il];
+                pack_piece(pieces[L.qkv], hd + loff_.qkv, false); pack_piece(pieces[L.o], hd + loff_.o, false);
+                pack_piece(pieces[L.fc], hd + loff_.fc, false);   pack_piece(pieces[L.pr], hd + loff_.pr, false);
+                pack_piece(pieces[L.bqkv], hd + loff_.bqkv, false); pack_piece(pieces[L.bo], hd + loff_.bo, false);
+                pack_piece(pieces[L.bfc], hd + loff_.bfc, false); pack_piece(pieces[L.bpr], hd + loff_.bpr, false);
+                pack_piece(pieces[L.ln1w], hd + loff_.ln1w, false); pack_piece(pieces[L.ln1b], hd + loff_.ln1b, false);
+                pack_piece(pieces[L.ln2w], hd + loff_.ln2w, false); pack_piece(pieces[L.ln2b], hd + loff_.ln2b, false);
+                pack_piece(pieces[L.ls1], hd + loff_.ls1, false); pack_piece(pieces[L.ls2], hd + loff_.ls2, false);
+            }
+            w_bytes_ = small_bf + small_f + vstream_.device_bytes();
+        } else {
+            w_bytes_ = bf_bytes + f_bytes;
+            layers_.resize(c.layers);
+            for (int il = 0; il < c.layers; ++il) {
+                const LayerIdx& L = lidx[il];
+                Layer& o = layers_[il];
+                o.w_qkv = B(L.qkv); o.b_qkv = F(L.bqkv); o.w_o = B(L.o); o.b_o = F(L.bo); o.w_fc = B(L.fc); o.b_fc = F(L.bfc); o.w_pr = B(L.pr); o.b_pr = F(L.bpr);
+                o.ln1w = F(L.ln1w); o.ln1b = F(L.ln1b); o.ln2w = F(L.ln2w); o.ln2b = F(L.ln2b); o.ls1 = F(L.ls1); o.ls2 = F(L.ls2);
+            }
         }
         to_f32(*t_cls, h_cls_);
         to_f32(*t_clsp, h_cls_pos_);
@@ -417,6 +461,7 @@ public:
 
     void release() {
         free_act();
+        vstream_.reset();
         if (blas_) { cublasDestroy(blas_); blas_ = nullptr; }
         if (stream_) { cudaStreamDestroy(stream_); stream_ = nullptr; }
         if (d_bf_) { cudaFree(d_bf_); d_bf_ = nullptr; }
@@ -574,18 +619,17 @@ public:
         if (ok) { k_layernorm<<<S, 256, 0, stream_>>>(d_cur_, ln_pre_w_, ln_pre_b_, d_cur_, S, D, vc.ln_eps); lastk("ln_pre"); }
         const float attn_scale = 1.0f / std::sqrt((float)hd);
         const int ld3 = 3 * D;
-        for (int il = 0; il < vc.layers && ok; ++il) {
+        auto run_layer = [&](const Layer& L) -> bool {
             if (cancelled && cancelled()) {
                 (void)cudaStreamSynchronize(stream_);
                 err = "cancelled";
                 ok = false;
-                break;
+                return false;
             }
-            const Layer& L = layers_[il];
             k_layernorm<<<S, 256, 0, stream_>>>(d_cur_, L.ln1w, L.ln1b, d_norm_, S, D, vc.ln_eps);
             lastk("ln_1");
             gemm(d_norm_, L.w_qkv, S, 3 * D, D, L.b_qkv, kEpiBias, nullptr, d_c_, 3 * D, 0);
-            if (!ok) break;
+            if (!ok) return false;
             k_rope_2d<<<dim3(H, S), hd / 2, 0, stream_>>>(d_c_, ld3, D, d_rc_, d_rs_, S, H, hd);
             lastk("rope");
             // attention, a chunk of queries at a time: scores = scale * Q K^T per head, softmax, O = P V
@@ -607,6 +651,14 @@ public:
             lastk("ln_2");
             gemm(d_norm_, L.w_fc, S, vc.inter, D, L.b_fc, kEpiBiasGelu, nullptr, d_c_, vc.inter, 0);
             gemm(d_c_, L.w_pr, S, D, vc.inter, L.b_pr, kEpiResLs, L.ls2, d_cur_, D, 0);
+            return ok;
+        };
+        if (ok) {
+            if (vstream_.active()) {
+                if (!vstream_.for_each_layer(stream_, [&](int, uint8_t* sp, cudaStream_t) { return run_layer(layer_at(sp)); }, err)) ok = false;
+            } else {
+                for (int il = 0; il < vc.layers && ok; ++il) run_layer(layers_[il]);
+            }
         }
         // 2x2 merge projector (CLS dropped): [n_tok, 4 * D] -> proj_in -> GELU -> proj_out
         const int merged_dim = merge * merge * D;
@@ -629,6 +681,14 @@ private:
         const float *b_qkv = nullptr, *b_o = nullptr, *b_fc = nullptr, *b_pr = nullptr;
         const float *ln1w = nullptr, *ln1b = nullptr, *ln2w = nullptr, *ln2b = nullptr, *ls1 = nullptr, *ls2 = nullptr;
     };
+    struct LayerOff { size_t qkv, o, fc, pr, bqkv, bo, bfc, bpr, ln1w, ln1b, ln2w, ln2b, ls1, ls2; } loff_{};
+    strata::core::VisionLayerStream vstream_;
+    Layer layer_at(uint8_t* sp) const {
+        auto B = [&](size_t off) { return reinterpret_cast<const __nv_bfloat16*>(sp + off); };
+        auto F = [&](size_t off) { return reinterpret_cast<const float*>(sp + off); };
+        return {B(loff_.qkv), B(loff_.o), B(loff_.fc), B(loff_.pr), F(loff_.bqkv), F(loff_.bo), F(loff_.bfc), F(loff_.bpr),
+                F(loff_.ln1w), F(loff_.ln1b), F(loff_.ln2w), F(loff_.ln2b), F(loff_.ls1), F(loff_.ls2)};
+    }
 
     // Queries per attention chunk: the score matrix [H, q, S] FP32 stays near 64 MiB.
     static int query_chunk(const ink2::VitCfg& c, int S) {
