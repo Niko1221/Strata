@@ -13,6 +13,7 @@
 #include "../backends/cuda/startup.hpp"
 #endif
 #include "strata/prefill/prefill.hpp"
+#include "strata/core/expert_cache.hpp"
 #include "strata/prefill/workspace_plan.hpp"
 #include "strata/prefill/dispatch_plan.hpp"
 #include "strata/prefill/moe_runner.hpp"
@@ -3943,6 +3944,7 @@ uint64_t Prefill::prepare_residency(int64_t chunk,execution::ExecutionBudget bud
         !ring_bytes_on() || !m.src || ring_room_base_) return 0;
     size_t before = 0, after = 0, total = 0;
     if (cudaMemGetInfo(&before, &total) != cudaSuccess) return 0;
+    before = strata::core::sizing_free_bytes(before);
     if (m.persistent) return before>=budget.reserved_bytes && chunk==m.persistent_rows ? m.resident_layout.bytes : 0;
     budget.available_bytes=std::min(budget.available_bytes,before);
     const auto plan = residency::plan(budget, chunk, N, D, stage_slots(chunk), MAXBLOB());
@@ -4876,6 +4878,7 @@ uint64_t Prefill::reserve_resident_slab(const core::ModelGeometry& g, const core
     const uint64_t bytes = (need + (2ull << 20) - 1) & ~((2ull << 20) - 1);
     size_t fb = 0, tb = 0;
     if (cudaMemGetInfo(&fb, &tb) != cudaSuccess) return 0;
+    fb = strata::core::sizing_free_bytes(fb);
     if (fb < keep || bytes > fb - keep) {
         std::fprintf(stderr, "strata serve: resident slab declined: %llu MiB needed, %zu MiB free, %llu MiB held back\n",
                      (unsigned long long)(bytes >> 20), fb >> 20, (unsigned long long)(keep >> 20));
@@ -12237,6 +12240,7 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, bool has_img, int64_t c
     };
     size_t free_b = 0, total_b = 0;
     cudaMemGetInfo(&free_b, &total_b);
+    free_b = strata::core::sizing_free_bytes(free_b);   // --vram-physical
     const int64_t margin_use = lm_margin_bytes(lm_by_default_ && !rtx30_lm);
     const int64_t room = (int64_t) free_b - margin_use;
     m.lm.free_mib = (int64_t) (free_b >> 20);
