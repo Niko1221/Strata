@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { activeInstanceEngineVersion, shownEngineVersion } from '../src/lib/engine-version.ts';
+import { activeInstanceEngineVersion, shownEngineVersion, instanceEngineDetails } from '../src/lib/engine-version.ts';
 
 test('About never shows the host placeholder engine version while the real one is still being read', () => {
   assert.equal(shownEngineVersion({ available: false }, 'strata-engine 0.1.0'), undefined);
@@ -24,4 +24,16 @@ test('#10762: title bar shows active ready default instance shape engine version
   assert.equal(shownEngineVersion({ ...base, defaultId: 'inst-1', instances: [q4Loading] }, 'strata-engine 0.1.0'), '0.1.84');
   assert.equal(activeInstanceEngineVersion({ ...base, defaultId: 'inst-2', instances: [nemoNoField] }), '0.1.88');
   assert.equal(shownEngineVersion({ ...base, defaultId: 'inst-2', instances: [nemoNoField] }, undefined), '0.1.88');
+});
+
+test('Engine details follow the selected instance even when the installed engines differ (#13079)', () => {
+  const engine = { version: '0.1.98', shapes: [
+    { component: 'strata-q4-lite', version: '0.1.101', backend: 'cuda' },
+  ] };
+  const q4 = { arch: 'qwen4exp_q4_lite', engineVersion: '0.1.100', backend: 'hip' };
+  assert.deepEqual(instanceEngineDetails(q4, engine), { version: '0.1.100', backend: 'hip' });
+  assert.deepEqual(instanceEngineDetails({ arch: q4.arch }, engine), { version: '0.1.101', backend: 'cuda' });
+  assert.deepEqual(instanceEngineDetails({ metrics: { engine: { backend: 'hip' } } }, engine),
+    { version: '0.1.98', backend: 'hip' });
+  assert.deepEqual(instanceEngineDetails({}, engine), { version: '0.1.98', backend: undefined });
 });
