@@ -424,6 +424,7 @@ class Launch(unittest.TestCase):
         cfg = {"args": ["--model", "Ultra.strata"], "backend": "cuda",
                "nemochonk_vision": "Vision.strata", "nemochonk_vision_device": "gpu"}
         with mock.patch.object(nemochonk_kind, "_card_gib", return_value=48.0), \
+                mock.patch.object(nemochonk_kind, "_has_linux_display", return_value=False), \
                 mock.patch.object(nemochonk_kind, "_ram_now", return_value=(96, 85)):
             single = nemochonk_kind.engine_args(cfg, announce=False)
             batch = nemochonk_kind.engine_args(dict(cfg, parallel=3), announce=False)

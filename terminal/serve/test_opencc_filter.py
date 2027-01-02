@@ -151,7 +151,8 @@ class OpenCCStreamFilterTests(unittest.TestCase):
 
     def test_config_spec_validation_and_missing_backend_raises_opencc_error(self):
         self.assertIn("s2tw", OPENCC_PRESETS)
-        self.assertEqual(_resolve_config_spec("s2tw"), "s2tw.json")
+        with mock.patch("serve.server_parts.opencc_filter._DATA_DIRS", ()):      # this machine may have OpenCC installed
+            self.assertEqual(_resolve_config_spec("s2tw"), "s2tw.json")
         with self.assertRaises(ValueError):
             _resolve_config_spec("")
         with self.assertRaises(ValueError):
