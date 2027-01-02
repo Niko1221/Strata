@@ -7,9 +7,12 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <map>
+#include <mutex>
 #include <thread>
 
 #define STB_IMAGE_STATIC
@@ -384,22 +387,73 @@ inline float bf16f(uint16_t v) {
     return f;
 }
 
-template <class F>
-void parallel_for(int n, int threads, F&& fn) {   // fn(task, thread)
-    if (threads <= 1 || n <= 1) {
-        for (int i = 0; i < n; ++i) fn(i, 0);
-        return;
+// Scoped persistent worker pool created once per vision_encode_cpu() call (zero global threads retained,
+// eliminates ~280 OS thread spawn/join cycles per image).
+struct VisionPool {
+    explicit VisionPool(int nthreads) : nth_(std::max(1, nthreads)) {
+        for (int t = 1; t < nth_; ++t) th_.emplace_back([this, t] { worker(t); });
     }
-    threads = std::min(threads, n);
-    std::atomic<int> next{0};
-    std::vector<std::thread> pool;
-    for (int t = 1; t < threads; ++t)
-        pool.emplace_back([&, t] {
-            for (int i; (i = next.fetch_add(1)) < n;) fn(i, t);
-        });
-    for (int i; (i = next.fetch_add(1)) < n;) fn(i, 0);
-    for (auto& th : pool) th.join();
-}
+    ~VisionPool() {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_ = true;
+            ++gen_;
+        }
+        cv_.notify_all();
+        for (auto& t : th_) t.join();
+    }
+    template <class F>
+    void run(int n, F&& fn) {
+        if (n <= 0) return;
+        if (nth_ <= 1 || n <= 1) {
+            for (int i = 0; i < n; ++i) fn(i, 0);
+            return;
+        }
+        std::function<void(int, int)> cb = std::ref(fn);
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            fn_ = &cb;
+            total_ = n;
+            next_.store(0, std::memory_order_relaxed);
+            busy_ = nth_ - 1;
+            ++gen_;
+        }
+        cv_.notify_all();
+        for (int i; (i = next_.fetch_add(1, std::memory_order_relaxed)) < n;) cb(i, 0);
+        std::unique_lock<std::mutex> lk(mu_);
+        cv_done_.wait(lk, [&] { return busy_ == 0; });
+    }
+
+private:
+    void worker(int id) {
+        int seen = 0;
+        for (;;) {
+            const std::function<void(int, int)>* f = nullptr;
+            int n = 0;
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_.wait(lk, [&] { return gen_ != seen; });
+                seen = gen_;
+                if (stop_) return;
+                f = fn_;
+                n = total_;
+            }
+            for (int i; (i = next_.fetch_add(1, std::memory_order_relaxed)) < n;) (*f)(i, id);
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                if (--busy_ == 0) cv_done_.notify_all();
+            }
+        }
+    }
+    int nth_ = 1;
+    std::vector<std::thread> th_;
+    std::mutex mu_;
+    std::condition_variable cv_, cv_done_;
+    const std::function<void(int, int)>* fn_ = nullptr;
+    std::atomic<int> next_{0};
+    int total_ = 0, gen_ = 0, busy_ = 0;
+    bool stop_ = false;
+};
 
 // A weight operand W(n, k): [N, K] row-major (kn = false: W(n, k) = p[n * ld + k]) or [K, N] (kn = true: W(n, k) = p[k * ld + n]), float32 or BF16.
 struct WSrc {
@@ -410,8 +464,195 @@ struct WSrc {
 
 constexpr int kNR = 16, kMR = 6, kKC = 512;
 
+#ifdef L32V_X86
+#if defined(__GNUC__) || defined(__clang__)
+#define L32V_AVX2 __attribute__((target("avx2,fma")))
+#else
+#define L32V_AVX2
+#endif
+
+L32V_AVX2 inline __m256 ld_bf16_8(const uint16_t* p) {
+    return _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p))), 16));
+}
+
+L32V_AVX2 inline void transpose_8x8_ps(__m256 r0, __m256 r1, __m256 r2, __m256 r3,
+                                       __m256 r4, __m256 r5, __m256 r6, __m256 r7, float* dst) {
+    const __m256 t0 = _mm256_unpacklo_ps(r0, r1), t1 = _mm256_unpackhi_ps(r0, r1);
+    const __m256 t2 = _mm256_unpacklo_ps(r2, r3), t3 = _mm256_unpackhi_ps(r2, r3);
+    const __m256 t4 = _mm256_unpacklo_ps(r4, r5), t5 = _mm256_unpackhi_ps(r4, r5);
+    const __m256 t6 = _mm256_unpacklo_ps(r6, r7), t7 = _mm256_unpackhi_ps(r6, r7);
+    const __m256 s0 = _mm256_shuffle_ps(t0, t2, 0x44), s1 = _mm256_shuffle_ps(t0, t2, 0xEE);
+    const __m256 s2 = _mm256_shuffle_ps(t1, t3, 0x44), s3 = _mm256_shuffle_ps(t1, t3, 0xEE);
+    const __m256 s4 = _mm256_shuffle_ps(t4, t6, 0x44), s5 = _mm256_shuffle_ps(t4, t6, 0xEE);
+    const __m256 s6 = _mm256_shuffle_ps(t5, t7, 0x44), s7 = _mm256_shuffle_ps(t5, t7, 0xEE);
+    _mm256_storeu_ps(dst + 0 * kNR, _mm256_permute2f128_ps(s0, s4, 0x20));
+    _mm256_storeu_ps(dst + 1 * kNR, _mm256_permute2f128_ps(s1, s5, 0x20));
+    _mm256_storeu_ps(dst + 2 * kNR, _mm256_permute2f128_ps(s2, s6, 0x20));
+    _mm256_storeu_ps(dst + 3 * kNR, _mm256_permute2f128_ps(s3, s7, 0x20));
+    _mm256_storeu_ps(dst + 4 * kNR, _mm256_permute2f128_ps(s0, s4, 0x31));
+    _mm256_storeu_ps(dst + 5 * kNR, _mm256_permute2f128_ps(s1, s5, 0x31));
+    _mm256_storeu_ps(dst + 6 * kNR, _mm256_permute2f128_ps(s2, s6, 0x31));
+    _mm256_storeu_ps(dst + 7 * kNR, _mm256_permute2f128_ps(s3, s7, 0x31));
+}
+
+L32V_AVX2 void pack_panel_avx2(const WSrc& W, int n0, int nc, int K, float* panel) {
+    if (nc < kNR) std::memset(panel, 0, sizeof(float) * static_cast<size_t>(K) * kNR);
+    if (!W.kn) {
+        const int k8 = K & ~7;
+        for (int j0 = 0; j0 + 8 <= nc; j0 += 8) {
+            if (W.bf16) {
+                const uint16_t* r[8];
+                for (int i = 0; i < 8; ++i) r[i] = static_cast<const uint16_t*>(W.p) + static_cast<size_t>(n0 + j0 + i) * W.ld;
+                for (int k = 0; k < k8; k += 8)
+                    transpose_8x8_ps(ld_bf16_8(r[0] + k), ld_bf16_8(r[1] + k), ld_bf16_8(r[2] + k), ld_bf16_8(r[3] + k),
+                                     ld_bf16_8(r[4] + k), ld_bf16_8(r[5] + k), ld_bf16_8(r[6] + k), ld_bf16_8(r[7] + k),
+                                     panel + static_cast<size_t>(k) * kNR + j0);
+                for (int k = k8; k < K; ++k)
+                    for (int i = 0; i < 8; ++i) panel[static_cast<size_t>(k) * kNR + j0 + i] = bf16f(r[i][k]);
+            } else {
+                const float* r[8];
+                for (int i = 0; i < 8; ++i) r[i] = static_cast<const float*>(W.p) + static_cast<size_t>(n0 + j0 + i) * W.ld;
+                for (int k = 0; k < k8; k += 8)
+                    transpose_8x8_ps(_mm256_loadu_ps(r[0] + k), _mm256_loadu_ps(r[1] + k), _mm256_loadu_ps(r[2] + k), _mm256_loadu_ps(r[3] + k),
+                                     _mm256_loadu_ps(r[4] + k), _mm256_loadu_ps(r[5] + k), _mm256_loadu_ps(r[6] + k), _mm256_loadu_ps(r[7] + k),
+                                     panel + static_cast<size_t>(k) * kNR + j0);
+                for (int k = k8; k < K; ++k)
+                    for (int i = 0; i < 8; ++i) panel[static_cast<size_t>(k) * kNR + j0 + i] = r[i][k];
+            }
+        }
+        for (int j = nc & ~7; j < nc; ++j) {
+            if (W.bf16) {
+                const uint16_t* row = static_cast<const uint16_t*>(W.p) + static_cast<size_t>(n0 + j) * W.ld;
+                for (int k = 0; k < K; ++k) panel[static_cast<size_t>(k) * kNR + j] = bf16f(row[k]);
+            } else {
+                const float* row = static_cast<const float*>(W.p) + static_cast<size_t>(n0 + j) * W.ld;
+                for (int k = 0; k < K; ++k) panel[static_cast<size_t>(k) * kNR + j] = row[k];
+            }
+        }
+    } else {
+        for (int k = 0; k < K; ++k) {
+            float* d = panel + static_cast<size_t>(k) * kNR;
+            if (W.bf16) {
+                const uint16_t* row = static_cast<const uint16_t*>(W.p) + static_cast<size_t>(k) * W.ld + n0;
+                int j = 0;
+                for (; j + 7 < nc; j += 8) _mm256_storeu_ps(d + j, ld_bf16_8(row + j));
+                for (; j < nc; ++j) d[j] = bf16f(row[j]);
+            } else {
+                const float* row = static_cast<const float*>(W.p) + static_cast<size_t>(k) * W.ld + n0;
+                int j = 0;
+                for (; j + 7 < nc; j += 8) _mm256_storeu_ps(d + j, _mm256_loadu_ps(row + j));
+                for (; j < nc; ++j) d[j] = row[j];
+            }
+        }
+    }
+}
+
+// Operand order (x second) preserves NaN through x86 vmaxps/vminps.
+L32V_AVX2 inline __m256 exp256_ps(__m256 x) {
+    const __m256 x_lo = _mm256_set1_ps(-87.33654475f), x_hi = _mm256_set1_ps(88.0f);
+    const __m256 xc = _mm256_min_ps(x_hi, _mm256_max_ps(x_lo, x));
+    const __m256 kf = _mm256_round_ps(_mm256_mul_ps(xc, _mm256_set1_ps(1.44269504088896341f)), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    __m256 r = _mm256_fnmadd_ps(kf, _mm256_set1_ps(0.693359375f), xc);
+    r = _mm256_fnmadd_ps(kf, _mm256_set1_ps(-2.12194440e-4f), r);
+    __m256 p = _mm256_set1_ps(1.3888889e-3f);
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(8.3333338e-3f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(4.1666668e-2f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.6666667e-1f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(5.0000000e-1f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.0f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.0f));
+    const __m256i exp_bits = _mm256_slli_epi32(_mm256_add_epi32(_mm256_cvtps_epi32(kf), _mm256_set1_epi32(127)), 23);
+    return _mm256_andnot_ps(_mm256_cmp_ps(x, x_lo, _CMP_LT_OQ), _mm256_mul_ps(p, _mm256_castsi256_ps(exp_bits)));
+}
+
+L32V_AVX2 void softmax_row_avx2(float* s, int S, float scale, float& inv_out) {
+    __m256 vmx = _mm256_set1_ps(-INFINITY);
+    int j = 0;
+    for (; j + 7 < S; j += 8) vmx = _mm256_max_ps(vmx, _mm256_loadu_ps(s + j));
+    __m128 m4 = _mm_max_ps(_mm256_castps256_ps128(vmx), _mm256_extractf128_ps(vmx, 1));
+    m4 = _mm_max_ps(m4, _mm_movehl_ps(m4, m4));
+    m4 = _mm_max_ss(m4, _mm_shuffle_ps(m4, m4, 1));
+    float mx = _mm_cvtss_f32(m4);
+    for (; j < S; ++j) mx = std::max(mx, s[j]);
+    const __m256 vmx_b = _mm256_set1_ps(mx), vsc = _mm256_set1_ps(scale);
+    __m256 vsum = _mm256_setzero_ps();
+    j = 0;
+    for (; j + 7 < S; j += 8) {
+        const __m256 e = exp256_ps(_mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(s + j), vmx_b), vsc));
+        _mm256_storeu_ps(s + j, e);
+        vsum = _mm256_add_ps(vsum, e);
+    }
+    __m128 h4 = _mm_add_ps(_mm256_castps256_ps128(vsum), _mm256_extractf128_ps(vsum, 1));
+    h4 = _mm_add_ps(h4, _mm_movehl_ps(h4, h4));
+    h4 = _mm_add_ss(h4, _mm_shuffle_ps(h4, h4, 1));
+    float sum = _mm_cvtss_f32(h4);
+    for (; j < S; ++j) { s[j] = std::exp((s[j] - mx) * scale); sum += s[j]; }
+    inv_out = 1.0f / sum;
+}
+
+L32V_AVX2 void gelu_tanh_slice_avx2(float* p, size_t a, size_t b) {
+    const __m256 c0 = _mm256_set1_ps(0.7978845608028654f), c1 = _mm256_set1_ps(0.044715f);
+    const __m256 half = _mm256_set1_ps(0.5f), one = _mm256_set1_ps(1.0f), two = _mm256_set1_ps(2.0f);
+    const __m256 neg2 = _mm256_set1_ps(-2.0f), sign_mask = _mm256_set1_ps(-0.0f);
+    size_t i = a;
+    for (; i + 7 < b; i += 8) {
+        const __m256 x = _mm256_loadu_ps(p + i);
+        const __m256 z = _mm256_mul_ps(c0, _mm256_fmadd_ps(c1, _mm256_mul_ps(_mm256_mul_ps(x, x), x), x));
+        const __m256 az = _mm256_andnot_ps(sign_mask, z);
+        const __m256 em2 = exp256_ps(_mm256_mul_ps(neg2, az));
+        const __m256 t_abs = _mm256_sub_ps(_mm256_div_ps(two, _mm256_add_ps(one, em2)), one);
+        const __m256 th = _mm256_or_ps(t_abs, _mm256_and_ps(z, sign_mask));
+        _mm256_storeu_ps(p + i, _mm256_mul_ps(_mm256_mul_ps(half, x), _mm256_add_ps(one, th)));
+    }
+    for (; i < b; ++i) {
+        const float x = p[i];
+        p[i] = 0.5f * x * (1.0f + std::tanh(0.7978845608028654f * (x + 0.044715f * x * x * x)));
+    }
+}
+
+L32V_AVX2 void layernorm_row_avx2(const float* xr, const float* w, const float* b, float* yr, int D, float eps) {
+    __m256d s0 = _mm256_setzero_pd(), s1 = _mm256_setzero_pd();
+    int i = 0;
+    for (; i + 7 < D; i += 8) {
+        const __m256 v = _mm256_loadu_ps(xr + i);
+        s0 = _mm256_add_pd(s0, _mm256_cvtps_pd(_mm256_castps256_ps128(v)));
+        s1 = _mm256_add_pd(s1, _mm256_cvtps_pd(_mm256_extractf128_ps(v, 1)));
+    }
+    s0 = _mm256_add_pd(s0, s1);
+    __m128d sd = _mm_add_pd(_mm256_castpd256_pd128(s0), _mm256_extractf128_pd(s0, 1));
+    double s = _mm_cvtsd_f64(_mm_add_sd(sd, _mm_unpackhi_pd(sd, sd)));
+    for (; i < D; ++i) s += xr[i];
+    const double mu = s / D;
+    const __m256d vmu = _mm256_set1_pd(mu);
+    __m256d v0 = _mm256_setzero_pd(), v1 = _mm256_setzero_pd();
+    i = 0;
+    for (; i + 7 < D; i += 8) {
+        const __m256 v = _mm256_loadu_ps(xr + i);
+        const __m256d d0 = _mm256_sub_pd(_mm256_cvtps_pd(_mm256_castps256_ps128(v)), vmu);
+        const __m256d d1 = _mm256_sub_pd(_mm256_cvtps_pd(_mm256_extractf128_ps(v, 1)), vmu);
+        v0 = _mm256_fmadd_pd(d0, d0, v0);
+        v1 = _mm256_fmadd_pd(d1, d1, v1);
+    }
+    v0 = _mm256_add_pd(v0, v1);
+    __m128d vd = _mm_add_pd(_mm256_castpd256_pd128(v0), _mm256_extractf128_pd(v0, 1));
+    double vsum = _mm_cvtsd_f64(_mm_add_sd(vd, _mm_unpackhi_pd(vd, vd)));
+    for (; i < D; ++i) vsum += (xr[i] - mu) * (xr[i] - mu);
+    const float inv = static_cast<float>(1.0 / std::sqrt(vsum / D + eps));
+    const __m256 vmuf = _mm256_set1_ps(static_cast<float>(mu)), vinv = _mm256_set1_ps(inv);
+    i = 0;
+    for (; i + 7 < D; i += 8) {
+        const __m256 d = _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(xr + i), vmuf), vinv);
+        _mm256_storeu_ps(yr + i, _mm256_fmadd_ps(d, _mm256_loadu_ps(w + i), _mm256_loadu_ps(b + i)));
+    }
+    for (; i < D; ++i) yr[i] = static_cast<float>(xr[i] - mu) * inv * w[i] + b[i];
+}
+#endif
+
 // panel[k * 16 + j] = W(n0 + j, k) for j < nc (zero beyond), k in [0, K)
 void pack_panel(const WSrc& W, int n0, int nc, int K, float* panel) {
+#ifdef L32V_X86
+    if (cpu_has_avx2_fma()) { pack_panel_avx2(W, n0, nc, K, panel); return; }
+#endif
     if (nc < kNR) std::memset(panel, 0, sizeof(float) * static_cast<size_t>(K) * kNR);
     if (!W.kn) {
         for (int j = 0; j < nc; ++j) {
@@ -448,11 +689,6 @@ inline void micro_scalar(const float* A, int64_t lda, const float* panel, int kc
 }
 
 #ifdef L32V_X86
-#if defined(__GNUC__) || defined(__clang__)
-#define L32V_AVX2 __attribute__((target("avx2,fma")))
-#else
-#define L32V_AVX2
-#endif
 template <int MR>
 L32V_AVX2 inline void micro_avx2(const float* A, int64_t lda, const float* panel, int kc, float* acc) {
     __m256 c[MR][2];
@@ -524,21 +760,46 @@ void micro_dispatch(bool avx, int mr, const float* A, int64_t lda, const float* 
 }
 
 // C[m, n] = (add ? C[m, n] : 0) + bias[n] + sum_k A[m, k] * W(n, k).  Parallel over the 16-wide column panels.
-void gemm(int M, int N, int K, const float* A, int64_t lda, const WSrc& W, const float* bias, float* C, int64_t ldc, bool add, int threads) {
+void gemm_packed_single(bool avx, int M, int N, int K, const float* A, int64_t lda, const float* packed_panels, float* C, int64_t ldc) {
+    const int np = (N + kNR - 1) / kNR;
+    float acc[kMR * kNR];
+    for (int pi = 0; pi < np; ++pi) {
+        const int n0 = pi * kNR, nc = std::min(kNR, N - n0);
+        const float* pn = packed_panels + static_cast<size_t>(pi) * static_cast<size_t>(K) * kNR;
+        for (int k0 = 0; k0 < K; k0 += kKC) {
+            const int kc = std::min(kKC, K - k0);
+            for (int m0 = 0; m0 < M; m0 += kMR) {
+                const int mr = std::min(kMR, M - m0);
+                for (int r = 0; r < mr; ++r) {
+                    float* crow = C + static_cast<size_t>(m0 + r) * ldc + n0;
+                    for (int j = 0; j < kNR; ++j) acc[r * kNR + j] = (j < nc && k0 > 0) ? crow[j] : 0.0f;
+                }
+                micro_dispatch(avx, mr, A + static_cast<size_t>(m0) * lda + k0, lda, pn + static_cast<size_t>(k0) * kNR, kc, acc);
+                for (int r = 0; r < mr; ++r) {
+                    float* crow = C + static_cast<size_t>(m0 + r) * ldc + n0;
+                    for (int j = 0; j < nc; ++j) crow[j] = acc[r * kNR + j];
+                }
+            }
+        }
+    }
+}
+
+void gemm(VisionPool& pool, int M, int N, int K, const float* A, int64_t lda, const WSrc& W, const float* bias,
+          float* C, int64_t ldc, bool add, std::vector<float>& scratch) {
     if (add) {
         // C += A W^T + bias: the product is summed on its own (small numbers) and added to C once.  Summing the terms into C itself would round every partial sum at the scale of the residual
         // stream, whose few outlier channels are large: that cost the CPU encoder a factor 3 in accuracy against the GPU one.
-        std::vector<float> tmp(static_cast<size_t>(M) * N);
-        gemm(M, N, K, A, lda, W, bias, tmp.data(), N, false, threads);
-        parallel_for((M + 15) / 16, threads, [&](int blk, int) {
+        scratch.resize(static_cast<size_t>(M) * N);
+        gemm(pool, M, N, K, A, lda, W, bias, scratch.data(), N, false, scratch);
+        pool.run((M + 15) / 16, [&](int blk, int) {
             for (int r = blk * 16; r < std::min(M, blk * 16 + 16); ++r)
-                for (int j = 0; j < N; ++j) C[static_cast<size_t>(r) * ldc + j] += tmp[static_cast<size_t>(r) * N + j];
+                for (int j = 0; j < N; ++j) C[static_cast<size_t>(r) * ldc + j] += scratch[static_cast<size_t>(r) * N + j];
         });
         return;
     }
     const bool avx = cpu_has_avx2_fma();
     const int np = (N + kNR - 1) / kNR;
-    parallel_for(np, threads, [&](int pi, int) {
+    pool.run(np, [&](int pi, int) {
         thread_local std::vector<float> pn;
         pn.resize(static_cast<size_t>(K) * kNR);
         const int n0 = pi * kNR, nc = std::min(kNR, N - n0);
@@ -553,7 +814,7 @@ void gemm(int M, int N, int K, const float* A, int64_t lda, const WSrc& W, const
                     for (int j = 0; j < kNR; ++j) {
                         float v = 0.0f;
                         if (j < nc) {
-                            if (k0 == 0) v = (add ? crow[j] : 0.0f) + (bias ? bias[n0 + j] : 0.0f);
+                            if (k0 == 0) v = bias ? bias[n0 + j] : 0.0f;
                             else v = crow[j];
                         }
                         acc[r * kNR + j] = v;
@@ -569,17 +830,22 @@ void gemm(int M, int N, int K, const float* A, int64_t lda, const WSrc& W, const
     });
 }
 
-void layer_norm_rows(const float* x, const float* w, const float* b, float* y, int rows, int D, float eps, int threads) {
-    parallel_for((rows + 31) / 32, threads, [&](int blk, int) {
+void layer_norm_rows(VisionPool& pool, const float* x, const float* w, const float* b, float* y, int rows, int D, float eps) {
+    const bool avx = cpu_has_avx2_fma();
+    pool.run((rows + 31) / 32, [&](int blk, int) {
         for (int r = blk * 32; r < std::min(rows, blk * 32 + 32); ++r) {
             const float* xr = x + static_cast<size_t>(r) * D;
+            float* yr = y + static_cast<size_t>(r) * D;
+#ifdef L32V_X86
+            if (avx) { layernorm_row_avx2(xr, w, b, yr, D, eps); continue; }
+#endif
+            (void)avx;
             double s = 0;
             for (int i = 0; i < D; ++i) s += xr[i];
             const double mu = s / D;
             double v = 0;
             for (int i = 0; i < D; ++i) v += (xr[i] - mu) * (xr[i] - mu);
             const float inv = static_cast<float>(1.0 / std::sqrt(v / D + eps));
-            float* yr = y + static_cast<size_t>(r) * D;
             for (int i = 0; i < D; ++i) yr[i] = static_cast<float>(xr[i] - mu) * inv * w[i] + b[i];
         }
     });
@@ -594,11 +860,13 @@ bool vision_encode_cpu(const VisionWeights& W, const PreparedImage& img, std::ve
     const VisionCfg& c = W.c;
     if (img.pix.empty() || img.gh % c.merge || img.gw % c.merge) { err = "vision: empty or misaligned picture"; return false; }
     if (threads <= 0) threads = static_cast<int>(std::max(1u, std::thread::hardware_concurrency()));
+    VisionPool pool(threads);
+    const bool avx = cpu_has_avx2_fma();
     const int S = img.gh * img.gw, D = c.hidden, H = c.heads, hd = c.head_dim(), F = c.ffn, PV = c.patch_vals();
     const int gh = img.gh, gw = img.gw, M2 = c.merge;
-    std::vector<float> x(static_cast<size_t>(S) * D), h(static_cast<size_t>(S) * D), qkv(static_cast<size_t>(S) * 3 * D), att(static_cast<size_t>(S) * D), mlp(static_cast<size_t>(S) * F);
+    std::vector<float> x(static_cast<size_t>(S) * D), h(static_cast<size_t>(S) * D), qkv(static_cast<size_t>(S) * 3 * D), att(static_cast<size_t>(S) * D), mlp(static_cast<size_t>(S) * F), scratch;
     // patch embed (conv3d as a linear layer over the flattened [C, T, P, P]) + the learned position grid, bilinearly resampled to (gh, gw)
-    gemm(S, D, PV, img.pix.data(), PV, WSrc{W.patch_w.data(), true, false, PV}, W.patch_b.data(), x.data(), D, false, threads);
+    gemm(pool, S, D, PV, img.pix.data(), PV, WSrc{W.patch_w.data(), true, false, PV}, W.patch_b.data(), x.data(), D, false, scratch);
     {
         const int side = c.pos_side;
         auto lin = [&](int i, int n, double& idx, int& fl, int& ce, double& d) {
@@ -648,9 +916,9 @@ bool vision_encode_cpu(const VisionWeights& W, const PreparedImage& img, std::ve
     const int QB = 64;
     for (int il = 0; il < c.depth; ++il) {
         const VisionBlock& B = W.blk[static_cast<size_t>(il)];
-        layer_norm_rows(x.data(), B.n1w.data(), B.n1b.data(), h.data(), S, D, c.eps, threads);
-        gemm(S, 3 * D, D, h.data(), D, WSrc{B.qkv_w.data(), true, false, D}, B.qkv_b.data(), qkv.data(), 3 * D, false, threads);
-        parallel_for(S, threads, [&](int s, int) {
+        layer_norm_rows(pool, x.data(), B.n1w.data(), B.n1b.data(), h.data(), S, D, c.eps);
+        gemm(pool, S, 3 * D, D, h.data(), D, WSrc{B.qkv_w.data(), true, false, D}, B.qkv_b.data(), qkv.data(), 3 * D, false, scratch);
+        pool.run(S, [&](int s, int) {
             float* row = &qkv[static_cast<size_t>(s) * 3 * D];
             const float* cc = &cr[0];
             for (int part = 0; part < 2; ++part)                       // q then k
@@ -665,50 +933,66 @@ bool vision_encode_cpu(const VisionWeights& W, const PreparedImage& img, std::ve
                     }
                 }
         });
-        // full attention inside the picture: scores = Q K^T, softmax, P V; tasks = head x 64 query rows
-        const int nqb = (S + QB - 1) / QB;
-        parallel_for(H * nqb, threads, [&](int task, int) {
-            const int hh = task / nqb, q0 = (task % nqb) * QB, qn = std::min(QB, S - q0);
-            thread_local std::vector<float> sc;
+        // full attention inside the picture: pack K and V once per head, then tile query rows
+        const int np_k = (S + kNR - 1) / kNR, np_v = (hd + kNR - 1) / kNR;
+        pool.run(H, [&](int hh, int) {
+            thread_local std::vector<float> pk, pv, sc, inv;
+            pk.resize(static_cast<size_t>(np_k) * hd * kNR);
+            pv.resize(static_cast<size_t>(np_v) * S * kNR);
             sc.resize(static_cast<size_t>(QB) * S);
-            const float* Qh = &qkv[static_cast<size_t>(q0) * 3 * D + hh * hd];
-            gemm(qn, S, hd, Qh, 3 * D, WSrc{&qkv[static_cast<size_t>(D) + hh * hd], false, false, 3 * D}, nullptr, sc.data(), S, false, 1);
-            std::vector<float> inv(static_cast<size_t>(qn));
-            for (int r = 0; r < qn; ++r) {
-                float* s = &sc[static_cast<size_t>(r) * S];
-                float mx = s[0];
-                for (int j = 1; j < S; ++j) mx = std::max(mx, s[j]);
-                float sum = 0;
-                for (int j = 0; j < S; ++j) { s[j] = std::exp((s[j] - mx) * scale); sum += s[j]; }
-                inv[static_cast<size_t>(r)] = 1.0f / sum;
+            inv.resize(static_cast<size_t>(QB));
+            const WSrc Kw{&qkv[static_cast<size_t>(D) + hh * hd], false, false, 3 * D};
+            const WSrc Vw{&qkv[static_cast<size_t>(2) * D + hh * hd], false, true, 3 * D};
+            for (int pi = 0; pi < np_k; ++pi)
+                pack_panel(Kw, pi * kNR, std::min(kNR, S - pi * kNR), hd, pk.data() + static_cast<size_t>(pi) * hd * kNR);
+            for (int pi = 0; pi < np_v; ++pi)
+                pack_panel(Vw, pi * kNR, std::min(kNR, hd - pi * kNR), S, pv.data() + static_cast<size_t>(pi) * S * kNR);
+            for (int q0 = 0; q0 < S; q0 += QB) {
+                const int qn = std::min(QB, S - q0);
+                const float* Qh = &qkv[static_cast<size_t>(q0) * 3 * D + hh * hd];
+                gemm_packed_single(avx, qn, S, hd, Qh, 3 * D, pk.data(), sc.data(), S);
+                for (int r = 0; r < qn; ++r) {
+                    float* s = &sc[static_cast<size_t>(r) * S];
+#ifdef L32V_X86
+                    if (avx) { softmax_row_avx2(s, S, scale, inv[static_cast<size_t>(r)]); continue; }
+#endif
+                    float mx = s[0];
+                    for (int j = 1; j < S; ++j) mx = std::max(mx, s[j]);
+                    float sum = 0;
+                    for (int j = 0; j < S; ++j) { s[j] = std::exp((s[j] - mx) * scale); sum += s[j]; }
+                    inv[static_cast<size_t>(r)] = 1.0f / sum;
+                }
+                float* O = &att[static_cast<size_t>(q0) * D + hh * hd];
+                gemm_packed_single(avx, qn, hd, S, sc.data(), S, pv.data(), O, D);
+                for (int r = 0; r < qn; ++r)
+                    for (int d = 0; d < hd; ++d) O[static_cast<size_t>(r) * D + d] *= inv[static_cast<size_t>(r)];
             }
-            float* O = &att[static_cast<size_t>(q0) * D + hh * hd];
-            gemm(qn, hd, S, sc.data(), S, WSrc{&qkv[static_cast<size_t>(2) * D + hh * hd], false, true, 3 * D}, nullptr, O, D, false, 1);
-            for (int r = 0; r < qn; ++r)
-                for (int d = 0; d < hd; ++d) O[static_cast<size_t>(r) * D + d] *= inv[static_cast<size_t>(r)];
         });
-        gemm(S, D, D, att.data(), D, WSrc{B.proj_w.data(), true, false, D}, B.proj_b.data(), x.data(), D, true, threads);
-        layer_norm_rows(x.data(), B.n2w.data(), B.n2b.data(), h.data(), S, D, c.eps, threads);
-        gemm(S, F, D, h.data(), D, WSrc{B.fc1_w.data(), true, false, D}, B.fc1_b.data(), mlp.data(), F, false, threads);
-        parallel_for((S + 15) / 16, threads, [&](int blk, int) {
+        gemm(pool, S, D, D, att.data(), D, WSrc{B.proj_w.data(), true, false, D}, B.proj_b.data(), x.data(), D, true, scratch);
+        layer_norm_rows(pool, x.data(), B.n2w.data(), B.n2b.data(), h.data(), S, D, c.eps);
+        gemm(pool, S, F, D, h.data(), D, WSrc{B.fc1_w.data(), true, false, D}, B.fc1_b.data(), mlp.data(), F, false, scratch);
+        pool.run((S + 15) / 16, [&](int blk, int) {
             const size_t a = static_cast<size_t>(blk) * 16 * F, b = std::min(static_cast<size_t>(S) * F, a + static_cast<size_t>(16) * F);
+#ifdef L32V_X86
+            if (avx) { gelu_tanh_slice_avx2(mlp.data(), a, b); return; }
+#endif
             for (size_t i = a; i < b; ++i) mlp[i] = gelu_tanh_f(mlp[i]);
         });
-        gemm(S, D, F, mlp.data(), F, WSrc{B.fc2_w.data(), true, false, F}, B.fc2_b.data(), x.data(), D, true, threads);
+        gemm(pool, S, D, F, mlp.data(), F, WSrc{B.fc2_w.data(), true, false, F}, B.fc2_b.data(), x.data(), D, true, scratch);
         if (ck) {
             if (il == 0) ck->blk0 = x;
             if (il == 13) ck->blk13 = x;
             if (il == 26) ck->blk26 = x;
         }
     }
-    layer_norm_rows(x.data(), W.merger_w.data(), W.merger_b.data(), h.data(), S, D, c.eps, threads);   // [S, 1152] == [S/4, 4608] (4 consecutive patches per merged token)
+    layer_norm_rows(pool, x.data(), W.merger_w.data(), W.merger_b.data(), h.data(), S, D, c.eps);   // [S, 1152] == [S/4, 4608] (4 consecutive patches per merged token)
     if (ck) ck->merged = h;
     const int T = S / (M2 * M2), MD = c.merged_dim(), O = c.out_dim, MID = c.mid();
     std::vector<float> p0(static_cast<size_t>(T) * MID);
-    gemm(T, MID, MD, h.data(), MD, WSrc{W.lp0_w.data(), true, false, MD}, W.lp0_b.data(), p0.data(), MID, false, threads);
+    gemm(pool, T, MID, MD, h.data(), MD, WSrc{W.lp0_w.data(), true, false, MD}, W.lp0_b.data(), p0.data(), MID, false, scratch);
     for (float& v : p0) v = gelu_erf_f(v);
     out.assign(static_cast<size_t>(T) * O, 0.0f);
-    gemm(T, O, MID, p0.data(), MID, WSrc{W.lp2_w.data(), true, false, MID}, W.lp2_b.data(), out.data(), O, false, threads);
+    gemm(pool, T, O, MID, p0.data(), MID, WSrc{W.lp2_w.data(), true, false, MID}, W.lp2_b.data(), out.data(), O, false, scratch);
     return true;
 }
 
