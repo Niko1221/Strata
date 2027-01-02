@@ -804,8 +804,8 @@ private:
         static std::atomic<uint64_t> n{0};
         return n;
     }
-    /// Free the graph of the largest window size other than `keep_t` (and the prelaunched one); `evicted`: there was one.
-    bool evict_window_graph(int keep_t, bool& evicted, std::string& err);
+    /// Free the graph of the largest window size (>= min_victim) other than `keep_t` (and the prelaunched one); `evicted`: there was one.
+    bool evict_window_graph(int keep_t, bool& evicted, std::string& err, int min_victim = 1);
     bool no_window_eviction_ = false;   ///< capture_all wants every size at once: it must not free one to capture another
     // STRATA_GRAPH_PRIO (record_window / capture): the captured tails of the priority streams at their joins and the
     // main stream's tails at their forks, so that a capture that dropped the stream priorities can be repaired per

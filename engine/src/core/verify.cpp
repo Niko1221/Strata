@@ -10204,7 +10204,7 @@ bool Verifier::drop_window_graphs(int& dropped, std::string& err) {
     return true;
 }
 
-bool Verifier::evict_window_graph(int keep_t, bool& evicted, std::string& err) {
+bool Verifier::evict_window_graph(int keep_t, bool& evicted, std::string& err, int min_victim) {
     evicted = false;
     if (no_window_eviction_ || keep_t < 1) return true;
 #if defined(STRATA_Q4_LITE)
@@ -10212,7 +10212,7 @@ bool Verifier::evict_window_graph(int keep_t, bool& evicted, std::string& err) {
     auto pick = [&](int bank, int keep) {
         bool have[strata::kernels::kWindowMaxT + 1] = {};
         for (int t = 1; t <= top; ++t) have[t] = (ar_off_ ? exec_nr_[bank][t] : exec_[bank][t]) != nullptr;
-        return strata::core::pick_window_victim(have, top, keep, prelaunched_);
+        return strata::core::pick_window_victim(have, top, keep, prelaunched_, min_victim);
     };
     // An ordinary graph takes the VRAM of the optional split graphs (STRATA_TOPK_SPLIT_AT) before another ordinary one's.
     int bank = split_topk_at_ && !sel_long_ ? 1 : sel_long_;
@@ -10232,7 +10232,7 @@ bool Verifier::evict_window_graph(int keep_t, bool& evicted, std::string& err) {
     bool have[strata::kernels::kWindowMaxT + 1] = {};
     const int top = std::min<int>(max_t_, strata::kernels::kWindowMaxT);
     for (int t = 1; t <= top; ++t) have[t] = (ar_off_ ? exec_nr_[sel_long_][t] : exec_[sel_long_][t]) != nullptr;
-    const int victim = strata::core::pick_window_victim(have, top, keep_t, prelaunched_);
+    const int victim = strata::core::pick_window_victim(have, top, keep_t, prelaunched_, min_victim);
     if (victim == 0) return true;
     if (cudaStreamSynchronize(cs_) != cudaSuccess) {
         err = "verify: synchronizing before window graph eviction failed";
@@ -10369,7 +10369,7 @@ bool Verifier::instantiate_evicting(cudaGraphExec_t& ex, cudaGraph_t graph, cons
             while (ev && fb_inst < kWddmGraphFloor) {
                 if (!evict_batch_graph(key, ev, err, keep_single)) return false;
                 if (!ev && keep_t > 4 && fb_inst < kWddmWideSoloFloor) {
-                    if (!evict_window_graph(keep_t, ev, err)) return false;
+                    if (!evict_window_graph(keep_t, ev, err, 5)) return false;
                 }
                 if (ev && cudaMemGetInfo(&fb_inst, &tb_inst) != cudaSuccess) {
                     (void) cudaGetLastError();
