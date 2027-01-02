@@ -34,9 +34,13 @@ class LogprobEntries:
     Each token's "token" is the text it completes (an incremental UTF-8 decode, as the reply's
     text is made), so a character split across tokens lands in the token that finishes it and
     the tokens, joined, spell the reply.  "bytes" are the token's own bytes.  The stop token
-    ends the reply and is not listed (OpenAI does not list it either).  Tokens that make no
-    text of the reply are left out, because spell() gives each piece of text the tokens that
-    spell it.
+    ends the reply and is not listed by default (OpenAI does not list it either).  Pass
+    `as_token_ids=True` to format token labels as `token_id:<id>` (vLLM's
+    `return_tokens_as_token_ids` convention), and `include_stop=True` to keep the terminating
+    stop token in the returned entries (enabled by `/v1/completions` when
+    `return_tokens_as_token_ids` is set so logprob arrays include the sampled EOS token).
+    Tokens that make no text of the reply are left out by `spell()`, because `spell()` gives
+    each piece of text the tokens that spell it.
 
     `allowed_token_ids`: only those ids are kept, and the logprobs are renormalised over them,
     so a caller asking about specific candidates gets a distribution over exactly those instead
@@ -48,13 +52,25 @@ class LogprobEntries:
     that writes an LP line); the slot's `BT` lines carry none, so a longer reply is refused (400) before it starts.
     """
 
-    def __init__(self, svc, allowed=(), owner=None):
+    def __init__(self, svc, allowed=(), owner=None, *, as_token_ids: bool = False, include_stop: bool = False):
         self.tok, self.stop_ids = svc.tok, svc.stop_ids
         self.allowed = [i for i in allowed]
+        self.as_token_ids = as_token_ids
+        self.include_stop = include_stop
         self.inc = codecs.getincrementaldecoder("utf-8")(errors="replace")
         self.pending = []                          # entries read but not yet given to a piece of text
         self.owner = owner                         # the request's cancel Event (LPLines)
         self.lines = None                          # this request's current LPLines, kept once seen
+
+    @staticmethod
+    def to_completions(entries: list) -> dict | None:
+        if not entries:
+            return None
+        return {
+            "tokens": [e["token"] for e in entries],
+            "token_logprobs": [e["logprob"] for e in entries],
+            "top_logprobs": [{a["token"]: a["logprob"] for a in e["top_logprobs"]} for e in entries],
+        }
 
     def spell(self, eng, text: str) -> list:
         """The entries whose tokens spell `text`, the next piece of the reply."""
@@ -81,7 +97,7 @@ class LogprobEntries:
             return self.tok.token_bytes(t)
         return self.tok.decode([t]).encode("utf-8")
 
-    def take(self, eng) -> list:
+    def take(self, eng, limit: int | None = None) -> list:
         # the engine's current lines are this request's only when they carry its Event (a later generate pass
         # of the same request makes new ones: the old ones are read to the end first); another request's never are.
         # A batch admission keeps its own lines on the request's cancel Event: the engine's is one attribute, and
@@ -91,10 +107,12 @@ class LogprobEntries:
         if cur is not self.lines and getattr(cur, "owner", None) is self.owner:
             old, self.lines = self.lines, cur
         out = []
+        taken = 0
         for lines in (old, self.lines):
-            while lines:
+            while lines and (limit is None or taken < limit):
                 t, line = lines.popleft()
-                if t in self.stop_ids:
+                taken += 1
+                if not self.include_stop and t in self.stop_ids:
                     continue
                 f = line.split()
                 if len(f) < 2:
@@ -107,13 +125,15 @@ class LogprobEntries:
                 if not math.isfinite(lp) or not all(math.isfinite(v) for _, v in alts):
                     continue
                 b = self.raw(t)
-                e = {"token": self.inc.decode(b), "logprob": lp, "bytes": list(b),
+                tok_label = f"token_id:{t}" if self.as_token_ids else self.inc.decode(b)
+                e = {"token": tok_label, "logprob": lp, "bytes": list(b),
                      "top_logprobs": []}
                 if self.allowed:
                     alts = [(i, v) for i, v in alts if i in self.allowed]
                 for i, v in alts:
                     alt = self.raw(i)
-                    e["top_logprobs"].append({"token": alt.decode("utf-8", "replace"),
+                    alt_label = f"token_id:{i}" if self.as_token_ids else alt.decode("utf-8", "replace")
+                    e["top_logprobs"].append({"token": alt_label,
                                               "logprob": v, "bytes": list(alt)})
                 if self.allowed:
                     e = self._renormalise(e, t, lp)
@@ -136,7 +156,8 @@ class LogprobEntries:
         own = None
         if t in self.allowed:                      # named, and not repeated on the line: it is a candidate
             b = self.raw(t)
-            own = {"token": b.decode("utf-8", "replace"), "logprob": lp, "bytes": list(b)}
+            own_label = f"token_id:{t}" if self.as_token_ids else b.decode("utf-8", "replace")
+            own = {"token": own_label, "logprob": lp, "bytes": list(b)}
             cand = [own] + cand
         if not cand:
             return e                               # no named id observed for this token: its own logprob, no top
