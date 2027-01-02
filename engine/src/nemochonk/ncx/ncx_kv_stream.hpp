@@ -190,6 +190,35 @@ struct KvSsdSpillFile {
     size_t kv_rb = 0;
     uint64_t cold_k_bytes = 0;
 
+    KvSsdSpillFile() = default;
+    ~KvSsdSpillFile() { close(); }
+    KvSsdSpillFile(const KvSsdSpillFile&) = delete;
+    KvSsdSpillFile& operator=(const KvSsdSpillFile&) = delete;
+    KvSsdSpillFile(KvSsdSpillFile&& o) noexcept { move_from(std::move(o)); }
+    KvSsdSpillFile& operator=(KvSsdSpillFile&& o) noexcept {
+        if (this != &o) {
+            close();
+            move_from(std::move(o));
+        }
+        return *this;
+    }
+
+    void move_from(KvSsdSpillFile&& o) noexcept {
+#if defined(_WIN32)
+        fh = o.fh;
+        o.fh = INVALID_HANDLE_VALUE;
+#else
+        fd = o.fd;
+        o.fd = -1;
+#endif
+        cold_cells = o.cold_cells;
+        kv_rb = o.kv_rb;
+        cold_k_bytes = o.cold_k_bytes;
+        o.cold_cells = 0;
+        o.kv_rb = 0;
+        o.cold_k_bytes = 0;
+    }
+
     bool is_open() const {
 #if defined(_WIN32)
         return fh != INVALID_HANDLE_VALUE;
@@ -821,9 +850,12 @@ struct KvStreamLayer {
                 ok = false;
                 break;
             }
-            if (!va_commit(h_kc, kc_off, kc_len) ||
-                !va_commit(h_vc, kc_off, kc_len) ||
-                !va_commit(h_ikc, ikc_off, ikc_len)) {
+            const bool c_kc = va_commit(h_kc, kc_off, kc_len);
+            const bool c_vc = c_kc && va_commit(h_vc, kc_off, kc_len);
+            const bool c_ikc = c_vc && va_commit(h_ikc, ikc_off, ikc_len);
+            if (!c_ikc) {
+                if (c_vc) va_decommit(h_vc, kc_off, kc_len);
+                if (c_kc) va_decommit(h_kc, kc_off, kc_len);
                 ok = false;
                 break;
             }
@@ -1346,6 +1378,60 @@ struct KvStreamLayer {
         max_ctx = res_cells = idx_cells = prefix_written = 0;
         kv_rb = 0;
     }
+
+    KvStreamLayer() = default;
+    ~KvStreamLayer() { release(); }
+    KvStreamLayer(const KvStreamLayer&) = delete;
+    KvStreamLayer& operator=(const KvStreamLayer&) = delete;
+    KvStreamLayer(KvStreamLayer&& o) noexcept { move_from(std::move(o)); }
+    KvStreamLayer& operator=(KvStreamLayer&& o) noexcept {
+        if (this != &o) {
+            release();
+            move_from(std::move(o));
+        }
+        return *this;
+    }
+
+    void move_from(KvStreamLayer&& o) noexcept {
+        h_kc = o.h_kc; o.h_kc = nullptr;
+        h_vc = o.h_vc; o.h_vc = nullptr;
+        h_ikc = o.h_ikc; o.h_ikc = nullptr;
+        d_kc_host = o.d_kc_host; o.d_kc_host = nullptr;
+        d_vc_host = o.d_vc_host; o.d_vc_host = nullptr;
+        d_ikc_host = o.d_ikc_host; o.d_ikc_host = nullptr;
+        d_res_kc = o.d_res_kc; o.d_res_kc = nullptr;
+        d_res_vc = o.d_res_vc; o.d_res_vc = nullptr;
+        d_res_ikc = o.d_res_ikc; o.d_res_ikc = nullptr;
+        d_tok_to_slot = o.d_tok_to_slot; o.d_tok_to_slot = nullptr;
+        d_slot_tok = o.d_slot_tok; o.d_slot_tok = nullptr;
+        d_slot_epoch = o.d_slot_epoch; o.d_slot_epoch = nullptr;
+        d_remapped_topk = o.d_remapped_topk; o.d_remapped_topk = nullptr;
+        d_miss_tok = o.d_miss_tok; o.d_miss_tok = nullptr;
+        d_miss_slot = o.d_miss_slot; o.d_miss_slot = nullptr;
+        d_hot_meta = o.d_hot_meta; o.d_hot_meta = nullptr;
+        kv_rb = o.kv_rb; o.kv_rb = 0;
+        va_kc_bytes = o.va_kc_bytes; o.va_kc_bytes = 0;
+        va_ikc_bytes = o.va_ikc_bytes; o.va_ikc_bytes = 0;
+        max_ctx = o.max_ctx; o.max_ctx = 0;
+        res_cells = o.res_cells; o.res_cells = 0;
+        idx_cells = o.idx_cells; o.idx_cells = 0;
+        ram_cells = o.ram_cells; o.ram_cells = 0;
+        pinned_cells = o.pinned_cells; o.pinned_cells = 0;
+        base_pinned_cells = o.base_pinned_cells; o.base_pinned_cells = 0;
+        prefix_written = o.prefix_written; o.prefix_written = 0;
+        lazy_host = o.lazy_host; o.lazy_host = false;
+        ssd_spill = o.ssd_spill; o.ssd_spill = false;
+        ssd_file = std::move(o.ssd_file);
+        ssd_write_rows_cnt = o.ssd_write_rows_cnt; o.ssd_write_rows_cnt = 0;
+        ssd_read_rows_cnt = o.ssd_read_rows_cnt; o.ssd_read_rows_cnt = 0;
+        ssd_read_calls_cnt = o.ssd_read_calls_cnt; o.ssd_read_calls_cnt = 0;
+        ssd_full_scan_rows_equiv = o.ssd_full_scan_rows_equiv; o.ssd_full_scan_rows_equiv = 0;
+        hot_cache_ready = o.hot_cache_ready; o.hot_cache_ready = false;
+        hot_cache_engaged = o.hot_cache_engaged; o.hot_cache_engaged = false;
+        unreg_hi_chunks_ = o.unreg_hi_chunks_; o.unreg_hi_chunks_ = 0;
+        flush_pending_ = o.flush_pending_; o.flush_pending_ = false;
+        lazy_chunks = std::move(o.lazy_chunks);
+    }
 };
 
 /// Shared one-layer VRAM staging pool for bulk stream-ordered prompt DMA unstage (kv_unstage_to_host).
@@ -1397,6 +1483,27 @@ struct KvStreamStage {
         if (d_ikc) { cudaFree(d_ikc); d_ikc = nullptr; }
         cap_rows = 0;
         kv_rb = 0;
+    }
+
+    KvStreamStage() = default;
+    ~KvStreamStage() { release(); }
+    KvStreamStage(const KvStreamStage&) = delete;
+    KvStreamStage& operator=(const KvStreamStage&) = delete;
+    KvStreamStage(KvStreamStage&& o) noexcept { move_from(std::move(o)); }
+    KvStreamStage& operator=(KvStreamStage&& o) noexcept {
+        if (this != &o) {
+            release();
+            move_from(std::move(o));
+        }
+        return *this;
+    }
+
+    void move_from(KvStreamStage&& o) noexcept {
+        d_kc = o.d_kc; o.d_kc = nullptr;
+        d_vc = o.d_vc; o.d_vc = nullptr;
+        d_ikc = o.d_ikc; o.d_ikc = nullptr;
+        kv_rb = o.kv_rb; o.kv_rb = 0;
+        cap_rows = o.cap_rows; o.cap_rows = 0;
     }
 };
 
