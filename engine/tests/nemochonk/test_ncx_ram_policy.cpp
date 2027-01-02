@@ -1,5 +1,7 @@
 // Zero-GPU unit tests for NemoChonk Windows commit-limit guard (#12023) and Windows CUDA WDDM pin guard (#12479).
 #include "ncx_ram_policy.hpp"
+#include "strata/platform/commit.hpp"
+#undef near  // a macro of windows.h
 
 #include <cmath>
 #include <cstdio>
@@ -42,6 +44,19 @@ int main() {
         expect(near(pin, 21.8) && cc_pin, "Control --ram-gib 42.22 clamped to 21.8 GiB commit headroom");
         const double pg = ncx::compute_pageable_budget_gib(42.22, 21.8, 26.0, 4.0, 0.0, -1.0, &cc_pg);
         expect(near(pg, 0.0) && cc_pg, "auto pageable clamped to 0 when commit headroom exhausted");
+    }
+
+    // #13201: a page file that Windows manages can still grow. Reported on 32 GB of RAM: 5.50 GiB left of 60.61, and 27.46 more to come
+    {
+        const auto bytes = [](double gib) { return (uint64_t)(gib * 1073741824.0); };
+        const auto pinned = [&](double growth) {
+            const double avail = strata::platform::commit_available(bytes(5.50), bytes(growth)) / 1073741824.0;
+            const double total = strata::platform::commit_available(bytes(60.61), bytes(growth)) / 1073741824.0;
+            return ncx::compute_pinned_budget_gib(16.5, 20.0, 2.0, 31.61, 0.0, true, false, false, false, false,
+                                                  ncx::win_commit_usable_gib(avail, total, false));
+        };
+        expect(near(pinned(0.0), 0.0), "#13201 --ram-gib 16.5 with 5.5 GiB of commit and a page file at its full size pins nothing");
+        expect(near(pinned(27.46), 16.5), "#13201 --ram-gib 16.5 is kept when the page file can grow by 27.46 GiB");
     }
 
     // 4. #12479: Windows CUDA 32 GB RAM auto WDDM safe cap stays below 16 GiB WDDM shared cliff
